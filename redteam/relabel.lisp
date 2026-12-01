@@ -1,5 +1,5 @@
 ;;;; redteam/relabel.lisp — republish an operator's honest updates under another ledger's id.
-;;;;   sbcl --non-interactive --load redteam/relabel.lisp -- SOURCE-LEDGER-FILE TARGET-LEDGER-HEX [SEQ...]
+;;;;   $LISP --non-interactive --load redteam/relabel.lisp -- SOURCE-LEDGER-FILE TARGET-LEDGER-HEX [SEQ...]
 ;;;;   env: CLD_RELAYS
 ;;;; An update's ledger_id is covered by neither its content hash nor its operator
 ;;;; signature (DEP-02 §Signing), so the relabelled copy still verifies.  Published

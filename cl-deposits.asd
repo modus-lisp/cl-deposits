@@ -35,4 +35,19 @@
      (:file "courier")  ; DEP-13: couriers — two-leg HTLC transfers across ledgers
      (:file "nostr-bus") ; the bus over cl-nostr relays
      (:file "daemon")   ; control socket, bitcoin-cli chain view
-     ))))
+     (:file "cli"))))   ; the commands (bin/cl-deposits, bin/cl-deposits-wallet): MAIN returns an exit code
+  :in-order-to ((test-op (test-op "cl-deposits/test"))))
+
+;;; The offline gate suite.  Each gate is a fresh $LISP process (inspect/gates.lisp says
+;;; why); the commands' argument handling is checked in this image.
+(defsystem "cl-deposits/test"
+  :description "cl-deposits's offline gates: vectors, nodes, property, chaos, restart, sockets."
+  :depends-on ("cl-deposits")
+  :serial t
+  :components ((:module "inspect"
+                :serial t
+                :components ((:file "gates")       ; runs inspect/*-test.lisp, one image per gate
+                             (:file "cli-test"))))  ; the commands' arguments, in the image
+  ;; Each RUN signals an error on a failure: test-op ignores what PERFORM returns.
+  :perform (test-op (o c) (uiop:symbol-call :cl-deposits.gates :run)
+                          (uiop:symbol-call :cl-deposits.cli-test :run)))

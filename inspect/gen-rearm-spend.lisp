@@ -1,7 +1,7 @@
 ;;;; inspect/gen-rearm-spend.lisp — writes inspect/vectors/rearm_spend.txt, the DEP-06 Phase 4
 ;;;; (draft) re-arm recovery spend vector shared with deposits-rust
 ;;;; (deposits-core/tests/rearm_spend_vector.rs).  Run after harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-rearm-spend.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-rearm-spend.lisp
 ;;;; Keys follow lottery_subsets.txt: participants from secrets [i;32] with commitments [i;20]
 ;;;; and targets "tb1p<i>", voters from secrets [20+j;32], threshold floor(r/2)+1, signet.  The
 ;;;; spend is of lottery output 11..11:0 worth 50,000,000 sats into 5120 22..22.

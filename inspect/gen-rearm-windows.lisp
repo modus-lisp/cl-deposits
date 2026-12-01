@@ -1,7 +1,7 @@
 ;;;; inspect/gen-rearm-windows.lisp — writes inspect/vectors/rearm_windows.json, the DEP-06 Phase 4
 ;;;; step 3 re-arm windows (strict-lottery-v8, ruled 2026-11-07), shared with deposits-rust
 ;;;; (deposits-core/tests/rearm_windows_vector.rs).  Run after harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-rearm-windows.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-rearm-windows.lisp
 ;;;; Each case gives the round's opening inputs (h_l, revealed, w), a tip, and the signed heights of
 ;;;; the round's ELIGIBLE arms: a window's cut is non-empty iff one of them lies in it.  (The cut
 ;;;; itself, with its grounds, accused exclusion and pledges, has its own vectors.)

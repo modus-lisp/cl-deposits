@@ -1,5 +1,5 @@
 ;;;; devnet/hostile-wallet.lisp — one hostile depositor request against a soak ledger.
-;;;;   sbcl --load devnet/hostile-wallet.lisp -- KEYFILE LEDGER ACTION
+;;;;   $LISP --load devnet/hostile-wallet.lisp -- KEYFILE LEDGER ACTION
 ;;;; actions (each should be refused by an honest operator; the line printed says what happened):
 ;;;;   bad-descriptor   DepositOpen with a descriptor no rule accepts (DEP-16: pk(v6-1234))
 ;;;;   overdraw         TransferLock of 1 BTC out of a fresh, empty deposit

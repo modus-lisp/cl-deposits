@@ -6,7 +6,7 @@
 ;;;; confirmed vault rung is one more `pledge` line (txid vout sats height), which is what a judge's
 ;;;; chain answers for the spend's input.
 ;;;;
-;;;;   sbcl --script ... (env: GEN_LEDGER, GEN_SPEND, GEN_RELAY, GEN_CLI, GEN_OUT)
+;;;;   $LISP --script ... (env: GEN_LEDGER, GEN_SPEND, GEN_RELAY, GEN_CLI, GEN_OUT)
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (in-package :cl-deposits.node)

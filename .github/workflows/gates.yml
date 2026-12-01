@@ -6,29 +6,71 @@ on:
 jobs:
   offline-gate-suite:
     runs-on: ubuntu-latest
-    # The loopback gate deliberately idles for 14s and pushes 1100 messages
-    # through a real socket, so it is slower than a pure vector suite.
-    timeout-minutes: 20
+    # A hang is a failure, not a 6-hour run.  The nodes gate idles through cosign and
+    # rotation timeouts on purpose (about four minutes), so the suite takes five or so.
+    timeout-minutes: 15
+    # The Lisp every step and every bin/ command runs on.
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
-          # cl-consensus, pagetree, secp256k1-fast and cl-transport are not on Quicklisp;
-          # they are vendored under deps/ and pinned by commit.
-          submodules: recursive
-      - name: Install SBCL
-        run: sudo apt-get update && sudo apt-get install -y sbcl curl
-      - name: Install Quicklisp + runtime deps
+          path: cl-deposits
+
+      # cl-deposits is one repo in a workspace of them, and bin/test looks for siblings
+      # beside it (deps/, the pinned submodules, is for the devnet; bin/test skips it,
+      # as it does in the workspace).  The list is the TRANSITIVE set -- when it goes
+      # stale the failure is "Component X not found", which reads like a broken build
+      # rather than a missing line here.
+      - name: Sibling checkouts
         run: |
-          curl -sL https://beta.quicklisp.org/quicklisp.lisp -o /tmp/ql.lisp
-          sbcl --non-interactive --load /tmp/ql.lisp \
-            --eval '(quicklisp-quickstart:install)' \
-            --eval '(ql-util:without-prompting (ql:add-to-init-file))' \
-            --eval '(ql:quickload (list :ironclad :bordeaux-threads :cl-base64))'
-      - name: Offline gate suite
-        run: inspect/run-all.sh
+          for repo in natrium secp256k1-fast cl-consensus pagetree cl-nostr seal json-simple cl-transport bobbin; do
+            git clone --depth 1 -q https://github.com/modus-lisp/$repo.git "$repo"
+          done
+
+      # python3 is on the runner already: the sockets gate's fake bitcoind is its http.server.
+      - name: Install SBCL
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq sbcl
+
+      # QUICKLISP, for the third-party libraries this repo depends on.  On a developer's
+      # machine ~/.sbclrc has already loaded quicklisp before any gate runs, so these
+      # arrive without anybody asking -- which is exactly why the suite passed
+      # everywhere except here.  A runner has no such file.
+      #
+      # The list is every non-sibling, non-contrib dependency in the .asd files.  When
+      # it goes stale the failure is "Component X not found", one library at a time.
+      - name: Quicklisp dependencies
+        run: |
+          # RETRIED, because this is the one step that reaches the network and a
+          # transient failure here is indistinguishable from a broken repository.
+          # loom went red on "Connection reset by peer" mid-install and was diagnosed
+          # as having a non-hermetic test suite; it did not, and its suite never ran.
+          # A badge that goes red on somebody else's CDN teaches people to ignore it.
+          for attempt in 1 2 3; do
+            rm -rf ~/quicklisp
+            curl -sSLo /tmp/quicklisp.lisp https://beta.quicklisp.org/quicklisp.lisp || { sleep 5; continue; }
+            $LISP --non-interactive --load /tmp/quicklisp.lisp \
+                 --eval '(quicklisp-quickstart:install :path "~/quicklisp/")' \
+                 --eval '(ql-util:without-prompting (ql:add-to-init-file))' && break
+            echo "quicklisp install attempt $attempt failed; retrying"
+            sleep 10
+          done
+          $LISP --non-interactive --eval '(ql:quickload (list :bordeaux-threads :cl-base64))'
+      - name: Tests
+        working-directory: cl-deposits
+        env:
+          GATE_LOG_DIR: /tmp
+        run: bin/test
       - name: Gate logs on failure
         if: failure()
         run: for f in /tmp/cl-deposits-gate-*.log; do echo "===== $f ====="; tail -80 "$f"; done
+
+      # The commands a person types, started the way they start them.
+      - name: Commands
+        working-directory: cl-deposits
+        run: |
+          bin/cl-deposits --help
+          bin/cl-deposits-wallet --help
 
   # secp256k1-fast's own suite, including the concurrency check that cl-deposits
   # depends on.  Run here as well as upstream: cl-deposits derives an ephemeral
@@ -39,6 +81,8 @@ jobs:
   dependency-thread-safety:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,7 +92,7 @@ jobs:
       - name: secp256k1-fast test suite
         run: |
           export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$PWD\") :inherit-configuration)"
-          sbcl --non-interactive \
+          $LISP --non-interactive \
             --eval '(require :asdf)' \
             --eval '(asdf:test-system "secp256k1-fast")'
 
@@ -59,6 +103,8 @@ jobs:
   regtest-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      LISP: sbcl
     steps:
       - uses: actions/checkout@v4
         with:
@@ -69,7 +115,7 @@ jobs:
       - name: Install Quicklisp + runtime deps
         run: |
           curl -sL https://beta.quicklisp.org/quicklisp.lisp -o /tmp/ql.lisp
-          sbcl --non-interactive --load /tmp/ql.lisp \
+          $LISP --non-interactive --load /tmp/ql.lisp \
             --eval '(quicklisp-quickstart:install)' \
             --eval '(ql-util:without-prompting (ql:add-to-init-file))' \
             --eval '(ql:quickload (list :ironclad :bordeaux-threads :cl-base64))'
@@ -80,7 +126,7 @@ jobs:
           git clone --depth 1 https://github.com/modus-lisp/natrium.git ~/quicklisp/local-projects/natrium
           git clone --depth 1 https://github.com/modus-lisp/cram.git ~/quicklisp/local-projects/cram
           git clone --depth 1 https://github.com/modus-lisp/json-simple.git ~/quicklisp/local-projects/json-simple
-          sbcl --non-interactive --load ~/quicklisp/setup.lisp --eval '(ql:quickload :beacon)'
+          $LISP --non-interactive --load ~/quicklisp/setup.lisp --eval '(ql:quickload :beacon)'
       - name: Install Bitcoin Core 28.1
         run: |
           curl -sSL -o /tmp/btc.tgz https://bitcoincore.org/bin/bitcoin-core-28.1/bitcoin-28.1-x86_64-linux-gnu.tar.gz

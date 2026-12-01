@@ -1,6 +1,6 @@
 ;;;; inspect/gen-confiscation-ladder.lisp — writes inspect/vectors/confiscation_ladder.json, the
 ;;;; DEP-03 §Confiscation ladder vector shared with deposits-rust.  Run after loading harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-confiscation-ladder.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-confiscation-ladder.lisp
 
 (in-package #:cl-deposits.test)
 

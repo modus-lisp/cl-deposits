@@ -1,7 +1,7 @@
 ;;;; inspect/gen-lottery-voters.lisp — writes inspect/vectors/lottery_voters_accused.txt, the
 ;;;; strict-lottery-v8 (provisional) recovery-voter vector shared with deposits-rust
 ;;;; (deposits-core/tests/lottery_voters_accused_vector.rs).  Run after harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-lottery-voters.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-lottery-voters.lisp
 ;;;; A 5-member quorum's voters come from secrets [21..25; 32]; three participants from secrets
 ;;;; [1..3; 32] with commitments [i;20] and targets "tb1p<i>", signet.  For each accused set the
 ;;;; voters are the quorum without the accused, the threshold the strict majority of what remains.

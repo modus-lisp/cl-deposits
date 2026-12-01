@@ -1,6 +1,6 @@
 ;;;; inspect/gen-lottery-accused.lisp — writes inspect/vectors/lottery_accused.txt, the DEP-03
 ;;;; §Lottery "accused keys never win" vector shared with deposits-rust.  Run after harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-lottery-accused.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-lottery-accused.lisp
 ;;;; SOAK_FORKS names a directory holding the signet soak's ledger_6056fb385fd9bbad_fork_*.json
 ;;;; files (the Nov 4 invalid-credit run, where colluder cld26 armed and won).
 

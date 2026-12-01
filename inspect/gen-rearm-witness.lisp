@@ -1,7 +1,7 @@
 ;;;; inspect/gen-rearm-witness.lisp — writes inspect/vectors/rearm_witness.txt, the witness stack of
 ;;;; a DEP-06 Phase 4 re-arm spend as its proposer assembles it from the voters' signatures,
 ;;;; shared with deposits-rust (deposits-core/tests/rearm_witness_vector.rs).  Run after harness.lisp:
-;;;;   sbcl --load inspect/harness.lisp --load inspect/gen-rearm-spend.lisp --load inspect/gen-rearm-witness.lisp
+;;;;   $LISP --load inspect/harness.lisp --load inspect/gen-rearm-spend.lisp --load inspect/gen-rearm-witness.lisp
 ;;;; Lotteries as rearm_spend.txt (gen-rearm-spend.lisp's RS-LOTTERY).  MASK names, in the sorted
 ;;;; recovery-voter order, which voters signed; voter i's signature is 64 bytes of #x40+i (the
 ;;;; stack's shape is under test, not the signatures).  WITNESS is the stack, items comma-separated
