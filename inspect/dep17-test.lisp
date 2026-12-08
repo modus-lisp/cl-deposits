@@ -90,3 +90,61 @@
                                                          accepted (gethash "nonce" o) (gethash "expiry" o)
                                                          (u:hex->bytes (gethash "sighash" o)) (gethash "height" c))))
                           (gethash "verdict" c)))))
+
+;;; inspect/vectors/nonce_window.json: DEP-17 §nonce and expiry through the fold -- replay and expiry
+;;; verdicts, and the entries a deposit keeps once expired ones are dropped.  Shared with
+;;; deposits-rust (deposits-protocol/tests/vectors/nonce_window.json) and the spec.
+(defun %vector-int (x) (and (integerp x) x))
+
+(with-gate ("DEP-17 nonce window through the fold against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "nonce_window.json"))))
+        (dep (cl-deposits.util:sha256 (hx "e1"))))
+    (check "the vector has cases" (>= (length (gethash "cases" v)) 11))
+    (loop for c across (gethash "cases" v)
+          for name = (gethash "name" c)
+          for l = (cl-deposits.ledger:make-ledger)
+          do (setf (cl-deposits.ledger:ledger-active-ruleset l) (gethash "ruleset" c)
+                   (cl-deposits.ledger:ledger-max-op-expiry-blocks l) (%vector-int (gethash "max_op_expiry_blocks" c))
+                   (gethash dep (cl-deposits.ledger:ledger-deposits l))
+                   (cl-deposits.ledger::make-deposit
+                    :id dep :balance 1000000
+                    :descriptor "pk(0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798)"))
+             (loop for s across (gethash "steps" c)
+                   for i from 1
+                   for h = (gethash "height" s)
+                   for o = (list :type :invoice-lock :deposit-id dep :amount 1
+                                 :payment-id (cl-deposits.util:sha256 (cl-deposits.util:int->be (+ (* 1000 (length name)) i) 4))
+                                 :sequence-number i :nonce (gethash "nonce" s) :expiry (gethash "expiry" s) :witness '())
+                   for why = (or (cl-deposits.conformance:violation l o h) "")
+                   for verdict = (cond ((search "ExpiryPassed" why) "expired") ((search "NonceReplay" why) "replay") (t "accept"))
+                   do (check-equal (format nil "~a, step ~a" name i) verdict (gethash "verdict" s))
+                      (let ((cl-deposits.ledger:*block-height* h) (cl-deposits.ledger:*update-seq* i)
+                            (cl-deposits.ledger::*check-balance-commitments* nil))   ; not what this vector is about
+                        (cl-deposits.ledger:apply-operation l o))
+                      (check-equal (format nil "~a, step ~a: kept" name i)
+                                   (cl-deposits.ledger:nonce-set-pairs
+                                    (cl-deposits.ledger:deposit-nonces (gethash dep (cl-deposits.ledger:ledger-deposits l))))
+                                   (loop for p across (gethash "kept" s) collect (cons (aref p 0) (aref p 1))))))))
+
+;;; inspect/vectors/cosign_expiry_window.json: DEP-05 §Operation expiry window, the cosign decision.
+(with-gate ("DEP-05 operation expiry window: the cosign decision against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "cosign_expiry_window.json")))))
+    (check "the vector has cases" (>= (length (gethash "cases" v)) 10))
+    (loop for c across (gethash "cases" v)
+          do (check-equal (gethash "name" c)
+                          (string-downcase (symbol-name (cl-deposits.conformance:cosign-expiry-verdict
+                                                         (%vector-int (gethash "max_op_expiry_blocks" c))
+                                                         (gethash "expiry" c) (gethash "height" c))))
+                          (gethash "verdict" c)))))
+
+;;; inspect/vectors/quorum_begin_expiry_window.json: QuorumBegin TLV 375.
+(with-gate ("DEP-02 QuorumBegin max_op_expiry_blocks (TLV 375) against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "quorum_begin_expiry_window.json")))))
+    (check "the vector has cases" (>= (length (gethash "cases" v)) 4))
+    (loop for c across (gethash "cases" v)
+          for bytes = (hx (gethash "operation_hex" c))
+          for o = (cl-deposits.operation:decode-operation bytes)
+          do (check-equal (format nil "~a: decoded" (gethash "name" c))
+                          (cl-deposits.operation:field o :max-op-expiry-blocks) (%vector-int (gethash "max_op_expiry_blocks" c)))
+             (check-equal (format nil "~a: re-encoded" (gethash "name" c))
+                          (cl-deposits.util:bytes->hex (cl-deposits.operation:encode-operation o)) (gethash "operation_hex" c)))))

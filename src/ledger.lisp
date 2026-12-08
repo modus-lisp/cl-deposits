@@ -15,7 +15,7 @@
   (:export #:ledger #:make-ledger #:ledger-error
            #:ledger-id #:ledger-genesis-block #:ledger-operator-key #:ledger-reserves-key
            #:ledger-reserves-amount #:ledger-collateral-amount #:ledger-quorum-state
-           #:ledger-quorum-members #:ledger-next-quorum-members #:ledger-quorum-expiry
+           #:ledger-quorum-members #:ledger-next-quorum-members #:ledger-quorum-expiry #:ledger-max-op-expiry-blocks
            #:ledger-deposits #:ledger-pending-transfers #:ledger-open-invoice-locks
            #:ledger-pending-withdrawals #:ledger-credited-payments #:ledger-fees-accumulated
            #:ledger-sequence #:ledger-chain-tip #:ledger-joined-quorums #:ledger-dispute-state
@@ -26,7 +26,7 @@
            #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
-           #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces
+           #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
@@ -194,6 +194,135 @@
    from a cl operator were 2 msat off at every Rust member (2026-10-30)."
   (op:make-transfer-fees :fixed-msats 2 :rate-bps 20))
 
+;;; DEP-17 §nonce and expiry: a deposit's accepted (nonce . expiry) pairs.  A persistent set, so
+;;; that COPY-LEDGER (every speculative apply) shares it instead of copying it, with O(log n)
+;;; lookup, insert and removal: two treaps over the same entries, one keyed by (nonce, expiry) for
+;;; the replay lookup and one by (expiry, nonce) for dropping expired entries.  Never mutated: an
+;;; insert or a prune returns a new set.  The signet soak's ref4 held 68,672 entries in one deposit
+;;; as a list that every cosign copied and scanned (2026-12-08).  Mirrors deposits-rust's
+;;; SeenNonces.
+
+(defstruct (tnode (:constructor tnode (key prio left right))) key prio left right)
+
+(declaim (inline %prio))
+(defun %prio (key)
+  "A deterministic priority for KEY: the shape is canonical for the set, whatever the insertion order."
+  (let ((x (logand (logxor key (ash key -31) (ash key -67)) #xFFFFFFFFFFFFFFFF)))
+    (setf x (logand (* (logxor x (ash x -33)) #xFF51AFD7ED558CCD) #xFFFFFFFFFFFFFFFF))
+    (logxor x (ash x -29))))
+
+(defun %t-member (n key)
+  (loop while n
+        do (cond ((< key (tnode-key n)) (setf n (tnode-left n)))
+                 ((> key (tnode-key n)) (setf n (tnode-right n)))
+                 (t (return t)))))
+
+(defun %t-insert (n key prio)
+  (cond ((null n) (tnode key prio nil nil))
+        ((< key (tnode-key n))
+         (let ((l (%t-insert (tnode-left n) key prio)))
+           (if (> (tnode-prio l) (tnode-prio n))
+               (tnode (tnode-key l) (tnode-prio l) (tnode-left l) (tnode (tnode-key n) (tnode-prio n) (tnode-right l) (tnode-right n)))
+               (tnode (tnode-key n) (tnode-prio n) l (tnode-right n)))))
+        ((> key (tnode-key n))
+         (let ((r (%t-insert (tnode-right n) key prio)))
+           (if (> (tnode-prio r) (tnode-prio n))
+               (tnode (tnode-key r) (tnode-prio r) (tnode (tnode-key n) (tnode-prio n) (tnode-left n) (tnode-left r)) (tnode-right r))
+               (tnode (tnode-key n) (tnode-prio n) (tnode-left n) r))))
+        (t n)))
+
+(defun %t-merge (a b)
+  "A treap of A's keys then B's (every key of A below every key of B)."
+  (cond ((null a) b) ((null b) a)
+        ((> (tnode-prio a) (tnode-prio b))
+         (tnode (tnode-key a) (tnode-prio a) (tnode-left a) (%t-merge (tnode-right a) b)))
+        (t (tnode (tnode-key b) (tnode-prio b) (%t-merge a (tnode-left b)) (tnode-right b)))))
+
+(defun %t-delete (n key)
+  (cond ((null n) nil)
+        ((< key (tnode-key n)) (tnode (tnode-key n) (tnode-prio n) (%t-delete (tnode-left n) key) (tnode-right n)))
+        ((> key (tnode-key n)) (tnode (tnode-key n) (tnode-prio n) (tnode-left n) (%t-delete (tnode-right n) key)))
+        (t (%t-merge (tnode-left n) (tnode-right n)))))
+
+(defun %t-count-range (n lo hi)
+  "How many keys of N lie in [LO, HI]."
+  (cond ((null n) 0)
+        ((< (tnode-key n) lo) (%t-count-range (tnode-right n) lo hi))
+        ((> (tnode-key n) hi) (%t-count-range (tnode-left n) lo hi))
+        (t (+ 1 (%t-count-range (tnode-left n) lo hi) (%t-count-range (tnode-right n) lo hi)))))
+
+(defun %t-any-in-range-p (n lo hi)
+  (loop while n
+        do (cond ((< (tnode-key n) lo) (setf n (tnode-right n)))
+                 ((> (tnode-key n) hi) (setf n (tnode-left n)))
+                 (t (return t)))))
+
+(defun %t-min (n) (when n (loop while (tnode-left n) do (setf n (tnode-left n))) (tnode-key n)))
+
+(defun %t-keys (n)
+  "N's keys, ascending."
+  (let ((acc '()) (stack '()))
+    (loop (cond (n (push n stack) (setf n (tnode-right n)))
+                (stack (let ((top (pop stack))) (push (tnode-key top) acc) (setf n (tnode-left top))))
+                (t (return acc))))))
+
+(defstruct (nonce-set (:constructor %nonce-set (by-nonce by-expiry count)))
+  by-nonce by-expiry (count 0))
+
+(defvar +empty-nonce-set+ (%nonce-set nil nil 0))
+
+(declaim (inline %nk %ek))
+(defun %nk (nonce expiry) (logior (ash nonce 32) expiry))
+(defun %ek (expiry nonce) (logior (ash expiry 64) nonce))
+
+(defun nonce-set-insert (set nonce expiry)
+  "SET with (NONCE . EXPIRY) recorded."
+  (let ((k (%nk nonce expiry)))
+    (if (%t-member (nonce-set-by-nonce set) k)
+        set
+        (let ((e (%ek expiry nonce)))
+          (%nonce-set (%t-insert (nonce-set-by-nonce set) k (%prio k))
+                      (%t-insert (nonce-set-by-expiry set) e (%prio e))
+                      (1+ (nonce-set-count set)))))))
+
+(defun nonce-set-live-count (set nonce height)
+  "How many entries carry NONCE with an expiry at or above HEIGHT."
+  (%t-count-range (nonce-set-by-nonce set) (%nk nonce height) (%nk nonce #xFFFFFFFF)))
+
+(defun nonce-live-p (set nonce height)
+  "Does an entry carry NONCE with an expiry at or above HEIGHT (DEP-17 §nonce and expiry)?"
+  (%t-any-in-range-p (nonce-set-by-nonce set) (%nk nonce height) (%nk nonce #xFFFFFFFF)))
+
+(defun nonce-set-prune (set height)
+  "SET without the entries whose expiry is below HEIGHT."
+  (let ((bn (nonce-set-by-nonce set)) (be (nonce-set-by-expiry set)) (c (nonce-set-count set)) (k nil))
+    (loop while (and (setf k (%t-min be)) (< (ash k -64) height))
+          do (setf be (%t-delete be k)
+                   bn (%t-delete bn (%nk (ldb (byte 64 0) k) (ash k -64))))
+             (decf c))
+    (if (= c (nonce-set-count set)) set (%nonce-set bn be c))))
+
+(defun nonce-set-pairs (set)
+  "SET's entries as (nonce . expiry), ascending by (nonce, expiry)."
+  (mapcar (lambda (k) (cons (ash k -32) (ldb (byte 32 0) k))) (%t-keys (nonce-set-by-nonce set))))
+
+(defun nonce-set-from-pairs (pairs)
+  "A set of PAIRS, (nonce . expiry) each; a pair without both is not an entry."
+  (let ((s +empty-nonce-set+))
+    (dolist (p pairs s)
+      (when (and (consp p) (integerp (car p)) (integerp (cdr p)))
+        (setf s (nonce-set-insert s (car p) (cdr p)))))))
+
+(defun deposit-nonces (d)
+  "D's seen nonces as a NONCE-SET (a checkpoint written before 2026-12-08 held a list)."
+  (let ((s (deposit-seen-nonces d)))
+    (if (nonce-set-p s) s (setf (deposit-seen-nonces d) (nonce-set-from-pairs s)))))
+
+(defun note-nonce (d nonce expiry)
+  "Record a depositor-signed operation's (NONCE . EXPIRY) on deposit D."
+  (when (and (integerp nonce) (integerp expiry))
+    (setf (deposit-seen-nonces d) (nonce-set-insert (deposit-nonces d) nonce expiry))))
+
 (defstruct deposit
   id descriptor (balance 0) (locked-balance 0)
   (fees (op:make-fees)) (transfer-fees (default-transfer-fees))
@@ -201,7 +330,7 @@
   (opened-at-block 0) pending-fee-change (last-fee-assessment 0)
   (last-activity-block 0) (last-received-block 0)
   (last-signed-activity 0)                     ; DEP-20 §8: latest depositor-signed op's height
-  (seen-nonces '()))
+  (seen-nonces +empty-nonce-set+))
 
 (defun deposit-available-balance (d) (max 0 (- (deposit-balance d) (deposit-locked-balance d))))
 
@@ -216,6 +345,7 @@
   id (genesis-block 0) operator-key (reserves-key "")
   (reserves-amount 0) (collateral-amount 0)
   (quorum-state :pre-quorum) (quorum-members '()) (next-quorum-members '()) quorum-expiry
+  (max-op-expiry-blocks nil)                    ; DEP-05 §Operation expiry window: the active QuorumBegin's, or NIL
   (active-ruleset nil)
   (deposits (make-hash-table :test #'equalp))
   (pending-transfers (make-hash-table :test #'equalp))
@@ -557,7 +687,15 @@
                    (:transfer-lock (op:field o :source-deposit-id)))))
     (when spender
       (let ((d (gethash spender (ledger-deposits ledger))))
-        (when d (setf (deposit-last-signed-activity d) *block-height*))))))
+        (when d
+          (setf (deposit-last-signed-activity d) *block-height*)
+          ;; DEP-17 §nonce and expiry: drop the entries no later operation can meet, judged at this
+          ;; update's height, which every later update's is at or above under the signed-header
+          ;; rulesets (DEP-02 §Block height and hash).  Before them a height may fall, so nothing is
+          ;; dropped.  Mirrors deposits-rust's note_signed_activity.
+          (when (and (integerp *block-height*) (plusp *block-height*)
+                     (ruleset-rule-p (ledger-active-ruleset ledger) :signed-header))
+            (setf (deposit-seen-nonces d) (nonce-set-prune (deposit-nonces d) *block-height*))))))))
 
 (defun completion-satisfied-p (script witness)
   "DEP-09: WITNESS (one element) satisfies a transfer's completion SCRIPT: sha256(H) by a
@@ -761,6 +899,7 @@
                (ledger-reserves-amount ledger) (f :amount)
                (ledger-collateral-amount ledger) (f :collateral-amount)
                (ledger-quorum-expiry ledger) (f :quorum-expiry)
+               (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
                (ledger-active-ruleset ledger) (f :protocol-version)
                (ledger-quorum-members ledger) promoted
                (ledger-quorum-state ledger) :active)))
@@ -788,7 +927,7 @@
        (let ((d (gethash (f :deposit-id) (ledger-deposits ledger))))
          (when d
            (setf (deposit-descriptor d) (f :new-descriptor))
-           (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d)))))
+           (note-nonce d (f :nonce) (f :expiry)))))
       (:invoice-credit
        (when (gethash (f :payment-hash) (ledger-credited-payments ledger))
          (fail :duplicate-credit (bytes->hex (f :payment-hash))))
@@ -798,7 +937,7 @@
       (:invoice-lock
        (let* ((d (find-deposit ledger (f :deposit-id))) (fee (or (f :fee) 0)))
          (%lock d (+ (f :amount) fee))
-         (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d))
+         (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (f :payment-id) (ledger-open-invoice-locks ledger))
                (list :deposit-id (f :deposit-id) :amount (f :amount) :fee fee
                      :lock-sequence (f :sequence-number) :timeout-height (f :timeout-height)
@@ -837,7 +976,7 @@
       (:onchain-lock
        (let ((d (find-deposit ledger (f :deposit-id))))
          (%lock d (+ (f :amount) (f :fee-sats)))
-         (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d))
+         (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (f :withdrawal-id) (ledger-pending-withdrawals ledger))
                (list :deposit-id (f :deposit-id) :amount (f :amount) :fee-sats (f :fee-sats)
                      :destination-address (f :destination-address)))))
@@ -1072,7 +1211,7 @@
        (let ((d (find-deposit ledger (f :deposit-id))))
          (unless (plusp (f :amount)) (fail :exit-amount "zero"))
          (%lock d (f :amount))
-         (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d))
+         (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (sha256 (op:encode-operation o)) (ledger-pending-exits ledger))
                (list :deposit-id (f :deposit-id) :amount (f :amount) :exit-address (f :exit-address)
                      :expires-at (f :expires-at-height) :block-height *block-height* :seq *update-seq*))))
@@ -1081,7 +1220,7 @@
               (e (gethash (f :exit-request-id) (ledger-pending-exits ledger))))
          (unless (and e (equalp (getf e :deposit-id) (f :deposit-id)))
            (fail :exit-cancel "names no pending exit request of this deposit"))
-         (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d))
+         (note-nonce d (f :nonce) (f :expiry))
          (%unlock d (getf e :amount))
          (remhash (f :exit-request-id) (ledger-pending-exits ledger))))
       ;; DEP-05 "When a quorum_expired dispute ends" / DEP-06 "Losers yield": a disputed (un-armed)
@@ -1103,7 +1242,7 @@
          (when (< (deposit-available-balance d) total)
            (fail :insufficient-balance (format nil "available ~a, need ~a" (deposit-available-balance d) total)))
          (incf (deposit-locked-balance d) total)
-         (push (cons (f :nonce) (f :expiry)) (deposit-seen-nonces d))
+         (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (f :transfer-id) (ledger-pending-transfers ledger))
                (list :source (f :source-deposit-id) :destination (f :destination-deposit-id)
                      :amount (f :amount) :fee (f :fee) :completion-script (f :completion-script)
@@ -1244,6 +1383,7 @@
   "Structures, lists, hash tables and general vectors are copied; strings, byte
    vectors and atoms are shared (nothing mutates them)."
   (typecase x
+    (nonce-set x)                                       ; persistent: shared, never mutated
     (cons (loop for tail = x then (cdr tail)
                 collect (deep-copy (car tail)) into acc
                 while (consp (cdr tail))
@@ -1276,6 +1416,9 @@
     ((or integer ratio float) (prin1 x out))
     (string (prin1 (coerce x 'simple-string) out))
     ((array (unsigned-byte 8) (*)) (format out "(:B ~s)" (bytes->hex x)))
+    (nonce-set (write-string "(:N" out)                 ; nonce expiry ..., ascending
+               (dolist (p (nonce-set-pairs x)) (format out " ~d ~d" (car p) (cdr p)))
+               (write-char #\) out))
     (cons (write-string "(:L" out)
           (loop for tail = x then (cdr tail)
                 do (write-char #\Space out) (%encode-state (car tail) out)
@@ -1321,12 +1464,15 @@
                          (loop for (k v) on (cddr f) by #'cddr do (setf (gethash (dec k) h) (dec v)))
                          h))
                    (:v (coerce (mapcar #'dec (cdr f)) 'simple-vector))
+                   (:n (nonce-set-from-pairs (loop for (n e) on (cdr f) by #'cddr collect (cons n e))))
                    (:s (let* ((class (find-class (sym (second f) (third f))))
                               ;; a ledger from its constructor: a checkpoint written before a slot
                               ;; existed (DISPUTANT, 2026-11-23) reads that slot's default
                               (o (if (eq (class-name class) 'ledger) (%make-ledger) (allocate-instance class))))
                          (loop for (n v) on (cdddr f) by #'cddr
                                do (setf (slot-value o (sym (second f) n)) (dec v)))
+                         ;; a checkpoint written before 2026-12-08 holds a deposit's nonces as a list
+                         (when (typep o 'deposit) (deposit-nonces o))
                          o))))))
     (with-standard-io-syntax
       (let ((*read-eval* nil) (*package* (find-package :keyword)))

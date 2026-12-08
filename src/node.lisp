@@ -856,6 +856,17 @@
    its deadline.  NIL (CLD_REFUSE_POST_EXPIRY_ROTATION=1, or the control port's (:policy ...)): we
    refuse.  Expiry released us; refusing is never a fault.")
 
+(defvar *cosign-beyond-expiry-window*
+  (let ((v (uiop:getenv "CLD_COSIGN_BEYOND_EXPIRY_WINDOW"))) (and v (plusp (length v)) (not (string= v "0"))))
+  "Member and operator policy, not protocol (DEP-05 §Operation expiry window).  NIL (the default): we
+   refuse to cosign, and as operator to build, a depositor-signed operation whose expiry is past the
+   quorum's max_op_expiry_blocks, which DEP-05 permits.  Within the window we MUST cosign either way.")
+
+(defvar *max-op-expiry-blocks*
+  (let ((v (ignore-errors (parse-integer (or (uiop:getenv "CLD_MAX_OP_EXPIRY_BLOCKS") "")))))
+    (or v cf:+default-max-op-expiry-blocks+))
+  "The max_op_expiry_blocks we record in the QuorumBegins we build (DEP-05 §Operation expiry window).")
+
 (defparameter *cosign-tip-wait-seconds* 10
   "How long a cosigner waits for its tip to reach a proposed height above it (within the tolerance).")
 
@@ -1098,7 +1109,10 @@
     ;; operation its own validator rejects (red team #1).
     (unless (or (getf (node-adversary node) :sign-invalid) (getf (node-adversary node) :omit-commitments)
                 (getf (node-adversary node) :falsify-commitments))
-      (let ((why (cf:descriptor-refusal (record-ledger rec) op))) (when why (fail "~a" why)))
+      (let ((why (or (cf:descriptor-refusal (record-ledger rec) op)
+                     (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
+                                               *cosign-beyond-expiry-window*))))
+        (when why (fail "~a" why)))
       (lg:speculate (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                     (1+ (lg:ledger-sequence (record-ledger rec)))))
     (let* ((update (new-update node rec op :height height))
@@ -1581,7 +1595,8 @@
                               :amount amount-msats :quorum-expiry expiry :ledger-hash (rs:reserves-ledger-hash reserves)
                               :quorum-members members :collateral-amount collateral-msats
                               :quorum-member-ledger-ids (mapcar #'lg:member-ledger-id staged)
-                              :protocol-version (rs:reserves-ruleset reserves))))
+                              :protocol-version (rs:reserves-ruleset reserves)
+                              :max-op-expiry-blocks *max-op-expiry-blocks*)))
                (when rungs
                  (unless (= (btx:txout-value (first (btx:tx-outputs (first rungs)))) (getf rotation :sats))
                    (fail "the rotation's new vault moved since it was planned; rotate-vault again"))
@@ -1829,8 +1844,9 @@
   "UPDATE continues FORK (its previous_hash is FORK's tip's chain hash), or FORK already holds it."
   (let ((tp (tip fork)))
     (or (and tp (equalp (up:update-prev-hash update) (up:chain-hash tp)))
-        (find (up:content-hash update) (record-history fork) :key #'up:content-hash :test #'equalp
-              :end (min 64 (length (record-history fork)))))))
+        ;; the newest 64, without LENGTH: a fork's history list runs on into its base's
+        (loop for u in (record-history fork) repeat 64
+              thereis (equalp (up:content-hash update) (up:content-hash u))))))
 
 (defun side-chains-p (side update)
   (some (lambda (u) (equalp (up:update-prev-hash update) (up:chain-hash u))) side))
@@ -1872,7 +1888,7 @@
 (defun chains-to-base-p (rec enter)
   "ENTER's previous_hash is the chain hash of REC's update at its last_valid_sequence."
   (let* ((lvs (op:field (op:update-op enter) :last-valid-sequence))
-         (at (find lvs (record-history rec) :key #'up:update-seq)))
+         (at (and (integerp lvs) (record-update-at rec lvs))))   ; indexed, not a walk of the history
     (and at (equalp (up:update-prev-hash enter) (up:chain-hash at)))))
 
 (defun drain-aside (node key fork)
@@ -2229,7 +2245,8 @@
                  (unless (getf (node-adversary node) :cosign-blind)
                    ;; Depositor authorization, nonce window, expiry: at the height we sign.
                    (let ((v (or (cf:violation (record-ledger rec) o block-height)
-                                (cf:descriptor-refusal (record-ledger rec) o))))
+                                (cf:descriptor-refusal (record-ledger rec) o)
+                                (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
                  (multiple-value-bind (required signers tier operator-alone allowed)
@@ -2938,8 +2955,7 @@
    read for those operations' sighashes."
   (let* ((h (height node)) (nonce (op:field o :nonce)) (expiry (op:field o :expiry))
          (d (lg:find-deposit (record-ledger rec) (cf:operation-deposit-id o)))
-         (live (count-if (lambda (seen) (and (eql (car seen) nonce) (cdr seen) (>= (cdr seen) h)))
-                         (lg:deposit-seen-nonces d)))
+         (live (if (and d (integerp nonce)) (lg:nonce-set-live-count (lg:deposit-nonces d) nonce h) 0))
          (sighash (cf:signed-sighash o)) (accepted '()) (hit nil))
     (when (plusp live)
       (loop for u in (record-history rec)

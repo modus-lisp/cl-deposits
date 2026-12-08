@@ -50,7 +50,9 @@
      (:reference-feerate 292 :u32 :optional) (:dormancy-outputs 336 :exit-outputs :optional)
      (:migration-manifest 316 :manifest :optional) (:migration-receiver 288 :pubkey :optional)
      (:migration-vout 290 :u32 :optional) (:consumed-notice 344 :bytes32 :optional)
-     (:rotation-rungs 358 :bytes :optional))
+     (:rotation-rungs 358 :bytes :optional)
+     ;; DEP-05 §Operation expiry window: odd, so a node that does not know it skips it
+     (:max-op-expiry-blocks 375 :u32 :optional))
     (20 :deposit-open
      (:deposit-id 200 :deposit-id) (:descriptor 202 :string) (:fees 12 :fees :optional)
      (:transfer-fees 226 :transfer-fees :optional) (:payment-hash 14 :bytes32 :optional)

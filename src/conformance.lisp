@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash
+  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal))
 (in-package #:cl-deposits.conformance)
 
@@ -73,10 +73,37 @@
            (nonce (field o :nonce)) (expiry (field o :expiry)))
       (cond ((null d) nil)
             ((and expiry (< expiry height)) (format nil "ExpiryPassed: expiry ~a is below height ~a" expiry height))
-            ((and nonce (some (lambda (seen) (and (eql (car seen) nonce) (cdr seen) (>= (cdr seen) height)))
-                              (lg:deposit-seen-nonces d)))
+            ((and (integerp nonce) (lg:nonce-live-p (lg:deposit-nonces d) nonce height))
              (format nil "NonceReplay: nonce ~a" nonce))
             ((not (authorized-p o d height)) "Unauthorized: the depositor's witness does not authorize this operation")))))
+
+;;; DEP-05 §Operation expiry window: cosign policy, never conformance.  Within the quorum's window a
+;;; member MUST cosign an otherwise valid depositor-signed operation; past it a member MAY refuse, and
+;;; one the quorum cosigns anyway conforms.  Pinned by inspect/vectors/cosign_expiry_window.json,
+;;; shared with deposits-rust (cosign_expiry_verdict).
+
+(defparameter +default-op-expiry-margin+ 144 "What a wallet adds to its tip for an operation's expiry.")
+(defparameter +default-max-op-expiry-blocks+ 1008 "The window an operator records in its QuorumBegins by default.")
+
+(defun cosign-expiry-verdict (window expiry height)
+  ":MUST-COSIGN when EXPIRY is at most HEIGHT + WINDOW or the quorum recorded no WINDOW (NIL), else
+   :MAY-REFUSE.  HEIGHT is the carrying update's block_height, as the expiry rule reads it."
+  (if (and window (> expiry (+ height window))) :may-refuse :must-cosign))
+
+(defun op-expiry-for (tip window)
+  "The expiry a wallet signs at TIP under a quorum whose window is WINDOW (NIL: unknown): tip + 144,
+   never past the window."
+  (+ tip (if window (min window +default-op-expiry-margin+) +default-op-expiry-margin+)))
+
+(defun expiry-window-refusal (ledger o height cosign-beyond)
+  "NIL, or why we do not cosign (or, as operator, build) depositor-signed O at HEIGHT on LEDGER: its
+   expiry is past the active quorum's window and COSIGN-BEYOND (our policy) is false."
+  (let ((expiry (and (d17:operation->dep16 o) (field o :expiry)))
+        (window (lg:ledger-max-op-expiry-blocks ledger)))
+    (when (and (integerp expiry) (not cosign-beyond)
+               (eq (cosign-expiry-verdict window expiry height) :may-refuse))
+      (format nil "ExpiryBeyondWindow: expiry ~a is past height ~a + max_op_expiry_blocks ~a (DEP-05: we may refuse)"
+              expiry height window))))
 
 ;;; DEP-16 §Descriptor validity.  Grounds for a member to refuse a cosignature and for an operator
 ;;; not to propose, never to convict: the descriptor is the depositor's own, and cl admitted
