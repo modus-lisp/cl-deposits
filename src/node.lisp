@@ -63,8 +63,8 @@
 (defparameter *cosign-round-keep* (* 30 60)
   "Seconds a round that fell short is kept for late answers and retries (DEP-05 §Cosign Rounds).")
 
-(defstruct record
-  id-hex ledger (history '()) owned-p reserves
+(defstruct (record (:constructor %make-record))
+  id-hex ledger (hot '()) owned-p reserves     ; HOT: the history held in memory, newest first (RECORD-HISTORY: all of it)
   pinned                                       ; (reserves . expiry) prepared for the next QuorumBegin
   fork-p fork-of fork-operator                 ; a dispute fork: of which ledger, signed by whom
   last-event-id                                ; Nostr id of the last update we published
@@ -99,7 +99,27 @@
   (ladder-lock (sb-thread:make-mutex :name "ladder"))   ; deep replays, rung reads and writes: one at a time per record
   (rung-cache '())                             ; ((seq . ledger) ...) rungs read or replayed lately, most recent first
   ckpt-path                                    ; where the newest checkpoint goes (ckpt_<id16>.sexp), or NIL
-  (ckpt-repair nil))                           ; (seq . replayed ledger): a background checkpoint found the live state wrong
+  (ckpt-repair nil)                            ; (seq . replayed ledger): a background checkpoint found the live state wrong
+  ;; Bounded history (see COMPACT-RECORD): a base record holds its newest *HISTORY-RETAIN*
+  ;; updates in memory and reads older ones from its file on demand.
+  (line-offsets nil)                           ; byte offset of each entry's line in the file, by position; NIL: unknown
+  (cold nil))                                  ; a COLD store: the entries 0..top that live only on disk, or NIL
+
+(defun make-record (&rest args &key (history '() history-p) &allow-other-keys)
+  "A record; :HISTORY (newest first) is the whole history, all of it held in memory."
+  (let ((args (loop for (k v) on args by #'cddr unless (eq k :history) append (list k v))))
+    (if history-p (apply #'%make-record :hot history args) (apply #'%make-record args))))
+
+(defstruct cold
+  "The part of a base record's history that lives only in its file: entries 0..TOP, read on demand."
+  (top -1)
+  path                                         ; the ledger file they are read from
+  (by-type (make-hash-table :test #'eq))       ; operation type -> its cold sequences, newest first
+  (type-cache (make-hash-table :test #'eq :synchronized t)) ; type -> its cold updates, when few
+  (by-hash (make-hash-table :synchronized t))  ; chain hash's first 7 bytes -> sequence, or a list of them
+  (unhashed-top -1)                            ; entries 0..this were loaded without their hashes (filled on first need)
+  (lock (sb-thread:make-mutex :name "cold"))
+  (cache (make-hash-table :synchronized t)))   ; sequence -> an update read lately (bounded)
 
 (defstruct (node (:constructor %make-node))
   priv pubkey pubkey-hex keypair bus network
@@ -359,7 +379,7 @@
       (fail "chain height unknown: bitcoind has not answered getblockcount since we started; retry")))
 (defun find-record (node id-hex) (gethash id-hex (node-ledgers node)))
 (defun own-ledger (node) (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))
-(defun tip (rec) (car (record-history rec)))
+(defun tip (rec) (car (record-hot rec)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Record indexes.  Every update a record gains goes through RECORD-PUSH, which keeps the
@@ -538,6 +558,10 @@
 (defvar *index-verifications* 0)
 (defvar *index-mismatches* '())
 
+(defun same-update-p (a b)
+  "A and B are the same update: the same object, or (one of them read back from a file) the same bytes."
+  (or (eq a b) (and a b (equalp (up:encode-update a) (up:encode-update b)))))
+
 (defun verify-record-indexes (rec)
   (incf *index-verifications*)
   (flet ((bad (fmt &rest args) (push (apply #'format nil fmt args) *index-mismatches*)))
@@ -549,10 +573,10 @@
       (dolist (ty (union types '(:quorum-begin :dispute-enter :dispute-armed :dispute-acquire :obligation-record)))
         (let ((want (remove-if-not (lambda (u) (eq (op:update-type u) ty)) hist))
               (got (record-updates-of rec ty)))
-          (unless (and (= (length want) (length got)) (every #'eq want got))
+          (unless (and (= (length want) (length got)) (every #'same-update-p want got))
             (bad "~a: index of ~a holds ~a, the history ~a" (subseq (record-id-hex rec) 0 8) ty (length got) (length want)))))
       (dolist (u hist)
-        (unless (eq (record-update-at rec (up:update-seq u)) (find (up:update-seq u) hist :key #'up:update-seq))
+        (unless (same-update-p (record-update-at rec (up:update-seq u)) (find (up:update-seq u) hist :key #'up:update-seq))
           (bad "~a: update-at ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u))))
       ;; chain hash -> sequence, for a record whose ledger follows its history (not a scratch fork)
       (when (and hist (= (lg:ledger-sequence (record-ledger rec)) (up:update-seq (first hist))))
@@ -581,7 +605,7 @@
 (defun record-push (rec u)
   "Append U (already applied to REC's ledger) to REC's history and indexes."
   (ensure-indexed rec)
-  (push u (record-history rec))
+  (push u (record-hot rec))
   (incf (record-count rec))
   (push u (gethash (op:update-type u) (record-index rec)))
   (setf (gethash (up:update-seq u) (record-by-seq rec)) u)
@@ -597,22 +621,24 @@
 (defvar *known-chain-hashes* nil "An EQ table update -> chain hash a caller has already computed (LOAD-RECORD).")
 
 (defun index-record (rec)
-  "Rebuild REC's indexes from its history (a record built from a list, not pushed).  O(length)."
+  "Rebuild REC's indexes from its history (a record built from a list, not pushed).  O(length).
+   The cold store's indexes are its own (COMPACT-RECORD)."
   (let ((own (if (record-fork-base rec)
-                 (loop for u in (record-history rec) while (> (up:update-seq u) (record-fork-seq rec)) collect u)
-                 (record-history rec))))
+                 (loop for u in (record-hot rec) while (> (up:update-seq u) (record-fork-seq rec)) collect u)
+                 (record-hot rec))))
     (clrhash (record-index rec)) (clrhash (record-by-seq rec)) (clrhash (record-by-hash rec))
     (dolist (u (reverse own))
       (push u (gethash (op:update-type u) (record-index rec)))
       (setf (gethash (up:update-seq u) (record-by-seq rec)) u)
       (setf (gethash (or (and *known-chain-hashes* (gethash u *known-chain-hashes*)) (up:chain-hash u)) (record-by-hash rec))
             (up:update-seq u)))
-    (setf (record-count rec) (length (record-history rec))))
+    (setf (record-count rec) (+ (length (record-hot rec))
+                                (let ((c (record-cold rec))) (if (and c (not (record-fork-base rec))) (1+ (cold-top c)) 0)))))
   rec)
 
 (defun ensure-indexed (rec)
   "A record built from a list rather than pushed (tests, scratch views) is indexed on first use."
-  (when (and (zerop (record-count rec)) (record-history rec)) (index-record rec))
+  (when (and (zerop (record-count rec)) (record-hot rec)) (index-record rec))
   rec)
 
 (defun record-update-at (rec seq)
@@ -620,7 +646,151 @@
   (ensure-indexed rec)
   (or (gethash seq (record-by-seq rec))
       (and (record-fork-base rec) (<= seq (record-fork-seq rec))
-           (record-update-at (record-fork-base rec) seq))))
+           (record-update-at (record-fork-base rec) seq))
+      (let ((c (record-cold rec))) (and c (<= 0 seq (cold-top c)) (cold-read rec seq)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Bounded history.  A soaked ledger is ~840k updates (~1.2 GB of update structures each, ~10 GB
+;;; RSS for one signet node), and nearly every question a node asks of a history is about its
+;;; newest few: the tip, a fork's own segment, a nonce's recent operations.  So a base record
+;;; keeps its newest *HISTORY-RETAIN* updates in memory (RECORD-HOT, newest first) and the rest
+;;; -- entries 0..TOP of its file, which the file keeps whole -- as a COLD store: the byte offset of
+;;; each entry's line, its operation type and a prefix of its chain hash.  Everything that read
+;;; the history still reads all of it:
+;;;   RECORD-UPDATE-AT     a cold sequence is read from the file (a small cache; a replay streams)
+;;;   RECORD-HISTORY       the whole history, the cold part read from the file (proofs, rescans)
+;;;   DO-HISTORY           newest first, lazily: a walk that stops early reads only what it walks
+;;;   RECORD-UPDATES-OF    the type index's cold part read on demand (and kept, when it is small)
+;;;   RECORD-SEQ-OF-HASH   the hash prefix, checked against the update read back
+;;; A fork's history is its own updates consed onto its base's history at the fork point, shared:
+;;; COMPACT-RECORD cuts the base's list at its boundary, which cuts every fork's view of it at the
+;;; same place, and a fork's walk continues into its base's cold store from there.  Forks
+;;; themselves are not compacted (their own segments are short).  Mirrors deposits-rust's
+;;; HISTORY_RETAIN / compact_ledger ("RAM N->N entries, disk keeps full chain").
+
+(defparameter *history-retain*
+  (let ((v (uiop:getenv "CLD_HISTORY_RETAIN")))
+    (cond ((null v) 50000) ((member v '("0" "" "none" "off") :test #'string-equal) nil)
+          (t (or (ignore-errors (let ((n (parse-integer v))) (and (plusp n) n))) 50000))))
+  "Updates a base record keeps in memory (CLD_HISTORY_RETAIN; 0 = all of them).")
+(defparameter *compact-threshold* 1000 "Compact a record once this many updates past *HISTORY-RETAIN*.")
+(defparameter *cold-cache-size* 8192 "Cold updates a record keeps decoded after reading them one at a time.")
+(defparameter *cold-type-cache-max* 4096 "A cold type index entry with at most this many updates is kept decoded.")
+
+(defun history-root (rec)
+  "The base record whose file holds REC's history below its fork point (REC itself for a base)."
+  (loop while (record-fork-base rec) do (setf rec (record-fork-base rec)))
+  rec)
+
+(declaim (inline %hash-key))
+(defun %hash-key (hash)
+  "A chain hash's first 7 bytes, as a fixnum."
+  (let ((k 0)) (dotimes (i 7 k) (setf k (logior (ash k 8) (aref hash i))))))
+
+(defun %line-update (line)
+  "The update a ledger file's LINE holds (between its first pair of double quotes), or NIL."
+  (let* ((s (position #\" line)) (e (and s (position #\" line :start (1+ s)))))
+    (and e (up:decode-update (base64-decode (subseq line (1+ s) e))))))
+
+(defvar *cold-cursor* nil
+  "Within WITH-COLD-CURSOR: ((root stream . next-seq) ...), open files a run of cold reads streams from.")
+
+(defmacro with-cold-cursor (() &body body)
+  "Cold reads inside BODY share open files, read in sequence without seeking (a replay)."
+  `(if *cold-cursor*
+       (progn ,@body)
+       (let ((*cold-cursor* (list :cursor)))
+         (unwind-protect (progn ,@body)
+           (dolist (c (cdr *cold-cursor*)) (ignore-errors (close (second c))))))))
+
+(defun %cold-line (root seq)
+  "The line of ROOT's file holding entry SEQ."
+  (let ((off (aref (record-line-offsets root) seq))
+        (path (cold-path (record-cold root))))
+    (if *cold-cursor*
+        (let ((c (or (assoc root (cdr *cold-cursor*))
+                     (let ((c (list root (open path :external-format :latin-1) -1)))
+                       (push c (cdr *cold-cursor*)) c))))
+          (unless (eql (cddr c) seq) (file-position (second c) off))
+          (setf (cddr c) (1+ seq))
+          (read-line (second c)))
+        (with-open-file (in path :external-format :latin-1)
+          (file-position in off)
+          (read-line in)))))
+
+(defun cold-read (root seq &key (cache t))
+  "ROOT's update at SEQ, from its file (SEQ in its cold range).  Signals if the file does not hold
+   it where the offsets say: a cold store never answers with another update."
+  (let* ((cold (record-cold root)) (tbl (cold-cache cold)))
+    (or (gethash seq tbl)
+        (let ((u (ignore-errors (%line-update (%cold-line root seq)))))
+          (unless (and u (= (up:update-seq u) seq))
+            (error "ledger ~a: its file holds no update ~a at the offset its index gives"
+                   (subseq (record-id-hex root) 0 8) seq))
+          (when (and cache (not *cold-cursor*))
+            (when (>= (hash-table-count tbl) *cold-cache-size*) (clrhash tbl))
+            (setf (gethash seq tbl) u))
+          u))))
+
+(defun cold-range (root from)
+  "ROOT's cold updates FROM down to 0, newest first: one pass over the file."
+  (let ((out '()))
+    (with-open-file (in (cold-path (record-cold root)) :external-format :latin-1)
+      (file-position in (aref (record-line-offsets root) 0))
+      (loop for s from 0 to from
+            for u = (%line-update (read-line in))
+            do (unless (and u (= (up:update-seq u) s))
+                 (error "ledger ~a: its file holds no update ~a where its index says" (subseq (record-id-hex root) 0 8) s))
+               (push u out)))
+    out))
+
+(defun %cold-start (rec)
+  "(values root start): REC's history continues in ROOT's cold store from START down, or NIL."
+  (let* ((root (history-root rec)) (cold (record-cold root)))
+    (when (and cold (>= (cold-top cold) 0))
+      (let* ((hot (record-hot rec))
+             (start (if hot (1- (up:update-seq (car (last hot)))) (if (record-fork-base rec) (record-fork-seq rec) -1))))
+        (when (>= start 0) (values root (min start (cold-top cold))))))))
+
+(defun record-history (rec)
+  "REC's whole history, newest first: what it holds in memory, then (a compacted record, or a fork
+   or view of one) what its file holds below that.  Shared structure: do not modify."
+  (multiple-value-bind (root start) (%cold-start rec)
+    (if root (append (record-hot rec) (cold-range root start)) (record-hot rec))))
+
+(defun (setf record-history) (history rec)
+  "Make HISTORY (newest first, all of it) REC's history, held in memory."
+  (setf (record-cold rec) nil (record-hot rec) history))
+
+(defun map-history (rec fn)
+  "Call FN on each update of REC's whole history, newest first, reading cold ones as it reaches
+   them (a walk that stops early reads only what it walked)."
+  (dolist (u (record-hot rec)) (funcall fn u))
+  (multiple-value-bind (root start) (%cold-start rec)
+    (when root
+      (loop for hi = start then (1- lo)
+            for lo = (max 0 (- hi 1023))
+            while (>= hi 0)
+            do (let ((block '()))
+                 (with-open-file (in (cold-path (record-cold root)) :external-format :latin-1)
+                   (file-position in (aref (record-line-offsets root) lo))
+                   (loop for s from lo to hi
+                         for u = (%line-update (read-line in))
+                         do (unless (and u (= (up:update-seq u) s))
+                              (error "ledger ~a: its file holds no update ~a where its index says" (subseq (record-id-hex root) 0 8) s))
+                            (push u block)))
+                 (dolist (u block) (funcall fn u)))
+               (when (zerop lo) (return))))))
+
+(defmacro do-history ((u rec) &body body)
+  "BODY for each update U of REC's whole history, newest first; (RETURN x) ends the walk."
+  `(block nil (map-history ,rec (lambda (,u) ,@body)) nil))
+
+(defun oldest-updates (rec n)
+  "REC's oldest N updates, oldest first (what (REVERSE (LAST history N)) was)."
+  (if (%cold-start rec)
+      (loop for s from 0 below n for u = (record-update-at rec s) while u collect u)
+      (reverse (last (record-hot rec) n))))
 
 (defun record-chain (rec)
   "REC's whole history, oldest first (a fork: its base's through the fork point, then its own).
@@ -631,18 +801,100 @@
   "The sequence of REC's update whose chain hash is HASH, or NIL."
   (or (gethash hash (record-by-hash rec))
       (and (record-fork-base rec)
-           (let ((s (record-seq-of-hash (record-fork-base rec) hash))) (and s (<= s (record-fork-seq rec)) s)))))
+           (let ((s (record-seq-of-hash (record-fork-base rec) hash))) (and s (<= s (record-fork-seq rec)) s)))
+      (let ((c (record-cold rec)))
+        (when c
+          (when (>= (cold-unhashed-top c) 0) (hash-cold-entries rec))
+          (let ((v (gethash (%hash-key hash) (cold-by-hash c))))
+            (find-if (lambda (s) (and s (<= s (cold-top c)) (equalp (up:chain-hash (cold-read rec s)) hash)))
+                     (if (listp v) v (list v))))))))
+
+(defun hash-cold-entries (rec)
+  "Enter the chain hashes of the cold entries a load left unhashed (one pass over the file)."
+  (let ((c (record-cold rec)))
+    (sb-thread:with-mutex ((cold-lock c))
+      (let ((top (cold-unhashed-top c)))
+        (when (>= top 0)
+          (with-open-file (in (cold-path c) :external-format :latin-1)
+            (file-position in (aref (record-line-offsets rec) 0))
+            (loop for s from 0 to top
+                  for u = (%line-update (read-line in))
+                  do (unless (and u (= (up:update-seq u) s))
+                       (error "ledger ~a: its file holds no update ~a where its index says" (subseq (record-id-hex rec) 0 8) s))
+                     (cold-note c nil s (up:chain-hash u))))
+          (setf (cold-unhashed-top c) -1))))))
+
+(defun cold-updates-of (rec type)
+  "REC's cold updates of TYPE, newest first (kept decoded when there are few)."
+  (let ((c (record-cold rec)))
+    (when c
+      (or (gethash type (cold-type-cache c))
+          (let* ((seqs (gethash type (cold-by-type c)))
+                 (ups (with-cold-cursor () (mapcar (lambda (s) (cold-read rec s :cache nil)) seqs))))
+            (when (<= (length ups) *cold-type-cache-max*) (setf (gethash type (cold-type-cache c)) ups))
+            ups)))))
 
 (defun record-updates-of (rec type)
   "REC's updates of operation TYPE, newest first: its own, then (a fork or view) its base's
    through the fork point.  Shared structure: do not modify."
   (ensure-indexed rec)
   (let ((own (gethash type (record-index rec))) (base (record-fork-base rec)))
-    (if base
-        (let ((inherited (member-if (lambda (u) (<= (up:update-seq u) (record-fork-seq rec)))
-                                    (record-updates-of base type))))
-          (if own (append own inherited) inherited))
-        own)))
+    (cond (base
+           (let ((inherited (member-if (lambda (u) (<= (up:update-seq u) (record-fork-seq rec)))
+                                       (record-updates-of base type))))
+             (if own (append own inherited) inherited)))
+          ((and (record-cold rec) (gethash type (cold-by-type (record-cold rec))))
+           (append own (cold-updates-of rec type)))
+          (t own))))
+
+(defun cold-note (cold u seq hash)
+  "Enter SEQ's chain HASH into COLD's hash index (U, its update, unused)."
+  (declare (ignore u))
+  (let ((k (%hash-key hash)) (bh (cold-by-hash cold)))
+    (let ((old (gethash k bh)))
+      (setf (gethash k bh) (cond ((null old) seq) ((listp old) (cons seq old)) (t (list seq old)))))))
+
+(defun compact-record (rec path &key force)
+  "Move REC's history past its newest *HISTORY-RETAIN* updates out of memory into its cold store
+   (PATH, its file, holds them: only entries already persisted move).  FORCE: whenever over the
+   retain, not only *COMPACT-THRESHOLD* past it.  A base record only."
+  (let ((retain *history-retain*) (offs (record-line-offsets rec)))
+    (when (and retain offs (ladder-base-p rec) (zerop (record-file-base rec)))
+      (let* ((hot (record-hot rec)) (n (length hot)))
+        (when (> n (if force retain (+ retain *compact-threshold*)))
+          (let* ((boundary (nthcdr (1- retain) hot))
+                 (evicted (cdr boundary))
+                 (top (up:update-seq (first evicted)))
+                 (cold (or (record-cold rec) (make-cold :path path)))
+                 (bottom (up:update-seq (car (last evicted)))))
+            ;; only what the file holds, and only as a continuation of the cold range
+            (when (and (< top (record-persisted rec)) (< top (length offs))
+                       (= bottom (1+ (cold-top cold))) (= (length evicted) (1+ (- top bottom))))
+              (let ((by-type (make-hash-table :test #'eq)) (hashes '()))
+                (dolist (u evicted)                              ; newest first
+                  (let ((h (up:chain-hash u)))
+                    (push h hashes)
+                    (cold-note cold u (up:update-seq u) h)
+                    (push (up:update-seq u) (gethash (op:update-type u) by-type))))
+                (maphash (lambda (ty seqs)
+                           (let ((seqs (nreverse seqs)))           ; newest first again
+                             (setf (gethash ty (cold-by-type cold)) (append seqs (gethash ty (cold-by-type cold))))
+                             (let ((cached (gethash ty (cold-type-cache cold))))
+                               (when cached
+                                 (if (<= (+ (length cached) (length seqs)) *cold-type-cache-max*)
+                                     (setf (gethash ty (cold-type-cache cold))
+                                           (append (remove-if-not (lambda (u) (eq (op:update-type u) ty)) evicted) cached))
+                                     (remhash ty (cold-type-cache cold)))))))
+                         by-type)
+                ;; publish the cold range first, then cut: a reader sees each update once or twice
+                ;; removed, never missing
+                (setf (cold-path cold) path (cold-top cold) top (record-cold rec) cold)
+                (setf (cdr boundary) nil)
+                (dolist (u evicted) (remhash (up:update-seq u) (record-by-seq rec)))
+                (dolist (h hashes) (remhash h (record-by-hash rec)))
+                (loop for ty being the hash-keys of (record-index rec) using (hash-value l)
+                      do (setf (gethash ty (record-index rec)) (loop for u in l while (> (up:update-seq u) top) collect u)))
+                (length evicted)))))))))
 
 (defun record-latest (rec type &key (below most-positive-fixnum) test)
   "REC's newest update of TYPE with sequence below BELOW (and satisfying TEST), or NIL."
@@ -774,6 +1026,7 @@
                         (write-rung rec s l)
                         (cache-rung rec s (lg:copy-ledger l))))
              l)))
+    (with-cold-cursor ()
     (let ((m (%memory-start rec seq below)))
       (if (or (not *ladder-enabled*) (not (ladder-base-p rec))
               (and m (<= (- seq (car m)) *deep-replay*) (not pin)))
@@ -791,7 +1044,7 @@
                 (when (or pin (> (- seq (if start start -1)) *deep-replay*))
                   (when pin (write-rung rec seq result))
                   (cache-rung rec seq (lg:copy-ledger result)))
-                result)))))))
+                result))))))))
 
 (defun ledger-at (rec seq &key pin)
   "A fresh copy of REC's ledger as it stood after sequence SEQ: from the nearest verified state at
@@ -825,7 +1078,7 @@
 (defun fork-own-segment (fork)
   "FORK's own updates (after its fork point), newest first; all of a scratch fork's."
   (if (record-fork-base fork)
-      (loop for u in (record-history fork) while (> (up:update-seq u) (record-fork-seq fork)) collect u)
+      (loop for u in (record-hot fork) while (> (up:update-seq u) (record-fork-seq fork)) collect u)
       (record-history fork)))
 
 (defun fork-own-updates (fork type)
@@ -843,7 +1096,7 @@
   "A record that inherits REC's history through SEQ (shared, not copied), with LEDGER (default:
    REC's ledger as it stood after SEQ) and empty own indexes."
   (let* ((skipped 0)
-         (history (loop for tail on (record-history rec)
+         (history (loop for tail on (record-hot rec)
                         while (> (up:update-seq (car tail)) seq) do (incf skipped)
                         finally (return tail)))
          (v (make-record :id-hex (record-id-hex rec) :owned-p owned-p
@@ -851,7 +1104,9 @@
                          :history history
                          :fork-p fork-p :fork-of (and fork-p (record-id-hex rec)) :fork-operator fork-operator
                          :fork-base rec :fork-seq seq)))
-    (setf (record-count v) (- (record-count rec) skipped)
+    (setf (record-count v) (if (and (null history) (record-cold (history-root rec)))
+                               (1+ seq)              ; the fork point is in the cold store: 0..SEQ
+                               (- (record-count rec) skipped))
           (record-file-base v) (record-count v)
           (record-checkpoints v) (list (cons seq (lg:copy-ledger (record-ledger v)))))
     v))
@@ -1463,7 +1718,7 @@
          ;; ledger id from it) and gap-fills the rest itself; ours catches up
          ;; from the relay to `ledger_sequence`.
          (params (w:json-object "operator_pubkey" (node-pubkey-hex node) "operator_ledger_id" (record-id-hex rec)
-                                "ledger_history" (coerce (let ((h (reverse (last (record-history rec) +consent-history-limit+))))
+                                "ledger_history" (coerce (let ((h (oldest-updates rec +consent-history-limit+)))
                                                            (mapcar (lambda (u) (base64-encode (up:encode-update u))) h))
                                                          'vector)
                                 "ledger_sequence" (lg:ledger-sequence (record-ledger rec))
@@ -2105,8 +2360,10 @@
   (let ((tp (tip fork)))
     (or (and tp (equalp (up:update-prev-hash update) (up:chain-hash tp)))
         ;; the newest 64, without LENGTH: a fork's history list runs on into its base's
-        (loop for u in (record-history fork) repeat 64
-              thereis (equalp (up:content-hash update) (up:content-hash u))))))
+        (let ((n 0) (h (up:content-hash update)))
+          (do-history (u fork)
+            (when (equalp h (up:content-hash u)) (return t))
+            (when (>= (incf n) 64) (return nil)))))))
 
 (defun side-chains-p (side update)
   (some (lambda (u) (equalp (up:update-prev-hash update) (up:chain-hash u))) side))
@@ -2128,7 +2385,9 @@
 (defun fork-own-pool (fork signer)
   "FORK's own updates by SIGNER past its fork point: the history is newest first, and past the
    fork point every update is the disputant's."
-  (loop for u in (record-history fork) while (equalp (up:update-operator-id u) signer) collect u))
+  (let ((out '()))
+    (do-history (u fork) (unless (equalp (up:update-operator-id u) signer) (return)) (push u out))
+    (nreverse out)))
 
 (defun chain-from (pool root)
   "ROOT and every update of POOL chained from it (continuation entries included), by sequence."
@@ -2237,7 +2496,7 @@
         (multiple-value-bind (ok why)
             (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
           (unless ok (fail "seq ~a: ~a" (up:update-seq update) why)))))
-    (handler-case (let ((v (or (up:header-violation (first (record-history rec)) update
+    (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
                     (when v (lg::fail :non-conforming v))
@@ -2496,7 +2755,7 @@
                (unless (= seq (1+ (lg:ledger-sequence ledger)))
                  (fail "expected seq ~a" (1+ (lg:ledger-sequence ledger))))
                (unless (equalp prev (lg:ledger-chain-tip ledger)) (fail "chain mismatch: not our tip"))
-               (let ((v (up:header-violation (first (record-history rec)) candidate
+               (let ((v (up:header-violation (tip rec) candidate
                                                  (lg:signed-header-applies-p ledger candidate))))
                  (when v (fail "~a" v)))
                (let ((o (op:decode-operation message)))
@@ -3218,17 +3477,17 @@
          (live (if (and d (integerp nonce)) (lg:nonce-set-live-count (lg:deposit-nonces d) nonce h) 0))
          (sighash (cf:signed-sighash o)) (accepted '()) (hit nil))
     (when (plusp live)
-      (loop for u in (record-history rec)
-            for a = (and (member (ignore-errors (op:update-type u))
-                                 '(:invoice-lock :onchain-lock :transfer-lock :deposit-key-rotate :exit-request :exit-cancel))
-                         (ignore-errors (op:decode-operation (up:update-message u))))
-            when (and a (eql (ignore-errors (op:field a :nonce)) nonce)
-                      (equalp (cf:operation-deposit-id a) (cf:operation-deposit-id o))
-                      (cf:signed-sighash a))
-              do (let ((sh (cf:signed-sighash a)))
-                   (push (list nonce (op:field a :expiry) sh) accepted)
-                   (when (and (null hit) (equalp sh sighash)) (setf hit (cons a u))))
-            until (>= (count-if (lambda (x) (>= (second x) h)) accepted) live)))
+      (do-history (u rec)
+        (let ((a (and (member (ignore-errors (op:update-type u))
+                              '(:invoice-lock :onchain-lock :transfer-lock :deposit-key-rotate :exit-request :exit-cancel))
+                      (ignore-errors (op:decode-operation (up:update-message u))))))
+          (when (and a (eql (ignore-errors (op:field a :nonce)) nonce)
+                     (equalp (cf:operation-deposit-id a) (cf:operation-deposit-id o))
+                     (cf:signed-sighash a))
+            (let ((sh (cf:signed-sighash a)))
+              (push (list nonce (op:field a :expiry) sh) accepted)
+              (when (and (null hit) (equalp sh sighash)) (setf hit (cons a u)))))
+          (when (>= (count-if (lambda (x) (>= (second x) h)) accepted) live) (return)))))
     (values (cf:nonce-verdict accepted nonce expiry sighash h) (car hit) (cdr hit))))
 
 (defun check-nonce (node rec o)
@@ -5340,7 +5599,7 @@
   "DEP-06 recovery voters: x-only keys, other than the original operator's (the author of
    sequence 0), of the members of the latest QuorumBegin the original operator authored at a
    sequence <= FORK-POINT (the dispute's lowest last_valid_sequence; NIL = every sequence)."
-  (let* ((tip (let ((u (first (record-history rec)))) (and u (up:update-seq u))))
+  (let* ((tip (let ((u (tip rec))) (and u (up:update-seq u))))
          (k (cons fork-point tip))
          (hit (gethash rec *recovery-voters-memo*)))
     (if (and hit tip (equal (car hit) k))
@@ -8454,9 +8713,7 @@
         ;; A fork shares its base's history up to its fork point: add only its own updates.
         (append (record-history rec)
                 (loop for f in (forks-of node id-hex)
-                      append (if (record-fork-base f)
-                                 (loop for u in (record-history f) while (> (up:update-seq u) (record-fork-seq f)) collect u)
-                                 (record-history f))))
+                      append (fork-own-segment f)))
         (ledger-updates-from-relays node id-hex))))
 
 (defun watch-derelicts (node id-hex proof fork)
@@ -8491,10 +8748,10 @@
                          ;; the earliest at or above ANCHOR: heights never fall along the chain, so walk
                          ;; back from the tip only as far as ANCHOR
                          (let ((hit nil))
-                           (loop for u in (record-history rec)
-                                 while (>= (up:update-block-height u) anchor)
-                                 when (find mk (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp)
-                                   do (setf hit u))
+                           (do-history (u rec)
+                             (unless (>= (up:update-block-height u) anchor) (return))
+                             (when (find mk (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp)
+                               (setf hit u)))
                            hit)))
                (required (and vis (fr::member-response-blocks (reverse (record-updates-of rec :quorum-add-member)) mk (up:update-seq qb)))))
           (when (and vis (notany (lambda (u) (fr::acted-on-p u mk (hex->bytes id))) acts))
@@ -8502,7 +8759,7 @@
               (let* ((mrec (find-record node target))
                      (key (format nil "~a:~a:~a" target (bytes->hex mk) id))
                      (newest (and mrec (not (record-fork-p mrec))
-                                  (find-if (lambda (u) (equalp (up:update-operator-id u) mk)) (record-history mrec)))))
+                                  (do-history (u mrec) (when (equalp (up:update-operator-id u) mk) (return u))))))
                 (when (and newest
                            (not (gethash key (node-reported-derelict node)))
                            (equalp (lg:ledger-operator-key (record-ledger mrec)) mk)   ; it operates target, we hold it
@@ -8643,7 +8900,9 @@
          (k (and base anchor (record-seq-of-hash base anchor)))
          (history (cond ((null base) nil)
                         (k (let ((u (record-update-at base (1+ k)))) (and u (list u))))
-                        (t (loop for u in (record-history base) while (> (up:update-seq u) gseq) collect u))))
+                        (t (let ((out '()))
+                             (do-history (u base) (unless (> (up:update-seq u) gseq) (return)) (push u out))
+                             (nreverse out)))))
          ;; FAULT :blind-relay (a ledger id prefix): we read none of that ledger's updates on the
          ;; relay, only our replica and published answers (redteam/check-rotation-lag.sh)
          (blind (relay-blind-p node id-hex))
@@ -9443,8 +9702,7 @@
           ;; already disputing it: our fork holds the custody change
           ((let ((own (find-fork node id us)))
              (and own (not (eq own chain))
-                  (some (lambda (u) (eq (op:update-type u) :dispute-acquire))
-                        (record-history own))))
+                  (record-updates-of own :dispute-acquire)))
            nil)
           (t
            (log! node "UNHONOURED OBLIGATION on ~a verified: disputing its new operator ~a from seq ~a"
@@ -9580,77 +9838,179 @@
                                           (and (char= (read-char in) #\]) (char= (read-char in) #\Newline))))))))
       (if appendable
           (when (> n p)
-            (let ((new (reverse (subseq (record-history rec) 0 (- n p)))))
+            (let ((new (reverse (subseq (record-hot rec) 0 (- n p))))
+                  (offs (let ((o (record-line-offsets rec))) (and o (= (length o) p) o))))
+              (unless offs (setf (record-line-offsets rec) nil))   ; out of step with the file: unknown
               (with-open-file (out path :direction :output :if-exists :overwrite :external-format :latin-1)
                 (file-position out (- (file-length out) 2))
-                (dolist (u new) (format out ",~%~s" (base64-encode (up:encode-update u))))
+                (dolist (u new)
+                  (format out ",~%")
+                  (when offs (vector-push-extend (file-position out) offs))
+                  (format out "~s" (base64-encode (up:encode-update u))))
                 (format out "]~%")
                 (when *durable* (fsync-stream out)))))
           ;; Whole file: write beside it and rename.  SBCL DELETES a :supersede
           ;; target when the write is aborted — and a node killed mid-write (or
           ;; an error inside FORMAT) aborts it: that is how replicas vanished.
-          (let ((tmp (make-pathname :type "tmp" :defaults path)))
+          (let ((tmp (make-pathname :type "tmp" :defaults path))
+                (offs (make-array (max n 16) :element-type '(unsigned-byte 64) :adjustable t :fill-pointer 0)))
             (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :latin-1)
-              ;; A fork's file holds its own updates only; its base's file holds the rest.
-              (format out "[~{~s~^,~%~}]~%" (mapcar (lambda (u) (base64-encode (up:encode-update u)))
-                                                    (reverse (subseq (record-history rec) 0 n))))
+              ;; A fork's file holds its own updates only; its base's file holds the rest.  (A
+              ;; compacted record's history is read back from the old file before it is replaced.)
+              (write-char #\[ out)
+              (loop for u in (reverse (subseq (record-history rec) 0 n)) for i from 0
+                    do (when (plusp i) (format out ",~%") (vector-push-extend (file-position out) offs))
+                       (when (zerop i) (vector-push-extend 0 offs))
+                       (format out "~s" (base64-encode (up:encode-update u))))
+              (format out "]~%")
               (when *durable* (fsync-stream out)))
             (uiop:rename-file-overwriting-target tmp path)
+            (setf (record-line-offsets rec) offs)
+            (when (record-cold rec) (setf (cold-path (record-cold rec)) path))
             (when *durable* (fsync-dir (node-data-dir node)))))
       (setf (record-persisted rec) n)
+      (compact-record rec path)
       (persist-checkpoint node rec)))
   (drain-checkpoint-events node rec))
 
 (defparameter *load-chunk-bytes* (* 32 1024 1024)
   "LOAD-RECORD reads a ledger file in pieces of about this size, one thread each.")
-(defparameter *load-max-threads-per-file* 16)
+(defparameter *load-max-threads-per-file* 8
+  "Measured on a 937 MB file (765k entries): decoding every entry, chain hash included, 46 s on one
+   thread, 18 s on 4, 17 s on 8 (the collector, not the cores, is what more threads wait on);
+   decoding only (the entries a bounded history leaves on disk) 23 s, 6 s, 3 s.")
 
-(defun %read-ledger-chunk (path start end hashes-p)
-  "The entries of PATH's lines that START in byte range [START, END): for each line, its update
-   (and chain hash), :CLOSING for a lone closing bracket, or NIL for a line that does not decode."
-  (with-open-file (in path :external-format :latin-1)
-    (when (plusp start)
-      (file-position in (1- start))
-      (read-line in nil nil))                  ; the rest of the line that straddles START
-    (let ((out '()))
-      (loop for pos = (file-position in)
-            while (< pos end)
-            do (let ((line (read-line in nil nil)))
-                 (unless line (return))
-                 (let* ((s (position #\" line))
-                        (e (and s (position #\" line :start (1+ s))))
-                        (u (and e (handler-case (up:decode-update (base64-decode (subseq line (1+ s) e)))
-                                    (error () nil)))))
-                   (push (cond (u (if hashes-p (cons u (up:chain-hash u)) u))
-                               ((string= (string-trim '(#\Space #\Return #\Tab) line) "]") :closing)
-                               (t nil))
-                         out))))
-      (nreverse out))))
+(defun %b64-octets (buf start end)
+  "Base64 BUF[START, END) (octets), decoded."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf) (fixnum start end) (optimize speed (safety 1)))
+  (let* ((out (make-array (* 3 (ceiling (- end start) 4)) :element-type '(unsigned-byte 8)))
+         (table cl-deposits.util::+b64-values+) (bits 0) (nbits 0) (j 0))
+    (declare (fixnum nbits j) (type (unsigned-byte 32) bits) (type (simple-array (signed-byte 8) (128)) table)
+             (type (simple-array (unsigned-byte 8) (*)) out))
+    (loop for i of-type fixnum from start below end
+          do (let* ((code (aref buf i)) (v (if (< code 128) (aref table code) -1)))
+               (cond ((>= v 0)
+                      (setf bits (logior (logand (ash bits 6) #xffffff) v)) (incf nbits 6)
+                      (when (>= nbits 8) (decf nbits 8) (setf (aref out j) (ldb (byte 8 nbits) bits)) (incf j)))
+                     ((= v -2))
+                     (t (error "bad base64 byte ~a" code)))))
+    (if (= j (length out)) out (subseq out 0 j))))
 
-(defun read-ledger-file (path &key hashes)
-  "PATH's updates, in file order, up to the first line that does not decode: (values updates clean),
-   CLEAN NIL when that line is not a lone closing bracket (a truncated or damaged tail).  Read in
-   parallel pieces; with HASHES (an EQ table), each update's chain hash is entered there too."
+(defun %map-file-lines (path from end fn &key skip-first)
+  "Call FN with (buf line-start line-end file-offset) for each line of PATH (bytes; LINE-END excludes
+   the newline) that starts in [FROM, END), reading in blocks.  SKIP-FIRST: the line at FROM is the
+   tail of one that started earlier."
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let* ((len (file-length in))
+           (buf (make-array (* 8 1024 1024) :element-type '(unsigned-byte 8)))
+           (base from) (fill 0) (skip skip-first))
+      (file-position in from)
+      (loop
+        (setf fill (read-sequence buf in :start fill))
+        (let ((i 0) (eof (>= (+ base fill) len)))
+          (loop
+            (let ((nl (position 10 buf :start i :end fill)))
+              (cond (nl
+                     (if skip (setf skip nil)
+                         (progn (when (>= (+ base i) end) (return-from %map-file-lines))
+                                (funcall fn buf i nl (+ base i))))
+                     (setf i (1+ nl)))
+                    (eof
+                     (when (and (< i fill) (not skip) (< (+ base i) end)) (funcall fn buf i fill (+ base i)))
+                     (return-from %map-file-lines))
+                    (t (return)))))
+          ;; keep the partial line, read more behind it (a line longer than the buffer grows it)
+          (replace buf buf :start2 i :end2 fill)
+          (incf base i) (decf fill i)
+          (when (= fill (length buf))
+            (let ((b2 (make-array (* 2 (length buf)) :element-type '(unsigned-byte 8)))) (replace b2 buf) (setf buf b2))))))))
+
+(defun %read-ledger-chunk (path start end cold-below)
+  "The entries of PATH's lines that START in byte range [START, END), each #(update seq type
+   chain-hash offset) -- for a line below byte COLD-BELOW (a cold entry: only what the cold store
+   keeps) the update and its chain hash NIL -- or :CLOSING for a lone closing bracket, or NIL for a
+   line that does not decode.  Every line is decoded in full, whatever is kept."
+  (let ((out '()))
+    (%map-file-lines
+     path (if (plusp start) (1- start) 0) end
+     (lambda (buf ls le pos)
+       (let* ((q1 (position 34 buf :start ls :end le))
+              (q2 (and q1 (position 34 buf :start (1+ q1) :end le)))
+              (u (and q2 (handler-case (up:decode-update (%b64-octets buf (1+ q1) q2)) (error () nil)))))
+         (push (cond (u (if (>= pos cold-below)
+                            (vector u (up:update-seq u) (op:update-type u) (up:chain-hash u) pos)
+                            (vector nil (up:update-seq u) (op:update-type u) nil pos)))
+                     ((let ((trim (string-trim '(#\Space #\Return #\Tab) (map 'string #'code-char (subseq buf ls le)))))
+                        (string= trim "]"))
+                      :closing)
+                     (t nil))
+               out)))
+     :skip-first (plusp start))
+    (nreverse out)))
+
+(defun read-ledger-file (path &key (cold-below 0))
+  "PATH's entries (see %READ-LEDGER-CHUNK), in file order, up to the first line that does not
+   decode: (values entries clean), CLEAN NIL when that line is not a lone closing bracket (a
+   truncated or damaged tail).  Read in parallel pieces of *LOAD-CHUNK-BYTES*."
   (let* ((len (with-open-file (in path :element-type '(unsigned-byte 8)) (file-length in)))
          (k (max 1 (min *load-max-threads-per-file* (ceiling len *load-chunk-bytes*))))
          (bounds (loop for i from 0 to k collect (floor (* i len) k)))
          (parts (if (= k 1)
-                    (list (%read-ledger-chunk path 0 len hashes))
+                    (list (%read-ledger-chunk path 0 len cold-below))
                     (mapcar #'bt:join-thread
                             (loop for (a b) on bounds while b
                                   collect (let ((a a) (b b))
-                                            (bt:make-thread (lambda () (%read-ledger-chunk path a b hashes))
+                                            (bt:make-thread (lambda () (%read-ledger-chunk path a b cold-below))
                                                             :name "cld-load-read"))))))
-         (ups '()) (clean t))
+         (entries '()) (clean t))
     (block scan
       (dolist (part parts)
         (dolist (x part)
           (cond ((null x) (setf clean nil) (return-from scan))
                 ((eq x :closing) (return-from scan))       ; a lone "]": the end (as the stream read had it)
-                (t (if hashes
-                       (progn (setf (gethash (car x) hashes) (cdr x)) (push (car x) ups))
-                       (push x ups)))))))
-    (values (nreverse ups) clean)))
+                (t (push x entries))))))
+    (values (nreverse entries) clean)))
+
+(defun cold-below-for (path)
+  "The byte below which a base ledger file's lines are left cold at load: all but about its newest
+   *HISTORY-RETAIN* entries (sized from the first lines' length; COMPACT-RECORD trims exactly)."
+  (with-open-file (in path :element-type '(unsigned-byte 8))
+    (let* ((len (file-length in))
+           (buf (make-array (min len 262144) :element-type '(unsigned-byte 8)))
+           (got (read-sequence buf in))
+           (lines (max 1 (count 10 buf :end got)))
+           (avg (/ got lines)))
+      (max 0 (floor (- len (* (+ *history-retain* (* 4 *checkpoint-every*)) avg 1.25)))))))
+
+(defun entries-offsets (entries)
+  (let ((v (make-array (max 16 (length entries)) :element-type '(unsigned-byte 64) :adjustable t :fill-pointer 0)))
+    (dolist (e entries v) (vector-push-extend (svref e 4) v))))
+
+(defun cold-from-entries (path entries)
+  "A cold store for ENTRIES (#(nil seq type hash offset) for seqs 0..n-1, oldest first)."
+  (let ((c (make-cold :path path)))
+    (dolist (e entries)
+      (push (svref e 1) (gethash (svref e 2) (cold-by-type c)))
+      (if (svref e 3) (cold-note c nil (svref e 1) (svref e 3)) (setf (cold-unhashed-top c) (svref e 1)))
+      (setf (cold-top c) (svref e 1)))
+    c))
+
+(defun cold-load-checkpoint (node path entries)
+  "(cseq ledger ncold) when ENTRIES (a base file read with its older entries left cold) can load
+   from the on-disk checkpoint: the entries are seqs 0..n-1 in order, the cold ones a prefix, and
+   the checkpoint verified (digest), on this file's chain and at or past the last cold entry.
+   Else NIL (the caller decodes every entry and loads as before)."
+  (let ((ncold (or (position-if (lambda (e) (svref e 0)) entries) (length entries))))
+    (when (and (plusp ncold) (< ncold (length entries))
+               (loop for e in entries for i from 0 always (eql (svref e 1) i))
+               (loop for e in (nthcdr ncold entries) always (svref e 0)))
+      (let* ((id-hex (bytes->hex (up:update-ledger-id (svref (nth ncold entries) 0))))
+             (ckpt (merge-pathnames (format nil "ckpt_~a.sexp" (subseq id-hex 0 16)) (node-data-dir node))))
+        (multiple-value-bind (cseq chash cledger) (read-checkpoint ckpt)
+          (let ((at (and cseq (nth cseq entries))))
+            (when (and at (>= cseq ncold) (svref at 3) (= (svref at 1) cseq) (string= (bytes->hex (svref at 3)) chash)
+                       (= (lg:ledger-sequence cledger) cseq))
+              (list cseq cledger ncold))))))))
 
 (defun load-record (node path &key owned-p)
   "Rebuild a record from a saved (or fixture) file, validating as we go.  A
@@ -9661,12 +10021,22 @@
          ;; at startup.  A node killed mid-append leaves a truncated last entry:
          ;; keep what decodes, drop the tail, catch-up refills it from the relay.
          (clean t)   ; NIL if we stopped before the end: the file must be REWRITTEN, never appended to
-         (hashes (make-hash-table :test #'eq))   ; update -> its chain hash, computed by the parallel read
-         (updates (multiple-value-bind (ups ok) (read-ledger-file path :hashes hashes)
-                    (setf clean ok) ups))
+         (fork-p (search "_fork_" (file-namestring path)))
+         ;; A base ledger with a bounded history: its older entries are read for their index only
+         ;; (LOAD-COLD-BASE), when its checkpoint lets the rest stay on disk.
+         (lazy (and (not fork-p) *history-retain* (node-data-dir node) (not *verify-on-load*)))
+         (entries (multiple-value-bind (es ok) (read-ledger-file path :cold-below (if lazy (cold-below-for path) 0))
+                    (setf clean ok) es))
+         (cold-ckpt (and lazy (cold-load-checkpoint node path entries)))
+         (entries (if (and lazy (not cold-ckpt) (some (lambda (e) (null (svref e 0))) entries))
+                      ;; no checkpoint that spares the cold entries a replay: decode them all
+                      (multiple-value-bind (es ok) (read-ledger-file path) (setf clean ok) es)
+                      entries))
+         (hashes (let ((h (make-hash-table :test #'eq)))   ; update -> its chain hash, computed by the parallel read
+                   (dolist (e entries h) (when (svref e 0) (setf (gethash (svref e 0) h) (svref e 3))))))
+         (updates (loop for e in entries when (svref e 0) collect (svref e 0)))
          (first (first updates))
          (id-hex (bytes->hex (up:update-ledger-id first)))
-         (fork-p (search "_fork_" (file-namestring path)))
          (inherited-in-file nil)
          (rec (if fork-p
                   (let* ((base (or (find-record node id-hex) (fail "fork file before its base ledger")))
@@ -9694,7 +10064,19 @@
     ;; A verified checkpoint on disk: take its state and the updates through it as they are, and
     ;; replay only what follows.  It must sit on this file's chain (same update, same hash).
     (unless fork-p (discover-ladder rec (node-data-dir node)))
-    (unless (or fork-p *verify-on-load* (null (node-data-dir node)))
+    (when cold-ckpt
+      ;; entries 0..C-1 stay on disk; C..cseq are taken as they are, under the checkpoint's state
+      (destructuring-bind (cseq cledger ncold) cold-ckpt
+        (let ((prefix (loop for u in updates while (<= (up:update-seq u) cseq) collect u)))
+          (setf (record-ledger rec) cledger
+                (record-cold rec) (cold-from-entries path (subseq entries 0 ncold))
+                (record-hot rec) (reverse prefix)
+                (record-checkpoints rec) (list (cons cseq (lg:copy-ledger cledger)))
+                (record-ckpt-persisted rec) cseq)
+          (let ((*known-chain-hashes* hashes)) (index-record rec))
+          (log! node "~a: from its checkpoint at seq ~a, replaying ~a (~a entries left on disk)"
+                (file-namestring path) cseq (- (length entries) cseq 1) ncold))))
+    (unless (or fork-p cold-ckpt *verify-on-load* (null (node-data-dir node)))
       (multiple-value-bind (cseq chash cledger) (read-checkpoint (checkpoint-path node rec))
         (let ((at (and cseq (nth cseq updates))))
           (if (and at (= (up:update-seq at) cseq) (string= (bytes->hex (up:chain-hash at)) chash)
@@ -9728,6 +10110,10 @@
     (setf (record-persisted rec) (if (and clean (or (not fork-p) (null inherited-in-file) (zerop inherited-in-file)))
                                      (- (record-count rec) (record-file-base rec))
                                      0))
+    ;; where each persisted entry's line is (an entry that did not apply ends the file's use)
+    (setf (record-line-offsets rec) (and (plusp (record-persisted rec)) (= (record-persisted rec) (length entries))
+                                         (entries-offsets entries)))
+    (unless fork-p (compact-record rec path :force t))
     (unless clean (log! node "~a: damaged after seq ~a; will rewrite, catch-up refills the rest" (file-namestring path) (lg:ledger-sequence (record-ledger rec))))
     (when (and clean fork-p inherited-in-file (plusp inherited-in-file))
       (save-record node rec)

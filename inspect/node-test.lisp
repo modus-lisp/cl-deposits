@@ -238,7 +238,9 @@
                (rec (nd::index-record (nd::make-record :id-hex id :ledger (lg:replay (reverse hist)) :history '())))
                (chron (reverse hist)))
           ;; rebuild REC by pushing every update, with a checkpoint at every push past the first few
+          ;; (in line here; the background worker's turn is below)
           (setf (nd:record-ledger rec) (lg:make-ledger) (nd::record-count rec) 0)
+          (let ((nd::*async-checkpoints* nil))
           (let ((nd::*checkpoint-every* 1000000))
             (dolist (u (butlast chron 2)) (lg:apply-update (nd:record-ledger rec) u) (nd::record-push rec u)))
           (let ((nd::*checkpoint-every* 1))
@@ -248,7 +250,28 @@
             (let ((u (car (last chron))))
               (lg:apply-update (nd:record-ledger rec) u)
               (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger rec) d1)) 7)   ; as a double apply would
-              (nd::record-push rec u)))
+              (nd::record-push rec u))))
+          ;; The same off the append path: the live state is copied at the checkpoint, the worker
+          ;; replays and compares, and the repair lands at the owner's next push.
+          (let ((arec (nd::index-record (nd::make-record :id-hex id :ledger (lg:make-ledger) :history '())))
+                (nd::*async-checkpoints* t))
+            (let ((nd::*checkpoint-every* 1000000))
+              (dolist (u (butlast chron 2)) (lg:apply-update (nd:record-ledger arec) u) (nd::record-push arec u)))
+            (let ((nd::*checkpoint-every* 1))
+              (let ((u (car (last chron 2)))) (lg:apply-update (nd:record-ledger arec) u) (nd::record-push arec u))
+              (check "background checkpoints finish" (nd::checkpoint-quiesce 60))
+              (check-equal "a clean background checkpoint finds no mismatch" (nd::record-ckpt-mismatches arec) 0)
+              (let ((u (car (last chron))))
+                (lg:apply-update (nd:record-ledger arec) u)
+                (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger arec) d1)) 7)
+                (nd::record-push arec u))
+              (check "and finish again" (nd::checkpoint-quiesce 60))
+              (check-equal "a background checkpoint catches the corrupted live state" (nd::record-ckpt-mismatches arec) 1)
+              (check "logged, accusing no one" (some (lambda (m) (search "CHECKPOINT MISMATCH" m)) (nd::record-ckpt-events arec)))
+              (check "and holds the replay for the owner" (nd::record-ckpt-repair arec))
+              (nd::carry-checkpoint-repair arec)
+              (check-equal "which the owner takes as its live state"
+                           (lg:encode-state (nd:record-ledger arec)) (lg:encode-state (nd:record-ledger la)))))
           (check-equal "a corrupted live state is caught at the next checkpoint" (nd::record-ckpt-mismatches rec) 1)
           (check-equal "and replaced by the replay"
                        (lg:deposit-balance (lg:find-deposit (nd:record-ledger rec) d1))

@@ -245,7 +245,7 @@
         (:tip
          (let ((rec (rec! node form)))
            (ok :seq (lg:ledger-sequence (nd:record-ledger rec)) :tip (bytes->hex (lg:ledger-chain-tip (nd:record-ledger rec)))
-               :history (length (nd:record-history rec)))))
+               :history (nd::record-count rec))))
         (:phantom-acquire   ; red team: a DisputeAcquire for a claim that never reaches the chain
          (ok :claim (txid-hex (nd::phantom-acquire node (rec! node form)))))
         (:equivocate (nd:equivocate node (rec! node form)) (ok :warning "published a conflicting update at the tip sequence"))

@@ -37,5 +37,6 @@ lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/i
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
 lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
+lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]
