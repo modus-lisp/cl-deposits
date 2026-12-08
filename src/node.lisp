@@ -85,13 +85,21 @@
   (count 0)                                    ; (length history), without walking it
   (index (make-hash-table :test #'eq))         ; operation type -> this record's own updates of it, newest first
   (by-hash (make-hash-table :test #'equalp))   ; chain hash -> this record's own update's sequence
-  (by-seq (make-hash-table))                   ; sequence -> this record's own update
+  (by-seq (make-hash-table :synchronized t))   ; sequence -> this record's own update (read by the checkpoint worker)
   fork-base fork-seq                           ; a fork or view: the record it inherits from, through which sequence
   (checkpoints '())                            ; ((seq . ledger snapshot) ...) newest first, for LEDGER-AT; each made by replay
   (file-base 0)                                ; history entries not in this record's file (a fork's inherited prefix)
   (ckpt-mismatches 0)                          ; checkpoints whose replay disagreed with the live state (a bug of ours)
   (ckpt-events '())                            ; messages for the node's log, drained by SAVE-RECORD
-  (ckpt-persisted -1))                         ; the sequence of the checkpoint last written to disk                               ; history entries not in this record's file (a fork's inherited prefix)
+  (ckpt-persisted -1)                          ; the sequence of the checkpoint last written to disk
+  ;; The checkpoint LADDER (see LEDGER-AT): verified states on disk at every *LADDER-EVERY*-th
+  ;; sequence and at every fork point, so any sequence has a nearby starting state after a restart.
+  ladder-dir                                   ; directory holding this base record's rungs, or NIL
+  (ladder '())                                 ; sequences with a rung on disk, descending (unverified until read)
+  (ladder-lock (sb-thread:make-mutex :name "ladder"))   ; deep replays, rung reads and writes: one at a time per record
+  (rung-cache '())                             ; ((seq . ledger) ...) rungs read or replayed lately, most recent first
+  ckpt-path                                    ; where the newest checkpoint goes (ckpt_<id16>.sexp), or NIL
+  (ckpt-repair nil))                           ; (seq . replayed ledger): a background checkpoint found the live state wrong
 
 (defstruct (node (:constructor %make-node))
   priv pubkey pubkey-hex keypair bus network
@@ -195,6 +203,10 @@
   (vault-spend-verdicts (make-hash-table :test (quote equal) :synchronized t))
   (derelict-watch (make-hash-table :test (quote equal) :synchronized t))
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))
+  ;; drive-migration-watch / drive-obligation-watch: watch key -> the tips (EQ) of the histories a
+  ;; pass judged and found nothing to prove on.  The verdict is a function of those histories
+  ;; alone, so a pass whose tips have not moved is skipped instead of reversing two whole chains.
+  (watch-memo (make-hash-table :test (quote equal) :synchronized t))
   (min-confs 1)
   (member-ledger-hex nil))                     ; our own ledger used for QuorumJoin / member_ledger_hash
 
@@ -358,6 +370,20 @@
 (defparameter *checkpoint-recent* 8192 "Keep every snapshot this close to the tip ...")
 (defparameter *checkpoint-sparse* 32768 "... and, further back, one per this many updates.")
 
+(defparameter *ladder-every*
+  (let ((v (ignore-errors (parse-integer (or (uiop:getenv "CLD_LADDER_EVERY") "")))))
+    (if (and v (plusp v)) v 16384))
+  "A rung on disk every this many updates (CLD_LADDER_EVERY).  A multiple of *CHECKPOINT-EVERY*.")
+(defvar *ladder-enabled* (not (equal (uiop:getenv "CLD_LADDER") "0"))
+  "NIL: no rungs read or written (CLD_LADDER=0), the behaviour before the ladder.")
+(defvar *fill-ladder-after-load* t
+  "After a load, write every base ledger's missing rungs in the background (FILL-LADDER).")
+
+(defparameter *deep-replay* 2048
+  "A replay at least this long reads rungs from disk and holds the record's ladder lock.")
+(defparameter *rung-cache-size* 3 "Rungs (or deep replays) a record keeps decoded in memory.")
+
+
 ;;; A checkpoint is made by replay, never copied from the live state.  The live state is kept
 ;;; up to date update by update, through code that has had bugs a replay does not share: on
 ;;; 2026-10-30 a replica caught up from three threads, applied a transfer twice, and published a
@@ -373,49 +399,118 @@
    itself a replay then, so a checkpoint is taken from it without replaying the segment again.")
 
 (defun replay-to-checkpoint (rec seq)
-  "REC's ledger after SEQ, replayed from its newest checkpoint below SEQ (from genesis when it has
-   none).  NIL when an update in between is missing."
-  (let* ((cp (find-if (lambda (c) (< (car c) seq)) (record-checkpoints rec)))
-         (l (if cp (lg:copy-ledger (cdr cp)) (lg:make-ledger))))
-    (loop for s from (if cp (1+ (car cp)) 0) to seq
-          for u = (record-update-at rec s)
-          do (if u (lg:apply-update l u) (return-from replay-to-checkpoint nil)))
-    l))
+  "REC's ledger after SEQ, replayed from its newest verified state below SEQ (an in-memory
+   checkpoint or a ladder rung; from genesis when it has none).  NIL when an update in between is
+   missing."
+  (handler-case (%replay-at rec seq :below t)
+    (missing-update () nil)))
+
+(defvar *async-checkpoints* t
+  "Take a live base record's checkpoints off the thread that appends (the replay of
+   *CHECKPOINT-EVERY* updates and three encodings of the state, ~2 s on a soaked ledger, used to
+   sit in front of the operator's cosign round and the replica's next update): a copy of the live
+   state is queued, and one background worker replays, compares and persists.  NIL: in line.")
+(defvar *ckpt-queue* '())
+(defvar *ckpt-lock* (bt:make-lock "checkpoint queue"))
+(defvar *ckpt-cv* (bt:make-condition-variable))
+(defvar *ckpt-worker* nil)
+(defvar *ckpt-busy* nil)
+
+(defun ckpt-event (rec fmt &rest args)
+  (sb-ext:atomic-push (apply #'format nil fmt args) (record-ckpt-events rec)))
 
 (defun take-checkpoint (rec seq)
   "Replay REC to SEQ from its previous checkpoint, compare with the live state, keep the replay."
   (let ((live (record-ledger rec)))
-    (if (or *replaying* (record-fork-p rec) (record-fork-base rec))
-        ;; A load is a replay already.  A fork's state starts from its fork point with the quorum
-        ;; cleared, which a replay of its history does not reproduce: its checkpoints stay copies.
-        (push (cons seq (lg:copy-ledger live)) (record-checkpoints rec))
-        (let ((r (handler-case (replay-to-checkpoint rec seq)
-                   (error (e) (push (format nil "checkpoint ~a at ~a: the replay failed (~a); none taken"
-                                            (subseq (record-id-hex rec) 0 8) seq e)
-                                    (record-ckpt-events rec))
-                     nil))))
-          (when r
-            (unless (string= (lg:encode-state r) (lg:encode-state live))
-              (incf (record-ckpt-mismatches rec))
-              (push (format nil "CHECKPOINT MISMATCH on ~a at seq ~a: the live state differs from a replay; replacing it with the replay (our fault, no one accused)"
-                            (subseq (record-id-hex rec) 0 8) seq)
-                    (record-ckpt-events rec))
-              (setf (record-ledger rec) (lg:copy-ledger r)))
-            (push (cons seq r) (record-checkpoints rec)))))
-    (prune-checkpoints rec seq)))
+    (cond ((or *replaying* (record-fork-p rec) (record-fork-base rec))
+           ;; A load is a replay already.  A fork's state starts from its fork point with the quorum
+           ;; cleared, which a replay of its history does not reproduce: its checkpoints stay copies.
+           (let ((c (lg:copy-ledger live)))
+             (sb-thread:with-recursive-lock ((record-ladder-lock rec)) (push (cons seq c) (record-checkpoints rec)))
+             ;; a load replays the file from a verified state: its states are replays
+             (when (and *replaying* (zerop (mod seq *ladder-every*))) (write-rung rec seq c))))
+          (*async-checkpoints* (enqueue-checkpoint rec seq (lg:copy-ledger live)))
+          (t (finish-checkpoint rec seq live :in-line t))))
+  (prune-checkpoints rec seq))
+
+(defun finish-checkpoint (rec seq snapshot &key in-line)
+  "The checkpoint at SEQ: replay to SEQ from the previous one and compare with SNAPSHOT (the live
+   state at SEQ).  A difference is our own fault: the live state is replaced by the replay -- at
+   once IN-LINE, else by the next RECORD-PUSH (the thread that owns the live state) -- logged and
+   counted, and no one is accused.  The replay is kept (and persisted: a ladder rung, the newest
+   checkpoint)."
+  (let ((r (handler-case (replay-to-checkpoint rec seq)
+             (error (e) (ckpt-event rec "checkpoint ~a at ~a: the replay failed (~a); none taken"
+                                    (subseq (record-id-hex rec) 0 8) seq e)
+               nil))))
+    (when r
+      (let ((er (lg:encode-state r)))
+        (unless (string= er (lg:encode-state snapshot))
+          (incf (record-ckpt-mismatches rec))
+          (ckpt-event rec "CHECKPOINT MISMATCH on ~a at seq ~a: the live state differs from a replay; replacing it with the replay (our fault, no one accused)"
+                      (subseq (record-id-hex rec) 0 8) seq)
+          (if in-line
+              (setf (record-ledger rec) (lg:copy-ledger r))
+              (setf (record-ckpt-repair rec) (cons seq r))))
+        (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+          (setf (record-checkpoints rec) (merge 'list (list (cons seq r)) (remove seq (record-checkpoints rec) :key #'car) #'> :key #'car)))
+        (prune-checkpoints rec (max seq (lg:ledger-sequence (record-ledger rec))))
+        (when (zerop (mod seq *ladder-every*)) (write-rung rec seq r er))
+        (unless in-line (persist-checkpoint-state rec seq er))))))
+
+(defun persist-checkpoint-state (rec seq state)
+  "Write STATE (REC's replayed state after SEQ) as its newest checkpoint on disk, if newer."
+  (let ((u (record-update-at rec seq)) (path (record-ckpt-path rec)))
+    (when (and u path (ladder-base-p rec))
+      (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+        (when (> seq (record-ckpt-persisted rec))
+          (handler-case (progn (write-checkpoint-file path seq (bytes->hex (up:chain-hash u)) (if (stringp state) state (funcall state)))
+                               (setf (record-ckpt-persisted rec) seq))
+            (error (e) (ckpt-event rec "checkpoint ~a at ~a: not written (~a)" (subseq (record-id-hex rec) 0 8) seq e))))))))
+
+(defun enqueue-checkpoint (rec seq snapshot)
+  (bt:with-lock-held (*ckpt-lock*)
+    (setf *ckpt-queue* (append *ckpt-queue* (list (list rec seq snapshot))))
+    (unless (and *ckpt-worker* (bt:thread-alive-p *ckpt-worker*))
+      (setf *ckpt-worker* (bt:make-thread #'checkpoint-worker-loop :name "cld-checkpoints")))
+    (bt:condition-notify *ckpt-cv*)))
+
+(defun checkpoint-worker-loop ()
+  (loop (let ((job (bt:with-lock-held (*ckpt-lock*)
+                     (loop until *ckpt-queue* do (bt:condition-wait *ckpt-cv* *ckpt-lock*))
+                     (setf *ckpt-busy* t)
+                     (pop *ckpt-queue*))))
+          (unwind-protect (ignore-errors (apply #'finish-checkpoint job))
+            (bt:with-lock-held (*ckpt-lock*) (setf *ckpt-busy* nil) (bt:condition-notify *ckpt-cv*))))))
+
+(defun checkpoint-quiesce (&optional (timeout 600))
+  "Wait until every queued checkpoint is finished (tests, shutdown).  T if it is."
+  (let ((deadline (+ (get-universal-time) timeout)))
+    (loop (when (bt:with-lock-held (*ckpt-lock*) (and (null *ckpt-queue*) (not *ckpt-busy*))) (return t))
+          (when (> (get-universal-time) deadline) (return nil))
+          (sleep 0.01))))
+
+(defun carry-checkpoint-repair (rec)
+  "A background checkpoint found the live state wrong at its sequence: the replay, carried forward
+   over what REC has applied since, becomes the live state (on the thread that owns it)."
+  (let ((rep (record-ckpt-repair rec)))
+    (when rep
+      (setf (record-ckpt-repair rec) nil)
+      (let ((l (lg:copy-ledger (cdr rep))) (to (lg:ledger-sequence (record-ledger rec))))
+        (handler-case
+            (progn (loop for s from (1+ (car rep)) to to
+                         do (lg:apply-update l (or (record-update-at rec s) (error 'missing-update :seq s))))
+                   (setf (record-ledger rec) l))
+          (error (e) (ckpt-event rec "checkpoint ~a: the replay from ~a could not be carried to ~a (~a); the live state stands"
+                                 (subseq (record-id-hex rec) 0 8) (car rep) to e)))))))
 
 (defun verified-ledger-at (rec seq)
-  "A fresh copy of REC's ledger after SEQ, replayed from its newest checkpoint at or below SEQ:
-   never the live state.  For judging a proof before we publish it."
+  "A fresh copy of REC's ledger after SEQ, replayed from its newest verified state at or below SEQ
+   (an in-memory checkpoint or a ladder rung): never the live state.  For judging a proof before
+   we publish it."
   (cond ((and (record-fork-base rec) (<= seq (record-fork-seq rec))) (verified-ledger-at (record-fork-base rec) seq))
-        (t (let* ((cp (find-if (lambda (c) (<= (car c) seq)) (record-checkpoints rec)))
-                  (l (if cp (lg:copy-ledger (cdr cp)) (lg:make-ledger))))
-             (unless cp
-               (push (format nil "verify: ~a replayed from genesis to ~a (no checkpoint)" (subseq (record-id-hex rec) 0 8) seq)
-                     (record-ckpt-events rec)))
-             (loop for s from (if cp (1+ (car cp)) 0) to seq
-                   do (lg:apply-update l (or (record-update-at rec s) (fail "ledger ~a has no update ~a" (subseq (record-id-hex rec) 0 8) s))))
-             l))))
+        (t (handler-case (%replay-at rec seq :verify-log t)
+             (missing-update (e) (fail "ledger ~a has no update ~a" (subseq (record-id-hex rec) 0 8) (missing-update-seq e)))))))
 
 (defun prefix-ledger-fn (rec)
   "For FR:VERIFY-PROOF: the ledger after PREFIX (oldest first), from REC's checkpoints when
@@ -430,10 +525,11 @@
             (t (lg:replay prefix))))))
 
 (defun prune-checkpoints (rec tip-seq)
-  (setf (record-checkpoints rec)
-        (remove-if-not (lambda (c) (or (<= (- tip-seq (car c)) *checkpoint-recent*)
-                                       (zerop (mod (car c) *checkpoint-sparse*))))
-                       (record-checkpoints rec))))
+  (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+    (setf (record-checkpoints rec)
+          (remove-if-not (lambda (c) (or (<= (- tip-seq (car c)) *checkpoint-recent*)
+                                         (zerop (mod (car c) *checkpoint-sparse*))))
+                         (record-checkpoints rec)))))
 
 (defvar *verify-indexes* nil
   "Gates: after every Nth push, check the record's indexes against a from-scratch scan of its
@@ -492,10 +588,13 @@
   (let ((seq (up:update-seq u)) (l (record-ledger rec)))
     ;; the chain hash is the ledger's tip once U is applied (a scratch fork with no state: none)
     (when (= seq (lg:ledger-sequence l)) (setf (gethash (lg:ledger-chain-tip l) (record-by-hash rec)) seq))
+    (when (record-ckpt-repair rec) (carry-checkpoint-repair rec))
     (when (and (zerop (mod seq *checkpoint-every*)) (= seq (lg:ledger-sequence (record-ledger rec))))
       (take-checkpoint rec seq)))
   (when (and *verify-indexes* (zerop (mod (record-count rec) *verify-every*))) (verify-record-indexes rec))
   u)
+
+(defvar *known-chain-hashes* nil "An EQ table update -> chain hash a caller has already computed (LOAD-RECORD).")
 
 (defun index-record (rec)
   "Rebuild REC's indexes from its history (a record built from a list, not pushed).  O(length)."
@@ -506,7 +605,8 @@
     (dolist (u (reverse own))
       (push u (gethash (op:update-type u) (record-index rec)))
       (setf (gethash (up:update-seq u) (record-by-seq rec)) u)
-      (setf (gethash (up:chain-hash u) (record-by-hash rec)) (up:update-seq u)))
+      (setf (gethash (or (and *known-chain-hashes* (gethash u *known-chain-hashes*)) (up:chain-hash u)) (record-by-hash rec))
+            (up:update-seq u)))
     (setf (record-count rec) (length (record-history rec))))
   rec)
 
@@ -521,6 +621,11 @@
   (or (gethash seq (record-by-seq rec))
       (and (record-fork-base rec) (<= seq (record-fork-seq rec))
            (record-update-at (record-fork-base rec) seq))))
+
+(defun record-chain (rec)
+  "REC's whole history, oldest first (a fork: its base's through the fork point, then its own).
+   A fresh list."
+  (reverse (record-history rec)))
 
 (defun record-seq-of-hash (rec hash)
   "The sequence of REC's update whose chain hash is HASH, or NIL."
@@ -546,21 +651,176 @@
 
 (defvar *rescan-log* nil "(lambda (fmt &rest args)) told about every full rescan LEDGER-AT makes.")
 
-(defun ledger-at (rec seq)
-  "A fresh copy of REC's ledger as it stood after sequence SEQ: from the nearest checkpoint at or
-   below SEQ, replaying only what follows it.  Callers may modify the result."
+;;; The checkpoint ladder.  In memory a record keeps checkpoints near its tip (and a sparse few
+;;; further back), but only for what this process replayed: after a restart a base record holds
+;;; one, near the tip, and every LEDGER-AT below it -- above all every dispute fork's fork point,
+;;; built at load -- replayed from genesis, up to ~840k updates per fork on signet (a 472-680 s
+;;; restart).  So verified states also go to disk, as rungs:
+;;;   - every *LADDER-EVERY*-th sequence (a multiple of *CHECKPOINT-EVERY*, so the checkpoints a
+;;;     live ledger takes as it grows are its rungs), and
+;;;   - every dispute fork point (MAKE-FORK; it never changes once a dispute starts).
+;;; A rung is only ever a REPLAY (a checkpoint, already compared with the live state, or a state a
+;;; replay from genesis or from another rung passed through), never a copy of a live state.  A rung
+;;; is read in the same format and under the same checks as ckpt_<id>.sexp: its digest, and the
+;;; update the record holds at its sequence must have its chain hash.  A rung that fails either is
+;;; dropped and deleted, and the replay starts from an earlier state (an earlier rung, or genesis).
+;;; Rungs are built as replays pass them: an old data dir needs no migration step; the first load
+;;; after an upgrade writes the rungs its forks' replays pass, and FILL-LADDER the rest.
+;;; A long replay holds the record's ladder lock, so forks of one base loading in parallel take
+;;; turns: the first one's replay leaves rungs (and its result, cached) for the next.
+
+(define-condition missing-update (error) ((seq :initarg :seq :reader missing-update-seq))
+  (:report (lambda (c s) (format s "no update ~a" (missing-update-seq c)))))
+
+(defun ladder-base-p (rec) (and (not (record-fork-p rec)) (not (record-fork-base rec))))
+
+(defun ladder-dir-for (data-dir id-hex)
+  (merge-pathnames (format nil "ladder/~a/" (subseq id-hex 0 16)) data-dir))
+
+(defun rung-path (rec seq) (merge-pathnames (format nil "~12,'0d.sexp" seq) (record-ladder-dir rec)))
+
+(defun ladder-event (rec fmt &rest args)
+  (let ((m (apply #'format nil fmt args)))
+    (sb-ext:atomic-push m (record-ckpt-events rec))
+    (when *rescan-log* (funcall *rescan-log* "~a" m))))
+
+(defun discover-ladder (rec data-dir)
+  "Point REC (a base record) at its rungs under DATA-DIR; they are read (and checked) when used."
+  (when (and data-dir (ladder-base-p rec))
+    (let ((dir (ladder-dir-for data-dir (record-id-hex rec))))
+      (setf (record-ladder-dir rec) dir
+            (record-ckpt-path rec) (merge-pathnames (format nil "ckpt_~a.sexp" (subseq (record-id-hex rec) 0 16)) data-dir)
+            (record-ladder rec)
+            (sort (loop for f in (ignore-errors (directory (merge-pathnames "*.sexp" dir)))
+                        for n = (ignore-errors (parse-integer (pathname-name f)))
+                        when n collect n)
+                  #'>)))))
+
+(defun write-checkpoint-file (path seq chain-hash-hex state)
+  "A verified state on disk: (:seq :chain-hash :digest :state), written beside PATH and renamed."
+  (let ((tmp (make-pathname :type "tmp" :defaults path)))
+    (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :utf-8)
+      (with-standard-io-syntax
+        (prin1 (list :seq seq :chain-hash chain-hash-hex
+                     :digest (bytes->hex (sha256 (sb-ext:string-to-octets state :external-format :utf-8)))
+                     :state state)
+               out)))
+    (uiop:rename-file-overwriting-target tmp path)))
+
+(defun rung-wanted-p (rec seq)
+  (and *ladder-enabled* (record-ladder-dir rec) (ladder-base-p rec) (plusp seq)
+       (not (member seq (record-ladder rec)))))
+
+(defun write-rung (rec seq ledger &optional state)
+  "Persist LEDGER (a REPLAYED state of REC after SEQ) as a rung, unless one is there.  T if written."
+  (when (rung-wanted-p rec seq)
+    (let ((u (record-update-at rec seq)))
+      (when (and u (= (lg:ledger-sequence ledger) seq) (equalp (lg:ledger-chain-tip ledger) (up:chain-hash u)))
+        (handler-case
+            (progn (ensure-directories-exist (record-ladder-dir rec))
+                   (write-checkpoint-file (rung-path rec seq) seq (bytes->hex (up:chain-hash u)) (or state (lg:encode-state ledger)))
+                   (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+                     (setf (record-ladder rec) (sort (adjoin seq (copy-list (record-ladder rec))) #'>)))
+                   t)
+          (error (e) (ladder-event rec "ladder: could not write ~a's rung at ~a: ~a" (subseq (record-id-hex rec) 0 8) seq e) nil))))))
+
+(defun read-rung (rec seq)
+  "REC's rung at SEQ, checked (digest; on this record's chain at SEQ), or NIL -- a rung that fails
+   is dropped and its file deleted, so the caller starts from an earlier state."
+  (let ((u (record-update-at rec seq)))
+    (multiple-value-bind (cseq chash l) (read-checkpoint (rung-path rec seq))
+      (if (and cseq u l (eql cseq seq) (eql (lg:ledger-sequence l) seq)
+               (string= chash (bytes->hex (up:chain-hash u))) (equalp (lg:ledger-chain-tip l) (up:chain-hash u)))
+          l
+          (progn (ladder-event rec "ladder: ~a's rung at seq ~a is damaged or not on this chain; dropped, starting from an earlier state"
+                               (subseq (record-id-hex rec) 0 8) seq)
+                 (setf (record-ladder rec) (remove seq (record-ladder rec)))
+                 (ignore-errors (delete-file (rung-path rec seq)))
+                 nil)))))
+
+(defun cache-rung (rec seq ledger)
+  "Keep LEDGER (not to be modified again) as REC's state after SEQ."
+  (setf (record-rung-cache rec)
+        (let ((c (cons (cons seq ledger) (remove seq (record-rung-cache rec) :key #'car))))
+          (subseq c 0 (min (length c) *rung-cache-size*)))))
+
+(defun %best-at-or-below (alist seq below)
+  (let ((best nil))
+    (dolist (c alist best)
+      (when (and (if below (< (car c) seq) (<= (car c) seq)) (or (null best) (> (car c) (car best))))
+        (setf best c)))))
+
+(defun %memory-start (rec seq below)
+  "The nearest state at or below SEQ (strictly below with BELOW) REC holds in memory: (seq . ledger)."
+  (let ((a (%best-at-or-below (record-checkpoints rec) seq below))
+        (b (%best-at-or-below (record-rung-cache rec) seq below)))
+    (if (and a b) (if (>= (car b) (car a)) b a) (or a b))))
+
+(defun %replay-at (rec seq &key below pin verify-log)
+  "A fresh copy of REC's ledger after SEQ, replayed from the nearest verified state at or below it
+   (strictly below with BELOW): an in-memory checkpoint, a cached or on-disk rung, or genesis.
+   Never the live state.  PIN: also keep the result as a rung (a fork point).  Signals
+   MISSING-UPDATE when REC lacks an update in between."
+  (flet ((replay (start l writes)
+           (let ((from (if start (1+ start) 0)))
+             (when (and *rescan-log* (> (- seq from) *checkpoint-sparse*))
+               (funcall *rescan-log* "rescan: ~a replayed from ~a to ~a (no checkpoint)" (subseq (record-id-hex rec) 0 8) from seq))
+             (when (and verify-log (null start))
+               (ckpt-event rec "verify: ~a replayed from genesis to ~a (no checkpoint)" (subseq (record-id-hex rec) 0 8) seq))
+             (loop for s from from to seq
+                   do (lg:apply-update l (or (record-update-at rec s) (error 'missing-update :seq s)))
+                      (when (and writes (< s seq) (zerop (mod s *ladder-every*)) (rung-wanted-p rec s))
+                        ;; a rung this replay passes: written, and kept for the next caller
+                        (write-rung rec s l)
+                        (cache-rung rec s (lg:copy-ledger l))))
+             l)))
+    (let ((m (%memory-start rec seq below)))
+      (if (or (not *ladder-enabled*) (not (ladder-base-p rec))
+              (and m (<= (- seq (car m)) *deep-replay*) (not pin)))
+          (replay (car m) (if m (lg:copy-ledger (cdr m)) (lg:make-ledger)) nil)
+          (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+            ;; again, under the lock: another thread may have just replayed this way
+            (let* ((m (%memory-start rec seq below))
+                   (start (car m)) (l nil))
+              (when (and (record-ladder rec) (or (null m) (> (- seq (car m)) *deep-replay*)))
+                (loop for r in (copy-list (record-ladder rec))   ; descending
+                      when (and (if below (< r seq) (<= r seq)) (or (null start) (> r start)))
+                        do (let ((rl (read-rung rec r)))
+                             (when rl (cache-rung rec r rl) (setf start r l (lg:copy-ledger rl)) (return)))))
+              (let ((result (replay start (or l (if m (lg:copy-ledger (cdr m)) (lg:make-ledger))) t)))
+                (when (or pin (> (- seq (if start start -1)) *deep-replay*))
+                  (when pin (write-rung rec seq result))
+                  (cache-rung rec seq (lg:copy-ledger result)))
+                result)))))))
+
+(defun ledger-at (rec seq &key pin)
+  "A fresh copy of REC's ledger as it stood after sequence SEQ: from the nearest verified state at
+   or below SEQ, replaying only what follows it.  PIN: keep that state as a rung on disk too (a
+   dispute's fork point).  Callers may modify the result."
   (let ((tip (lg:ledger-sequence (record-ledger rec))))
-    (cond ((= seq tip) (lg:copy-ledger (record-ledger rec)))
-          ((> seq tip) (fail "ledger ~a is at ~a, not ~a" (subseq (record-id-hex rec) 0 8) tip seq))
-          ((and (record-fork-base rec) (<= seq (record-fork-seq rec))) (ledger-at (record-fork-base rec) seq))
-          (t (let* ((cp (find-if (lambda (c) (<= (car c) seq)) (record-checkpoints rec)))
-                    (l (if cp (lg:copy-ledger (cdr cp)) (lg:make-ledger)))
-                    (from (if cp (1+ (car cp)) 0)))
-               (when (and *rescan-log* (> (- seq from) *checkpoint-sparse*))
-                 (funcall *rescan-log* "rescan: ~a replayed from ~a to ~a (no checkpoint)" (subseq (record-id-hex rec) 0 8) from seq))
-               (loop for s from from to seq
-                     do (lg:apply-update l (or (record-update-at rec s) (fail "ledger ~a has no update ~a" (subseq (record-id-hex rec) 0 8) s))))
-               l)))))
+    (cond ((> seq tip) (fail "ledger ~a is at ~a, not ~a" (subseq (record-id-hex rec) 0 8) tip seq))
+          ((and (record-fork-base rec) (<= seq (record-fork-seq rec))) (ledger-at (record-fork-base rec) seq :pin pin))
+          ((= seq tip)
+           ;; a fork at the tip: its rung is a replay (from the checkpoint at most
+           ;; *CHECKPOINT-EVERY* back), never the live state, which is what the caller gets
+           (when (and pin (rung-wanted-p rec seq)) (ignore-errors (%replay-at rec seq :pin t)))
+           (lg:copy-ledger (record-ledger rec)))
+          (t (handler-case (%replay-at rec seq :pin pin)
+               (missing-update (e) (fail "ledger ~a has no update ~a" (subseq (record-id-hex rec) 0 8) (missing-update-seq e))))))))
+
+(defun fill-ladder (rec)
+  "Write REC's missing rungs below its tip, lowest first, each replayed from the one before (the
+   first load after an upgrade: a data dir with none).  Returns the number written."
+  (let ((n 0))
+    (when (and *ladder-enabled* (record-ladder-dir rec) (ladder-base-p rec))
+      (handler-case
+          (loop for s from *ladder-every* below (lg:ledger-sequence (record-ledger rec)) by *ladder-every*
+                when (rung-wanted-p rec s)
+                  do (sb-thread:with-recursive-lock ((record-ladder-lock rec))
+                       (%replay-at rec s :pin t))
+                     (incf n))
+        (error (e) (ladder-event rec "ladder: filling ~a stopped: ~a" (subseq (record-id-hex rec) 0 8) e))))
+    n))
 
 (defun fork-own-segment (fork)
   "FORK's own updates (after its fork point), newest first; all of a scratch fork's."
@@ -4969,7 +5229,7 @@
   ;; The base's history is shared from the fork point (not copied), and its state comes from the
   ;; nearest checkpoint: replaying the whole chain per fork was seconds of CPU and a second copy
   ;; of every update list in memory (signet soak, 2026-10-28: 7 forks of a 190k-update ledger).
-  (let* ((ledger (ledger-at rec last-valid-seq)))
+  (let* ((ledger (ledger-at rec last-valid-seq :pin t)))   ; a fork point: kept as a rung (it never changes)
     (setf (lg:ledger-quorum-at-fork ledger) (lg:ledger-quorum-members ledger)
           (lg:ledger-quorum-members ledger) '() (lg:ledger-next-quorum-members ledger) '())
     (let ((fork (make-view rec last-valid-seq :fork-p t :fork-operator operator33
@@ -8728,9 +8988,11 @@
                                  candidates))))
                      (dolist (c candidates)
                        (destructuring-bind (key &rest args) c
-                         (unless (gethash key (node-migrations-watched node))
-                           (unless history (setf history (reverse (record-history rec))))
+                         (unless (or (gethash key (node-migrations-watched node))
+                                     (eq (gethash key (node-watch-memo node)) (tip rec)))   ; nothing new since a pass found nothing
+                           (unless history (setf history (record-chain rec)))
                            (let ((proof (apply #'fr:unhonoured-obligation-proof history au conf args)))
+                             (unless proof (setf (gethash key (node-watch-memo node)) (tip rec)))
                              (when proof
                                (multiple-value-bind (ok why)
                                    (fr:verify-proof proof :history history
@@ -8769,8 +9031,13 @@
                              (let* ((au (up:decode-update (op:field (op:decode-operation (up:update-message nu)) :dormancy-accept)))
                                     (rid (bytes->hex (up:update-ledger-id au)))
                                     (rrec (find-record node rid))
-                                    (rhist (if (and rrec (not (record-fork-p rrec))) (reverse (record-history rrec)) (ledger-updates-from-relays node rid)))
-                                    (proof (fr:uncredited-migration-proof (reverse (record-history rec)) rhist (getf conf :hash) (getf conf :height))))
+                                    (held (and rrec (not (record-fork-p rrec))))
+                                    ;; the tips this verdict is a function of (a receiver we hold; from the relay: none)
+                                    (tips (and held (list (tip rec) (tip rrec) (getf conf :height))))
+                                    (memo (and tips (equal (gethash key (node-watch-memo node)) tips))))
+                               (unless memo
+                               (let* ((rhist (if held (record-chain rrec) (ledger-updates-from-relays node rid)))
+                                      (proof (fr:uncredited-migration-proof (record-chain rec) rhist (getf conf :hash) (getf conf :height))))
                                (cond (proof
                                       (multiple-value-bind (ok why)
                                           (fr:verify-proof proof :history rhist
@@ -8786,7 +9053,8 @@
                                                    (declare (ignore q n))
                                                    (fr::migration-credited-p qbo rhist (up:update-seq (car (last rhist)))
                                                                              (op:field qbo :new-outpoint-txid) (op:field qbo :migration-vout))))
-                                      (setf (gethash key (node-migrations-watched node)) :done))))))
+                                      (setf (gethash key (node-migrations-watched node)) :done))
+                                     (tips (setf (gethash key (node-watch-memo node)) tips))))))))
                        (error (e) (log! node "migration watch on ~a: ~a" (subseq (record-id-hex rec) 0 8) e)))))))))
 
 (defun vault-spend-key (id-hex txid) (format nil "~a:~a" id-hex (txid-hex txid)))
@@ -9267,26 +9535,15 @@
   (merge-pathnames (format nil "ckpt_~a.sexp" (subseq (record-id-hex rec) 0 16)) (node-data-dir node)))
 
 (defun drain-checkpoint-events (node rec)
-  (loop for m = (pop (record-ckpt-events rec)) while m do (log! node "~a" m)))
+  (loop for m = (sb-ext:atomic-pop (record-ckpt-events rec)) while m do (log! node "~a" m)))
 
 (defun persist-checkpoint (node rec)
   "Write REC's newest checkpoint if it is newer than the one on disk (base records only)."
   (let ((cp (first (record-checkpoints rec))))
     (when (and cp (node-data-dir node) (not (record-fork-p rec)) (not (record-fork-base rec))
                (> (car cp) (record-ckpt-persisted rec)))
-      (let ((u (record-update-at rec (car cp))))
-        (when u
-          (let* ((path (checkpoint-path node rec))
-                 (tmp (make-pathname :type "tmp" :defaults path))
-                 (state (lg:encode-state (cdr cp))))
-            (with-open-file (out tmp :direction :output :if-exists :supersede :external-format :utf-8)
-              (with-standard-io-syntax
-                (prin1 (list :seq (car cp) :chain-hash (bytes->hex (up:chain-hash u))
-                             :digest (bytes->hex (sha256 (sb-ext:string-to-octets state :external-format :utf-8)))
-                             :state state)
-                       out)))
-            (uiop:rename-file-overwriting-target tmp path)
-            (setf (record-ckpt-persisted rec) (car cp))))))))
+      (setf (record-ckpt-path rec) (checkpoint-path node rec))
+      (persist-checkpoint-state rec (car cp) (lambda () (lg:encode-state (cdr cp)))))))
 
 (defun read-checkpoint (path)
   "(values seq chain-hash-hex ledger) from a checkpoint file, or NIL if absent or damaged."
@@ -9309,18 +9566,26 @@
     (push rec (car *deferred-saves*)))
   (when (and (node-data-dir node) (not *deferred-saves*))
     (ensure-directories-exist (node-data-dir node))
+    (unless (record-ladder-dir rec) (discover-ladder rec (node-data-dir node)))
     (let* ((path (merge-pathnames (record-file-name rec) (node-data-dir node)))
            (n (- (record-count rec) (record-file-base rec)))   ; entries the file should hold
-           (appendable (and (plusp (record-persisted rec)) (= n (1+ (record-persisted rec))) (probe-file path)
+           (p (record-persisted rec))
+           ;; the file holds the first P of the N entries, and ends in the closing bracket: append
+           ;; the rest (a catch-up's batch as well as one update; a 1 GB file was rewritten whole
+           ;; for every deferred batch)
+           (appendable (and (plusp p) (>= n p) (probe-file path)
                             (with-open-file (in path :external-format :latin-1)
                               (and (> (file-length in) 2)
                                    (progn (file-position in (- (file-length in) 2))
                                           (and (char= (read-char in) #\]) (char= (read-char in) #\Newline))))))))
       (if appendable
-          (with-open-file (out path :direction :output :if-exists :overwrite :external-format :latin-1)
-            (file-position out (- (file-length out) 2))
-            (format out ",~%~s]~%" (base64-encode (up:encode-update (first (record-history rec)))))
-            (when *durable* (fsync-stream out)))
+          (when (> n p)
+            (let ((new (reverse (subseq (record-history rec) 0 (- n p)))))
+              (with-open-file (out path :direction :output :if-exists :overwrite :external-format :latin-1)
+                (file-position out (- (file-length out) 2))
+                (dolist (u new) (format out ",~%~s" (base64-encode (up:encode-update u))))
+                (format out "]~%")
+                (when *durable* (fsync-stream out)))))
           ;; Whole file: write beside it and rename.  SBCL DELETES a :supersede
           ;; target when the write is aborted — and a node killed mid-write (or
           ;; an error inside FORMAT) aborts it: that is how replicas vanished.
@@ -9336,6 +9601,57 @@
       (persist-checkpoint node rec)))
   (drain-checkpoint-events node rec))
 
+(defparameter *load-chunk-bytes* (* 32 1024 1024)
+  "LOAD-RECORD reads a ledger file in pieces of about this size, one thread each.")
+(defparameter *load-max-threads-per-file* 16)
+
+(defun %read-ledger-chunk (path start end hashes-p)
+  "The entries of PATH's lines that START in byte range [START, END): for each line, its update
+   (and chain hash), :CLOSING for a lone closing bracket, or NIL for a line that does not decode."
+  (with-open-file (in path :external-format :latin-1)
+    (when (plusp start)
+      (file-position in (1- start))
+      (read-line in nil nil))                  ; the rest of the line that straddles START
+    (let ((out '()))
+      (loop for pos = (file-position in)
+            while (< pos end)
+            do (let ((line (read-line in nil nil)))
+                 (unless line (return))
+                 (let* ((s (position #\" line))
+                        (e (and s (position #\" line :start (1+ s))))
+                        (u (and e (handler-case (up:decode-update (base64-decode (subseq line (1+ s) e)))
+                                    (error () nil)))))
+                   (push (cond (u (if hashes-p (cons u (up:chain-hash u)) u))
+                               ((string= (string-trim '(#\Space #\Return #\Tab) line) "]") :closing)
+                               (t nil))
+                         out))))
+      (nreverse out))))
+
+(defun read-ledger-file (path &key hashes)
+  "PATH's updates, in file order, up to the first line that does not decode: (values updates clean),
+   CLEAN NIL when that line is not a lone closing bracket (a truncated or damaged tail).  Read in
+   parallel pieces; with HASHES (an EQ table), each update's chain hash is entered there too."
+  (let* ((len (with-open-file (in path :element-type '(unsigned-byte 8)) (file-length in)))
+         (k (max 1 (min *load-max-threads-per-file* (ceiling len *load-chunk-bytes*))))
+         (bounds (loop for i from 0 to k collect (floor (* i len) k)))
+         (parts (if (= k 1)
+                    (list (%read-ledger-chunk path 0 len hashes))
+                    (mapcar #'bt:join-thread
+                            (loop for (a b) on bounds while b
+                                  collect (let ((a a) (b b))
+                                            (bt:make-thread (lambda () (%read-ledger-chunk path a b hashes))
+                                                            :name "cld-load-read"))))))
+         (ups '()) (clean t))
+    (block scan
+      (dolist (part parts)
+        (dolist (x part)
+          (cond ((null x) (setf clean nil) (return-from scan))
+                ((eq x :closing) (return-from scan))       ; a lone "]": the end (as the stream read had it)
+                (t (if hashes
+                       (progn (setf (gethash (car x) hashes) (cdr x)) (push (car x) ups))
+                       (push x ups)))))))
+    (values (nreverse ups) clean)))
+
 (defun load-record (node path &key owned-p)
   "Rebuild a record from a saved (or fixture) file, validating as we go.  A
    fork file (ledger_<id>_fork_<op>.json) becomes a fork record of its base,
@@ -9345,16 +9661,9 @@
          ;; at startup.  A node killed mid-append leaves a truncated last entry:
          ;; keep what decodes, drop the tail, catch-up refills it from the relay.
          (clean t)   ; NIL if we stopped before the end: the file must be REWRITTEN, never appended to
-         (updates (with-open-file (in path :external-format :latin-1)
-                    (loop for line = (read-line in nil nil) while line
-                          for start = (position #\" line)
-                          for end = (and start (position #\" line :start (1+ start)))
-                          for u = (and end (handler-case (up:decode-update (base64-decode (subseq line (1+ start) end)))
-                                             (error () nil)))
-                          for closing = (string= (string-trim '(#\Space #\Return #\Tab) line) "]")
-                          while (or u (and closing (not (read-line in nil nil))))   ; a lone "]" as the last line
-                          when u collect u
-                          finally (unless (or u closing) (setf clean nil)))))
+         (hashes (make-hash-table :test #'eq))   ; update -> its chain hash, computed by the parallel read
+         (updates (multiple-value-bind (ups ok) (read-ledger-file path :hashes hashes)
+                    (setf clean ok) ups))
          (first (first updates))
          (id-hex (bytes->hex (up:update-ledger-id first)))
          (fork-p (search "_fork_" (file-namestring path)))
@@ -9384,6 +9693,7 @@
     ;; restart take 20 minutes.
     ;; A verified checkpoint on disk: take its state and the updates through it as they are, and
     ;; replay only what follows.  It must sit on this file's chain (same update, same hash).
+    (unless fork-p (discover-ladder rec (node-data-dir node)))
     (unless (or fork-p *verify-on-load* (null (node-data-dir node)))
       (multiple-value-bind (cseq chash cledger) (read-checkpoint (checkpoint-path node rec))
         (let ((at (and cseq (nth cseq updates))))
@@ -9394,7 +9704,7 @@
                       (record-history rec) (reverse prefix)
                       (record-checkpoints rec) (list (cons cseq (lg:copy-ledger cledger)))
                       (record-ckpt-persisted rec) cseq)
-                (index-record rec)
+                (let ((*known-chain-hashes* hashes)) (index-record rec))
                 (log! node "~a: from its checkpoint at seq ~a, replaying ~a" (file-namestring path) cseq (- (length updates) cseq 1)))
               (when cseq (log! node "~a: checkpoint at seq ~a is not on this file's chain; replaying from genesis" (file-namestring path) cseq))))))
     (let ((*deferred-saves* (list nil)) (*replaying* t))
@@ -9485,5 +9795,19 @@
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-side-forks node) (error (e) (funcall log-fn "could not load side forks: ~a" e)))
+    (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))
     (publish-pending node)
+    (when *fill-ladder-after-load* (start-ladder-fill node))
     node))
+
+(defun start-ladder-fill (node)
+  "One background thread: each base record's missing rungs, largest ledger first."
+  (let ((recs (sort (loop for r being the hash-values of (node-ledgers node)
+                          when (and (ladder-base-p r) (record-ladder-dir r)) collect r)
+                    #'> :key #'record-count)))
+    (when recs
+      (bt:make-thread (lambda ()
+                        (dolist (r recs)
+                          (let ((n (handler-case (fill-ladder r) (error () 0))))
+                            (when (plusp n) (log! node "ladder: wrote ~a rungs of ~a" n (subseq (record-id-hex r) 0 8))))))
+                      :name "cld-ladder-fill"))))
