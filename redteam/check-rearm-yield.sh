@@ -68,10 +68,13 @@ slow_until $((HC + 10)) 10; slow_until $((HC + 76)) 3
 # wait for 3 confirmations), so poll rather than count once (regtest, 2026-11-10: both yielded,
 # 4 and 6 minutes after the count).
 for i in $(seq 1 60); do
-  yielded=0; for n in $H $H2; do grep -aF "dispute ${W:0:8}: lottery: yielded" "$(cld_dir $n)/node.log" >/dev/null 2>&1 && yielded=$((yielded+1)); done
+  # yield-evidence-v9 (ddc6e7d, since next-deploy8): a :yield-win winner has no yield reason, so it only
+  # withholds its claim, and the loser holds its pledge for lost_to: both log "lottery: awaiting-claim"
+  # and nobody claims.  Pre-v9 nodes logged "lottery: yielded".  Either is a round-1 non-claim.
+  yielded=0; for n in $H $H2; do grep -aE "dispute ${W:0:8}: lottery: (yielded|awaiting-claim)" "$(cld_dir $n)/node.log" >/dev/null 2>&1 && yielded=$((yielded+1)); done
   [ "$yielded" -eq 2 ] && break; sleep 10
 done
-echo "== $yielded of 2 participants logged a round-1 yield"
+echo "== $yielded of 2 participants logged a round-1 yield or withheld claim"
 slow_until $((HC + 142)) 1; slow_until $((HC + 144 + 14)) 15
 echo "== waiting for the re-arm spend of $CONF:0"
 R2=""
@@ -104,5 +107,5 @@ for n in $C2 $C3 $C4 $H $H2 $OP; do
     fail "$n took the re-arm spend for a theft"
   fi
 done
-[ "$yielded" = 2 ] || fail "expected both participants to yield round 1, got $yielded"
+[ "$yielded" = 2 ] || fail "expected both participants to yield or withhold round 1, got $yielded"
 echo "PASS: both revealed and yielded round 1; round 2 re-armed ($R2) and its lottery was claimed ($CLAIM) by ${won%% *}."

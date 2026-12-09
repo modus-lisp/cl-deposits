@@ -40,7 +40,9 @@ fi
 # Every check times out instead of hanging: CHECK_TIMEOUT seconds (default 2700), then FAIL.
 if [ -z "${CHECK_WATCHDOG:-}" ]; then
   export CHECK_WATCHDOG=1
-  trap 'echo "FAIL: $(basename "$0") timed out after ${CHECK_TIMEOUT:-2700}s" >&2; exit 124' TERM
+  # The TERM may be this watchdog's or the runner's own (scenarios.lisp :timeout, often shorter):
+  # report the elapsed time, not the watchdog's setting (1209-040443: "timed out after 2700s" at 1202 s).
+  trap 'echo "FAIL: $(basename "$0") terminated after ${SECONDS}s (watchdog ${CHECK_TIMEOUT:-2700}s, or the runner'"'"'s scenario timeout)" >&2; exit 124' TERM
   ( sleep "${CHECK_TIMEOUT:-2700}"; kill -TERM $$ 2>/dev/null; pkill -TERM -P $$ 2>/dev/null ) </dev/null >/dev/null 2>&1 &
   CHECK_WATCHDOG_PID=$!; disown $CHECK_WATCHDOG_PID   # a script's bare `wait` must not wait for it
   trap 'kill $CHECK_WATCHDOG_PID 2>/dev/null' EXIT

@@ -223,7 +223,46 @@
             ((starts "NOTE") :note)
             (t :fail)))))
 
+(defparameter *min-free-gb*
+  (let ((v (ignore-errors (parse-integer (or (sb-posix:getenv "CLD_SCENARIO_MIN_FREE_GB") "")))))
+    (if (and v (>= v 0)) v 20))
+  "A scenario is not started with less than this many GB free on the scenarios' filesystem
+   (CLD_SCENARIO_MIN_FREE_GB, default 20): /mnt/lisp shares a ZFS quota with other jobs, and a
+   scenario that fills it kills bitcoind and the relay for every later one (1209-040443).")
+
+(defun free-gb (dir)
+  "GB available to us on DIR's filesystem (df, which reports a ZFS dataset's quota), or NIL."
+  (let* ((out (with-output-to-string (s)
+                (sb-ext:run-program "/bin/sh" (list "-c" "df -Pk -- \"$1\" | awk 'NR==2 {print $4}'" "sh" dir)
+                                    :output s :error nil)))
+         (kb (ignore-errors (parse-integer (string-trim '(#\Space #\Newline) out)))))
+    (and kb (floor kb (* 1024 1024)))))
+
+(defun infra-down (dir)
+  "NIL, or why the network cannot run a scenario: under *MIN-FREE-GB* free on DIR's filesystem,
+   DIR not writable, bitcoind not answering, or the relay not listening (1209-040443: a ZFS quota
+   hit at 09:25Z killed bitcoind and the relay, and the rest of the run tested a dead network)."
+  (let ((probe (format nil "~a/.write-probe" dir))
+        (gb (free-gb dir)))
+    (or (cond ((null gb) (format nil "cannot read the free space on ~a" dir))
+              ((< gb *min-free-gb*) (format nil "~a GB free on ~a, under the ~a GB a scenario needs (CLD_SCENARIO_MIN_FREE_GB)" gb dir *min-free-gb*)))
+        (handler-case (progn (with-open-file (o probe :direction :output :if-exists :supersede) (write-line "ok" o))
+                             (delete-file probe) nil)
+          (error (e) (format nil "cannot write ~a: ~a" dir e)))
+        (and (/= 0 (sb-ext:process-exit-code
+                    (sb-ext:run-program "/bin/bash" (list "-c" "source devnet/_common.sh >/dev/null 2>&1; timeout 30 $BCLI getblockcount >/dev/null 2>&1")
+                                        :directory *src* :output nil :error nil)))
+             "bitcoind not answering")
+        (and (/= 0 (sb-ext:process-exit-code
+                    (sb-ext:run-program "/bin/bash" (list "-c" "source devnet/_common.sh >/dev/null 2>&1; relay_running")
+                                        :directory *src* :output nil :error nil)))
+             "relay not listening"))))
+
 (defun run-one (sc run-id dir nodes)
+  (let ((why (infra-down dir)))
+    (when why
+      (format t "~&-- ~a ... INFRA  0s~%     | not run: ~a~%" (sc-name sc) why)
+      (return-from run-one (list (sc-name sc) :infra 0 nil why))))
   (let* ((log (format nil "~a/~a.log" dir (sc-name sc)))
          (env (append (sc-env sc)
                       (and (sc-ledger-var sc) (list (format nil "~a=~a-~a" (sc-ledger-var sc) (sc-name sc) run-id)))))
@@ -285,7 +324,8 @@
         (when (member "--dry-run" args :test #'string=)
           (dolist (sc chosen) (format t "  would run ~a~%" (sc-name sc)))
           (return-from main 0))
-        (ensure-directories-exist (format nil "~a/" dir))
+        (handler-case (ensure-directories-exist (format nil "~a/" dir))
+          (error (e) (format t "cannot create ~a: ~a (disk full or over quota?)~%" dir e) (return-from main 3)))
         (let ((results (mapcar (lambda (sc)
                                  ;; INVALID: the run could not test what it tests (e.g. a race went the
                                  ;; other way); retry on a fresh ledger, up to twice.
@@ -294,8 +334,12 @@
                                        unless (eq (second r) :invalid) return r
                                        finally (return r)))
                                chosen)))
-          (with-open-file (o (format nil "~a/summary.tsv" dir) :direction :output :if-exists :supersede)
-            (dolist (r results) (format o "~{~a~^	~}~%" r)))
+          (handler-case
+              (with-open-file (o (format nil "~a/summary.tsv" dir) :direction :output :if-exists :supersede)
+                (dolist (r results) (format o "~{~a~^	~}~%" r)))
+            ;; the console table below still carries every verdict (1209-040443 lost it to EDQUOT).
+            ;; ERROR, not FILE-ERROR: a full disk fails at the flush, a STREAM-ERROR.
+            (error (e) (format t "~&could not write summary.tsv: ~a~%" e)))
           (format t "~%~28a ~8a ~6a~%" "scenario" "verdict" "secs")
           (dolist (r results) (format t "~28a ~8a ~6d~%" (first r) (second r) (third r)))
           (let ((bad (count-if-not (lambda (r) (member (second r) '(:pass :skip))) results)))
