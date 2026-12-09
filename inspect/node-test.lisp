@@ -1779,6 +1779,112 @@
           (check "d did not reveal its round-2 preimage into round 1"
                  (not (assoc (nd:node-pubkey d) (nd:reveals-of b id) :test #'equalp))))))))
 
+;;; Regtest 1209 (scenario rearm, cld364): b18ea614 pledged 5cdf9f09:0 and yielded round 1, which
+;;; freed the coin; c9009227 then pledged it; b18ea614 re-armed (round 2, a fresh coin), won round 2
+;;; and its claim spent its ROUND-1 pledge 5cdf9f09:0, so c9009227's claim, which needs that coin, was
+;;; refused bad-txns-inputs-missingorspent 140 times.  DEP-03 §Claim transaction: a round's claim
+;;; spends that round's declared collateral; DEP-03: one coin, one live DisputeArmed, and a later
+;;; round's arm holds its coin again.  The mock chain refuses a transaction spending a coin it no
+;;; longer holds, as bitcoind does.
+(with-gate ("regtest 1209: a round-2 claim spends round 2's pledge, so the dispute that took the freed coin can claim with it")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (chain (make-hash-table :test #'equalp))
+         (refused 0)
+         (cf (lambda (txid vout) (let ((v (gethash (cons (coerce txid 'list) vout) chain))) (and v (list :value-sats (car v) :confirmations 80)))))
+         (bf (lambda (bytes)
+               (let ((tx (btx:parse-tx (cl-consensus.wire:make-reader bytes))))
+                 (if (notevery (lambda (in) (gethash (cons (coerce (btx:txin-prev-hash in) 'list) (btx:txin-prev-index in)) chain))
+                               (btx:tx-inputs tx))
+                     (progn (incf refused) nil)       ; bad-txns-inputs-missingorspent
+                     (progn
+                       (dolist (in (btx:tx-inputs tx)) (remhash (cons (coerce (btx:txin-prev-hash in) 'list) (btx:txin-prev-index in)) chain))
+                       (loop for o in (btx:tx-outputs tx) for i from 0
+                             do (setf (gethash (cons (coerce (btx:tx-txid tx) 'list) i) chain) (cons (btx:txout-value o) (btx:txout-script o))))
+                       (btx:tx-txid tx))))))
+         (bpriv 22222222222222222291)
+         (bspk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey (tk bpriv)))))))
+         (uf (lambda (addr) (declare (ignore addr))
+               (loop for k being the hash-keys of chain using (hash-value v)
+                     when (equalp (cdr v) bspk)
+                       collect (list :txid (coerce (car k) '(vector (unsigned-byte 8))) :vout (cdr k) :sats (car v) :confirmations 3))))
+         (a (nd:make-node :priv (tk 11111111111111111191) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk bpriv) :bus bus :height-fn hf :chain-fn cf :broadcast-fn bf :utxos-fn uf))
+         (c (nd:make-node :priv (tk 33333333333333333391) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444491) :bus bus :height-fn hf))
+         (l1 (nd:open-ledger a :reserves-id "genesis:1209-b18e" :reserves 15600000 :collateral 23400000))
+         (l2 (nd:open-ledger a :reserves-id "genesis:1209-c900" :reserves 15600000 :collateral 23400000))
+         (id1 (nd:record-id-hex l1)) (id2 (nd:record-id-hex l2))
+         (coin (lambda (tag) (u:sha256 (hx tag))))
+         (key (lambda (txid) (nd::outpoint-key txid 0)))
+         (x (funcall coin "c0c1")) (y (funcall coin "c0c2")) (z (funcall coin "c0c3"))
+         (nd::*rearm-pledge-reserve* 0))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (loop for l in (list l1 l2) for tag in '("f12091" "f12092")
+          do (dolist (m (list b c d))
+               (nd:add-member a l (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
+             (nd:begin-quorum a l :funding-txid (u:sha256 (hx tag)) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100))
+    ;; b's wallet: X is the smallest coin, so every first pick takes it (5cdf9f09:0's role).
+    (loop for (txid sats) in (list (list x 30000) (list y 60000) (list z 90000))
+          do (setf (gethash (cons (coerce txid 'list) 0) chain) (cons sats bspk)))
+    (let ((*height* (+ (max (lg:ledger-quorum-expiry (nd:record-ledger l1)) (lg:ledger-quorum-expiry (nd:record-ledger l2))) 4)))
+      (let ((nd::*drive-dispute-on-enter* nil)) (nd:dispute-expired-quorums b :grace 3))
+      (let ((f1 (nd:find-fork b id1 (nd:node-pubkey b))) (f2 (nd:find-fork b id2 (nd:node-pubkey b))))
+        (check "b entered both disputes" (and f1 f2))
+        ;; 1. b18ea614 arms round 1, pledging X.
+        (let ((p (nd:pledge-collateral b id1)))
+          (check-equal "round 1 of ledger 1 pledges X, the smallest coin" (funcall key (first p)) (funcall key x))
+          (nd:arm-dispute b f1 :replacement p))
+        ;; 2. it yields round 1 (the driver releases the pledge on :yielded): X is free.
+        (check "ledger 1's round-1 yield is signed" (nd::yield-once b f1))
+        (nd:release-pledges b id1)
+        (check-equal "ledger 1's fork is tombstoned" (lg:ledger-dispute-state (nd:record-ledger f1)) :tombstoned)
+        ;; 3. c9009227 arms, taking the freed coin.
+        (let ((p (nd:pledge-collateral b id2)))
+          (check-equal "ledger 2 takes the coin ledger 1's yield freed" (funcall key (first p)) (funcall key x))
+          (nd:arm-dispute b f2 :replacement p))
+        ;; 4. b18ea614 re-arms round 2: X is live in ledger 2's arm, so not X, though it is ledger 1's
+        ;; own earlier pledge.
+        (let ((p (nd:pledge-collateral b id1 :round 2)))
+          (check-equal "ledger 1's round-2 arm pledges a fresh coin, not ledger 2's" (funcall key (first p)) (funcall key y))
+          (nd:arm-dispute b f1 :replacement p :round 2))
+        (check-equal "ledger 1's fork is armed again, for round 2"
+                     (list (lg:ledger-dispute-state (nd:record-ledger f1)) (op:field (nth-value 1 (nd::fork-op f1 :dispute-armed)) :rearm-round))
+                     '(:armed 2))
+        (check-equal "ledger 1's fork holds Y from its round-2 arm"
+                     (nd::fork-pledges-held (nd::fork-pledge-events b f1)) (list (funcall key y)))
+        (let ((p (nd:pledge-collateral b (nd::node-member-ledger-hex b))))
+          (check "a third dispute takes neither X nor Y" (and p (equalp (first p) z))))
+        (nd:release-pledges b (nd::node-member-ledger-hex b))
+        ;; 5. both win: ledger 1 round 2, ledger 2 round 1.  Each lottery has b as its sole participant
+        ;; (a sole participant claims without a draw), over its arm of that round.
+        (flet ((claim (id round tag)
+                 (let* ((arm (find (nd:node-pubkey b) (nd:armers-of b id :round round) :key #'first :test #'equalp))
+                        (l (multiple-value-bind (voters threshold) (nd::lottery-voters b id)
+                             (lot:build-lottery (list (lot:make-participant :pubkey (up:x-only (first arm)) :commitment (second arm) :target (third arm)))
+                                                voters threshold :network (intern (string-upcase (nd::node-network b)) :keyword))))
+                        ;; the transaction whose output 0 is the round's lottery output
+                        (ltx (btx:parse-tx (cl-consensus.wire:make-reader
+                                            (btx:serialize-tx
+                                             (btx:make-tx :version 2 :locktime 0
+                                                          :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx tag)) :prev-index 0
+                                                                                       :script (make-array 0 :element-type '(unsigned-byte 8)) :sequence #xfffffffd))
+                                                          :outputs (list (btx:make-txout :value 39000 :script (lot:lottery-spk l)))))))))
+                   (setf (gethash (cons (coerce (btx:tx-txid ltx) 'list) 0) chain) (cons 39000 (lot:lottery-spk l)))
+                   (multiple-value-list
+                    (handler-case (nd:claim-or-yield b id :lottery l :lottery-tx ltx :round round :confiscation-txid (btx:tx-txid ltx))
+                      (error (e) (values :error (princ-to-string e))))))))
+          (destructuring-bind (o1 tx1) (claim id1 2 "a12091")
+            (when (eq o1 :error) (format t "    claim 1: ~a~%" tx1))
+            (check-equal "ledger 1 won round 2" o1 :won)
+            (check-equal "its claim spends round 2's pledge Y as input 1, not round 1's X"
+                         (and tx1 (not (stringp tx1)) (funcall key (btx:txin-prev-hash (second (btx:tx-inputs tx1))))) (funcall key y))
+            (check "X is still unspent" (gethash (cons (coerce x 'list) 0) chain)))
+          (destructuring-bind (o2 tx2) (claim id2 1 "a12092")
+            (when (eq o2 :error) (format t "    claim 2: ~a~%" tx2))
+            (check-equal "ledger 2 won round 1, its claim not refused" o2 :won)
+            (check-equal "its claim spends its own pledge X" (and tx2 (not (stringp tx2)) (funcall key (btx:txin-prev-hash (second (btx:tx-inputs tx2))))) (funcall key x)))
+          (check-equal "no claim was refused for a missing input" refused 0))))))
+
 (with-gate ("DEP-02 sequence: a skip on our chain is disputed as non-conforming, a gap is fetched")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111171) :bus bus :height-fn hf))

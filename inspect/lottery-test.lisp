@@ -1136,8 +1136,9 @@
                                           :confirmations (gethash "confirmations" u)))
           for own = (let ((o (gethash "own" c))) (and (stringp o) o))
           for want = (let ((e (gethash "expect" c))) (and (stringp e) e))
-          for held = (loop for f across (or (gethash "forks" c) #())
-                           append (multiple-value-bind (pledges custody)
+          for forks = (loop for f across (or (gethash "forks" c) #())
+                           collect (cons (eq (gethash "this" f) t)
+                                         (multiple-value-bind (pledges custody)
                                       (nd::fork-pledges-held
                                        (loop for o across (gethash "ops" f)
                                              for k = (gethash "op" o)
@@ -1151,12 +1152,32 @@
                                        :retired (eq (gethash "retired" f) t)
                                        :others (loop for a across (or (gethash "others" f) #())
                                                      when (eq (gethash "binds" a) t) collect (gethash "round" a)))
-                                    (append pledges (and custody (list custody)))))
+                                    (append pledges (and custody (list custody))))))
+          ;; every fork's holding is taken; a fork not marked `this' is another dispute, and what it
+          ;; holds is not kept as OWN either
+          for held = (loop for f in forks append (cdr f))
+          for elsewhere = (loop for f in forks unless (car f) append (cdr f))
           for got = (nd::pick-pledge utxos (gethash "need" c) (gethash "min_confs" c) own
-                                     (append (coerce (gethash "taken" c) 'list) held))
+                                     (append (coerce (gethash "taken" c) 'list) held) :elsewhere elsewhere)
           do (incf n)
              (check-equal (format nil "pledge: ~a" (gethash "name" c)) (getf got :key) want))
-    (check-equal "every pledge_pick case ran" n 21)))
+    (check-equal "every pledge_pick case ran" n 25)))
+
+;;; inspect/vectors/claim_collateral.json: DEP-03 §Claim transaction, the collateral a round's claim
+;;; spends as input 1 is that round's arm's declaration, shared with deposits-rust (rearm.rs,
+;;; round_arm_of).  Regtest 1209 (cld364): b18ea614's round-2 claim spent its round-1 pledge.
+(with-gate ("DEP-03 claim collateral: a round's claim spends that round's declared pledge (shared vector)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "claim_collateral.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for arms = (loop for a across (gethash "arms" c)
+                           ;; %ALL-ARMS shape: armer commitment target collateral height seq round
+                           collect (list :me nil nil (let ((p (gethash "pledge" a))) (and (stringp p) p))
+                                         0 (gethash "seq" a) (gethash "round" a)))
+          for want = (let ((e (gethash "expect" c))) (and (stringp e) e))
+          do (incf n)
+             (check-equal (format nil "claim collateral: ~a" (gethash "name" c))
+                          (fourth (nd::round-arm-of arms (gethash "round" c))) want))
+    (check-equal "every claim_collateral case ran" n 9)))
 
 ;;; inspect/vectors/custody_coin.json: real deposits-rust ref6 transactions (regtest 1121-next4c).  A
 ;;; lottery claim's output 0 is a ledger's custody and is never pledged, whatever our records say.

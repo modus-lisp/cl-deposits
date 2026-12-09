@@ -5106,15 +5106,15 @@
       (save-superseded node))
     e))
 
-(defun superseded-holds (node)
+(defun superseded-holds (node &key except)
   "The coins our superseded forks still hold (SUPERSEDED-PLEDGES-HELD); entries holding nothing
-   any more are dropped."
+   any more are dropped.  EXCEPT: a ledger id whose superseded forks are left out of the answer."
   (let ((held '()) (keep '()))
     (dolist (e (node-superseded node))
       (let ((h (superseded-pledges-held
                 e :others (mapcar #'second (%others-binding-acquires node (getf e :id) (getf e :enter-seq) (getf e :vault) nil))
                   :yield-seen (and (getf e :yield-txid) (yield-evidence-seen-p node (list :type :dispute-yield :lost-to (getf e :yield-txid)))))))
-        (when h (push e keep) (setf held (append held h)))))
+        (when h (push e keep) (unless (equal (getf e :id) except) (setf held (append held h))))))
     (unless (= (length keep) (length (node-superseded node)))
       (setf (node-superseded node) (nreverse keep))
       (save-superseded node))
@@ -6026,9 +6026,21 @@
     ;; Only the first +max-arms+ arms (by sequence) count, so a griefer cannot keep moving E.  The
     ;; bound spans every re-arm round (DEP-06 Phase 4); ROUND picks that round's latest counted arm.
     (loop for list being the hash-values of arms
-          for counted = (subseq (sort (copy-list list) #'< :key #'sixth) 0 (min +max-arms+ (length list)))
-          for mine = (remove-if-not (lambda (a) (eql (seventh a) round)) counted)
-          when mine collect (car (last mine)))))
+          for a = (round-arm-of list round)
+          when a collect a)))
+
+(defun round-arm-of (arms round)
+  "Of ONE armer's ARMS (%ALL-ARMS entries: sixth the sequence, seventh the round), the arm that
+   counts for ROUND: the latest by sequence among its first +MAX-ARMS+ (by sequence, every round
+   counted against the bound), of ROUND; NIL if none.  Its declaration is what a claim of ROUND's
+   lottery spends as input 1 (DEP-03 §Claim transaction: a re-arm replaces the declaration, and a
+   later round's arm declares a pledge afresh), never an earlier round's: regtest 1209 (rearm,
+   cld364), b18ea614's round-2 claim spent its round-1 pledge 5cdf9f09:0, released by its yield
+   and since pledged to c9009227, whose own claim then failed bad-txns-inputs-missingorspent.
+   Pure; vector claim_collateral.json, shared with deposits-rust (rearm.rs, round_arm_of)."
+  (let* ((counted (subseq (sort (copy-list arms) #'< :key #'sixth) 0 (min +max-arms+ (length arms))))
+         (mine (remove-if-not (lambda (a) (eql (seventh a) round)) counted)))
+    (car (last mine))))
 
 (defun pick-round-arms (arms round opens closes)
   "DEP-06 Phase 4 step 2: of ARMS (%all-arms entries), each armer's arm for re-arm round ROUND in
@@ -7330,11 +7342,13 @@
 
 (defun reveals-of (node id-hex) (gethash id-hex (node-reveals node)))
 
-(defun claim-or-yield (node id-hex &key confiscation-txid (fee lot:+claim-fee-floor+) ((:lottery lottery-key)) lottery-tx)
+(defun claim-or-yield (node id-hex &key confiscation-txid (fee lot:+claim-fee-floor+) ((:lottery lottery-key)) lottery-tx (round 1))
   "The drawn winner claims the lottery output and takes custody (DisputeAcquire);
    everyone else yields.  Every participant revealed: the full-set leaf.  Past the
    reveal deadline with some missing: the leaf of the revealers we hold, with the
-   recovery voters' attestation.  Returns (values :won-or-:yielded claim-tx)."
+   recovery voters' attestation.  ROUND: the re-arm round whose lottery LOTTERY-TX's output 0
+   is (1 for the confiscation's); the claim spends that round's declared collateral
+   (ROUND-ARM-OF).  Returns (values :won-or-:yielded claim-tx)."
   (let* ((fork (or (find-fork node id-hex (node-pubkey node)) (fail "no fork")))
          (lottery (or lottery-key (record-lottery fork)
                       ;; After a restart: rebuild from public state (the unsigned tx has the claim's
@@ -7395,8 +7409,11 @@
                  (spk (multiple-value-bind (witver program)
                           (cl-consensus.encoding:segwit-decode target (rs:hrp-for (intern (string-upcase (node-network node)) :keyword)))
                         (cat (octets (if (zerop witver) 0 (+ #x50 witver)) (length program)) program)))
-                 ;; Our declared replacement collateral (a key-path P2TR of our key) comes along as input 1.
-                 (coll (fourth (find (node-pubkey node) (armers-of node id-hex) :key #'first :test #'equalp)))
+                 ;; Our declared replacement collateral (a key-path P2TR of our key) comes along as
+                 ;; input 1: the one our arm of THIS lottery's round declared (ROUND-ARM-OF), not
+                 ;; round 1's.  Round 1's pledge may have been freed by our yield and pledged
+                 ;; elsewhere since (regtest 1209, b18ea614 / c9009227).
+                 (coll (fourth (find (node-pubkey node) (armers-of node id-hex :round round) :key #'first :test #'equalp)))
                  ;; DEP-03 §Claim transaction (multi-input): input 1 MUST be the declared collateral,
                  ;; any other coin is a WinnerCollateralDeviation; one that is a lottery claim's
                  ;; output 0 is a ledger's custody, so the claim is refused (CLAIM-COLLATERAL-REFUSAL).
@@ -7987,7 +8004,7 @@
                       (>= (1+ (- h height)) lot:+reveal-csv+))
               (handler-case
                   (note-dispute node id-hex "re-arm round ~a: ~(~a~)" round
-                                (claim-or-yield node id-hex :lottery lottery :lottery-tx tx
+                                (claim-or-yield node id-hex :lottery lottery :lottery-tx tx :round round
                                                             :confiscation-txid (let ((r1 (find 1 (rearm-rounds node id-hex) :key (lambda (r) (getf r :round)))))
                                                                                  (and r1 (btx:tx-txid (getf r1 :tx))))))
                 (error (e) (note-dispute node id-hex "re-arm round ~a: claim not yet: ~a" round e)))
@@ -8281,16 +8298,20 @@
     (broadcast node signed)
     (values (btx:tx-txid signed) 0 (- total fee))))
 
-(defun pick-pledge (utxos need min-confs own taken &key (reserve 0))
+(defun pick-pledge (utxos need min-confs own taken &key (reserve 0) elsewhere)
   "The coin to pledge as replacement collateral (DEP-03 §Replacement collateral declaration), from
    UTXOS (plists :key \"txid:vout\" :sats :confirmations): OWN (this dispute's earlier pledge) while it
-   is unspent; else the smallest confirmed coin (at least MIN-CONFS, at least 1) covering NEED that no
-   other live arm of ours pledges (TAKEN, a list of keys), ties to the smaller key; else NIL.  A coin
-   pledged to two disputes is spent by whichever claim lands first and strands the other (regtest
-   rearm-rust, 2026-11-19, deposits-rust).  Vector: pledge_pick.json.  RESERVE (local policy, a
-   re-arm's *REARM-PLEDGE-RESERVE*): a new coin only while more than RESERVE free coins cover NEED;
-   OWN is kept regardless."
-  (or (and own (find own utxos :key (lambda (u) (getf u :key)) :test #'equal))
+   is unspent and no live arm of ours in ANOTHER dispute pledges it (ELSEWHERE, a list of keys); else
+   the smallest confirmed coin (at least MIN-CONFS, at least 1) covering NEED that no other live arm
+   of ours pledges (TAKEN, a list of keys), ties to the smaller key; else NIL.  A coin pledged to two
+   disputes is spent by whichever claim lands first and strands the other (regtest rearm-rust,
+   2026-11-19, deposits-rust).  ELSEWHERE: a yield frees its pledge (DEP-03 §\"When a pledge is
+   live\"), another dispute may pledge it, and keeping it as OWN in a later round's arm then pledges
+   one coin twice (regtest 1209, cld364: b18ea614's round-1 coin, re-pledged to c9009227).  Vector:
+   pledge_pick.json.  RESERVE (local policy, a re-arm's *REARM-PLEDGE-RESERVE*): a new coin only
+   while more than RESERVE free coins cover NEED; OWN is kept regardless."
+  (or (and own (not (member own elsewhere :test #'equal))
+           (find own utxos :key (lambda (u) (getf u :key)) :test #'equal))
       (let ((free (remove-if (lambda (u) (or (< (getf u :confirmations) (max 1 min-confs))
                                              (member (getf u :key) taken :test #'equal)
                                              (< (getf u :sats) need)))
@@ -8480,12 +8501,12 @@
    together they are, consolidate them (the result is pledgeable once confirmed)
    and return NIL for now; a pledge already made for ID-HEX is returned again.
    ROUND >= 2 (a re-arm round) leaves *REARM-PLEDGE-RESERVE* coins free (logged when it skips)."
-  (let ((mine (loop for k being the hash-keys of (node-pledges node) using (hash-value v) when (equal v id-hex) collect k))
-        (utxos (without-custody-coins node (our-utxos node))))
-    (when mine
-      (let ((u (find (first mine) utxos :key (lambda (u) (outpoint-key (getf u :txid) (getf u :vout))) :test #'equal)))
-        (when u (return-from pledge-collateral (list (getf u :txid) (getf u :vout) (getf u :sats))))
-        (remhash (first mine) (node-pledges node))))           ; spent or gone: pledge afresh
+  (let* ((mine (loop for k being the hash-keys of (node-pledges node) using (hash-value v) when (equal v id-hex) collect k))
+         (utxos (without-custody-coins node (our-utxos node)))
+         (unspent (lambda (k) (find k utxos :key (lambda (u) (outpoint-key (getf u :txid) (getf u :vout))) :test #'equal))))
+    (when (and mine (not (funcall unspent (first mine))))
+      (remhash (first mine) (node-pledges node))           ; spent or gone: pledge afresh
+      (setf mine nil))
     (let* ((need (required-replacement-sats (or (find-record node id-hex) (fail "unknown ledger"))))
            ;; What our forks still hold (FORK-PLEDGES-HELD): the pledges of disputes that have
            ;; not ended for us, declared on the fork whether recorded in NODE-PLEDGES or not (an
@@ -8504,18 +8525,39 @@
            ;; A NODE-PLEDGES reservation is held until its dispute ends for us: released when our
            ;; fork concludes or is retired (RELEASE-PLEDGES), and not counted once our fork of it
            ;; has ended, even if the release was missed.  One with no fork yet is held.
-           (reserved (loop for k being the hash-keys of (node-pledges node) using (hash-value v)
-                           for h = (find v held :key #'first :test #'equal)
-                           unless (and h (fourth h)) collect k))
+           (reserved-by (loop for k being the hash-keys of (node-pledges node) using (hash-value v)
+                              for h = (find v held :key #'first :test #'equal)
+                              unless (and h (fourth h)) collect (cons k v)))
+           (reserved (mapcar #'car reserved-by))
            (keyed (loop for u in utxos collect (list* :key (outpoint-key (getf u :txid) (getf u :vout)) u)))
            ;; and what our superseded forks still hold: superseding ends no pledge (ruled 2026-11-24)
-           (taken (append declared custody reserved (superseded-holds node)))
+           (superseded (superseded-holds node))
+           (taken (append declared custody reserved superseded))
+           ;; What a live arm of ours in ANOTHER dispute holds: our own earlier pledge is not kept
+           ;; when it is there (PICK-PLEDGE, DEP-03: one coin, one live DisputeArmed).
+           (elsewhere (append (loop for h in held unless (equal (first h) id-hex) append (second h))
+                              custody
+                              (loop for (k . v) in reserved-by unless (equal v id-hex) collect k)
+                              (superseded-holds node :except id-hex)))
+           ;; OWN, this dispute's earlier pledge, kept while unspent (DEP-03: an armer re-arming the
+           ;; same dispute keeps its earlier pledge): our reservation; in a later round, else the
+           ;; pledge our fork last declared, which a yield released but which is still ours to
+           ;; declare again unless another dispute has taken it since (deposits-rust's own).
+           (own (or (first mine)
+                    (and (>= round 2)
+                         (let ((fork (find-fork node id-hex (node-pubkey node))))
+                           (and fork (loop for e in (reverse (fork-pledge-events node fork))
+                                           when (and (eq (first e) :arm) (second e)) return (second e)))))))
            (free (remove-if (lambda (u) (or (< (getf u :confirmations) (max 1 (node-min-confs node)))
                                             (member (getf u :key) taken :test #'equal)))
                             keyed))
            (reserve (if (>= round 2) *rearm-pledge-reserve* 0))
-           (pick (pick-pledge keyed need (node-min-confs node) nil taken :reserve reserve)))
-      (when (and (null pick) (plusp reserve) (pick-pledge keyed need (node-min-confs node) nil taken))
+           (pick (pick-pledge keyed need (node-min-confs node) own taken :reserve reserve :elsewhere elsewhere)))
+      (when (and own (first mine) (not (equal (and pick (getf pick :key)) own)))
+        (log! node "pledge for ~a: our reservation ~a is held by another live dispute of ours; pledging afresh"
+              (subseq id-hex 0 8) own)
+        (remhash own (node-pledges node)))
+      (when (and (null pick) (plusp reserve) (pick-pledge keyed need (node-min-confs node) own taken :elsewhere elsewhere))
         (log! node "re-arm round ~a of ~a skipped for the reserve: ~a free coin~:p cover ~a sats, and a re-arm leaves the last ~a for new disputes (CLD_REARM_PLEDGE_RESERVE)"
               round (subseq id-hex 0 8)
               (count-if (lambda (u) (>= (getf u :sats) need)) free) need reserve)
