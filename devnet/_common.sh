@@ -202,7 +202,7 @@ soak_plan() {
   echo "${plan% }"
 }
 start_ref() {
-  local n=$1 dir; dir=$(ref_dir "$n"); mkdir -p "$dir"
+  local n=$1 dir i; dir=$(ref_dir "$n"); mkdir -p "$dir"   # i is local, as in start_cld
   ref_running "$n" && { echo "$n already running"; return 0; }
   [ -f "$dir/seed.hex" ] || head -c 32 /dev/urandom | xxd -p -c 64 >"$dir/seed.hex"
   local from=$(( $(stat -c %s "$dir/node.log" 2>/dev/null || echo 0) + 1 ))   # the log is ~1 GB: grep only this run's part
@@ -294,7 +294,7 @@ start_relay() {
   echo "relay did not come up; see $CLD_ROOT/relay.log" >&2; return 1
 }
 start_cld() {
-  local n=$1 dir; dir=$(cld_dir "$n"); mkdir -p "$dir"
+  local n=$1 dir i; dir=$(cld_dir "$n"); mkdir -p "$dir"   # i is local: a caller looping on i (mint_cl) must not see it move
   cld_running "$n" && { echo "$n already running"; return 0; }
   (echo >/dev/tcp/127.0.0.1/$(cld_port "$n")) 2>/dev/null && { echo "$n: control port $(cld_port "$n") already bound by another process; stop_cld first" >&2; return 1; }
   local lnenv=(); [ "$n" = cld1 ] && lnenv=("CLD_LN_CONTROL=$CLD_LN_CONTROL")

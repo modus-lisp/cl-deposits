@@ -221,9 +221,9 @@ mint_cl() {   # on signet only for the adversarial soak (REDTEAM_MINT=1): new no
   fi
   echo $((minted + k)) >"$CLD_ROOT/minted-cl"
   source "$CLD_SRC/devnet/_common.sh" >/dev/null 2>&1
-  local last=$((have + k)) port
-  for ((i = have + 1; i <= last; i++)); do
-    n=cld$i
+  local last=$((have + k)) port m
+  for ((m = have + 1; m <= last; m++)); do   # not i: start_cld loops on i, and bash scope is dynamic
+    n=cld$m
     # A name whose control port another program already listens on (ollama holds 11434 = cld1334,
     # found 2026-12-10: rearm SKIPped, "needs 6 clean cl nodes, have 5") can never start.  Burn the
     # name: taint it so no pool picks it, and mint one more in its place.
