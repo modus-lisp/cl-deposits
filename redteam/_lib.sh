@@ -221,8 +221,19 @@ mint_cl() {   # on signet only for the adversarial soak (REDTEAM_MINT=1): new no
   fi
   echo $((minted + k)) >"$CLD_ROOT/minted-cl"
   source "$CLD_SRC/devnet/_common.sh" >/dev/null 2>&1
-  for i in $(seq $((have + 1)) $((have + k))); do
-    n=cld$i; mkdir -p "$(cld_dir "$n")"
+  local last=$((have + k)) port
+  for ((i = have + 1; i <= last; i++)); do
+    n=cld$i
+    # A name whose control port another program already listens on (ollama holds 11434 = cld1334,
+    # found 2026-12-10: rearm SKIPped, "needs 6 clean cl nodes, have 5") can never start.  Burn the
+    # name: taint it so no pool picks it, and mint one more in its place.
+    port=$(cld_port "$n") || return 1
+    if ! cld_running "$n" && (echo >/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+      echo "== $n: control port $port is held by another program; skipping that name" >&2
+      echo "$n" >>"$TAINTED"; last=$((last + 1)); minted=$((minted + 1)); echo $((minted + k)) >"$CLD_ROOT/minted-cl"
+      source "$CLD_SRC/devnet/_common.sh" >/dev/null 2>&1; continue
+    fi
+    mkdir -p "$(cld_dir "$n")"
     [ -n "${REDTEAM_MINTED_FILE:-}" ] && echo "$n" >>"$REDTEAM_MINTED_FILE"   # stopped when the scenario ends (scenarios.lisp)
     [ -f "$(cld_dir "$n")/version" ] || [ ! -f "$(cld_dir cld7)/version" ] || cp "$(cld_dir cld7)/version" "$(cld_dir "$n")/version"
     start_cld "$n" >&2   # may report "did not come up" while still loading under load
@@ -232,7 +243,7 @@ mint_cl() {   # on signet only for the adversarial soak (REDTEAM_MINT=1): new no
     for j in 1 2 3 4 5 6 7 8; do wcli sendtoaddress "$a" 0.01 >/dev/null; done
     touch "$S/.cl-collateral-funded.$n"
   done
-  mine 2 >/dev/null; echo "== minted $k fresh cl nodes (cld$((have + 1))..cld$((have + k)))" >&2
+  mine 2 >/dev/null; echo "== minted $k fresh cl nodes (cld$((have + 1))..cld$last)" >&2
 }
 # wake_cl K — start up to K existing, stopped, untainted pool nodes (a key and a data dir already).
 # The signet soak now runs only its operators (2026-11-11); its red-team pool (cld7.., minted cld19..)
