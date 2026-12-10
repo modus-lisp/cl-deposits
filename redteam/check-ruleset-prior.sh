@@ -12,7 +12,9 @@
 # PASS = both.  (attack-vault-spend.sh is the same theft of an anchor-ladder-v5 vault: proven.)
 source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$S/env"; WAIT=${WAIT:-150}
 source "$(dirname "$0")/_lib.sh"
-POLICY_RS=${POLICY_RS:-strict-lottery-v8}   # DEP-18 §operator policy: what a quorum moves to when every member declares it
+# DEP-18 §operator policy: what a quorum moves to when every member declares it.  yield-evidence-v9
+# (+current-ruleset+) since next-deploy8 (ddc6e7d); n9b failed on the stale strict-lottery-v8 default.
+POLICY_RS=${POLICY_RS:-yield-evidence-v9}
 pick OP T2 T3 T4 T5 HON
 R1=${R1:-ref6}; R2=${R2:-ref7}
 ruleset_of() { cld_ctl "$1" "(:info)" | grep -oE "\(:ID \"$2\"[^)]*" | grep -oE ':RULESET "[^"]*"|:RULESET NIL' | head -1; }

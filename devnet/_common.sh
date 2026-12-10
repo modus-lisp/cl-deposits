@@ -98,7 +98,11 @@ ln_cli() { "$SIGNET_ROOT/bin/lightning-cli" --lightning-dir="$SIGNET_ROOT/$1" "$
 cld_names() { for e in "${CLD_NODES[@]}"; do echo "${e%%:*}"; done; }
 cld_port()  { for e in "${CLD_NODES[@]}"; do [ "${e%%:*}" = "$1" ] && echo "${e##*:}" && return; done; return 1; }
 cld_dir()   { echo "$CLD_ROOT/$1"; }
-cld_ctl()   { local n=$1; shift; printf '%s\n' "$*" | timeout "${CLD_CTL_TIMEOUT:-60}" bash -c "exec 3<>/dev/tcp/127.0.0.1/$(cld_port "$n"); cat >&3; head -n1 <&3"; }
+# NULs are stripped: a node's (:log) carries every line since start, and one backtrace that printed a
+# zero-filled read buffer (cld364, 2026-12-10T05:38:57Z) made every later `grep` of it answer "binary
+# file matches" and print nothing (n9b: confiscation-answer "no challenge", rearm-late "no winner").
+# The exit status stays the exchange's (check-rotation.sh: `out=$(cld_ctl ...) || continue`).
+cld_ctl()   { local n=$1; shift; printf '%s\n' "$*" | timeout "${CLD_CTL_TIMEOUT:-60}" bash -c "exec 3<>/dev/tcp/127.0.0.1/$(cld_port "$n"); cat >&3; head -n1 <&3" | tr -d '\000'; return "${PIPESTATUS[1]}"; }   # the exit status is the exchange's, not tr's
 cld_pid()   { cat "$(cld_dir "$1")/cld.pid" 2>/dev/null; }
 cld_running(){ local p; p=$(cld_pid "$1") && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
 cld_pubkey(){ cld_ctl "$1" "(:info)" | sed -E 's/.*:PUBKEY "([0-9a-f]+)".*/\1/'; }

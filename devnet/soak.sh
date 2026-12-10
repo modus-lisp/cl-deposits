@@ -178,20 +178,48 @@ collateral_addr() {   # cached: the reference CLI takes minutes on a soaked data
 # A reference arm pledges ONE coin, which must cover the ledger's obligations x ratio + 5000 sats
 # (DEP-03): 0.01 BTC fell below that once a soak ledger held about 1.3M sats of deposits.
 SOAK_COLLATERAL_COIN=${SOAK_COLLATERAL_COIN:-0.05}
+# regtest-net.sh `ticker stop` marks the pause in $CLD_ROOT/ticker.paused: a scenario is holding a
+# transaction in the mempool, and a block from here confirms it (n9b: this pass, run by the ticker
+# loop, outlived the loop and its `mine 1` confirmed a rotation check-rotation-* was holding).
+ticker_paused() { [ -e "$CLD_ROOT/ticker.paused" ]; }
+# free_coins ADDR — the UTXOs at ADDR that this harness funded (a $MINER_WALLET transaction), from
+# scantxoutset output on stdin.  A reference's lottery claims pay their output 0 (a ledger's custody,
+# never pledged) to the same P2WPKH, and those come from claim transactions no wallet here made.
+# Pledged coins still count as free (only the node knows which it declared): the log trigger below
+# covers those.  One gettransaction per distinct funding txid, local RPC.
+free_coins() {
+  local t n=0
+  for t in $(grep -oE '"txid": *"[0-9a-f]{64}"' | grep -oE '[0-9a-f]{64}' | sort | uniq -c | awk '{print $2":"$1}'); do
+    wcli gettransaction "${t%%:*}" >/dev/null 2>&1 && n=$((n + ${t##*:}))
+  done; echo $n
+}
 topup_collateral() {   # disputes pledge these coins and red-team runs leave disputes open: keep SOAK_COLLATERAL_MIN spare
-  local n a have sent=0 min=${SOAK_COLLATERAL_MIN:-6}
+  local n a scan have sent=0 min=${SOAK_COLLATERAL_MIN:-6}
   for n in $(cld_names) $(ref_names); do
     a=$(collateral_addr "$n") || continue; [ -n "$a" ] || continue
-    have=$(bcli scantxoutset start "[\"addr($a)\"]" 2>/dev/null | grep -c '"txid"')
+    scan=$(bcli scantxoutset start "[\"addr($a)\"]" 2>/dev/null); have=$(grep -c '"txid"' <<<"$scan")
     case $n in
       cld*) # pledged and declared coins still sit at the address: ask the node whether it ran short
         cld_ctl "$n" '(:log)' 2>/dev/null | tr '"' '\n' | grep "^collateral for" | tail -1 | grep -q "have 0 unpledged" || [ "$have" -lt "$min" ] || continue;;
-      *) [ "$have" -ge "$min" ] && continue;;
+      # A reference's lottery claims leave their output 0 (a ledger's custody, never pledged) at this
+      # same P2WPKH, so the address count never falls under SOAK_COLLATERAL_MIN once it has won a
+      # few (n9b: ref6 held 35 such outputs and no free coin from 05:39Z; ref7 "re-arm skipped for the
+      # reserve").  Count only the coins we funded; and refill also when the node said, in the last
+      # 15 minutes, that it had no free coin (a pledged coin still looks free from here).
+      *) have=$(free_coins <<<"$scan")
+         if [ "$have" -ge "$min" ]; then
+           tail -c 20000000 "$(ref_dir "$n")/node.log" 2>/dev/null | sed "s/\x1b\[[0-9;]*m//g" \
+             | grep -aE "Auto-arm: no UTXO at operator-key|re-arm skipped for the reserve" | tail -1 \
+             | awk -v since="$(date -u -d '-15 min' +%FT%T)" '$1 >= since {f=1} END {exit !f}' || continue
+         fi;;
     esac
     for i in $(seq 1 8); do wcli sendtoaddress "$a" "$SOAK_COLLATERAL_COIN" >/dev/null && sent=$((sent+1)); done
-    echo "$(date +%FT%T) collateral $n: had $have coins (short); sent 8"
+    echo "$(date +%FT%T) collateral $n: had $have coins (short; a reference counts only the ones we funded); sent 8"
   done
-  [ $sent -gt 0 ] && mine 1 >/dev/null
+  if [ $sent -gt 0 ]; then
+    if ticker_paused; then echo "$(date +%FT%T) collateral pass: ticker paused, not mining (the coins confirm with its next block)"
+    else mine 1 >/dev/null; fi
+  fi
   echo "$(date +%FT%T) collateral pass: $sent coins sent"
 }
 oracle_names() {   # every node's protocol key, so the oracle names who accused whom

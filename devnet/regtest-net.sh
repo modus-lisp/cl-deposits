@@ -17,8 +17,19 @@ export DEVNET=regtest CLD_CHAIN=regtest
 source "$(dirname "$0")/_common.sh"
 SOAK="$CLD_ROOT/soak"
 ticker_pid() { cat "$CLD_ROOT/ticker.pid" 2>/dev/null; }
+# A paused ticker is marked by $CLD_ROOT/ticker.paused (soak.sh's ticker_paused reads it): the
+# collateral pass the loop runs in line outlived the loop it was forked from, and its `mine 1`
+# confirmed a rotation a scenario was holding in the mempool (n9b).  So stop_ticker marks the pause
+# FIRST, then kills the loop's whole process group (it is a session leader, see start_ticker), so
+# an in-flight pass dies with it; a pass that is past the kill still sees the mark before it mines.
+stop_ticker() {
+  local p; : >"$CLD_ROOT/ticker.paused"
+  p=$(ticker_pid) && { kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; }
+  rm -f "$CLD_ROOT/ticker.pid"
+}
 start_ticker() {
-  local p i; p=$(ticker_pid) && kill -0 "$p" 2>/dev/null && return 0
+  local p i; rm -f "$CLD_ROOT/ticker.paused"
+  p=$(ticker_pid) && kill -0 "$p" 2>/dev/null && return 0
   # In its OWN SESSION (setsid -f), never as a child of the caller: the scenarios restart it from
   # their EXIT traps, and run-all.sh kills a scenario's whole process group when it ends, so a
   # ticker forked there died with it and regtest stopped mining (found down 2026-11-19, last
@@ -33,6 +44,7 @@ ticker_loop() {
   # REGTEST_COLLATERAL_EVERY blocks, refill any node that ran short (soak.sh collateral).
   echo $$ >"$CLD_ROOT/ticker.pid"
   local i=0; while sleep "${REGTEST_BLOCK_EVERY:-10}"; do
+    [ -e "$CLD_ROOT/ticker.paused" ] && continue   # stopped, and this loop outlived the kill
     mine 1 2>/dev/null; i=$((i+1))
     [ $((i % ${REGTEST_COLLATERAL_EVERY:-12})) -eq 0 ] && "$CLD_SRC/devnet/soak.sh" collateral >>"$CLD_ROOT/collateral.log" 2>&1
   done
@@ -62,7 +74,7 @@ up() {
   echo "regtest network up: height $(bcli getblockcount), relay $RELAY_URL, $(cld_names | wc -l) cl + $(ref_names | wc -l) reference nodes"
 }
 down() {
-  local n p; p=$(ticker_pid) && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/ticker.pid"
+  local n p; p=$(ticker_pid) && { kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; }; rm -f "$CLD_ROOT/ticker.pid"
   for n in $(ref_names); do stop_ref "$n"; done
   for n in $(cld_names); do stop_cld "$n"; done
   stop_relay; p=$(cat "$CLD_ROOT/esplora.pid" 2>/dev/null) && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/esplora.pid"
@@ -77,7 +89,7 @@ status() {
 case "${1:-}" in
   up) up;; down) down;; status) status;;
   ticker) case "${2:-}" in   # ticker start|stop: a scenario that must hold a transaction in the mempool pauses it
-            stop) p=$(ticker_pid) && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/ticker.pid";;
+            stop) stop_ticker;;
             *) start_ticker;; esac;;
   ticker-loop) ticker_loop;;   # start_ticker's detached body; not for direct use
   reset) down; case "$CLD_ROOT" in /mnt/lisp/regtest-devnet*|/tmp/*) rm -rf "$CLD_ROOT"; echo "reset $CLD_ROOT";; *) echo "refusing to delete $CLD_ROOT" >&2; exit 1;; esac;;
