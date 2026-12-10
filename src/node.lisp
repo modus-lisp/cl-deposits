@@ -190,6 +190,7 @@
   (refused (make-hash-table :test #'equal :synchronized t))   ; ledger id -> seq whose update the rules rejected
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
   (tx-confs-fn nil)                            ; (lambda (txid)) -> confirmations (0 in the mempool), or NIL when unknown
+  (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
   (tx-fn nil)                                  ; (lambda (txid)) -> (values parsed-tx confirmations), or NIL when unknown
   (feerate-fn nil)                             ; (lambda (height)) -> block feerate (DEP-03 Reference feerate)
   (vault-scanned nil)                          ; the last block height scanned for vault spends
@@ -234,7 +235,13 @@
 (defun log! (node fmt &rest args)
   ;; One line per entry: the control socket is line-oriented.  With a data dir it is also
   ;; appended to node.log there, timestamped, so it outlives a restart.
-  (let ((line (substitute #\Space #\Newline (apply #'format nil fmt args))))
+  ;; Control characters become spaces too: a backtrace that prints a zero-filled buffer put NULs in
+  ;; node.log and in every (:log) answer after it (cld364, 2026-12-10T05:38:57Z), and grep then
+  ;; reports "binary file matches" instead of the line.
+  ;; One pass over the fresh string FORMAT returned, replaced in place (it is ours): no copy, and an
+  ;; ordinary line has nothing to replace.
+  (let ((line (nsubstitute-if #\Space (lambda (c) (let ((k (char-code c))) (and (< k 32) (/= k 9))))
+                              (apply #'format nil fmt args))))
     (push line (node-log node))
     (when (node-data-dir node)
       (ignore-errors
@@ -253,14 +260,14 @@
   (let ((o (op:decode-operation (up:update-message update))))
     (dolist (h (node-hooks node)) (handler-case (funcall h rec update o) (error (e) (log! node "hook: ~a" e))))))
 
-(defun make-node (&key priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block block-hash-fn feerate-fn tx-confs-fn tx-fn)
+(defun make-node (&key priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this node owns
          (pub (up:compressed-pubkey priv))
          (node (gossamer:own (%make-node :priv priv :pubkey pub :pubkey-hex (bytes->hex pub)
                            :keypair (w:nostr-keypair priv) :bus bus :network network
                            :height-fn (or height-fn (lambda () 0)) :data-dir data-dir
                            :chain-fn chain-fn :pledge-fn pledge-fn :spender-fn spender-fn :utxos-fn utxos-fn :min-confs min-confs :ln ln :relays relays
-                           :feerate-fn feerate-fn :tx-confs-fn tx-confs-fn :tx-fn tx-fn
+                           :feerate-fn feerate-fn :tx-confs-fn tx-confs-fn :tx-fn tx-fn :tx-height-fn tx-height-fn
                            :broadcast-fn broadcast-fn :height-of-block height-of-block :block-hash-fn block-hash-fn
                            ;; We subscribe below, before the caller loads the data dir.  A
                            ;; cosign request handled then found no record, took the ledger
@@ -3163,7 +3170,7 @@
       (unless (equalp (getf info :spk) (getf offer :spk)) (fail "the output does not pay the offer's address"))
       (let ((confs (or (getf info :confirmations) 0)))
         (unless (plusp confs) (fail "the funding output is unconfirmed"))
-        (when (> (- (height node) (1- confs)) (getf offer :deadline))
+        (when (> (or (output-block-height node info) (- (height node) (1- confs))) (getf offer :deadline))
           (fail "funding confirmed after the offer's deadline ~a" (getf offer :deadline))))
       (let ((sats (getf info :value-sats)))
         (when (< sats (getf offer :min)) (fail "funding ~a sats below the minimum ~a" sats (getf offer :min)))
@@ -3787,12 +3794,17 @@
                   (if named (reduce #'max named) *default-dispute-arm-blocks*))))
     (and entered (+ entered window))))
 
+(defvar *disputed-reserves-memo* nil
+  "Inside one REBUILD-CONFISCATION-ON-CHAIN, (alist): rec -> DISPUTED-RESERVES's values.  Its
+   VAULT-RUNG asks the chain for each rung of a spent vault, and a rebuild asked ~100 times.")
+
 (defun rebuild-confiscation-on-chain (node id-hex)
   "Rebuild ID-HEX's confiscation from public state as the one whose lottery
    output is in the UTXO set: (tx lottery prevouts reserves tier), or NIL.  Its
    txid depends on the tier (nLockTime) and on whether it was respectful (the
    operator's change output), so both are tried; a rebuild with the defaults
-   (non-respectful) never matched a respectful confiscation after a restart."
+   (non-respectful) never matched a respectful confiscation after a restart.  On a miss, a second
+   value: T when the miss is final (see its end)."
   ;; DEP-03: arms above the confiscation's block do not count.  That block is learned when the
   ;; confiscation is found, so a restarted node rebuilt with every later arm in the cut and missed
   ;; (751e6951).  The txid of a confiscation we saw confirm is kept (known-confiscations): take
@@ -3800,30 +3812,57 @@
   (when (node-chain-fn node)
     (dolist (txid (gethash id-hex (node-known-confiscations node)))
       (note-confiscation-height node id-hex (funcall (node-chain-fn node) txid 0))))
-  (when (and (node-chain-fn node)
-             ;; No confiscation can exist while the vault is unspent: one gettxout instead of
-             ;; rebuilding every shape x tier x armer subset, each with its obligations (a
-             ;; chain walk apiece), on every drive-disputes pass of a fresh dispute.
-             (multiple-value-bind (r txid vout) (disputed-reserves node (find-record node id-hex))
-               (declare (ignore r))
-               (not (funcall (node-chain-fn node) txid vout))))
-    (flet ((try (armers)
-             (loop for respectful in '(t nil)
-                   thereis (loop for ti below (length (rs:reserves-tiers (disputed-reserves node (find-record node id-hex))))
-                                 for built = (ignore-errors (multiple-value-list (build-confiscation node id-hex :tier-index ti :respectful respectful :armers armers)))
-                                 ;; DEP-03 §Confiscation ladder: the rung whose output 0 is on chain
-                                 for rung = (and built (find-if (lambda (r) (funcall (node-chain-fn node) (btx:tx-txid r) 0)) (sixth built)))
-                                 when rung
-                                   return (cons rung (rest built))))))
-      ;; The eligibility cut first; then every other set of two or more armers, so
-      ;; a confiscation built on a different view of the cut (or by an older node,
-      ;; over every armer) is still recognised.
-      (or (try nil)
-          (let ((all (sort (copy-list (armers-of node id-hex)) #'bytes< :key #'first)))
-            (when (<= (length all) 8)
-              (loop for mask from (1- (ash 1 (length all))) downto 3
-                    for subset = (loop for a in all for i from 0 when (logbitp i mask) collect a)
-                    thereis (and (>= (length subset) 2) (try subset)))))))))
+  ;; One rebuild is up to 2 shapes x 4 tiers x 247 armer sets, and each build used to ask the
+  ;; chain again which rung of the (spent) vault confirmed and recompute the eligibility cut twice,
+  ;; logging every exclusion each time: ~870 gettxouts for four armers (regtest n9b, cld364, a
+  ;; drive of 1161 s against a busy bitcoind).  Both are fixed for the length of a rebuild, so they
+  ;; are taken once (*DISPUTED-RESERVES-MEMO*, CUT), and a rung asked about is not asked again.
+  (let ((*disputed-reserves-memo* (list nil)))
+    (when (and (node-chain-fn node)
+               ;; No confiscation can exist while the vault is unspent: one gettxout instead of
+               ;; rebuilding every shape x tier x armer subset, each with its obligations (a
+               ;; chain walk apiece), on every drive-disputes pass of a fresh dispute.
+               (multiple-value-bind (r txid vout) (disputed-reserves node (find-record node id-hex))
+                 (declare (ignore r))
+                 (not (funcall (node-chain-fn node) txid vout))))
+      (let ((cut (ignore-errors (multiple-value-list (lottery-armers node id-hex))))   ; NIL: each build meets the same error
+            (asked (make-hash-table :test #'equalp)))
+        (flet ((try (armers)
+                 (loop for respectful in '(t nil)
+                       thereis (loop for ti below (length (rs:reserves-tiers (disputed-reserves node (find-record node id-hex))))
+                                     for built = (ignore-errors (multiple-value-list
+                                                                 (if cut
+                                                                     (build-confiscation node id-hex :tier-index ti :respectful respectful
+                                                                                                     :armers (or armers (first cut)) :snapshot (third cut))
+                                                                     (build-confiscation node id-hex :tier-index ti :respectful respectful :armers armers))))
+                                     ;; DEP-03 §Confiscation ladder: the rung whose output 0 is on chain
+                                     for rung = (and built (find-if (lambda (r)
+                                                                      (let ((txid (btx:tx-txid r)))
+                                                                        (multiple-value-bind (v found) (gethash txid asked)
+                                                                          (if found v (setf (gethash txid asked) (funcall (node-chain-fn node) txid 0))))))
+                                                                    (sixth built)))
+                                     when rung
+                                       return (cons rung (rest built))))))
+          ;; The eligibility cut first; then every other set of two or more armers, so
+          ;; a confiscation built on a different view of the cut (or by an older node,
+          ;; over every armer) is still recognised.
+          (or (try nil)
+              (let ((all (sort (copy-list (armers-of node id-hex)) #'bytes< :key #'first)))
+                (when (<= (length all) 8)
+                  (loop for mask from (1- (ash 1 (length all))) downto 3
+                        for subset = (loop for a in all for i from 0 when (logbitp i mask) collect a)
+                        thereis (and (>= (length subset) 2) (try subset)))))
+              ;; A miss.  Second value: it is FINAL, nothing the chain can still do changes it, when
+              ;; the vault's spend is confirmed (the only transaction that can ever spend it is that
+              ;; one), the cut was judged (an arm whose grounds are unknown yet fails every build),
+              ;; and the cut's snapshot is 6 blocks deep (pledge facts then final, as
+              ;; *PLEDGE-VERDICTS*).  Anything else that could change it is in REBUILD-MISS-STAMP.
+              (values nil (and cut (>= (height node) (+ (or (third cut) 0) 6))
+                               (multiple-value-bind (r txid vout) (disputed-reserves node (find-record node id-hex))
+                                 (declare (ignore r))
+                                 (eq (handler-case (funcall (node-chain-fn node) txid vout nil)
+                                       (error () :unknown))
+                                     nil))))))))))
 
 (defun lottery-output-spent-p (node id-hex)
   "Literal: a confiscation of ID-HEX we know confirmed (known-confiscations) has its lottery
@@ -3849,23 +3888,101 @@
 (defconstant +max-arms+ 4 "Arms that count per armer: the first and up to three re-arms (DEP-03).")
 
 (defvar *rebuild-misses* (make-hash-table :test #'equalp)
-  "(node pubkey . ledger id) -> the REBUILD-MISS-STAMP at which rebuilding its spent vault's
-   confiscation found nothing.")
+  "(node pubkey . ledger id) -> (stamp . how): the REBUILD-MISS-STAMP at which rebuilding its spent
+   vault's confiscation found nothing.  HOW is NIL for a miss seen in this process, :FINAL for one
+   that is also on disk (rebuild-misses.sexp, REBUILD-CONFISCATION-ON-CHAIN's second value), :LOADED
+   for one read back from there.")
 (defvar *rebuild-misses-lock* (bt:make-lock "rebuild-misses"))
 
 (defun rebuild-miss-stamp (node id-hex)
-  "What a confiscation rebuild of ID-HEX is built from, beyond the chain: its arms (the highest
-   arm sequence on any fork) and the arm manifests published for it.  A recorded miss is reused
-   only while this is unchanged."
-  (list (loop for a in (%all-arms node id-hex) maximize (or (sixth a) 0))
-        (length (gethash id-hex (node-arm-manifests node)))))
+  "What a confiscation rebuild of ID-HEX is built from, beyond the chain, as (core manifests).
+   CORE: its arms (the highest arm sequence on any fork), the block its confiscation confirmed in
+   (CONFISCATION-HEIGHT: the arms above it leave the cut), its base's latest QuorumBegin (which vault
+   is disputed), and each fork's operator and tip sequence (its DisputeEnter, so the fork point,
+   anchor, voters and accused; its ObligationRecords).  MANIFESTS: how many arm manifests we hold
+   for it.  A recorded miss is reused only while this is unchanged; one read back from disk after a
+   restart, while CORE is (the rebuild reads no manifest, and those are held in memory only)."
+  (let ((base (find-record node id-hex)))
+    (list (list (loop for a in (%all-arms node id-hex) maximize (or (sixth a) 0))
+                (confiscation-height node id-hex)
+                (and base (not (record-fork-p base)) (latest-quorum-begin-seq base))
+                (sort (loop for f in (forks-of node id-hex)
+                            collect (list (bytes->hex (record-fork-operator f)) (lg:ledger-sequence (record-ledger f))))
+                      #'string< :key #'first))
+          (length (gethash id-hex (node-arm-manifests node))))))
+
+(defun rebuild-miss-hit-p (node id-hex)
+  "A recorded miss for ID-HEX whose stamp still holds (REBUILD-MISS-STAMP)."
+  (let ((e (bt:with-lock-held (*rebuild-misses-lock*) (gethash (cons (node-pubkey node) id-hex) *rebuild-misses*))))
+    (and e (let ((now (rebuild-miss-stamp node id-hex)))
+             (if (eq (cdr e) :loaded)
+                 (equal (first (car e)) (first now))
+                 (equal (car e) now))))))
+
+(defun rebuild-misses-file (node) (and (node-data-dir node) (merge-pathnames "rebuild-misses.sexp" (node-data-dir node))))
+
+(defun save-rebuild-misses (node)
+  "This node's final misses (:FINAL or :LOADED) to rebuild-misses.sexp: ((id core) ...)."
+  (let ((f (rebuild-misses-file node)) (pk (node-pubkey node)))
+    (when f
+      (let ((rows (bt:with-lock-held (*rebuild-misses-lock*)
+                    (loop for k being the hash-keys of *rebuild-misses* using (hash-value e)
+                          when (and (equalp (car k) pk) (member (cdr e) '(:final :loaded)))
+                            collect (list (cdr k) (first (car e)))))))
+        (ensure-directories-exist f)
+        (with-open-file (out f :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (prin1 rows out)))))))
+
+(defun load-rebuild-misses (node)
+  (let ((f (rebuild-misses-file node)) (pk (node-pubkey node)))
+    (when (and f (probe-file f))
+      (with-open-file (in f)
+        (loop for (id core) in (with-standard-io-syntax (let ((*read-eval* nil)) (read in nil '())))
+              do (bt:with-lock-held (*rebuild-misses-lock*)
+                   (setf (gethash (cons pk id) *rebuild-misses*) (cons (list core nil) :loaded))))))))
+
+(defun record-rebuild-miss (node id-hex final)
+  "Remember that rebuilding ID-HEX's confiscation found nothing at the current stamp; FINAL (the
+   vault's spend confirmed, the cut judged and buried) also on disk, so a restart does not rebuild
+   it again (regtest n9b: cld364 restarted 9 times in 6 hours, and every restart sent each of ~20
+   spent-vault disputes through ~870 gettxouts, one drive 1161 s against a busy bitcoind)."
+  (bt:with-lock-held (*rebuild-misses-lock*)
+    (setf (gethash (cons (node-pubkey node) id-hex) *rebuild-misses*) (cons (rebuild-miss-stamp node id-hex) (and final :final))))
+  (when final (ignore-errors (save-rebuild-misses node))))
+
+(defun output-block-height (node info)
+  "The height of the block the output INFO (a chain-fn answer) confirmed in, or NIL while it is
+   unconfirmed or the block cannot be named.  Read from INFO's own view of the chain: its
+   :BESTBLOCK, the tip that same answer counted its :CONFIRMATIONS against, named by
+   HEIGHT-OF-BLOCK.  Never (1+ (- (height node) confirmations)): our tip is cached and was read at
+   another moment, and that mix put h_L two blocks early (regtest n9b, cld364: confiscation
+   c34cac2e noted at 65989, confirmed in 65991), so cl's re-arm windows opened and closed two
+   blocks before the reference's and it proposed a re-arm spend the reference refused.  A chain
+   view that names no :BESTBLOCK (the offline suite's) is counted against our tip, as before."
+  (let ((c (getf info :confirmations)))
+    (when (and c (plusp c))
+      (cond ((getf info :height))
+            ((getf info :bestblock)
+             (let ((tip (and (node-height-of-block node) (ignore-errors (funcall (node-height-of-block node) (getf info :bestblock))))))
+               (and (integerp tip) (1+ (- tip c)))))
+            (t (1+ (- (height node) c)))))))
+
+(defun tx-block-height (node txid)
+  "The height of the block TXID confirmed in (TX-HEIGHT-FN: its blockhash, that block's header), or
+   NIL while unconfirmed or unknown.  Without one, from TX-CONFS-FN counted against our tip (the
+   offline suite)."
+  (cond ((node-tx-height-fn node) (ignore-errors (funcall (node-tx-height-fn node) txid)))
+        ((node-tx-confs-fn node)
+         (let ((c (ignore-errors (funcall (node-tx-confs-fn node) txid))))
+           (and (integerp c) (plusp c) (1+ (- (height node) c)))))))
 
 (defun note-confiscation-height (node id-hex info)
   "INFO is the chain-fn's view of a confiscation's lottery output: once confirmed, remember
-   the block it confirmed in (DEP-03: arms above it do not count).  Returns INFO."
-  (let ((c (getf info :confirmations)))
-    (when (and c (plusp c) (not (gethash id-hex (node-confiscation-heights node))))
-      (setf (gethash id-hex (node-confiscation-heights node)) (1+ (- (height node) c)))))
+   the block it confirmed in (DEP-03: arms above it do not count; DEP-06: h_L).  Returns INFO.
+   Only a height OUTPUT-BLOCK-HEIGHT names is kept: one it cannot name is asked again later."
+  (let ((h (and info (output-block-height node info))))
+    (when (and h (not (gethash id-hex (node-confiscation-heights node))))
+      (setf (gethash id-hex (node-confiscation-heights node)) h)))
   info)
 
 (defun confiscation-height (node id-hex)
@@ -3878,14 +3995,15 @@
    asked at most once a block while it has no answer."
   (or (gethash id-hex (node-confiscation-heights node))
       (let ((known (gethash id-hex (node-known-confiscations node))) (h (height node)))
-        (when (and known (or (node-chain-fn node) (node-tx-confs-fn node))
+        (when (and known (or (node-chain-fn node) (node-tx-confs-fn node) (node-tx-height-fn node))
                    (not (eql (gethash id-hex (node-confiscation-height-probes node)) h)))
           (setf (gethash id-hex (node-confiscation-height-probes node)) h)
           (dolist (txid known)
             (when (node-chain-fn node)
               (note-confiscation-height node id-hex (ignore-errors (funcall (node-chain-fn node) txid 0))))
-            (when (and (node-tx-confs-fn node) (not (gethash id-hex (node-confiscation-heights node))))
-              (note-confiscation-height node id-hex (list :confirmations (ignore-errors (funcall (node-tx-confs-fn node) txid))))))
+            (when (not (gethash id-hex (node-confiscation-heights node)))
+              (let ((b (tx-block-height node txid)))
+                (when b (setf (gethash id-hex (node-confiscation-heights node)) b)))))
           (gethash id-hex (node-confiscation-heights node))))))
 
 (defun confiscated-lottery (node id-hex)
@@ -3906,20 +4024,19 @@
     ;; chain walk per obligation, on every pass.
     (unless (or (gethash id-hex (node-signed-confiscations node))
                 (gethash id-hex (node-seen-confiscations node))
-                (equal (rebuild-miss-stamp node id-hex)
-                       (bt:with-lock-held (*rebuild-misses-lock*) (gethash (cons (node-pubkey node) id-hex) *rebuild-misses*))))
-      (let ((built (rebuild-confiscation-on-chain node id-hex)))
+                (rebuild-miss-hit-p node id-hex))
+      (multiple-value-bind (built final) (rebuild-confiscation-on-chain node id-hex)
         (if built
             (values (first built) (second built) :pending)
             ;; Spent vault, no pending lottery it rebuilds to (claimed, or not a confiscation):
             ;; nothing can spend that vault again, so the shape x tier x subset search (4-13 s on
-            ;; regtest cld364) is not repeated until the arms it is built from change: a new arm
-            ;; or arm manifest can make a confiscation rebuildable that was not (REBUILD-MISS-STAMP).
+            ;; regtest cld364) is not repeated until what it is built from changes: a new arm,
+            ;; fork update or arm manifest can make a confiscation rebuildable that was not
+            ;; (REBUILD-MISS-STAMP).  A FINAL miss survives a restart (RECORD-REBUILD-MISS).
             (when (multiple-value-bind (r txid vout) (disputed-reserves node (find-record node id-hex))
                     (declare (ignore r))
                     (not (funcall (node-chain-fn node) txid vout)))
-              (bt:with-lock-held (*rebuild-misses-lock*)
-                (setf (gethash (cons (node-pubkey node) id-hex) *rebuild-misses*) (rebuild-miss-stamp node id-hex)))
+              (record-rebuild-miss node id-hex final)
               nil))))))
 
 (defun lottery-paid-by (node id-hex spk)
@@ -6428,6 +6545,13 @@
 (defun disputed-reserves (node rec)
   "From the latest QuorumBegin: (values reserves-struct txid vout sats operator33 collateral-msats
    feerate), FEERATE its reference_feerate_sat_vb (2 when none): what its confiscation pays (DEP-03)."
+  (let ((memo *disputed-reserves-memo*))
+    (if memo
+        (values-list (cdr (or (assoc rec (car memo) :test #'eq)
+                              (car (push (cons rec (multiple-value-list (%disputed-reserves node rec))) (car memo))))))
+        (%disputed-reserves node rec))))
+
+(defun %disputed-reserves (node rec)
   (let* ((open (record-latest rec :ledger-open))
          (operator (and open (op:field (op:update-op open) :operator-id)))
          (qbu (record-latest rec :quorum-begin))
@@ -7052,7 +7176,7 @@
                                     (setf (aref k 0) 2) (loop for i from 1 below 33 do (setf (aref k i) (random 256))) k)
                           :network (node-network node) :height-fn (node-height-fn node) :chain-fn (node-chain-fn node)
                           :pledge-fn (node-pledge-fn node) :spender-fn (node-spender-fn node) :feerate-fn (node-feerate-fn node)
-                          :tx-confs-fn (node-tx-confs-fn node) :tx-fn (node-tx-fn node)
+                          :tx-confs-fn (node-tx-confs-fn node) :tx-fn (node-tx-fn node) :tx-height-fn (node-tx-height-fn node)
                           :height-of-block (node-height-of-block node) :block-hash-fn (node-block-hash-fn node)
                           :parent node))
            (top (first base))
@@ -7558,6 +7682,30 @@
                                        :opens (third v) :closes (fourth v)
                                        :tx (btx:parse-tx (bw:make-reader (hex->bytes (fifth v))))))))))
 
+(defun correct-rearm-heights (node &key (log-fn (lambda (fmt &rest args) (apply #'log! node fmt args))))
+  "Each recorded round's lottery-output height (h_L, DEP-06) read again from its block
+   (TX-HEIGHT-FN) and corrected where it differs: a height recorded before OUTPUT-BLOCK-HEIGHT was
+   our cached tip minus a confirmation count, two blocks early on regtest cld364 (65989 for a
+   confiscation in 65991).  Only :HEIGHT moves.  A later round's recorded window (:OPENS, :CLOSES)
+   is kept: it is the window that round's lottery, already built and confirmed, was taken from.
+   Without a TX-HEIGHT-FN, or when the chain cannot name the block, nothing changes.  Returns the
+   number corrected."
+  (let ((n 0))
+    (when (node-tx-height-fn node)
+      (loop for id being the hash-keys of (node-rearms node) using (hash-value rounds)
+            do (let ((changed nil))
+                 (dolist (r rounds)
+                   (let ((was (getf r :height)) (tx (getf r :tx)))
+                     (when (and was tx)
+                       (let ((b (ignore-errors (funcall (node-tx-height-fn node) (btx:tx-txid tx)))))
+                         (when (and (integerp b) (/= b was))
+                           (funcall log-fn "dispute ~a: round ~a's lottery output confirmed in block ~a, not ~a as recorded; corrected"
+                                    (subseq id 0 8) (getf r :round) b was)
+                           (setf (getf r :height) b changed t)
+                           (incf n))))))
+                 (when changed (ignore-errors (save-rearms node id))))))
+    n))
+
 (defun note-rearm-round (node id-hex round tx height &key lottery opens closes)
   "Remember round ROUND's lottery output TX (confirmed at HEIGHT, NIL while unconfirmed), its
    LOTTERY when known, and the window (OPENS, CLOSES] its arms were taken from (round > 1)."
@@ -7640,9 +7788,10 @@
                                            (and l (equalp (lot:lottery-spk l) spk) l))))))))))))
 
 (defun lottery-output-height (node tx)
+  "The block TX (a lottery output's transaction) confirmed in, while its output 0 is unspent
+   (OUTPUT-BLOCK-HEIGHT: never our cached tip minus a fresh confirmation count)."
   (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) (btx:tx-txid tx) 0))))
-    (and info (getf info :confirmations) (plusp (getf info :confirmations))
-         (- (1+ (height node)) (getf info :confirmations)))))
+    (and info (output-block-height node info))))
 
 (defun current-lottery (node id-hex)
   "(values tx lottery round height) of ID-HEX's newest lottery output that is unspent: a re-arm
@@ -9325,8 +9474,8 @@
                                 (conf (or seen
                                           (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout))))
                                             (when (and info (plusp (or (getf info :confirmations) 0)) (node-block-hash-fn node))
-                                              (let* ((h (- (height node) (getf info :confirmations) -1))
-                                                     (b (funcall (node-block-hash-fn node) h)))
+                                              (let* ((h (output-block-height node info))   ; not our cached tip: it is memoized
+                                                     (b (and h (funcall (node-block-hash-fn node) h))))
                                                 (when b (setf (gethash key (node-migrations-watched node)) (list :height h :hash b)))))))))
                            (when conf
                              (let* ((au (up:decode-update (op:field (op:decode-operation (up:update-message nu)) :dormancy-accept)))
@@ -10220,8 +10369,10 @@
       (let* ((prefix (subseq (pathname-name f) 7))
              (id (loop for k being the hash-keys of (node-ledgers node) when (and (>= (length k) 16) (string= prefix (subseq k 0 16))) return k)))
         (when id (handler-case (load-rearms node id f) (error (e) (funcall log-fn "could not load ~a: ~a" f e))))))
+    (handler-case (correct-rearm-heights node :log-fn log-fn) (error (e) (funcall log-fn "could not check re-arm heights: ~a" e)))
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
+    (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))
     (handler-case (load-side-forks node) (error (e) (funcall log-fn "could not load side forks: ~a" e)))
     (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))
     (publish-pending node)

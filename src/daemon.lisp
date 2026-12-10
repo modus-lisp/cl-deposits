@@ -19,7 +19,7 @@
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
-           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn))
+           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
 (in-package #:cl-deposits.daemon)
 
 (defun arg (form key &optional default) (getf (cdr form) key default))
@@ -534,7 +534,25 @@
         (let ((j (js:parse out)))
           (list :value-sats (round (* (gethash "value" j) 100000000))
                 :confirmations (gethash "confirmations" j)
+                ;; the tip these confirmations count from (ND::OUTPUT-BLOCK-HEIGHT names its height)
+                :bestblock (let ((b (gethash "bestblock" j))) (and (stringp b) (txid-bytes b)))
                 :spk (let ((spk (gethash "scriptPubKey" j))) (and spk (hex->bytes (gethash "hex" spk))))))))))
+
+(defun bitcoin-cli-tx-height-fn (cli)
+  "txid (wire bytes) -> the height of the block it confirmed in, or NIL (in the mempool, unknown, or
+   its block no longer in the best chain): getrawtransaction's blockhash through -txindex, then
+   that block's header.  Read from the block itself, never as tip - confirmations + 1 (ND::OUTPUT-
+   BLOCK-HEIGHT); deposits-rust's get_tx_block_height reads it the same way."
+  (lambda (txid)
+    (let ((out (run-cli cli "getrawtransaction" (txid-hex txid) "true")))
+      (when (and (plusp (length out)) (char= (char out 0) #\{))
+        (let ((bh (gethash "blockhash" (js:parse out))))
+          (when (stringp bh)
+            (let ((hdr (run-cli cli "getblockheader" bh)))
+              (when (and (plusp (length hdr)) (char= (char hdr 0) #\{))
+                (let ((j (js:parse hdr)))
+                  (and (integerp (gethash "confirmations" j)) (plusp (gethash "confirmations" j))
+                       (gethash "height" j)))))))))))
 
 (defun bitcoin-cli-tx-confs-fn (cli)
   "txid (wire bytes) -> its confirmations (0 while in the mempool), or NIL when bitcoind does not

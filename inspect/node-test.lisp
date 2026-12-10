@@ -3442,6 +3442,50 @@
       (sb-int:unencapsulate 'nd::disputed-reserves 'stub)
       (sb-int:unencapsulate 'nd::%all-arms 'stub))))
 
+(with-gate ("nodes: a final rebuild miss survives a restart; one that is not final does not")
+  ;; regtest n9b: cld364 restarted 9 times in 6 hours, and each restart sent every spent-vault
+  ;; dispute (~20) through the whole rebuild again (~870 gettxouts apiece): one drive took 1161 s
+  ;; and live disputes went undriven.  A FINAL miss (REBUILD-CONFISCATION-ON-CHAIN's second value)
+  ;; is kept in rebuild-misses.sexp and holds while the stamp's core does.
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-rebuild-miss-~a/" (random 1000000000))))
+         (priv 88888888888888888888)
+         (mk (lambda () (nd:make-node :priv (tk priv) :bus (bus:make-mock-bus) :height-fn (lambda () 100) :data-dir dir
+                                      :chain-fn (lambda (txid vout &optional mempool) (declare (ignore txid vout mempool)) nil))))
+         (n (funcall mk))
+         (final-id "ab12000000000000000000000000000000000000000000000000000000000000")
+         (open-id "ab34000000000000000000000000000000000000000000000000000000000000")
+         (arms (list (list (tk 1) nil nil nil 90 7 1)))
+         (rebuilds '()))
+    (sb-int:encapsulate 'nd::rebuild-confiscation-on-chain 'count
+                        (lambda (f node id-hex) (declare (ignore f node)) (push id-hex rebuilds) (values nil (string= id-hex final-id))))
+    (sb-int:encapsulate 'nd::disputed-reserves 'stub (lambda (f node rec) (declare (ignore f node rec)) (values nil (make-array 32 :initial-element 1) 0)))
+    (sb-int:encapsulate 'nd::%all-arms 'stub (lambda (f node id-hex) (declare (ignore f node id-hex)) arms))
+    (flet ((restart! ()
+             (bt:with-lock-held (nd::*rebuild-misses-lock*)
+               (dolist (id (list final-id open-id)) (remhash (cons (nd:node-pubkey n) id) nd::*rebuild-misses*)))
+             (setf n (funcall mk))
+             (nd::load-rebuild-misses n))
+           (count-of (id) (count id rebuilds :test #'string=)))
+      (unwind-protect
+           (progn
+             (dolist (id (list final-id open-id)) (nd::confiscated-lottery n id) (nd::confiscated-lottery n id))
+             (check-equal "each rebuilt once" (list (count-of final-id) (count-of open-id)) '(1 1))
+             (check "the final miss is on disk" (probe-file (merge-pathnames "rebuild-misses.sexp" dir)))
+             (restart!)
+             (dolist (id (list final-id open-id)) (nd::confiscated-lottery n id))
+             (check-equal "after a restart the final miss is not rebuilt; the other is" (list (count-of final-id) (count-of open-id)) '(1 2))
+             (push (list 2 (list :arms)) (gethash final-id (nd::node-arm-manifests n)))
+             (nd::confiscated-lottery n final-id)
+             (check-equal "a miss read back from disk does not hinge on manifests (held in memory only)" (count-of final-id) 1)
+             (restart!)
+             (push (list (tk 2) nil nil nil 95 9 1) arms)
+             (nd::confiscated-lottery n final-id) (nd::confiscated-lottery n final-id)
+             (check-equal "a new arm after a restart: rebuilt once more, then not" (count-of final-id) 2))
+        (sb-int:unencapsulate 'nd::rebuild-confiscation-on-chain 'count)
+        (sb-int:unencapsulate 'nd::disputed-reserves 'stub)
+        (sb-int:unencapsulate 'nd::%all-arms 'stub)
+        (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
+
 (with-gate ("nodes: tables more than one thread writes are synchronized")
   ;; Unlocked concurrent PUTHASH is undefined in SBCL.  Drive slots, the expiry watch, the worker
   ;; lanes and control requests share these.
@@ -3832,3 +3876,42 @@
       (setf (fdefinition 'nd::known-height) fixed))))
 
 (report)
+
+(with-gate ("nodes: h_L is the block the output confirmed in, never our cached tip minus a confirmation count")
+  ;; regtest n9b: cld364 noted confiscation c34cac2e at 65989; it confirmed in 65991.  The cached
+  ;; tip and a fresh confirmation count were mixed and the first value memoized, so cl's re-arm
+  ;; windows ran two blocks early and the reference refused cl's re-arm spend for 30 minutes.
+  (let* ((best (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7))
+         (blocks (list (cons best 65993)))
+         (n (nd:make-node :priv (tk 99999999999999999999) :bus (bus:make-mock-bus)
+                          :height-fn (lambda () 65991)   ; cached, two blocks behind the chain view
+                          :height-of-block (lambda (h) (cdr (assoc h blocks :test #'equalp))))))
+    (check-equal "the chain view's own tip names the block" (nd::output-block-height n (list :confirmations 3 :bestblock best)) 65991)
+    (check-equal "an unconfirmed output has none" (nd::output-block-height n (list :confirmations 0 :bestblock best)) nil)
+    (check-equal "a tip the chain cannot name: no height, not a guess"
+                 (nd::output-block-height n (list :confirmations 3 :bestblock (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9))) nil)
+    (check-equal "a chain view that names no tip (the offline suite's) counts from ours" (nd::output-block-height n (list :confirmations 3)) 65989)
+    (let ((id "c34cac2e00000000000000000000000000000000000000000000000000000000"))
+      (nd::note-confiscation-height n id (list :confirmations 3 :bestblock (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9)))
+      (check-equal "nothing is memoized from an answer that names no block" (gethash id (nd::node-confiscation-heights n)) nil)
+      (nd::note-confiscation-height n id (list :confirmations 3 :bestblock best))
+      (check-equal "h_L noted from the chain view" (gethash id (nd::node-confiscation-heights n)) 65991)))
+  ;; A height recorded before the fix is read again from its block on load; a later round's window,
+  ;; the one its lottery was built from, is kept.
+  (let* ((mk (lambda (b) (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx (btx:make-tx :version 2 :locktime 0
+                                      :inputs (list (btx:make-txin :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element b)
+                                                                   :prev-index 0 :script (make-array 0 :element-type '(unsigned-byte 8)) :sequence #xfffffffd))
+                                      :outputs (list (btx:make-txout :value 1000 :script (make-array 1 :element-type '(unsigned-byte 8) :initial-element 81)))
+                                      :witnesses (list nil)) :witness nil)))))   ; parsed: TX-TXID is computed by the parser
+         (tx1 (funcall mk 1)) (tx2 (funcall mk 2))
+         (t1 (copy-seq (btx:tx-txid tx1))) (t2 (copy-seq (btx:tx-txid tx2)))
+         (n (nd:make-node :priv (tk 99999999999999999998) :bus (bus:make-mock-bus) :height-fn (lambda () 70000)
+                          :tx-height-fn (lambda (txid) (cond ((equalp txid t1) 65991) ((equalp txid t2) 66509)))))
+         (id "478b99cd00000000000000000000000000000000000000000000000000000000"))
+    (setf (gethash id (nd::node-rearms n))
+          (list (list :round 2 :tx tx2 :height 66509 :opens 66062 :closes 66068)
+                (list :round 1 :tx tx1 :height 65989 :opens nil :closes nil)))
+    (check-equal "one recorded height corrected" (nd::correct-rearm-heights n :log-fn (lambda (&rest a) (declare (ignore a)))) 1)
+    (check-equal "round 1 now names its block; round 2 and its window are as recorded"
+                 (mapcar (lambda (r) (list (getf r :round) (getf r :height) (getf r :opens) (getf r :closes))) (nd::rearm-rounds n id))
+                 '((2 66509 66062 66068) (1 65991 nil nil)))))

@@ -20,7 +20,11 @@
     ("an arm between windows belongs to none" 649 nil 6 1000 (800))
     ("the first non-empty window wins over a later one" 649 nil 6 1200 (870 1015))
     ("w = 72: the period is 288" 2000 nil 72 2700 (2650))
-    ("w = 71: the period is still 144" 2000 nil 71 2400 ())))
+    ("w = 71: the period is still 144" 2000 nil 71 2400 ())
+    ;; regtest n9b: cl noted h_L two blocks early (cached tip - confirmations), so an arm the
+    ;; reference signed at its own o fell inside cl's window 0.  Windows are (opens, closes]: an arm
+    ;; at exactly o counts in none, and both scheduled windows close empty.
+    ("an arm at exactly o = h_l + 72 counts in no window" 1000 nil 6 1085 (1072))))
 
 (defun rw-json-window (&optional j o c) (if j (format nil "[~d,~d,~d]" j o c) "null"))
 

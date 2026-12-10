@@ -1033,7 +1033,7 @@
                  (check-equal (format nil "~a: open window" name)
                               (multiple-value-call #'win (lot:rearm-open-window o w tip)) (jl (g c "open")))
                  (check-equal (format nil "~a: next window" name) (lot:rearm-next-window o w tip) (g c "next_opens")))))
-    (check-equal "every rearm_windows case ran" cases 11)))
+    (check-equal "every rearm_windows case ran" cases 12)))
 
 ;;; inspect/vectors/lottery_voters_accused.txt: strict-lottery-v8 (provisional), the recovery
 ;;; voters without the accused and every threshold over what remains; shared with deposits-rust
