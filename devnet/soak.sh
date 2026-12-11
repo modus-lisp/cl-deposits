@@ -238,12 +238,16 @@ topup_loop() { while true; do topup; sleep "$SOAK_TOPUP_EVERY"; done; }
 start() {
   [ -s "$SOAK/ledgers.tsv" ] && [ -s "$SOAK/deposits.tsv" ] || fail "run setup first"
   echo "== starting soak processes (logs in $SOAK/log)"
+  # SOAK_REF_DEPOSITS / SOAK_CL_WALLETS also cap the traffic of a started soak, not only setup: the
+  # first N bots per ledger (swarm.sh --limit) and cl wallets w1..wN send (2026-12-11, signet
+  # redeploy at reduced traffic; before this, start ran every deposit setup ever made: 72 bots).
+  echo "   ref bots per ledger: $SOAK_REF_DEPOSITS, cl wallets sending: $SOAK_CL_WALLETS, cl workers: $SOAK_CL_WORKERS, bot interval: ${SOAK_BOT_INTERVAL_MS} ms"
   alive mine || spawn mine "$SIGNET_ROOT/mine.sh" --every "$SOAK_BLOCK_EVERY"
   while IFS=$'\t' read -r name _ _ _ _; do
     alive "swarm-$name" || spawn "swarm-$name" env DEPOSIT_BOT="$DEPOSITS_RUST/deposit-bot" "${DEPOSITS_RUST_SRC:-$HOME/workspace/deposits-rust}/bin/swarm.sh" --data-dir "$SOAK/refwallet-$name" --relay "$RELAY_URL" --network "$CLD_CHAIN" \
-        --bitcoin-cli "$BCLI" --interval-ms "$SOAK_BOT_INTERVAL_MS" --floor-sats 500 --reserve-sats 100
+        --bitcoin-cli "$BCLI" --interval-ms "$SOAK_BOT_INTERVAL_MS" --floor-sats 500 --reserve-sats 100 --limit "$SOAK_REF_DEPOSITS"
   done <"$SOAK/ledgers.tsv"
-  for i in $(seq 1 "$SOAK_CL_WORKERS"); do alive "clbot-$i" || spawn "clbot-$i" env SOAK_WORKER="$i" "$CLD_SRC/devnet/soak-clbot.sh"; done
+  for i in $(seq 1 "$SOAK_CL_WORKERS"); do alive "clbot-$i" || spawn "clbot-$i" env SOAK_WORKER="$i" SOAK_CL_WALLETS="$SOAK_CL_WALLETS" "$CLD_SRC/devnet/soak-clbot.sh"; done
   if [ "${SOAK_TOPUP_EVERY:=900}" -gt 0 ]; then alive topup || spawn topup "$0" topup-loop; fi
   alive monitor || spawn monitor "$CLD_SRC/devnet/soak-monitor.sh"
   [ -s "$SOAK/names.tsv" ] || oracle_names

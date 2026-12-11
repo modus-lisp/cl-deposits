@@ -25,7 +25,8 @@ learn_fee() {   # learn_fee LEDGERNAME MESSAGE — sets EXPECTED if MESSAGE is a
 }
 sx1() { printf '%s' "$1" | grep -oiE "$2 (\"[^\"]*\"|[^ )]+)" | head -1 | sed -E "s/^$2 //; s/^\"//; s/\"$//"; }
 while true; do
-  mapfile -t CL < <(grep -P '^cl\t' "$REG")
+  # Senders: cl wallets w1..w$SOAK_CL_WALLETS (all of them when unset); any deposit on the ledger receives.
+  mapfile -t CL < <(awk -F'\t' -v max="${SOAK_CL_WALLETS:-0}" '$1=="cl" && (max==0 || substr($2,2)+0 <= max)' "$REG")
   IFS=$'\t' read -r _ w name L D <<<"${CL[$((RANDOM % ${#CL[@]}))]}"
   now=$(date +%s)
   if [ "${EXPIRED_UNTIL[$name]:-0}" -gt "$now" ]; then
