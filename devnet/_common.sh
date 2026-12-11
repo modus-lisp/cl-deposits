@@ -212,8 +212,20 @@ start_ref() {
       --data-dir "$dir" --seed-file "$dir/seed.hex" --name "$n" --admin-bind "127.0.0.1:$(ref_port "$n")" >>"$dir/node.log" 2>&1 </dev/null
     sleep 1; pgrep -nf "deposits-node run .*--data-dir $dir " >"$dir/ref.pid" )
   sha256sum "$bin" | cut -c1-16 >"$dir/loaded-bin"   # the binary it launched (ref_ensure_current)
-  # A soaked node loads ~180k updates per ledger before it syncs its wallet: minutes, not seconds.
-  for i in $(seq 1 "${REF_START_WAIT:-600}"); do tail -c +"$from" "$dir/node.log" 2>/dev/null | grep -q 'Wallet synced' && { echo "$n up (admin $(ref_port "$n"))"; return 0; }; ref_running "$n" || break; sleep 1; done
+  # Up = this run logged "Node started, listening for messages" (deposits-node main_loop.rs: its
+  # message loop is serving) AND the admin API answers an authenticated /api/status.  Not "Wallet
+  # synced": the daemon syncs its wallet in the background after it starts, 7-14 min on the soaked
+  # regtest devnet (ref7, 2026-12-11), and serves requests throughout.  Loading a soaked node's
+  # ledgers still takes minutes, hence REF_START_WAIT.
+  local port tok; port=$(ref_port "$n")
+  for i in $(seq 1 "${REF_START_WAIT:-600}"); do
+    if tail -c +"$from" "$dir/node.log" 2>/dev/null | grep -q 'Node started, listening for messages' \
+       && tok=$(cat "$dir/admin-token" 2>/dev/null) \
+       && curl -sf -m 5 -o /dev/null -H "Authorization: Bearer $tok" "http://127.0.0.1:$port/api/status"; then
+      echo "$n up (admin $port)"; return 0
+    fi
+    ref_running "$n" || break; sleep 1
+  done
   echo "$n did not come up; see $dir/node.log" >&2; return 1
 }
 # ref_begin_quorum NAME LEDGER [ratio] — fund the ledger's reserves address, then drive `quorum begin`
