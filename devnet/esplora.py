@@ -24,6 +24,8 @@ lock = threading.Lock()
 txs = {}        # txid -> dict(tx=esplora json, spk set)
 by_spk = {}     # spk hex -> [txid] in chain order
 spends = {}     # "txid:vout" -> spending txid
+by_sh = {}      # scripthash hex (either byte order) -> spk hex, so /scripthash/:h is a lookup
+last_catchup = 0.0
 blocks = {}     # height -> hash
 indexed_height = -1
 
@@ -58,14 +60,22 @@ def index_tx(e):
     spks = {o["scriptpubkey"] for o in e["vout"]} | {v["prevout"]["scriptpubkey"] for v in e["vin"] if v["prevout"]}
     txs[txid] = {"tx": e, "spks": spks}
     for s in spks:
+        if s not in by_spk:
+            h = scripthash(s)
+            by_sh[h.hex()] = s; by_sh[h[::-1].hex()] = s
         lst = by_spk.setdefault(s, [])
         if txid not in lst: lst.append(txid)
     for v in e["vin"]:
         if not v["is_coinbase"]: spends[f'{v["txid"]}:{v["vout"]}'] = txid
 
 def catch_up():
-    global indexed_height
+    # At most once a second.  Every GET used to run this first, under the one lock, forking
+    # bitcoin-cli three times or more; with six reference nodes each syncing 40 scripts at once
+    # that queued every request behind the others (ref7's "Wallet synced" took 7-14 min, 2026-12-11).
+    global indexed_height, last_catchup
+    if time.time() - last_catchup < 1.0: return
     with lock:
+        if time.time() - last_catchup < 1.0: return
         tip = rpc("getblockcount")
         # reorg-safe enough for a devnet: re-index if the stored hash moved
         while indexed_height >= 0 and rpc("getblockhash", str(indexed_height)) != blocks.get(indexed_height):
@@ -77,11 +87,13 @@ def catch_up():
             for tx in b["tx"]:
                 index_tx(to_esplora(tx, h, bh, b["time"]))
             indexed_height = h
-        # mempool: re-scan each time (small)
+        # mempool: index what is new (an indexed unconfirmed tx does not change until a block
+        # confirms it, and the block walk above re-indexes it then)
         for txid in rpc("getrawmempool"):
-            if txid not in txs or txs[txid]["tx"]["status"]["confirmed"] is False:
+            if txid not in txs:
                 try: index_tx(to_esplora(rpc("getrawtransaction", txid, "2"), None, None, None))
                 except Exception: pass
+        last_catchup = time.time()
 
 def tx_json(txid):
     if txid in txs: return txs[txid]["tx"]
@@ -109,7 +121,11 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", 0)); raw = self.rfile.read(n).decode().strip()
         if self.path.rstrip("/") == "/tx":
-            try: self.send(200, rpc("sendrawtransaction", raw), "text/plain")
+            global last_catchup
+            try:
+                txid = rpc("sendrawtransaction", raw)
+                last_catchup = 0.0   # the next GET sees the broadcast
+                self.send(200, txid, "text/plain")
             except Exception as e: self.send(400, str(e), "text/plain")
         else: self.send(404, "not found", "text/plain")
     def do_GET(self):
@@ -135,7 +151,9 @@ class H(BaseHTTPRequestHandler):
             if p[0] in ("scripthash", "address"):
                 if p[0] == "scripthash":
                     want = p[1].lower()
-                    spk = next((s for s in by_spk if scripthash(s).hex() == want or scripthash(s)[::-1].hex() == want), None)
+                    # O(1): this was a scan hashing every script ever indexed, twice, per request
+                    # (~0.5 s at 300k scripts), and an unused wallet script always scanned them all.
+                    spk = by_sh.get(want)
                 else:
                     spk = addr_spk(p[1])
                 lst = spk_txs(spk) if spk else []
