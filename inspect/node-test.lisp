@@ -2999,6 +2999,62 @@
                   (check "v7: the same judge does not excuse the one over the ungrounded arm"
                          (not (nd::rebuilt-confiscation-p fresh id with-d :updates updates))))))))))))
 
+;;; Regtest 1211-002456 (rearm): a non-conforming update reaches ENTER-DISPUTE from the replica lane
+;;; (REPORT-NON-CONFORMING) while another member's proof of it reaches it from the main worker
+;;; (HANDLE-OPERATOR-FRAUD).  Unserialised, both found no fork and each made and entered its own:
+;;; the drive armed one, the next pass armed the other at the same sequence, and the peers' copy of
+;;; our fork (the first arm) never chained to our round-2 re-arm.  MAKE-FORK is slowed so the two
+;;; callers overlap every time.
+(with-gate ("enter-dispute: two concurrent callers on one ledger open one fork, entered once")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (chain (make-hash-table :test #'equalp))
+         (cf (lambda (txid vout) (let ((v (gethash (cons (coerce txid 'list) vout) chain))) (and v (list :value-sats v :confirmations 3)))))
+         (pf (lambda (txid vout scan-from) (declare (ignore scan-from))
+               (let ((v (gethash (cons (coerce txid 'list) vout) chain)))
+                 (list :created 1 :value-sats (or v 1) :spend (if v :unspent :before)))))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
+         (la (nd:open-ledger a :reserves-id "genesis:enter-race" :reserves 15600000 :collateral 23400000))
+         (id (nd:record-id-hex la))
+         (nd::*drive-dispute-on-enter* nil))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (setf (gethash (cons (coerce (u:sha256 (u:ascii->bytes "enter-race")) 'list) 0) chain) (floor (+ 15600000 23400000) 1000))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (u:ascii->bytes "enter-race")) :funding-vout 0 :amount-msats 15600000
+                          :collateral-msats 23400000 :expiry-blocks 100)
+    (let ((saved *height*)
+          (lvs (lg:ledger-sequence (nd:record-ledger la))))
+      (setf *height* (+ (lg:ledger-quorum-expiry (nd:record-ledger la)) 10))
+      (sb-int:encapsulate 'nd::make-fork 'slow (lambda (f &rest args) (sleep 0.3) (apply f args)))
+      (unwind-protect
+           (let* ((results (make-array 2 :initial-element nil))
+                  (threads (loop for i below 2
+                                 collect (let ((i i))
+                                           (bt:make-thread (lambda ()
+                                                             (setf (aref results i)
+                                                                   (handler-case (nd:enter-dispute b la lvs :reason "quorum_expired")
+                                                                     (error (e) e))))
+                                                           :name "enter-race")))))
+             (mapc #'bt:join-thread threads)
+             (let ((f (nd:find-fork b id (nd:node-pubkey b))))
+               (check "both callers return a fork, neither an error"
+                      (every (lambda (r) (typep r 'nd::record)) results) (coerce results 'list))
+               (check "both callers return the same fork, the one in the table"
+                      (and f (eq (aref results 0) f) (eq (aref results 1) f)))
+               (check-equal "that fork holds exactly one DisputeEnter"
+                            (count-if (lambda (u) (and (equalp (up:update-operator-id u) (nd:node-pubkey b))
+                                                       (eq (op:operation-type (op:decode-operation (up:update-message u))) :dispute-enter)))
+                                      (nd::fork-own-pool f (nd:node-pubkey b)))
+                            1)
+               ;; The arm that follows lands once, on the fork the peers hold.
+               (nd:arm-dispute b f)
+               (check-equal "the arm is at the sequence after the one DisputeEnter"
+                            (up:update-seq (nd::tip f)) (+ lvs 2))))
+        (sb-int:unencapsulate 'nd::make-fork 'slow)
+        (setf *height* saved)))))
+
 ;;; DEP-06 Phase 4: a voter that did not broadcast the re-arm spend follows it into the next round
 ;;; from the chain.  FOLLOW-REARM-SPEND once asked the spender for (txid 0), not (txid . 0), and
 ;;; read the spend's :tx hex as a parsed tx, so only the voter that broadcast it ever registered

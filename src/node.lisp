@@ -5636,17 +5636,41 @@
   (cond ((and accused33 (equalp accused33 us)) "the proof accuses us")
         ((and operator33 (equalp operator33 us)) "we operate the ledger")))
 
-(defun enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
+(defvar *enter-locks* (make-hash-table :test #'equalp))
+(defvar *enter-locks-lock* (bt:make-lock "enter-locks"))
+
+(defun enter-lock (node id-hex)
+  "One recursive lock per (node, disputed ledger), held across ENTER-DISPUTE."
+  (let ((key (cons (node-pubkey node) id-hex)))
+    (bt:with-lock-held (*enter-locks-lock*)
+      (or (gethash key *enter-locks*) (setf (gethash key *enter-locks*) (bt:make-recursive-lock "enter-dispute"))))))
+
+(defun enter-dispute (node rec last-valid-seq &rest args &key reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "We are a quorum member of REC's ledger and have grounds: fork it and publish DisputeEnter.  A
    punitive one carries its proof (FRAUD-PROOF, or the broadcast being handled) as TLV 345, so an
-   arm on our fork has grounds a cosigner can judge from the fork alone (DEP-03 §Grounded arms)."
+   arm on our fork has grounds a cosigner can judge from the fork alone (DEP-03 §Grounded arms).
+   One caller at a time per ledger (ENTER-LOCK): a non-conforming update reaches it from the
+   replica lane (REPORT-NON-CONFORMING) while the proof another member broadcast for the same
+   update reaches it from the main worker (HANDLE-OPERATOR-FRAUD).  Unserialised, both found no
+   fork, both made one and committed the same DisputeEnter on it; the table kept one, the drive
+   armed the other, and the next pass armed the table's again at the same sequence with a later
+   block: two different seq-N arms of ours on the relays, peers keeping the first, and every
+   later update of our fork (a round-2 re-arm) chained to the one they never accepted and held
+   aside (regtest 1211-002456, rearm: cld364 and cld1389, seq 10 at 71623 then 71624; neither
+   voter's round-2 lottery held the other's arm, each refused the other's re-arm spend)."
+  (declare (ignore reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof))
+  (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
+    (apply #'%enter-dispute node rec last-valid-seq args)))
+
+(defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
+  "ENTER-DISPUTE, under its lock."
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
   ;; end (its lottery, and any re-arm round, are what remain).  A restart forgot this: its forks
   ;; had yielded, so the ledger looked undisputed and expired, and the node opened a second
   ;; dispute on the dead vault (signet soak 2026-11-07, 751e6951).
   (when (reserves-confiscated-p node rec)
     (note-dispute node (record-id-hex rec) "not disputing (~a): its vault was confiscated" reason)
-    (return-from enter-dispute nil))
+    (return-from %enter-dispute nil))
   ;; DEP-06 §Enter, whatever the caller: never a fork of a ledger we operate (its current operator
   ;; key is ours) or on a proof against us.  Every caller already asks (not record-owned-p) and
   ;; quorum membership of its own replica; this is the one place they meet.
@@ -5655,7 +5679,7 @@
     (when why
       (note-dispute node (record-id-hex rec) "not disputing (~a): ~a; an operator never disputes its own ledger"
                     reason why)
-      (return-from enter-dispute nil)))
+      (return-from %enter-dispute nil)))
   (let ((stale (find-fork node (record-id-hex rec) (node-pubkey node))))
     ;; re-entry: our later DisputeEnter supersedes it, which ends none of its pledges
     (when (and stale (not (fork-live-p node stale))) (retire-fork node stale :superseded t)))
@@ -5679,7 +5703,7 @@
         (setf (gethash (fork-key (record-id-hex rec) (node-pubkey node)) (node-ledgers node)) view)
         (commit-update node view enter)
         (drive-dispute-now node view)
-        (return-from enter-dispute view))))
+        (return-from %enter-dispute view))))
   ;; One DisputeEnter per dispute: a live fork that already entered keeps the grounds it entered
   ;; on (a second, groundless one would be its latest and lose them, DEP-03 §Grounded arms).
   (let ((live (find-fork node (record-id-hex rec) (node-pubkey node))))
@@ -5688,7 +5712,7 @@
                  (and u (or (null (dispute-grounds-json fraud-proof-hash fraud-proof))
                             (op:field o :fraud-proof)
                             (expiry-reason-p (op:field o :reason))))))
-      (return-from enter-dispute live)))
+      (return-from %enter-dispute live)))
   (let ((fork (or (find-fork node (record-id-hex rec) (node-pubkey node))
                   (make-fork node rec last-valid-seq (node-pubkey node)))))
     (commit-update node fork (new-update node fork (punitive-enter-op last-valid-seq reason anchor-block-hash anchor-block-height
