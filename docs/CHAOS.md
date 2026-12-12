@@ -209,3 +209,26 @@ Build references: cl next-deploy9 = 6b378e9, deposits-rust next-deploy9 = eb7bbb
 | **A redeploy started the idle red-team pool (cld7–55)**: 0 CPU but ~75 GB RSS | Dec 11 | **Fixed** operationally (stopped; the attack loops wake them) |
 | **A mainnet miner (`scruple`, 48 threads, nice 19) and other jobs share the host**; load ~85–105 on 116 cores with the deposits slice at ~4–10 | Dec 11 | **Note:** deposits runs in `deposits.slice`, CPUQuota 6400% |
 | **proof-lag ran 4.6x slower in one run** (571 s vs 124 s), its ledger forming 9 min after start on a freshly brought-up network | Dec 9 | **Unexplained;** later runs 190–257 s |
+
+### Found while writing the seven new red-team scenarios (branch `redteam-new`, Dec 12)
+
+Scenarios and their open protocol options are in ADVERSARIAL.md and REDTEAM.md; these are the findings.
+
+| Finding | Seen | Status |
+|---|---|---|
+| **Arm equivocation is undetected in both implementations and the spec has no tie-break.** cl keeps the first sibling it receives (`ingest-member-update` hold-aside); Rust keeps both, reads them in relay order and `pick_round_arms` takes the last, and both count against MAX_ARMS. Manifests name arms by (armer, seq), ambiguous here. The Equivocation proof covers only the base operator (cl `accused-operates-p`, Rust `find_equivocation`) | Dec 12 | **Open, needs a ruling:** scenario `arm-equivocate` (known-open) |
+| **cl never performs the acquisition rotation** the spec owes after a DisputeAcquire (DEP-20, DEP-06); Rust does (`auto_rotate_to_quorum`). A manual `(:begin-quorum)` fails "already spent; not rotating" because `rotate-vault` reads the pre-fork vault. This is why signet A, C, E, G, I, K sit in their winners' custody (cld2, cld3, cld6, cld1, cld3, cld1). No deadline and no depositor exit exist | Dec 12 | **Open, needs a ruling:** scenario `quorum-freeze` (known-open) |
+| **Deposed operators log "TRANSFER-FAIL not cosignable at TIER3" every 30 s**: `append-operation` checks the tier before custody-moved | Dec 12 | **Open** (log noise) |
+| **Expiry-dispute timing differs**: Rust waits until expiry+720 (`DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS`), cl until expiry+3; Rust also rescues itself automatically | Dec 12 | **Note** (policy, not enforced) |
+| **Cosign catch-up was unbounded in both implementations**: cl caught up over any gap after up to a 10 s tip wait, stalling its single cosign lane; Rust eb7bbb0's still-stale path reset its backoff per request | Dec 12 | **Fixed** (`redteam-new`: gap 1–4 only, one fetch per ledger in flight, at most one per 2 s; DEP-05 "Catching up to answer"; vector `catchup_gate.json` 9507d49e…). Scenario `catchup-amplify` |
+| **Rust's reimport walk could be steered by unsigned branches**: children linked by previous_hash only, signature validation counted non-zero bytes, `REIMPORT_MAX_EXCLUSIONS` 16 so 17+ bad branches exhausted it every cycle | Dec 12 | **Fixed** (Rust d443161, ae940ee). **Open:** a stranger branch opening with its own DisputeEnter+DisputeAcquire is still linked (no membership check); other relay fetchers (main_loop ~760, `adopt_owned_updates`) and the CLI walks skip signature checks; a stranger LedgerOpen whose key sorts first could become "genesis operator" (pre-existing); a Batch-wrapped DisputeEnter would not be recognised (unchecked) |
+| **cl, inferred and untested**: an uncosigned newer sibling sorted first could repeatedly stop catch-up ("catch-up on ~a stopped at seq ~a") | Dec 12 | **Open** |
+| **A CLOSED subscription was ignored**: cl fetches waited out 5 s and a CLOSED live subscription stayed dead until reconnect | Dec 12 | **Fixed** in cl (cl-nostr f05d1c1). **Open in Rust**: nostr-relay-pool 0.37 ignores CLOSED; a fetch waits its full timeout, the 60 s refresh bounds the live case |
+| **The late re-arm claims the latest arm of the round** in both implementations, while the cut and manifests count the in-window arm; no test pinned it | Dec 12 | **Open, needs a ruling:** scenario `window-edge-late` (known-open) |
+| **`sbcl --script redteam/scenarios.lisp --list` without `--` started a full run** (`*posix-argv*` has `--` only when typed) | Dec 12 | **Fixed** (`redteam-new`) |
+| **`inspect/node-test.lisp` called `(report)`, which quits, before the h_L gate added in d390361**, so that gate never ran | Dec 12 | **Fixed** (`redteam-new`: it passes, 8 checks; `(report)` is last) |
+| **`*switches*` resets only some adversary knobs**; `:invert-arm-selection`, `:rearm-sign-only`, `:yield-win` and others rely on each script's trap | Dec 12 | **Open** (`:hold-rearm-until`, `:late-rearm` added) |
+| **Rust error text**: conformance.rs says "expiry block ≤ current height" but the rule is `<` | Dec 12 | **Open** (cosmetic) |
+| **Pre-existing cl compile warnings**: unused `NSPINS` in `dormancy-migration`, "not a NUMBER" in fraud.lisp `VERIFY-UNCREDITED-ONCHAIN`, unused `HEIGHT`/`LEDGER`/`PATH`, cl-consensus warnings | Dec 12 | **Open** |
+| **Rust housekeeping**: the crate has 166 `cargo fmt` diffs, so a blanket `cargo fmt` reformats unrelated code; members more than 4 behind no longer queue a background fetch through the cosign path (about ten other paths still do) | Dec 12 | **Note** |
+| **Update events carry no `p` tag**, so the relay cannot target one at a single reader | Dec 12 | **Note** (harness limitation) |
