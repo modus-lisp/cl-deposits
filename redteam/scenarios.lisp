@@ -11,6 +11,12 @@
 ;;;;       contagion   proofs it provokes dispute SOAK ledgers (the signers' / operator's own)
 ;;;;       disruptive  stops and restarts nodes
 ;;;;       slow        > 15 min
+;;;;       known-open  a regression test for an attack that is NOT closed yet: it asserts the
+;;;;                   property we want, and fails today for a reason its note names.  Its FAIL or
+;;;;                   TIMEOUT is reported as KNOWN-OPEN and does not count against the run; its
+;;;;                   PASS is reported as PASS with a reminder to drop the tag (the gap closed, or
+;;;;                   the scenario stopped testing it: read the log).  SKIP and INVALID stay as they
+;;;;                   are, and `--tags known-open` runs just these.
 ;;;; Default order: safe, then contagion, then disruptive.  Mind the soak: a contagion
 ;;;; scenario confiscates soak ledgers, which soak-rotate must then replace.
 ;;;;
@@ -159,9 +165,29 @@
    (make-sc :name "dereliction" :script "attack-dereliction.sh" :ledger-var "REDTEAM_D"
             :timeout 3600 :tags '(:contagion :slow))
    (make-sc :name "rollback-depth" :script "attack-rollback-depth.sh" :ledger-var "REDTEAM_R"
-            :timeout 2400 :tags '(:contagion :disruptive :slow))))
+            :timeout 2400 :tags '(:contagion :disruptive :slow))
+   ;; 2026-12 red-team round (docs/REDTEAM.md §"2026-12: seven scenarios"; ADVERSARIAL.md rows).
+   (make-sc :name "nonce-window" :script "check-nonce-window.sh" :ledger-var "REDTEAM_NW"
+            :timeout 1500 :tags '(:safe) :note "DEP-17: 864-block window edge, a GC'd nonce replayed, a nonce flood")
+   (make-sc :name "hostile-relay" :script "check-hostile-relay.sh" :ledger-var "REDTEAM_HR"
+            :timeout 1800 :tags '(:safe) :note "REQ CLOSED / reorder / drop, one ledger; needs this tree's beacon-relay.lisp loaded")
+   (make-sc :name "catchup-amplify" :script "check-catchup-amplify.sh" :ledger-var "REDTEAM_CU"
+            :timeout 1200 :tags '(:safe) :note "cosign requests ahead of the members: relay REQs bounded (catchup_gate.json)")
+   (make-sc :name "invalid-branch" :script "check-invalid-branch.sh" :ledger-var "REDTEAM_IB"
+            :timeout 1800 :tags '(:disruptive) :note "21 deeper invalid branches; ref7 restarted to reimport past them")
+   (make-sc :name "window-edge" :script "check-window-edge.sh" :ledger-var "REDTEAM_WE"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow) :note "round-2 arms exactly at o and o+w, mixed voters")
+   (make-sc :name "window-edge-late" :script "check-window-edge.sh" :ledger-var "REDTEAM_WEL"
+            :env '("MODE=late" "WAIT=1800") :timeout 7200 :tags '(:contagion :disruptive :slow :known-open)
+            :note "DEP-06 late-rearm residual: the claim spends the latest arm's pledge, not the counted one's (needs a ruling)")
+   (make-sc :name "arm-equivocate" :script "check-arm-equivocate.sh" :ledger-var "REDTEAM_AE"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow :known-open)
+            :note "two DisputeArmed at one fork seq split the voters; no tie-break in DEP-03/06 (needs a ruling)")
+   (make-sc :name "quorum-freeze" :script "check-quorum-freeze.sh" :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow :known-open)
+            :note "an expiry winner owes an acquisition rotation; a cl winner never makes one (needs a deadline ruling + cl work)")))
 
-(defparameter *switches* '(:blind-relay :cosign-blind :ignore-fraud :ignore-requests :lag-replica :mute :sign-invalid :spend-pledge :theft-sign :withhold-reveal))
+(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :sign-invalid :spend-pledge :theft-sign :withhold-reveal))
 
 ;;; --- the devnet, as devnet/_common.sh describes it -------------------------------------
 
@@ -286,6 +312,10 @@
                             (list "-c" (format nil "source devnet/_common.sh >/dev/null 2>&1; for n in $(sort -u ~a); do stop_cld \"$n\" >/dev/null 2>&1 & done; wait" minted))
                             :directory *src* :output nil :error nil)))
     (let ((v (verdict log exit)) (dt (- (now) t0)))
+      (when (member :known-open (sc-tags sc))
+        (case v
+          ((:fail :timeout) (setf v :known-open))
+          (:pass (format t "(known-open scenario PASSED: if the log shows the attack landed, the gap is closed; drop the tag) "))))
       (format t "~a  ~ds~%" v dt)
       (unless (eq v :pass) (dolist (l (excerpt log)) (format t "     | ~a~%" (subseq l 0 (min 160 (length l))))))
       (list (sc-name sc) v dt exit log))))
@@ -342,8 +372,15 @@
             (error (e) (format t "~&could not write summary.tsv: ~a~%" e)))
           (format t "~%~28a ~8a ~6a~%" "scenario" "verdict" "secs")
           (dolist (r results) (format t "~28a ~8a ~6d~%" (first r) (second r) (third r)))
-          (let ((bad (count-if-not (lambda (r) (member (second r) '(:pass :skip))) results)))
-            (format t "~%~d passed, ~d not; logs in ~a~%" (count :pass results :key #'second) bad dir)
+          (let ((bad (count-if-not (lambda (r) (member (second r) '(:pass :skip :known-open))) results))
+                (open (count :known-open results :key #'second)))
+            (format t "~%~d passed, ~d not~[~:;, ~:*~d known-open (not counted)~]; logs in ~a~%" (count :pass results :key #'second) bad open dir)
             (if (zerop bad) 0 1)))))))
 
-(sb-ext:exit :code (main (rest (member "--" sb-ext:*posix-argv* :test #'string=))))
+;; `sbcl --script redteam/scenarios.lisp --list` (no "--") used to find no arguments at all and
+;; start a FULL RUN against the devnet: under --script, *POSIX-ARGV* is ("sbcl" ARGS...), with
+;; the "--" only when it was typed.
+(sb-ext:exit :code (main (let ((a sb-ext:*posix-argv*))
+                           (if (member "--" a :test #'string=)
+                               (rest (member "--" a :test #'string=))
+                               (rest a)))))

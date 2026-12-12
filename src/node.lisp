@@ -188,6 +188,9 @@
   (parent nil)                                 ; a DISPUTE-VIEW's node: whose records judge an arm's grounds
   (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict . why)
   (refused (make-hash-table :test #'equal :synchronized t))   ; ledger id -> seq whose update the rules rejected
+  ;; DEP-05 §Cosign Rounds, catching up to answer: replica key -> (inflight-p . start-ms) of the
+  ;; last relay catch-up a cosign request started (CATCHUP-ADMIT-P; vector catchup_gate.json).
+  (cosign-catchups (make-hash-table :test #'equal :synchronized t))
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
   (tx-confs-fn nil)                            ; (lambda (txid)) -> confirmations (0 in the mempool), or NIL when unknown
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
@@ -2620,6 +2623,43 @@
                   (subseq (bytes->hex (record-fork-operator fork)) 0 8) (up:update-seq u) e)
             (return n)))))))
 
+;;; DEP-05 §Cosign Rounds, catching up to answer (red team catchup-amplify, 2026-12-12).  A cosign
+;;; request is unauthenticated until its update is checked (its Nostr author may be a delegate's
+;;; key, DEP-04), so a member that fetched the relay for every request ahead of its replica let
+;;; anyone turn requests into relay load on the one cosigner lane.  It fetches only a short gap
+;;; (further behind is a resync: the gap triggers and the startup catch-up do that), one fetch per
+;;; replica at a time, and at most one per replica every +CATCHUP-MIN-INTERVAL-MS+.
+
+(defconstant +catchup-max-gap+ 4 "The most updates a cosign request fetches to answer.")
+(defparameter +catchup-min-interval-ms+ 2000 "Least time between two cosign catch-ups of one replica.")
+
+(defun catchup-admit-p (have need inflight last-ms now-ms)
+  "Whether a member whose replica's next sequence is HAVE fetches the relays to answer a cosign
+   request for sequence NEED: 1 <= NEED - HAVE <= +CATCHUP-MAX-GAP+, no catch-up of this replica
+   INFLIGHT, and none started at LAST-MS (NIL: never) within +CATCHUP-MIN-INTERVAL-MS+ of NOW-MS.
+   Pure; vector catchup_gate.json, shared with deposits-rust (cosign.rs, catchup_admit)."
+  (and (< have need) (<= (- need have) +catchup-max-gap+)
+       (not inflight)
+       (or (null last-ms) (>= (- now-ms last-ms) +catchup-min-interval-ms+))))
+
+(defun %now-ms () (floor (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+
+(defun cosign-catch-up (node rec need)
+  "Catch REC up to answer a cosign request for NEED, when CATCHUP-ADMIT-P allows; T if it fetched."
+  (let* ((key (if (record-fork-p rec)
+                  (concatenate 'string (record-id-hex rec) ":" (bytes->hex (record-fork-operator rec)))
+                  (record-id-hex rec)))
+         (table (node-cosign-catchups node))
+         (have (1+ (lg:ledger-sequence (record-ledger rec))))
+         (now (%now-ms)))
+    (when (sb-ext:with-locked-hash-table (table)
+            (let ((st (gethash key table)))
+              (when (catchup-admit-p have need (car st) (cdr st) now)
+                (setf (gethash key table) (cons t now)))))
+      (unwind-protect (progn (catch-up-to node rec (1- need)) t)
+        (sb-ext:with-locked-hash-table (table)
+          (setf (car (gethash key table)) nil))))))
+
 (defun catch-up-to (node rec seq)
   "Bring REC to SEQ from the relays: the operator's chain, or a fork's by its operator."
   (if (record-fork-p rec) (catch-up-fork node rec seq) (catch-up node rec)))
@@ -2750,7 +2790,13 @@
                (unless (record-fork-p rec) (check-not-deposed node rec))
                ;; DEP-02: our tip is only a bound.  A height a little above it we wait for (the
                ;; operator saw a block before we did); the hash is never judged against our chain.
-               (let ((ours (loop repeat *cosign-tip-wait-seconds* while (> block-height (height node)) do (sleep 1)
+               ;; Only a height within the tolerance is worth waiting for: one further above is
+               ;; refused below whatever arrives in the wait, and the wait held the one cosigner
+               ;; lane *COSIGN-TIP-WAIT-SECONDS* per request (red team catchup-amplify).
+               (let ((ours (loop repeat *cosign-tip-wait-seconds*
+                                 while (and (> block-height (height node))
+                                            (<= (- block-height (height node)) *cosign-height-tolerance*))
+                                 do (sleep 1)
                                  finally (return (height node)))))
                  (when (plusp ours)
                    (when (> (- block-height ours) *cosign-height-tolerance*)
@@ -2758,7 +2804,7 @@
                    (when (> (- ours block-height) *cosign-height-tolerance*)
                      (fail "block_height ~a is more than ~a below our tip ~a" block-height *cosign-height-tolerance* ours))))
                (when (> seq (1+ (lg:ledger-sequence ledger)))
-                 (catch-up-to node rec (1- seq)))
+                 (cosign-catch-up node rec seq))
                (unless (= seq (1+ (lg:ledger-sequence ledger)))
                  (fail "expected seq ~a" (1+ (lg:ledger-sequence ledger))))
                (unless (equalp prev (lg:ledger-chain-tip ledger)) (fail "chain mismatch: not our tip"))
@@ -5917,6 +5963,46 @@
       (commit-update node fork u)
       (log! node "ADVERSARY: backdated round-1 re-arm of ~a at height ~a (tip ~a), pledge ~a:~a"
             (subseq id-hex 0 8) (up:update-block-height u) (height node) (txid-hex (first p)) (second p))
+      u)))
+
+(defun arm-sibling (node id-hex &key height replacement)
+  "Testing only (redteam/check-arm-equivocate.sh; docs/ADVERSARIAL.md §Arm equivocation, unruled):
+   a SECOND DisputeArmed at the sequence of our fork's latest arm of ID-HEX, a sibling of it (same
+   sequence, same previous_hash, same round and commitment) that differs in what the cut reads:
+   its signed HEIGHT (default the arm's own) and its declared pledge REPLACEMENT (txid vout sats;
+   default the arm's own).  Signed and published, never applied: our own fork keeps the first.
+   Fails when the fork's tip is not that arm (a sibling of anything later would chain elsewhere).
+   The update it published."
+  (let* ((fork (or (find-fork node id-hex (node-pubkey node)) (fail "no fork of ~a" (subseq id-hex 0 8))))
+         (arm (or (fork-op fork :dispute-armed) (fail "no arm on our fork of ~a" (subseq id-hex 0 8))))
+         (o (op:update-op arm)))
+    (unless (eq arm (tip fork))
+      (fail "our fork of ~a has moved past its latest arm (seq ~a, tip ~a)" (subseq id-hex 0 8)
+            (up:update-seq arm) (up:update-seq (tip fork))))
+    (let* ((h (or height (up:update-block-height arm)))
+           (p (or replacement (list (op:field o :replacement-collateral-txid) (op:field o :replacement-collateral-vout)
+                                    (op:field o :replacement-collateral-amount))))
+           (sib (%strip-nil-fields
+                 (list :type :dispute-armed :armed-block h
+                       :commitment-hash (op:field o :commitment-hash)
+                       :target-reserves (op:field o :target-reserves)
+                       :replacement-collateral-txid (first p)
+                       :replacement-collateral-vout (second p)
+                       :replacement-collateral-amount (third p)
+                       :rearm-round (op:field o :rearm-round))))
+           (u (up:make-signed-update :operator-id (node-pubkey node) :ledger-id (hex->bytes id-hex)
+                                     :seq (up:update-seq arm) :prev-hash (up:update-prev-hash arm)
+                                     :message (op:encode-operation sib) :block-height h
+                                     :block-hash (if (= h (up:update-block-height arm)) (up:update-block-hash arm) (block-hash-at node h)))))
+      (when (equalp (up:content-hash u) (up:content-hash arm))
+        (fail "the sibling would equal the arm: give a different :height or :pledge"))
+      (up:sign-operator u (node-priv node))
+      (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))
+      (log! node "ADVERSARY: arm sibling on ~a at seq ~a (round ~a): height ~a (arm's ~a), pledge ~a:~a (arm's ~a:~a)"
+            (subseq id-hex 0 8) (up:update-seq u) (or (op:field o :rearm-round) 1) h (up:update-block-height arm)
+            (and (first p) (txid-hex (first p))) (second p)
+            (and (op:field o :replacement-collateral-txid) (txid-hex (op:field o :replacement-collateral-txid)))
+            (op:field o :replacement-collateral-vout))
       u)))
 
 ;;; DEP-03 §"The dispute": which DisputeEnters are this dispute.  A disputant may hold an older

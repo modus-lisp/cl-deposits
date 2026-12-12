@@ -1100,3 +1100,38 @@ implementations, and a shared vector.
   - cl drives each dispute on its own thread, at most 3 per node, live disputes first.
   - cl reaches bitcoind over JSON-RPC instead of forking `bitcoin-cli`: about 175 ms per call
     before, under 1 ms now.
+
+### 2026-12-12 — seven scenarios: arm equivocation, invalid branches, quorum freeze, catch-up amplification, nonce window, window edges, a hostile relay
+
+Written and checked offline (`bash -n`, `run-all.sh --list`, the cl gate suite, `cargo test --workspace`);
+**none has been run on a devnet yet**. All are in `*scenarios*`, so `run-all.sh` runs them by default.
+Rows with the evidence and the fix options are in docs/ADVERSARIAL.md.
+
+| scenario | script | expected today | what PASS means |
+|---|---|---|---|
+| `nonce-window` | check-nonce-window.sh | PASS | expiry tip+1008 commits, tip+1009 is refused `ExpiryBeyondWindow` (W and H parsed from the refusal); a replay after its nonce entry was dropped is refused as expired; 40 transfers stay fast |
+| `hostile-relay` | check-hostile-relay.sh | PASS on cl, Rust slower in phase a | >= 80% of transfers commit while (a) ~70% of the ledger's REQs are CLOSED, (b) one member's events are jittered 0-20 s, (c) one member is censored; full recovery in 300 s |
+| `catchup-amplify` | check-catchup-amplify.sh + catchup-spam.lisp | PASS with this round's fixes | 20 cosign requests/s ahead of the members raise relay REQs by at most 2/s per member; transfers commit in <= 30 s; members stay under 1.5 cores |
+| `invalid-branch` | check-invalid-branch.sh + invalid-branch.lisp | PASS with deposits-rust d443161 + ae940ee | 21 deeper invalid branches; ref7 restarted reimports past them; every replica at the tip; at most one reimport failure line |
+| `window-edge` | check-window-edge.sh | PASS | arms at exactly o and o+w; the tier-0 re-arm spend is signed by the reference voter |
+| `window-edge-late` | check-window-edge.sh `MODE=late` | **KNOWN-OPEN** | round 2's claim spends the counted arm's pledge, not a late arm's |
+| `arm-equivocate` | check-arm-equivocate.sh | **KNOWN-OPEN** | two DisputeArmed at one fork seq, held differently by two voters; round 2 still re-arms |
+| `quorum-freeze` | check-quorum-freeze.sh | **KNOWN-OPEN** (cl winner) | a lottery winner of an expired quorum records its acquisition rotation within 144 blocks |
+
+Each script FAILs as "proves nothing" when its precondition did not happen (no split, arm not at the
+boundary height, relay ignores REQ rules, branches not published, spammer sent too little).
+
+Before running on regtest:
+- **Restart the relay** on this tree's `devnet/beacon-relay.lisp`; it gained REQ refusal rules
+  (`req`, `tagval`, `p`, `kind`, `until`). `hostile-relay` refuses to run against an old relay.
+- **Rebuild the reference nodes** at deposits-rust `redteam-new` (07a12bf, d443161, ae940ee) for
+  `catchup-amplify` and `invalid-branch`; restart cl nodes for the catch-up gate and the new controls.
+- New cl controls, testing only: `(:arm-sibling :ledger L [:height H] [:pledge "txid:vout:sats"])`,
+  `(:arm-of :ledger L :by PUBKEY-PREFIX)`, `(:arm … :round R)`; `(:tip)` now also reports `:quorum`
+  and `:owned`. `devnet/hostile-wallet.lisp`: `HOSTILE_NONCE`, action `exit`.
+- `*switches*` now also clears `:hold-rearm-until` and `:late-rearm` after each scenario.
+
+Harness fixes found on the way: `sbcl --script redteam/scenarios.lisp --list` (no `--`) ignored the
+flag and started a **full run against the devnet** (fixed: arguments are taken with or without `--`);
+`inspect/node-test.lisp` called `(report)`, which quits, before the h_L gate added in d390361, so that
+gate never ran (it passes; `(report)` is last now; nodes gate 918 -> 945 checks).
