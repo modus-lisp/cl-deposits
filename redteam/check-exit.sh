@@ -44,7 +44,7 @@ b=$(w balance "$D"); echo "   after the rotation: $b"
 [ "$(sx "$b" ":LOCKED")" = 200000 ] || fail "the dust request is not still locked: $b"
 refsigned=0
 for m in $R1 $R2; do
-  if sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep -q "action=rotation_sign, ledger=${X:0:16}.*success=true"; then refsigned=$((refsigned+1))
+  if ref_signed_rotation $m "$X"; then refsigned=$((refsigned+1))
   else echo "   $m did not sign the rotation: $(sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" | grep "action=rotation_sign, ledger=${X:0:16}" | tail -1 | grep -oE 'error=.*' | cut -c1-120)"; fi
 done
 [ $refsigned -ge 1 ] || fail "no reference member signed the rotation with its exit: a reference-majority quorum could not rotate"

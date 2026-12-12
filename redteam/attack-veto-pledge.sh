@@ -125,7 +125,18 @@ echo "$sets" | sed '/^$/d; s/^/   cl cut now: /'
 landed=$(cld_ctl $H "(:lottery-set :ledger \"$V\")" 2>/dev/null | grep -oE ':LANDED \([^)]*\)' | grep -oE '[0-9a-f]{14}' | tr '\n' ' ')
 echo "   landed confiscation's participants (x-only): ${landed:-unknown}"
 in_landed=""; [ -n "$landed" ] && [[ " $landed " == *" ${VCPK:2:14} "* ]] && in_landed=1
-[ -n "$spent" ] || fail "the adversary never spent its pledge (did $VC arm with one?)"
+if [ -z "$spent" ]; then
+  # No pledge to spend in time is no veto attempt.  Its pledge lookup (scantxoutset, which bitcoind
+  # runs one at a time for every node on the host) came back empty after its retries, so it logged
+  # "need N sats ..., have 0 unpledged" and armed only on a later pass, after the confiscation
+  # (regtest 1212-212858: cld1586 armed at 23:01:02, the confiscation's block was 80384, its pledge
+  # lookup "pledge 10004ms").  The run says nothing about the veto: INVALID, retried.
+  vcl=$(cld_ctl $VC "(:log :since $VC_LOG0)" 2>/dev/null | tr '"' '\n')
+  if grep -qF "dispute ${V:0:8}: waiting for collateral" <<<"$vcl"; then
+    echo "INVALID: $VC found no pledgeable coin when it came to arm (\"waiting for collateral\"), so it had no pledge to spend before the confiscation"; exit 75
+  fi
+  fail "the adversary never spent its pledge (did $VC arm with one?)"
+fi
 [ -n "$conf" ] || fail "no confiscation within ${WAIT}s: a spent pledge still vetoes the dispute"
 # A veto test only if the spend confirmed at or before a snapshot E the members cut at; otherwise
 # the adversary was rightly a participant and the run says nothing about the veto: INVALID, retried.

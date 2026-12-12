@@ -62,9 +62,9 @@ bal() { bal_on "$1" "$X" "$2"; }
 [ "$(sx "$(bal w2 "$D2")" ":BALANCE")" = 3000000 ] || fail "the active deposit changed: $(bal w2 "$D2")"
 [ "$(sx "$(bal w3 "$D3")" ":BALANCE")" = 0 ] || fail "the migrated deposit was not debited on the source: $(bal w3 "$D3")"
 echo "   dormant and migrated deposits debited to zero; active deposit untouched"
-signed=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep -q "action=rotation_sign, ledger=${X:0:16}.*success=true" && signed=$((signed+1)); done
+signed=0; for m in $R1 $R2; do ref_signed_rotation $m "$X" && signed=$((signed+1)); done
 [ $signed -ge 1 ] || fail "no reference member signed the rotation carrying the spin-out"
-cos=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep "action=cosign_update, ledger=${X:0:16}" | tail -1 | grep -q "success=true" && cos=$((cos+1)); done
+cos=0; for m in $R1 $R2; do ref_cosigned $OP "$X" "$RT" $m && cos=$((cos+1)); done
 [ $cos -ge 1 ] || fail "no reference member cosigned the QuorumBegin recording the spin-out"
 echo "   reference members: $signed signed the rotation, $cos cosigned its QuorumBegin"
 # §8.3 receiver: credit the migrated deposit, then splice the migration output at the next rotation.
@@ -78,9 +78,9 @@ for i in 1 2 3; do r=$(cld_ctl $OP2 "(:begin-quorum :ledger \"$Y\")"); case "$r"
 expect "$r" "receiver begin-quorum"; mine 3 >/dev/null; sleep 10
 bcli getrawtransaction "$RT2" true | grep -q "\"txid\": \"$RT\"" || fail "the receiver's rotation $RT2 does not spend the migration output"
 echo "   receiver's rotation $RT2 splices the migration output in"
-sp=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep "action=rotation_sign, ledger=${Y:0:16}" | tail -1 | grep -q "success=true" && sp=$((sp+1)); done
+sp=0; for m in $R1 $R2; do ref_signed_rotation $m "$Y" && sp=$((sp+1)); done
 [ $sp -ge 1 ] || fail "no reference member signed the receiver's vault-script splice"
 echo "   reference members: $sp signed the vault-script splice"
-cos=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep "action=cosign_update, ledger=${Y:0:16}" | tail -1 | grep -q "success=true" && cos=$((cos+1)); done
+cos=0; for m in $R1 $R2; do ref_cosigned $OP2 "$Y" "$RT2" $m && cos=$((cos+1)); done
 [ $cos -ge 1 ] || fail "no reference member cosigned the receiver's splicing QuorumBegin"
 echo "PASS: dormant deposit spun out, small deposit migrated, credited and spliced in, across implementations."

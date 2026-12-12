@@ -15,7 +15,11 @@ trap 'disarm :theft-sign $C1; disarm :ignore-fraud $OP $C1 $H1 $H2 $H3 $H4' EXIT
 # a 900-block arm window.  So a Tier-1 theft needs an idle quorum: every member ignores fraud (the
 # expiry proof included) while the chain passes expiry + 720.  The vault watch is not a dispute and
 # still runs, so H4 must still report the theft.
-X=$(FORM_EXPIRY=6 form_ledger "${REDTEAM_RT:-RT}" $OP cltv-offset-v2 $C1 $H1 $H2 $H3 $H4) || exit 1
+# The current ruleset, not cltv-offset-v2: every ruleset has the same tiers (DEP-18, one reserves
+# family), but vault-spend proofs are a rule of anchor-ladder-v5 and later (fcbefaf, 2026-10-29).
+# A vault whose QuorumBegin names cltv-offset-v2 is never proven against (DEP-18 dormant), so H4's
+# watch judged the spend silently and the check could only time out (regtest 1212-212858).
+X=$(FORM_EXPIRY=6 form_ledger "${REDTEAM_RT:-RT}" $OP "" $C1 $H1 $H2 $H3 $H4) || exit 1
 arm :ignore-fraud $OP $C1 $H1 $H2 $H3 $H4
 echo "== mining past the ledger's expiry + 720 so Tier 1 opens"; mine 730 >/dev/null; sleep 10
 DEST=$(sx "$(cld_ctl $C1 '(:address)')" ":ADDRESS")

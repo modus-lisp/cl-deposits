@@ -6,7 +6,28 @@
 # $S/attack-landed.tsv, which the oracle requires before it judges a scheduled turn.  Outside a soak
 # turn (the regtest suite) a setup failure stays a FAIL: there it is a regression to see.
 SCENARIO_PHASE=
+# $S is the soak directory every helper below writes under (TAINTED, pubkey_of, form_ledger's rows).
+# A script that sourced this before setting it died at load under `set -u` ("S: unbound variable",
+# regtest 1212-212858: relabel FAIL in 0 s, every run since 32e758c, 2026-10-02).
+S=${S:-$CLD_ROOT/soak}
 setup_phase() { SCENARIO_PHASE=setup; }
+# ref_signed_rotation REF LEDGER — REF (a reference node) signed the rungs of LEDGER's rotation:
+# its INFO line "[rotation_sign] signed the N rungs of <ledger16>'s rotation".  Not "SEND response
+# ... success=true": deposits-rust logs a success at DEBUG since 2841d39 (2026-10-24), so that grep
+# could never match, and its last line for the ledger was a later refusal (the operator's
+# DRIVE-ROTATION-REBROADCAST re-asking after the broadcast: "vault outpoint is spent or unknown",
+# which is right).  Regtest 1212-212858: exit, splice and dormancy FAILed on it with both
+# reference members having signed.
+ref_signed_rotation() {
+  grep -qaE "\[rotation_sign\] signed the [0-9]+ rungs of ${2:0:16}'s rotation" "$CLD_ROOT/$1/node.log" 2>/dev/null
+}
+# ref_cosigned NODE LEDGER TXID REF — REF's cosignature is on the update of LEDGER that names TXID
+# (the QuorumBegin recording that rotation), in cl NODE's replica file.  A reference member's
+# successful cosign leaves no INFO line (see ref_signed_rotation); the cosignatures are the record.
+ref_cosigned() {
+  local f; f="$(cld_dir "$1")/ledger_${2:0:16}.json"
+  python3 -I "$CLD_SRC/redteam/cosigned-by.py" "$f" "$3" "$(pubkey_of "$4")" 2>/dev/null | awk 'NF > 2 { ok = 1 } END { exit !ok }'
+}
 fault_landed() {   # fault_landed LEDGER DETAIL... — the fault is on chain or on the relay
   SCENARIO_PHASE=attack
   [ -n "${ATTACK_NAME:-}" ] && echo "$(date +%s) $ATTACK_NAME $*" >>"$S/attack-landed.tsv"
