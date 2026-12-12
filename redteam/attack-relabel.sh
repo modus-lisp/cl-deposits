@@ -5,8 +5,8 @@
 # operates (A, cld1), at sequences A already has.  PASS = no member of A takes them
 # for an equivocation or a non-conforming update: no fraud proof on A, no fork.
 #   redteam/attack-relabel.sh [TARGET-LETTER] [OPERATOR]     default: A cld1
-source "$(dirname "$0")/../devnet/_common.sh"; source "$(dirname "$0")/_lib.sh"
-S="$CLD_ROOT/soak"; T=${1:-A}; OP=${2:-cld1}; WAIT=${WAIT:-60}
+source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$(dirname "$0")/_lib.sh"
+T=${1:-A}; OP=${2:-cld1}; WAIT=${WAIT:-60}
 TID=$(awk -F'\t' -v t="$T" '$1==t{print $2}' "$S/ledgers.tsv"); TS=${TID:0:8}
 # The operator's other ledgers: owned, signed by the same key, not the target.
 SRC=$(cld_ctl $OP "(:info)" | grep -oE '\(:ID "[0-9a-f]{64}" :OWNED T :SEQ [0-9]+' | grep -v "$TID" | sort -k6 -n | tail -1 | grep -oE '[0-9a-f]{64}')

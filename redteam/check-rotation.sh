@@ -47,7 +47,7 @@ NEW=$(cld_ctl $OP "(:vaults)" | grep -oE "\"$X\" \([^)]*\)" | grep -oE '[0-9a-f]
 [ "$NEW" = "$RT:0" ] || fail "the QuorumBegin names $NEW, not the rotation's output $RT:0"
 [ -n "$(bcli gettxout "$RT" 0)" ] || fail "the new vault $RT:0 is not unspent"
 signers=$(node_log $C1 | grep -c "signing the .* rungs of ${X:0:8}")
-echo "   rotation signed: cl member signed $signers; reference successes $(cat "$CLD_ROOT/$R1/node.log" "$CLD_ROOT/$R2/node.log" 2>/dev/null | grep -c "action=rotation_sign, ledger=${X:0:16}.*success=true")"
+echo "   rotation signed: cl member signed $signers; reference successes $(for m in $R1 $R2; do ref_signed_rotation $m "$X" && echo $m; done | wc -l)"
 echo "== mixed-quorum rotation on chain: $OLD -> $RT:0"
 # Leftovers: across every cl node's owned ledgers.
 leftover=0 legacy=0 checked=0

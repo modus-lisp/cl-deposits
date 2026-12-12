@@ -688,7 +688,7 @@
 ;;; inspect/vectors/dispute_scope.txt: DEP-03 §"The dispute", shared with deposits-rust
 ;;; (deposits-core/tests/dispute_scope_vector.rs).
 (with-gate ("dispute scope: only the current dispute's DisputeEnters count (shared vector)")
-  (let ((ups '()) (name nil) (cases 0) (keys (make-hash-table)))
+  (let ((ups '()) (withheld '()) (name nil) (cases 0) (keys (make-hash-table)))
     (flet ((key (c) (or (gethash c keys)
                         (setf (gethash c keys) (let ((k (make-array 33 :element-type '(unsigned-byte 8) :initial-element (char-code c))))
                                                  (setf (aref k 0) 2) k))))
@@ -713,8 +713,9 @@
                         (when cur (push (coerce (nreverse cur) 'string) out))
                         (nreverse out))
               do (cond ((or (null w) (char= (char (first w) 0) #\#)))
-                       ((string= (first w) "case") (setf name (second w) ups '()))
-                       ((string= (first w) "u")
+                       ((string= (first w) "case") (setf name (second w) ups '() withheld '()))
+                       ;; "w": built and chained like "u", but withheld from the input
+                       ((member (first w) '("u" "w") :test #'string=)
                         (let* ((who (char (second w) 0)) (seq (parse-integer (third w)))
                                (chain-at (lambda (pred) (let ((e (find-if pred (reverse ups))))
                                                           (if e (up:chain-hash (cdr e)) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))))
@@ -726,13 +727,14 @@
                                (u (up:make-signed-update :operator-id (key who) :ledger-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9)
                                                          :seq seq :prev-hash prev
                                                          :message (msg (fourth w) (and (fifth w) (parse-integer (fifth w)))))))
+                          (when (string= (first w) "w") (push (format nil "~a:~a" who seq) withheld))
                           (setf ups (append ups (list (cons (format nil "~a:~a" who seq) u))))))
                        ((string= (first w) "expect")
-                        (let* ((kept (nd::dispute-scope (mapcar #'cdr ups)))
+                        (let* ((kept (nd::dispute-scope (mapcar #'cdr (remove-if (lambda (e) (member (car e) withheld :test #'string=)) ups))))
                                (got (mapcar (lambda (k) (car (find k ups :key #'cdr))) kept)))
                           (incf cases)
                           (check-equal (format nil "dispute_scope ~a" name) got (rest w))))))))
-    (check-equal "every dispute_scope case ran" cases 5)))
+    (check-equal "every dispute_scope case ran" cases 7)))
 
 (defun permutations-or-shuffles (n)
   "Every permutation of 0..N-1 when N <= 6, else the identity, its reverse and 300 fixed shuffles
