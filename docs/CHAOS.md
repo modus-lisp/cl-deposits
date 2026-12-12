@@ -232,3 +232,23 @@ Scenarios and their open protocol options are in ADVERSARIAL.md and REDTEAM.md; 
 | **Pre-existing cl compile warnings**: unused `NSPINS` in `dormancy-migration`, "not a NUMBER" in fraud.lisp `VERIFY-UNCREDITED-ONCHAIN`, unused `HEIGHT`/`LEDGER`/`PATH`, cl-consensus warnings | Dec 12 | **Open** |
 | **Rust housekeeping**: the crate has 166 `cargo fmt` diffs, so a blanket `cargo fmt` reformats unrelated code; members more than 4 behind no longer queue a background fetch through the cosign path (about ten other paths still do) | Dec 12 | **Note** |
 | **Update events carry no `p` tag**, so the relay cannot target one at a single reader | Dec 12 | **Note** (harness limitation) |
+
+### Found running the 19 red-team scenarios absent since Nov 5 (regtest, Dec 12)
+
+11 passed and 7 failed; one failure was a Rust defect, the rest harness or stale expectations.
+
+| Finding | Seen | Status |
+|---|---|---|
+| **Rust lottery winners never claimed or yielded since Nov 24**: `fetch_lottery_updates` fetched only op types 1, 12, 45, 54, 57, and since edbe310 (Nov 24) an arm counts only if it chains back to its DisputeEnter. Rust forks carry QuorumAddMember (43) and ObligationRecord (106) between the two, so a Rust node's own arm was on no counted chain: "Could not find our DisputeArmed" every minute per ledger (ref6 177k lines on 53 ledgers, ref7 105k), no claim since Nov 23, pledges held forever. **Live on signet** (ref6 ~15/min after the redeploy) | Dec 12 | **Fixed** (Rust 09d591b: fetch every op a dispute fork carries, fall back to the whole chain on a gap; spec a13ebe7 DEP-03 "a reader MUST hold every update on the counted chain"; vector `dispute_scope.txt` 2951d8be…). Scenario `obligations`. Signet needs the redeploy. An earlier one-ledger-a-day case Nov 21–24 likely had a different cause |
+| **Harness success checks could never match since Rust 2841d39 (Oct 24)**, which moved Rust's `SEND response … success=true` to DEBUG; exit, splice and dormancy then quoted a later, correct refusal ("vault outpoint is spent or unknown") as the reason | Dec 12 | **Fixed** (cl a10a40a: `ref_signed_rotation`, `ref_cosigned` read Rust's INFO line and the QuorumBegin's cosignatures) |
+| **cl's `drive-rotation-rebroadcast` starts a second `sign-rotation-rungs` while the first is in flight**; the duplicate requests reach members after the broadcast and fail "only 1 of 4" | Dec 12 | **Open** (cl race) |
+| **Rust "vault outpoint is spent or unknown" doesn't say which** (here: spent in the mempool by our own rotation) | Dec 12 | **Open** (wording) |
+| **`attack-relabel.sh` sourced `_lib.sh` before setting `S`** (unbound under `set -u`) since Oct 2, so relabel never ran; its premise (ledger_id unsigned) is also stale since v2 signs it | Dec 12 | **Fixed** (cl a10a40a); premise **open** (PASS criterion still holds) |
+| **vault-recovery-tier seated its ledger under cltv-offset-v2**, which has no vault-spend proofs (DEP-18), so the watch correctly ignored the spend | Dec 12 | **Fixed** (cl a10a40a: current ruleset) |
+| **cl `bitcoin-cli-utxos-fn` returns NIL when bitcoind's single scan slot stays busy through 5 retries**, read as "have 0 unpledged": arms delayed ~1 min under load; veto-pledge's adversary armed too late | Dec 12 | **Open** (cl); harness now scores it INVALID (cl a10a40a) |
+| **Rust auto-arm logs 30+ "is a lottery claim's output … never pledged" lines** per arm | Dec 12 | **Open** (log noise) |
+| **`cld_names` echoes ~1600 names into readers that stop early**: 3099 "Broken pipe" lines per run; `disarm-all` tries ~1550 stopped pool nodes and prints ~11 KB per scenario | Dec 12 | **Open** (harness noise) |
+| **Scenarios interfere**: vault-recovery-tier mines 730 blocks, which expired another scenario's ledger and moved cl's re-arm windows; an operator from exit/splice was reused as a blind cosigner in veto-pledge and a contagion proof reached its ledger | Dec 12 | **Open** (harness isolation) |
+| **obligations waited past its own budget** (1643 s against WAIT=900, two waits) | Dec 12 | **Open** (harness) |
+| **Freshly minted nodes are funded 2 blocks before use**, racing the scan slot | Dec 12 | **Open** (harness) |
+| **Rust ref logs reach ~1 GB and checks grep whole files; the relay's events.log has binary framing** (`grep -a`) | Dec 12 | **Note** |
