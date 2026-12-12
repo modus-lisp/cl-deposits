@@ -11,7 +11,7 @@
 ;;;;   (:tip :ledger "hex")
 ;;;;   (:advertise :ledger "hex")
 ;;;;   (:address)                                 the node key's address (replacement collateral, lottery target)
-;;;;   (:arm :ledger "hex" [:txid "hex" :vout N :sats N])   arm a dispute, optionally pledging replacement collateral
+;;;;   (:arm :ledger "hex" [:txid "hex" :vout N :sats N] [:round R])   arm a dispute (round R > 1: a re-arm, testing), optionally pledging replacement collateral
 
 (defpackage #:cl-deposits.daemon
   (:use #:cl #:cl-deposits.util)
@@ -65,6 +65,28 @@
                                         :replacement (and parts (list (reverse (hex->bytes (first parts)))
                                                                       (parse-integer (second parts)) (parse-integer (third parts)))))))
            (ok :seq (up:update-seq u) :height (up:update-block-height u))))
+        (:arm-of   ; (:arm-of :ledger ID :by "pubkey-hex-prefix") — the latest DisputeArmed we hold on that
+                   ; member's fork of ID: which of two conflicting arms we kept (redteam/check-arm-equivocate.sh)
+         (let* ((id (arg form :ledger)) (by (string-downcase (arg form :by)))
+                (fork (find-if (lambda (f) (let ((h (bytes->hex (nd::record-fork-operator f))))
+                                             (string= by h :end2 (min (length by) (length h)))))
+                               (nd::dispute-forks node id))))
+           (multiple-value-bind (u o) (and fork (nd::fork-op fork :dispute-armed))
+             (if u
+                 (ok :seq (up:update-seq u) :height (up:update-block-height u) :round (or (getf o :rearm-round) 1)
+                     :content-hash (bytes->hex (up:content-hash u))
+                     :pledge (and (getf o :replacement-collateral-txid)
+                                  (format nil "~a:~a" (txid-hex (getf o :replacement-collateral-txid)) (getf o :replacement-collateral-vout))))
+                 (ok :seq nil)))))
+        (:arm-sibling   ; (:arm-sibling :ledger ID [:height H] [:pledge "txid:vout:sats"]) — testing only: a second,
+                        ; conflicting DisputeArmed at our latest arm's sequence, published, never applied
+         (let* ((pl (getf (cdr form) :pledge))
+                (parts (and pl (uiop:split-string pl :separator ":")))
+                (u (nd::arm-sibling node (getf (cdr form) :ledger) :height (getf (cdr form) :height)
+                                    :replacement (and parts (list (reverse (hex->bytes (first parts)))
+                                                                  (parse-integer (second parts)) (parse-integer (third parts)))))))
+           (ok :seq (up:update-seq u) :height (up:update-block-height u)
+               :content-hash (bytes->hex (up:content-hash u)) :warning "published a conflicting arm")))
         (:adversary   ; (:adversary :set KEY t|nil ...) / (:adversary) — red team switches, docs/REDTEAM.md
          (loop for (k v) on (cdr (member :set form)) by #'cddr
                do (setf (getf (nd:node-adversary node) k) v))
@@ -245,7 +267,7 @@
         (:tip
          (let ((rec (rec! node form)))
            (ok :seq (lg:ledger-sequence (nd:record-ledger rec)) :tip (bytes->hex (lg:ledger-chain-tip (nd:record-ledger rec)))
-               :history (nd::record-count rec))))
+               :history (nd::record-count rec) :quorum (lg:ledger-quorum-state (nd:record-ledger rec)) :owned (nd:record-owned-p rec))))
         (:phantom-acquire   ; red team: a DisputeAcquire for a claim that never reaches the chain
          (ok :claim (txid-hex (nd::phantom-acquire node (rec! node form)))))
         (:equivocate (nd:equivocate node (rec! node form)) (ok :warning "published a conflicting update at the tip sequence"))
@@ -284,14 +306,19 @@
         (:dispute-enter (let ((rec (rec! node form)))
                           (nd:enter-dispute node rec (arg form :last-valid-seq (lg:ledger-sequence (nd:record-ledger rec))) :reason (arg form :reason "fraud"))
                           (ok :fork (nd:fork-key (arg form :ledger) (nd:node-pubkey node)))))
-        (:arm (let ((fork (or (nd:find-fork node (arg form :ledger) (nd:node-pubkey node)) (error "no fork; :dispute-enter first")))
-                    ;; Optional replacement collateral: an outpoint we control (see :address), DEP-06.
-                    (replacement (and (arg form :txid) (list (txid-bytes (arg form :txid)) (arg form :vout 0) (arg form :sats)))))
+        (:arm (let* ((fork (or (nd:find-fork node (arg form :ledger) (nd:node-pubkey node)) (error "no fork; :dispute-enter first")))
+                     ;; :round R > 1 (testing: redteam/check-window-edge.sh): a re-arm of round R now, at
+                     ;; our height, pledging afresh unless :txid names the pledge.
+                     (round (arg form :round 1))
+                     ;; Optional replacement collateral: an outpoint we control (see :address), DEP-06.
+                     (replacement (or (and (arg form :txid) (list (txid-bytes (arg form :txid)) (arg form :vout 0) (arg form :sats)))
+                                      (and (> round 1) (or (nd:pledge-collateral node (arg form :ledger) :round round)
+                                                           (error "no collateral to pledge for round ~a" round))))))
                 (when replacement   ; the collateral wallet must not pledge it again
                   (setf (gethash (nd:outpoint-key (first replacement) (second replacement)) (nd:node-pledges node)) (arg form :ledger))
                   (nd:save-pledges node))
-                (ok :commitment (bytes->hex (cl-deposits.lottery:commitment-of (nd:arm-dispute node fork :replacement replacement)))
-                    :replacement (and replacement t))))
+                (ok :commitment (bytes->hex (cl-deposits.lottery:commitment-of (nd:arm-dispute node fork :replacement replacement :round round)))
+                    :replacement (and replacement t) :round round :height (nd:height node))))
         (:address (ok :address (nd::our-target-address node)))   ; the node key's P2TR key-path address: collateral, lottery target
         (:confiscate (multiple-value-bind (tx lottery) (nd:confiscate node (arg form :ledger) :respectful (arg form :respectful))
                        (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :lottery (cl-deposits.lottery:lottery-address lottery))))

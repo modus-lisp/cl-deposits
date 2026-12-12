@@ -22,6 +22,12 @@
 ;;;;     "p": 0..1     apply the rule to that fraction of matching events (lossy, not total);
 ;;;;     "until": T    unix time after which the rule is ignored (rules expire on their own).
 ;;;;    Drop wins over dup, dup over delay.
+;;;;  - REQ refusal (redteam/check-hostile-relay.sh): a rule with "req": "MESSAGE" never touches an
+;;;;    event; it answers every matching REQ (and COUNT) with ["CLOSED", sub, MESSAGE] instead of
+;;;;    serving it.  It matches on "kind" (one of the filter's kinds), "tagval" (a prefix of any
+;;;;    #l/#d/#p value the filter names, e.g. a ledger id: in practice that ledger's members),
+;;;;    "p" and "until" as above.  A REQ carries no node identity, so nothing scopes it to one
+;;;;    connection.  {"req": "invalid: too many filters", "tagval": "0aeebcc5", "until": T}
 
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
 (let ((*compile-verbose* nil)) (funcall (intern "QUICKLOAD" "QL") :beacon :silent t))
@@ -71,7 +77,8 @@
 
 (defun rule-matches-p (r e)
   (flet ((field (k) (beacon::json-get r k)))
-    (and (or (not (realp (field "until"))) (< (- (get-universal-time) 2208988800) (field "until")))
+    (and (null (field "req"))   ; a REQ refusal rule (REQ-REFUSAL) never applies to an event
+         (or (not (realp (field "until"))) (< (- (get-universal-time) 2208988800) (field "until")))
          (or (not (realp (field "p"))) (< (random 1.0) (field "p")))
          (or (null (field "kind")) (eql (field "kind") (beacon:event-kind e)))
          (or (null (field "author"))
@@ -91,6 +98,44 @@
     (cond (drop '(:drop "policy"))
           (dup (list :dup dup))
           ((plusp delay) delay))))
+
+;;; ---- REQ refusal -------------------------------------------------------------------
+
+(defun %as-list (v) (if (listp v) v (and (vectorp v) (coerce v 'list))))
+
+(defun req-rule-matches-p (r filters)
+  "Whether the REQ refusal rule R (it has \"req\") applies to a REQ with FILTERS (parsed alists)."
+  (flet ((field (k) (beacon::json-get r k)))
+    (and (stringp (field "req"))
+         (or (not (realp (field "until"))) (< (- (get-universal-time) 2208988800) (field "until")))
+         (or (not (realp (field "p"))) (< (random 1.0) (field "p")))
+         (let ((k (field "kind")) (tv (field "tagval")))
+           (some (lambda (f)
+                   (and (listp f)
+                        (or (null k) (member k (%as-list (beacon::json-get f "kinds"))))
+                        (or (not (stringp tv))
+                            (some (lambda (key)
+                                    (some (lambda (x) (and (stringp x) (>= (length x) (length tv)) (string= tv x :end2 (length tv))))
+                                          (%as-list (beacon::json-get f key))))
+                                  '("#l" "#d" "#p")))))
+                 filters)))))
+
+(defun req-refusal (msg)
+  "The CLOSED message a fault rule answers the REQ/COUNT MSG with, or NIL to serve it."
+  (let ((filters (loop for i from 2 below (length msg) collect (svref msg i))))
+    (dolist (r (faults))
+      (when (and (listp r) (req-rule-matches-p r filters))
+        (return (beacon::json-get r "req"))))))
+
+;;; beacon's REQ handler, wrapped here so beacon itself (shared with the signet relay) is untouched.
+(defvar *beacon-handle-req-msg* #'beacon::handle-req-msg)
+(setf (fdefinition 'beacon::handle-req-msg)
+      (lambda (relay c msg count-p)
+        (let ((why (and (> (length msg) 2) (beacon::valid-sub-id-p (svref msg 1))
+                        (ignore-errors (req-refusal msg)))))
+          (if why
+              (beacon::send-closed c (svref msg 1) why)
+              (funcall *beacon-handle-req-msg* relay c msg count-p)))))
 
 ;;; ---- import relay.py's store ----------------------------------------------------------
 

@@ -3931,7 +3931,6 @@
              (check-equal "control: the soak's signature, a commitment staged to end at 0 + 4320" staged '(4320))))
       (setf (fdefinition 'nd::known-height) fixed))))
 
-(report)
 
 (with-gate ("nodes: h_L is the block the output confirmed in, never our cached tip minus a confirmation count")
   ;; regtest n9b: cld364 noted confiscation c34cac2e at 65989; it confirmed in 65991.  The cached
@@ -3971,3 +3970,51 @@
     (check-equal "round 1 now names its block; round 2 and its window are as recorded"
                  (mapcar (lambda (r) (list (getf r :round) (getf r :height) (getf r :opens) (getf r :closes))) (nd::rearm-rounds n id))
                  '((2 66509 66062 66068) (1 65991 nil nil)))))
+
+;;; DEP-05 §Cosign Rounds, catching up to answer (red team catchup-amplify, 2026-12-12): a cosign
+;;; request ahead of the replica fetches the relays only for a short gap, one fetch per replica at a
+;;; time and at most one every +CATCHUP-MIN-INTERVAL-MS+.  Before, every request ahead of us fetched,
+;;; on the one cosigner lane, whoever sent it.  Shared vector catchup_gate.json (deposits-rust
+;;; cosign.rs, catchup_admit).
+(with-gate ("cosign catch-up: the gate against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "catchup_gate.json")))) (n 0))
+    (check-equal "max_gap is ours" (gethash "max_gap" v) nd::+catchup-max-gap+)
+    (check-equal "min_interval_ms is ours" (gethash "min_interval_ms" v) nd::+catchup-min-interval-ms+)
+    (loop for c across (gethash "cases" v)
+          for last = (gethash "last_fetch_ms" c)
+          do (incf n)
+             (check-equal (format nil "catchup gate: ~a" (gethash "name" c))
+                          (and (nd::catchup-admit-p (gethash "have" c) (gethash "need" c)
+                                                    (eq (gethash "inflight" c) t) (and (integerp last) last) (gethash "now_ms" c))
+                               t)
+                          (eq (gethash "fetch" c) t)))
+    (check-equal "every catchup_gate case ran" n 10)))
+
+(with-gate ("cosign catch-up: a burst of requests ahead of the replica fetches once")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:catchup" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (fetches 0))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "c0f0")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (let* ((rd (nd:find-record d id)) (have (1+ (lg:ledger-sequence (nd:record-ledger rd)))))
+      (sb-int:encapsulate 'nd::catch-up-to 'count (lambda (f &rest args) (incf fetches) (apply f args)))
+      (unwind-protect
+           (progn
+             (check "one update ahead: fetched" (nd::cosign-catch-up d rd (1+ have)))
+             (dotimes (i 50) (nd::cosign-catch-up d rd (+ have 1 (mod i 4))))
+             (check-equal "fifty more requests inside the interval: still one fetch" fetches 1)
+             (check "five ahead is a resync, not fetched" (null (nd::cosign-catch-up d rd (+ have 5))))
+             (setf (cdr (gethash id (nd::node-cosign-catchups d))) (- (nd::%now-ms) nd::+catchup-min-interval-ms+))
+             (check "once the interval has passed: fetched again" (nd::cosign-catch-up d rd (+ have 2)))
+             (check-equal "two fetches in all" fetches 2)
+             (check "nothing left in flight" (null (car (gethash id (nd::node-cosign-catchups d))))))
+        (sb-int:unencapsulate 'nd::catch-up-to 'count)))))
+
+;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
+;; 2026-12-12, unexecuted).
+(report)

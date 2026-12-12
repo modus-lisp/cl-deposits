@@ -9,6 +9,10 @@
 ;;;;                    different one under the same nonce.  Behaves = the duplicate gets the
 ;;;;                    original's result and the different one is refused (printed as :refused T)
 ;;;;   open             open a deposit and print its id (the soak loop then funds it: HOSTILE_DEPOSIT)
+;;;;   exit             one ExitRequest of 600000 msat from HOSTILE_DEPOSIT.  With HOSTILE_NONCE and
+;;;;                    HOSTILE_HEIGHT fixed it is byte-identical every run, so running it again is a
+;;;;                    replay of the same signed operation (redteam/check-nonce-window.sh).
+;;;; HOSTILE_NONCE, when set, is the nonce the next operation signs (else one from the clock).
 ;;;; With HOSTILE_DEPOSIT set, overdraw/dust-exit/nonce-reuse use that (funded) deposit instead of
 ;;;; a fresh empty one, so they meet their own rule rather than the balance check.
 ;;;; Prints (:action A :refused T/NIL :detail "...").  env: CLD_RELAYS, HOSTILE_HEIGHT (chain tip), HOSTILE_ADDRESS
@@ -26,7 +30,8 @@
          (addr (env "HOSTILE_ADDRESS" "tb1pqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqhesqc"))
          (h (parse-integer (env "HOSTILE_HEIGHT" "0"))))   ; the chain tip: operations expire relative to it
     (gossamer:free priv)
-    (setf (cl-deposits.node::wallet-nonce wal) (get-universal-time))
+    (setf (cl-deposits.node::wallet-nonce wal)
+          (let ((n (ignore-errors (parse-integer (env "HOSTILE_NONCE" ""))))) (if n (1- n) (get-universal-time))))
     (flet ((try (thunk) (handler-case (values nil (princ-to-string (funcall thunk)))
                           (error (e) (values t (princ-to-string e)))))
            (fresh () (let ((d (env "HOSTILE_DEPOSIT"))) (if (and d (plusp (length d))) (cl-deposits.util:hex->bytes d) (cl-deposits.node:wallet-open-deposit wal ledger)))))
@@ -34,6 +39,8 @@
           (cond
             ((string= action "open")
              (try (lambda () (cl-deposits.util:bytes->hex (cl-deposits.node:wallet-open-deposit wal ledger)))))
+            ((string= action "exit")
+             (try (lambda () (cl-deposits.node:wallet-exit wal ledger (fresh) 600000 addr :height h))))
             ((string= action "bad-descriptor")
              (try (lambda () (cl-deposits.node:wallet-open-deposit wal ledger :descriptor "pk(v6-1234)"))))
             ((string= action "overdraw")
