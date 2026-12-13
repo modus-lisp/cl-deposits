@@ -1428,9 +1428,15 @@
         t))))
 
 (defun keep-late-cosignature (node data response)
-  (let ((round (gethash data (node-cosign-rounds node))))
-    (when (and round (round-add round (response-cosignature response)))
-      (log! node "late cosignature for seq ~a kept (~a held)" (up:update-seq (cosign-round-update round))
+  ;; The line names the ledger and the signer: an answer that came after the round closed is in no
+  ;; record (the update carries only the first REQUIRED cosignatures), so this line is the only
+  ;; evidence that member cosigned (regtest 1213-045621 dormancy: both reference members cosigned
+  ;; the receiver's QuorumBegin after three cl members, and the harness, reading the file, saw none).
+  (let ((round (gethash data (node-cosign-rounds node))) (c (response-cosignature response)))
+    (when (and round (round-add round c))
+      (log! node "late cosignature for ~a seq ~a from ~a kept (~a held)"
+            (subseq (bytes->hex (up:update-ledger-id (cosign-round-update round))) 0 8)
+            (up:update-seq (cosign-round-update round)) (subseq (bytes->hex (up:cosig-pubkey c)) 0 16)
             (length (cosign-round-cosigs round))))))
 
 (defun begin-cosign-round (node update signers)
@@ -8466,14 +8472,18 @@
                (setf (getf (gethash key (node-expiry-proofs node)) :checked) now)
                t)))))
 
-(defun check-expired-quorums (node &key anchor-block-hash (grace 0) skip)
+(defun check-expired-quorums (node &key anchor-block-hash (grace 0) skip height)
   "For every ledger we cosign whose quorum_expiry is more than GRACE blocks behind
    the chain tip (and whose id is not in SKIP), publish a QuorumExpired proof and
-   open a dispute fork.  Returns the ledger ids disputed.  The proof is published once per
+   open a dispute fork.  Returns the ledger ids disputed.  HEIGHT, when given, is the tip
+   ANCHOR-BLOCK-HASH names (read with it, one bitcoind call); else the node's cached height,
+   which may be up to *HEIGHT-TTL-SECONDS* old: the control command read a fresh block hash
+   and a cached height, so a block mined just before it was not yet past expiry and nothing
+   disputed (regtest 1213-104406, drive-load extra 2: expiry 85699, tip 85700, answer NIL).  The proof is published once per
    (ledger, quorum_expiry) and again only on backoff or when the relays lost it
    (PUBLISH-EXPIRY-PROOF-P); none at all once the vault is confiscated, which ends the dispute
    an expiry would open (ENTER-DISPUTE refuses one then)."
-  (let ((h (height node)) (disputed '()))
+  (let ((h (or height (height node))) (disputed '()))
     (loop for rec being the hash-values of (node-ledgers node)
           for ledger = (record-ledger rec)
           when (and (expired-quorum-p node rec h grace) (not (member (record-id-hex rec) skip :test #'equal))

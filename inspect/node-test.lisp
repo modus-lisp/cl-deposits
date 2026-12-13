@@ -973,6 +973,14 @@
     (let* ((expiry (lg:ledger-quorum-expiry (nd:record-ledger la)))
            (w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (dw (nd:wallet-open-deposit w id)))
       (check-equal "nothing to dispute before expiry" (nd:check-expired-quorums b) '())
+      ;; A cached height one block behind the tip (bitcoin-cli-height-fn's 3 s TTL) must not hide
+      ;; an expiry the caller's own tip read shows (regtest 1213-104406, drive-load extra 2).
+      ;; Shown in the direction that disputes nothing (a dispute here would be consumed, and the
+      ;; mock bus delivers the proof to c and d under the same binding): the node's cached height
+      ;; past expiry, the caller's :HEIGHT not: the caller's decides.
+      (let ((*height* (+ expiry 1)))
+        (check-equal "the caller's tip height decides, not the node's cached one"
+                     (nd:check-expired-quorums b :height expiry) '()))
       (let ((*height* (+ expiry 1)))
         (check-signals "past expiry, value-moving operations are uncosignable" nd:node-error
           (nd:credit-onchain a la dw 1 :txid (u:sha256 (hx "78"))))
@@ -2828,6 +2836,10 @@
         (push "req-1" (nd::cosign-round-request-ids round))
         (answer b "req-1")
         (check-equal "a late answer to a closed request lands in its round" (held) 1)
+        (check "and is logged with its ledger, sequence and signer (the only record of it)"
+               (find (format nil "late cosignature for ~a seq ~a from ~a kept (1 held)" (subseq (nd:record-id-hex la) 0 8)
+                             (up:update-seq u) (subseq (nd:node-pubkey-hex b) 0 16))
+                     (nd::node-log a) :test #'string=))
         (answer c "req-1" :over (nd::new-update a la op :height (1+ *height*)))
         (check-equal "a cosignature over other bytes is not kept" (held) 1)
         (answer b "req-1")
@@ -4014,6 +4026,68 @@
              (check-equal "two fetches in all" fetches 2)
              (check "nothing left in flight" (null (car (gethash id (nd::node-cosign-catchups d))))))
         (sb-int:unencapsulate 'nd::catch-up-to 'count)))))
+
+;; The coin lookup: a busy scan slot is "unknown", never "no coins" (regtest 1212-212858, veto-pledge:
+;; five retries two seconds apart came back NIL, the adversary logged "have 0 unpledged" and armed
+;; after the confiscation; and PLEDGE-COLLATERAL dropped a standing reservation as spent).
+(defun %fake-cli (dir busy unspents)
+  "A bitcoin-cli stand-in in DIR answering scantxoutset: busy (RPC -8 on stderr) for its first BUSY
+   calls, then the JSON UNSPENTS (a string).  Its calls are counted in DIR/count."
+  (let ((script (merge-pathnames "fake-cli.sh" dir)))
+    (with-open-file (o script :direction :output :if-exists :supersede)
+      (format o "#!/bin/sh~%n=$(cat '~acount' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '~acount'~%" (namestring dir) (namestring dir))
+      (format o "if [ $n -le ~a ]; then printf 'error code: -8~~nerror message:~~nScan already in progress, use action \"abort\" or \"status\"~~n' >&2; exit 1; fi~%" busy)
+      (format o "printf '%s\\n' '{\"success\":true,\"height\":100,\"unspents\":~a}'~%" unspents))
+    (ignore-errors (delete-file (merge-pathnames "count" dir)))
+    ;; -rpcport=1: the RPC path is refused at once and the call goes through the script
+    (format nil "sh ~a -regtest -rpcport=1" (namestring script))))
+
+(with-gate ("collateral wallet: a busy scan slot is waited out, and is never \"no coins\"")
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-scan-test-~a" (random 1000000000))))
+         (one "[{\"txid\":\"aa00000000000000000000000000000000000000000000000000000000000001\",\"vout\":1,\"amount\":0.0001,\"height\":98}]")
+         (count (lambda () (with-open-file (in (merge-pathnames "count" dir)) (parse-integer (read-line in))))))
+    (ensure-directories-exist dir)
+    (unwind-protect
+         (progn
+           (let ((u (funcall (cl-deposits.daemon:bitcoin-cli-utxos-fn (%fake-cli dir 3 one) :wait-seconds 30) "bcrt1qtest")))
+             (check-equal "busy three times, then the scan's coin" (length u) 1)
+             (check-equal "its value" (getf (first u) :sats) 10000)
+             (check-equal "its confirmations from the scan's height" (getf (first u) :confirmations) 3)
+             (check-equal "four scans asked: three busy, one answered" (funcall count) 4))
+           (check-equal "a scan that ran and found nothing is NIL, not an error"
+                        (funcall (cl-deposits.daemon:bitcoin-cli-utxos-fn (%fake-cli dir 0 "[]") :wait-seconds 5) "bcrt1qtest") nil)
+           (check-signals "a slot busy past the wait signals: the coins are unknown, not none"
+                          cl-deposits.daemon::utxo-scan-unavailable
+                          (funcall (cl-deposits.daemon:bitcoin-cli-utxos-fn (%fake-cli dir 1000 one) :wait-seconds 1) "bcrt1qtest"))
+           (check "it waited before giving up" (>= (funcall count) 2)))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+(with-gate ("collateral wallet: an unknown coin set keeps the dispute's reservation")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (unknown nil)
+         (utxos (list (list :txid (u:sha256 (hx "c01")) :vout 0 :sats 7000 :confirmations 3)))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf
+                          :utxos-fn (lambda (addr)
+                                      (if unknown
+                                          (error 'cl-deposits.daemon::utxo-scan-unavailable :address addr :reason "the scan slot is busy" :seconds 0)
+                                          utxos))))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:scanbusy" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00de")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (let* ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (dw (nd:wallet-open-deposit w id)))
+      (nd:credit-onchain a la dw 1000000 :txid (u:sha256 (hx "c0ffeee"))))
+    (let ((p (nd:pledge-collateral b id)))
+      (check-equal "pledged the one coin" (third p) 7000)
+      (setf unknown t)
+      (check-signals "the coin set unknown: the pledge lookup signals, it does not answer \"none\""
+                     cl-deposits.daemon::utxo-scan-unavailable (nd:pledge-collateral b id))
+      (check-equal "and the reservation stands" (gethash (nd:outpoint-key (first p) (second p)) (nd:node-pledges b)) id)
+      (setf unknown nil)
+      (check-equal "the scan back: the same pledge" (nd:pledge-collateral b id) p))))
 
 ;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
 ;; 2026-12-12, unexecuted).

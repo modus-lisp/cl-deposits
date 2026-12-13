@@ -323,7 +323,11 @@
         (:confiscate (multiple-value-bind (tx lottery) (nd:confiscate node (arg form :ledger) :respectful (arg form :respectful))
                        (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :lottery (cl-deposits.lottery:lottery-address lottery))))
         (:reveal (nd:publish-reveal node (arg form :ledger)) (ok))
-        (:check-expired (ok :disputed (nd:check-expired-quorums node :anchor-block-hash (txid-bytes (run-cli (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") "getbestblockhash")))))
+        ;; The tip's hash AND height from one getblockchaininfo: the node's cached height lags a
+        ;; just-mined block by up to 3 s (*HEIGHT-TTL-SECONDS*), and the proof is anchored at this hash.
+        (:check-expired (let ((j (js:parse (run-cli (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") "getblockchaininfo"))))
+                          (ok :disputed (nd:check-expired-quorums node :anchor-block-hash (txid-bytes (gethash "bestblockhash" j))
+                                                                       :height (gethash "blocks" j)))))
         (:reveals (ok :reveals (mapcar (lambda (r) (bytes->hex (car r))) (nd:reveals-of node (arg form :ledger)))))
         (:claim (multiple-value-bind (outcome tx) (nd:claim-or-yield node (arg form :ledger))
                   (ok :outcome outcome :txid (and tx (txid-hex (cl-consensus.tx:tx-txid tx))))))
@@ -509,7 +513,11 @@
       (declare (ignore status))   ; bitcoind answers RPC errors with 500 and a JSON body
       (let ((j (js:parse text)))
         (if (and (hash-table-p j) (let ((err (gethash "error" j))) (and err (not (eq err 'null)))))
-            ""
+            ;; Second value: bitcoind's own message, for a caller that must tell one error from
+            ;; another (RUN-CLI-DETAILED: "Scan already in progress" is not "no coins").
+            (values "" (let ((err (gethash "error" j)))
+                         (or (and (hash-table-p err) (stringp (gethash "message" err)) (gethash "message" err))
+                             "RPC error")))
             (let ((r (and (hash-table-p j) (gethash "result" j))))
               (cond ((or (null r) (eq r 'null)) "")
                     ((stringp r) r)
@@ -523,6 +531,20 @@
                  (error () nil)))
         (string-trim '(#\Newline #\Space)
                      (uiop:run-program (append (uiop:split-string cli :separator " ") args) :output :string :ignore-error-status t)))))
+
+(defun run-cli-detailed (cli &rest args)
+  "RUN-CLI, and as a second value bitcoind's error text when the call failed (an RPC error's
+   message, or bitcoin-cli's stderr), else NIL.  RUN-CLI answers \"\" for every failure, so a caller
+   that reads \"\" as an empty result cannot tell a busy or down bitcoind from a real nothing."
+  (let ((e (rpc-endpoint-of cli)))
+    (multiple-value-bind (out err) (and e (handler-case (rpc-call-text e (first args) (rest args))
+                                            (error () nil)))
+      (if out
+          (values out err)
+          (multiple-value-bind (o er) (uiop:run-program (append (uiop:split-string cli :separator " ") args)
+                                                        :output :string :error-output :string :ignore-error-status t)
+            (let ((er (string-trim '(#\Newline #\Space) (or er ""))))
+              (values (string-trim '(#\Newline #\Space) o) (and (plusp (length er)) er))))))))
 
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
 ;;; costs ~175 ms (docs/TRUST-MODEL.md, the Q = 7 soak).  The cosign path asks for
@@ -632,21 +654,57 @@
                   (setf (gethash height cache) (cons h (get-universal-time)))))
               h))))))
 
-(defun bitcoin-cli-utxos-fn (cli &key (retries 5))
+(define-condition utxo-scan-unavailable (error)
+  ((address :initarg :address :reader utxo-scan-address)
+   (reason :initarg :reason :reader utxo-scan-reason)
+   (seconds :initarg :seconds :reader utxo-scan-seconds))
+  (:report (lambda (c s)
+             (format s "our coins at ~a are unknown, not none: bitcoind's scantxoutset gave no answer in ~a s (~a)"
+                     (utxo-scan-address c) (utxo-scan-seconds c) (utxo-scan-reason c)))))
+
+(defparameter *utxo-scan-wait-seconds* 60
+  "How long BITCOIN-CLI-UTXOS-FN waits out bitcoind's scan slot (one scantxoutset at a time for
+   every client of that bitcoind: the devnet's nodes, the esplora shim, the harness) before it
+   signals UTXO-SCAN-UNAVAILABLE.")
+
+(defvar *utxo-scan-lock* (bt:make-lock "scantxoutset")
+  "Our own threads take bitcoind's single scan slot one at a time, so they queue here rather than
+   take turns failing against each other.")
+
+(defun scan-busy-error-p (err)
+  "ERR (bitcoind's text) says another scantxoutset holds the slot (RPC error -8, Scan already in
+   progress)."
+  (and (stringp err) (search "already in progress" err) t))
+
+(defun bitcoin-cli-utxos-fn (cli &key (wait-seconds *utxo-scan-wait-seconds*))
   "Address -> its confirmed UTXOs, via scantxoutset (no bitcoind wallet needed):
-   plists :txid (wire order) :vout :sats :confirmations.  bitcoind runs one scan
-   at a time (the esplora shim scans too), so a busy scanner is retried."
+   plists :txid (wire order) :vout :sats :confirmations.  An empty list means the scan ran and found
+   nothing; a scan that gives no answer within WAIT-SECONDS (the slot stayed busy, or bitcoind
+   failed) signals UTXO-SCAN-UNAVAILABLE and never answers NIL.  It used to retry five times two
+   seconds apart and then return NIL, which PLEDGE-COLLATERAL read as \"no coins\": it dropped the
+   dispute's reservation as spent and logged \"have 0 unpledged\" while the coins sat there
+   (regtest 1212-212858, veto-pledge: the adversary armed only after the confiscation)."
   (lambda (address)
-    (loop repeat retries
-          for out = (run-cli cli "scantxoutset" "start" (format nil "[\"addr(~a)\"]" address))
-          when (and (plusp (length out)) (char= (char out 0) #\{))
-            do (let* ((j (js:parse out)) (tip (gethash "height" j)))
-                 (return (map 'list (lambda (u)
-                                      (list :txid (txid-bytes (gethash "txid" u)) :vout (gethash "vout" u)
-                                            :sats (round (* (gethash "amount" u) 100000000))
-                                            :confirmations (1+ (- tip (gethash "height" u)))))
-                              (gethash "unspents" j))))
-          do (sleep 2))))
+    (bt:with-lock-held (*utxo-scan-lock*)
+      (let ((deadline (+ (get-internal-real-time) (* wait-seconds internal-time-units-per-second)))
+            (pause 0.25) (last nil))
+        (loop
+          (multiple-value-bind (out err) (run-cli-detailed cli "scantxoutset" "start" (format nil "[\"addr(~a)\"]" address))
+            (when (and (plusp (length out)) (char= (char out 0) #\{))
+              (let* ((j (js:parse out)) (tip (gethash "height" j)))
+                (return (map 'list (lambda (u)
+                                     (list :txid (txid-bytes (gethash "txid" u)) :vout (gethash "vout" u)
+                                           :sats (round (* (gethash "amount" u) 100000000))
+                                           :confirmations (1+ (- tip (gethash "height" u)))))
+                             (gethash "unspents" j)))))
+            (setf last (cond ((scan-busy-error-p err) "the scan slot is busy")
+                             (err err)
+                             ((plusp (length out)) (subseq out 0 (min 120 (length out))))
+                             (t "no answer"))))
+          (when (>= (get-internal-real-time) deadline)
+            (error 'utxo-scan-unavailable :address address :reason last :seconds wait-seconds))
+          (sleep pause)
+          (setf pause (min 2 (* 2 pause))))))))
 
 (defun bitcoin-cli-spender-fn (cli)
   "(from to outpoints) -> the spends, in blocks FROM..TO, of any of OUTPOINTS (a list of
