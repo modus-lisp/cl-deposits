@@ -252,3 +252,26 @@ Scenarios and their open protocol options are in ADVERSARIAL.md and REDTEAM.md; 
 | **obligations waited past its own budget** (1643 s against WAIT=900, two waits) | Dec 12 | **Open** (harness) |
 | **Freshly minted nodes are funded 2 blocks before use**, racing the scan slot | Dec 12 | **Open** (harness) |
 | **Rust ref logs reach ~1 GB and checks grep whole files; the relay's events.log has binary framing** (`grep -a`) | Dec 12 | **Note** |
+
+### Found triaging the n9g gate (regtest, Dec 13)
+
+| Finding | Seen | Status |
+|---|---|---|
+| **Four new scenarios asked for Q=4 or Q=6** (DEP-05 allows 3, 5, 7), and the known-open scorer turned a setup failure into KNOWN-OPEN; window-edge and arm-equivocate would also have passed whatever the code did; quorum-freeze read the replica instead of the winner's fork | Dec 13 | **Fixed** (cl 47c2840: quorum sizes, a "fault landed" marker or INVALID, R's witness required, X muted, `(:forks)`) |
+| **cl kept late cosignatures beyond `required` only in memory**, logged without ledger or signer, so a check reading the file saw no reference cosigner (dormancy) | Dec 13 | **Fixed** (cl 7eb989b, 47c2840) |
+| **Rust's claim/yield pass walked armed forks in HashMap order under a 10 s budget**, so the same leading forks used it every minute and a won lottery went unclaimed for 90 min (obligations) | Dec 13 | **Fixed** (Rust 58997dc: least-recently-tried order) |
+| **Rust's re-arm loop took a new dispute only when no passed-over dispute was due**, so with dozens of old lotteries a new one waited 17–50 min and missed its first round-2 window (rearm-rust, pre-dating 09d591b, which only made passes slower: 279 "fetch_lottery_updates took ≥1000 ms" on Dec 13 against ≤12/day) | Dec 13 | **Fixed** (Rust 58997dc: due order, a new dispute counting from first sight); scenario mines slowly through each window |
+| **cl `bitcoin-cli-utxos-fn` returned NIL for both "scan slot busy" and "no coins"**, and `pledge-collateral` then dropped a reservation as spent | Dec 13 | **Fixed** (cl 7eb989b: scans serialised, busy waited out 60 s then signalled) |
+| **cl `(:check-expired)` read a fresh block hash but a height cached for 3 s**, so right after mining past expiry it answered "not disputed" (drive-load rescue) | Dec 13 | **Fixed** for that command (cl 7eb989b). **Open:** the same hash/height split elsewhere (node.lisp ~8488) |
+| **Both implementations propose and cosign a confiscation immediately**, before the round-1 arm window closes, though DEP-03 §Signing and DEP-06 Phase 2 say voters sign after it closes; the window's anchor and the treatment of late arms are not pinned | Dec 13 | **Open, needs a ruling.** Blocks scenario `veto-pledge` from producing a valid run |
+| **`scenarios.lisp` loaded without `--list` ran against the default devnet, signet**: every scenario's guard refused, but `disarm-all` wrote every adversary switch nil to every signet cl node (11:23Z; no byzantine episode was in progress) | Dec 13 | **Fixed** (cl 0a54e7d: main refuses anything but regtest) |
+| **Rust "Could not find our DisputeArmed" persists on 3 old ledgers** (ref7 b19e890e, ref6 12bc96d2, 1a02e863), ~30/hour | Dec 13 | **Open** |
+| **Rust scan contention**: ref6's arm failed "another scan is in progress" then a scantxoutset 500 | Dec 13 | **Open** (the cl fix's Rust counterpart) |
+| **ref7 does not apply cl's fork DisputeEnter ("no anchor evidence")**; "No quorum members to rotate to"; re-broadcasts the UNCREDITED MIGRATION proof; alternates Stale / DROP not_quorum_member on 2fea4c6b; "auto_reveal_on_confiscation timed out after 10s" | Dec 13 | **Open** (Rust) |
+| **Rust's 10 s claim-pass timeout can cancel a claim between broadcast and persist** | Dec 13 | **Open** (Rust) |
+| **ref7 re-visits finished lotteries every 5–6 min** ("the confiscation does not pay the lottery we derive") despite completed markers; the error path backs off 300 s not 3600 s | Dec 13 | **Open** (Rust) |
+| **Under NO_ARM, ref7 still published a custody-lottery reveal, and re-ran auto-arm collateral selection 4 times in 4 s** (~50 "never pledged" lines each) | Dec 13 | **Open** (Rust) |
+| **ref7 cached a spend as beyond its scan window, so that dispute stays unknown permanently** (8e5c8c11) | Dec 13 | **Open** (Rust) |
+| **Rust re-arm visits ending Idle or NoOutput log at DEBUG**, so starvation leaves no trace | Dec 13 | **Partly fixed** (INFO on a dispute's first visit, Rust 58997dc) |
+| **cld364 drives still take up to 90 s; drive-load's rescue arm depends on one cl member; cld1716 replayed its ledgers twice** | Dec 13 | **Open** (cl) |
+| **`stop_cld` prints `/proc/<pid>/environ` errors** (pgrep matches other users' processes) | Dec 13 | **Open** (harness) |
