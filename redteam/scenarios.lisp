@@ -354,6 +354,15 @@
         (format t "~28a ~22a ~{~(~a~)~^,~}~@[  — ~a~]~%" (sc-name sc)
                 (format nil "~a~{ ~a~}" (sc-script sc) (sc-args sc)) (sc-tags sc) (sc-note sc)))
       (return-from main 0))
+    ;; Refuse signet up front, as run-all.sh does.  Each scenario's own guard refused it too, but
+    ;; run-one's DISARM-ALL still wrote every adversary switch to every signet node (2026-12-13:
+    ;; scenarios.lisp loaded without --list against the default devnet).
+    (unless (or (member "--dry-run" args :test #'string=)
+                (equal (sb-posix:getenv "CLD_CHAIN") "regtest")
+                (equal (sb-posix:getenv "DEVNET") "regtest")
+                (equal (sb-posix:getenv "REDTEAM_ON_SIGNET") "1"))
+      (format *error-output* "refusing to run scenarios outside regtest; set DEVNET=regtest (or REDTEAM_ON_SIGNET=1)~%")
+      (return-from main 2))
     (multiple-value-bind (root nodes) (devnet)
       (let* ((run-id (multiple-value-bind (s m h d mo) (decode-universal-time (now) 0)
                        (format nil "~2,'0d~2,'0d-~2,'0d~2,'0d~2,'0d" mo d h m s)))
