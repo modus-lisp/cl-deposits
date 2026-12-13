@@ -105,7 +105,9 @@ ok = (rt, mv) in ins and paid.get(a3) == 600 - 86 and paid.get(a4) == 50000 - 86
 print(f"   inputs {len(ins)}: migration swept {(rt, mv) in ins}; pays {a3[:12]}… {paid.get(a3)}, {a4[:12]}… {paid.get(a4)}")
 sys.exit(0 if ok else 1)
 PY
-signed=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep -qi "Signed confiscation sighash for ledger ${Y:0:16}" && signed=$((signed+1)); done
+signed=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log" 2>/dev/null | grep -qiE "Signed confiscation sighash for ledger ${Y:0:16}|Confiscation of ${Y:0:16}[0-9a-f]* broadcast" && signed=$((signed+1)); done
+# (the proposer logs its own spend as "Confiscation of <ledger> broadcast", not as a signature:
+# regtest 1213-045621, ref7 proposed Y's confiscation 7741456c and was counted as not signing)
 echo "   reference members that signed the confiscation: $signed"
 # DEP-06 §Residue: the lottery's winner takes custody (DisputeAcquire) and credits what the
 # confiscation did not pay: the dangling migration (MigrationCredit) and the 400-sat payment.

@@ -135,11 +135,20 @@ if [ -z "$spent" ]; then
   if grep -qF "dispute ${V:0:8}: waiting for collateral" <<<"$vcl"; then
     echo "INVALID: $VC found no pledgeable coin when it came to arm (\"waiting for collateral\"), so it had no pledge to spend before the confiscation"; exit 75
   fi
+  # Since the scan-slot fix a busy slot is an error, not "no coins": the pass that met it notes
+  # "error: our coins at ... are unknown, not none" and the next pass arms.
+  if grep -qF "are unknown, not none" <<<"$vcl"; then
+    echo "INVALID: $VC's coin lookup found bitcoind's scan slot busy past its wait, so it armed after the confiscation"; exit 75
+  fi
   fail "the adversary never spent its pledge (did $VC arm with one?)"
 fi
 [ -n "$conf" ] || fail "no confiscation within ${WAIT}s: a spent pledge still vetoes the dispute"
 # A veto test only if the spend confirmed at or before a snapshot E the members cut at; otherwise
 # the adversary was rightly a participant and the run says nothing about the veto: INVALID, retried.
+# Regtest 1213-045621, all three tries: the confiscation was proposed and cosigned within 1-5 s of
+# the fraud (E = the tip then: 83919, 83928, 83946), before the arm window closed and in the same
+# block as $VC's spend (83920, 83929, 83947), so the spend can never be buried by E.  Both
+# implementations sign before the window closes (DEP-03 §Signing says after): awaiting a ruling.
 spend_tx=$(grep -oE ' in [0-9a-f]{64}' <<<"$spent" | grep -oE '[0-9a-f]{64}')
 # bcli is a shell function, so no xargs: the block's header from its hash, directly.
 spend_bh=""; [ -n "$spend_tx" ] && spend_bh=$(bcli getrawtransaction "$spend_tx" true 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("blockhash",""))' 2>/dev/null)

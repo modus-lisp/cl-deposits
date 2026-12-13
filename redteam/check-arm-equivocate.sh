@@ -14,6 +14,12 @@
 #   WAIT (default 1800 s of paced mining past the CSV-144 leaf), whatever arms X published.
 # PROVES NOTHING (FAIL) if no split happened: H and H2 hold the same arm of X (both kept A, say),
 #   or X's arm never reached H.
+# QUORUM: C2..C5 (colluders, accused), H, H2, X: Q = 7, as check-backdated-arm.sh.  DEP-05 seats 3, 5
+#   or 7, so the first cut's Q = 6 failed begin-quorum with QUORUM-SIZE-INVALID (regtest 1213-063500).
+#   The recovery voters are H, H2 and X, threshold 2, and X keeps arm A on its own fork (ARM-SIBLING
+#   never applies B), so H and X would agree and sign tier 0 without H2: the split could never stall
+#   anything and the scenario would PASS whatever the implementations do.  Once B is out, X goes
+#   :mute and :rearm-sign-only (it neither proposes nor answers), so the spend needs H and H2.
 # KNOWN-OPEN: neither implementation resolves two arms at one sequence (cl keeps the first received,
 #   deposits-rust keeps whatever its relay lists first; no tie-break in DEP-03/06, no proof covers a
 #   disputant's fork), so this is expected to FAIL until a protocol ruling (docs/ADVERSARIAL.md §Arm
@@ -21,18 +27,18 @@
 #   deposits-rust 469065a) that split a dispute's round-2 lottery so the round never paid out.
 source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$S/env"; WAIT=${WAIT:-1800}
 source "$(dirname "$0")/_lib.sh"
-pick OP C2 C3 C4 H H2 X
+pick OP C2 C3 C4 C5 H H2 X
 ROW=${REDTEAM_AE:-AE$RANDOM}
-L=$(COLLATERAL_SATS=25000000 RESP=${RESP:-5} form_ledger "$ROW" $OP "" $C2 $C3 $C4 $H $H2 $X) || exit 1; echo "== ledger $L"
+L=$(COLLATERAL_SATS=25000000 RESP=${RESP:-5} form_ledger "$ROW" $OP "" $C2 $C3 $C4 $C5 $H $H2 $X) || exit 1; echo "== ledger $L"
 FROM=$(fresh_deposits "$ROW" $OP "$L" 1 | head -1); [ -n "$FROM" ] || fail "no deposit on the ledger"
 "$CLD_SRC/devnet/regtest-net.sh" ticker stop
-trap '"$CLD_SRC/devnet/regtest-net.sh" ticker start; cld_running $H2 || start_cld $H2 >/dev/null 2>&1; for n in $C2 $C3 $C4; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null 2>&1; done; for n in $H $H2 $X; do cld_ctl $n "(:adversary :set :withhold-reveal nil :blind-relay nil)" >/dev/null 2>&1; done' EXIT
+trap '"$CLD_SRC/devnet/regtest-net.sh" ticker start; cld_running $H2 || start_cld $H2 >/dev/null 2>&1; for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null 2>&1; done; for n in $H $H2 $X; do cld_ctl $n "(:adversary :set :withhold-reveal nil :blind-relay nil :mute nil :rearm-sign-only nil)" >/dev/null 2>&1; done' EXIT
 for n in $H $H2 $X; do expect "$(cld_ctl $n "(:adversary :set :withhold-reveal t)")"; done
-for n in $C2 $C3 $C4; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
+for n in $C2 $C3 $C4 $C5; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
 cld_ctl $OP "(:forge-lock :ledger \"$L\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
 sleep 10
-for n in $C2 $C3 $C4; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
-taint "$OP" $C2 $C3 $C4
+for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
+taint "$OP" $C2 $C3 $C4 $C5
 cld_ctl $H "(:dispute-enter :ledger \"$L\" :reason \"redteam arm-equivocate\")" >/dev/null
 VAULT=$(cld_ctl $OP '(:vaults)' | tr '()' '\n\n' | grep -F "\"$L\"" -A1 | grep -oE '[0-9a-f]{64}:[0-9]+' | tail -1)
 [ -n "$VAULT" ] || fail "no vault for $L"
@@ -61,6 +67,8 @@ AH=$(sx "$A" ":HEIGHT"); echo "   $H holds $X's arm A: $A"
 sib=$(cld_ctl $X "(:arm-sibling :ledger \"$L\" :height $((AH + 6)))"); expect "$sib" "arm-sibling"
 echo "   $X published sibling B at height $((AH + 6)): $sib"
 fault_landed "$L" "arm sibling $sib"
+# X out of the recovery vote: tier 0 (2 of H, H2, X) then needs the two voters the split divides.
+expect "$(cld_ctl $X "(:adversary :set :mute t :rearm-sign-only t)")" "$X out of the vote"
 slow_until $((O + 14)) 10
 echo "== restarting $H2 (no longer blind): it rebuilds $X's fork from the relay"
 stop_cld $H2; start_cld $H2 >/dev/null 2>&1

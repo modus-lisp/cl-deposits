@@ -13,7 +13,8 @@
 ;;;;       slow        > 15 min
 ;;;;       known-open  a regression test for an attack that is NOT closed yet: it asserts the
 ;;;;                   property we want, and fails today for a reason its note names.  Its FAIL or
-;;;;                   TIMEOUT is reported as KNOWN-OPEN and does not count against the run; its
+;;;;                   TIMEOUT after its fault landed ("== fault landed", redteam/_lib.sh) is
+;;;;                   reported as KNOWN-OPEN and does not count against the run (before it, INVALID); its
 ;;;;                   PASS is reported as PASS with a reminder to drop the tag (the gap closed, or
 ;;;;                   the scenario stopped testing it: read the log).  SKIP and INVALID stay as they
 ;;;;                   are, and `--tags known-open` runs just these.
@@ -187,7 +188,7 @@
             :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow :known-open)
             :note "an expiry winner owes an acquisition rotation; a cl winner never makes one (needs a deadline ruling + cl work)")))
 
-(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :sign-invalid :spend-pledge :theft-sign :withhold-reveal))
+(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-reveal))
 
 ;;; --- the devnet, as devnet/_common.sh describes it -------------------------------------
 
@@ -236,6 +237,11 @@
   (let ((lines (with-open-file (in file :if-does-not-exist nil :external-format :utf-8)
                  (and in (loop for l = (read-line in nil) while l collect l)))))
     (last (remove-if (lambda (l) (zerop (length (string-trim " " l)))) lines) n)))
+
+(defun log-has (file text)
+  "Whether a line of FILE contains TEXT."
+  (with-open-file (in file :if-does-not-exist nil :external-format :utf-8)
+    (and in (loop for l = (read-line in nil) while l thereis (search text l)))))
 
 (defun verdict (file exit)
   (let ((lines (with-open-file (in file :if-does-not-exist nil :external-format :utf-8)
@@ -314,7 +320,10 @@
     (let ((v (verdict log exit)) (dt (- (now) t0)))
       (when (member :known-open (sc-tags sc))
         (case v
-          ((:fail :timeout) (setf v :known-open))
+          ;; Only a run whose fault landed (redteam/_lib.sh fault_landed) tested the open attack;
+          ;; one that died before it, in begin-quorum say, proves nothing and is INVALID (regtest
+          ;; 1213-063500: arm-equivocate and window-edge-late failed setup and were scored KNOWN-OPEN).
+          ((:fail :timeout) (setf v (if (log-has log "== fault landed") :known-open :invalid)))
           (:pass (format t "(known-open scenario PASSED: if the log shows the attack landed, the gap is closed; drop the tag) "))))
       (format t "~a  ~ds~%" v dt)
       (unless (eq v :pass) (dolist (l (excerpt log)) (format t "     | ~a~%" (subseq l 0 (min 160 (length l))))))

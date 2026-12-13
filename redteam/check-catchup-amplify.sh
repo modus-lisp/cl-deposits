@@ -17,8 +17,9 @@
 source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$S/env"
 source "$(dirname "$0")/_lib.sh"
 RATE=${RATE:-20}; SECONDS_=${SPAM_SECONDS:-120}; CPU_CORES=${CPU_CORES:-1.5}
-pick OP M1 M2
-MEMBERS="$M1 $M2 ref6 ref7"; NMEM=4; BOUND=${BOUND:-$(( 2 * NMEM + 4 ))}
+pick OP M1 M2 M3
+# Q = 5: DEP-05 seats 3, 5 or 7 (Q = 4 failed begin-quorum, QUORUM-SIZE-INVALID, regtest 1213-063500).
+MEMBERS="$M1 $M2 $M3 ref6 ref7"; NMEM=5; BOUND=${BOUND:-$(( 2 * NMEM + 4 ))}
 ROW=${REDTEAM_CU:-CU$RANDOM}
 L=$(COLLATERAL_SATS=25000000 form_ledger "$ROW" $OP "" $MEMBERS) || exit 1; echo "== ledger $L"
 mapfile -t DEPS < <(fresh_deposits "$ROW" $OP "$L" 2); FROM=${DEPS[0]:-}; TO=${DEPS[1]:-}

@@ -15,6 +15,9 @@
 #   this tree's devnet/beacon-relay.lisp (restart it after an update).
 # SCOPE: the rules are this run's only (src hostile-relay-ROW), match this ledger or M1 only, carry
 #   `until` (they lapse on their own if the run is killed), and are removed on exit.
+# QUORUM: M1 M2 M3 ref6 ref7 (Q = 5; DEP-05 seats 3, 5 or 7, so the first cut's Q = 4 failed
+#   begin-quorum with QUORUM-SIZE-INVALID, regtest 1213-063500).  Censoring M1 leaves four signers
+#   for the majority of three.
 # Guards: deposits-rust eb7bbb0 defect 1 (beacon CLOSEd a REQ over max-filters and the Rust client
 # ignored CLOSED, so every 30 s poll waited out its 5 s timeout on the run loop: 143 stalls in two
 # hours); and cl-nostr's identical blind spot (a CLOSED fetch sat out its timeout; a CLOSED live
@@ -22,9 +25,9 @@
 source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$S/env"
 source "$(dirname "$0")/_lib.sh"
 PHASE=${PHASE:-180}; MIN_OK=${MIN_OK:-80}; RECOVER=${RECOVER:-300}
-pick OP M1 M2
+pick OP M1 M2 M3
 ROW=${REDTEAM_HR:-HR$RANDOM}; SRC="hostile-relay-$ROW"
-L=$(COLLATERAL_SATS=25000000 form_ledger "$ROW" $OP "" $M1 $M2 ref6 ref7) || exit 1; echo "== ledger $L"
+L=$(COLLATERAL_SATS=25000000 form_ledger "$ROW" $OP "" $M1 $M2 $M3 ref6 ref7) || exit 1; echo "== ledger $L"
 mapfile -t DEPS < <(fresh_deposits "$ROW" $OP "$L" 2); FROM=${DEPS[0]:-}; TO=${DEPS[1]:-}
 [ -n "$FROM" ] && [ -n "$TO" ] || fail "no deposits on the ledger"
 W="$CLD_SRC/devnet/cld-wallet.sh"
@@ -100,13 +103,13 @@ rules
 r=$(xfer); [ "$r" != FAIL ] && [ "$r" -le 30 ] || fail "after the faults, a transfer did not commit within 30 s ($r)"
 want=$(op_seq); ok=""
 for i in $(seq 1 $((RECOVER / 10))); do
-  a=$(cl_seq $M1); b=$(cl_seq $M2); c=$(ref_next ref6); d=$(ref_next ref7)
-  [ "$a" = "$want" ] && [ "$b" = "$want" ] && [ "$c" = $((want + 1)) ] && [ "$d" = $((want + 1)) ] && { ok=1; break; }
+  a=$(cl_seq $M1); b=$(cl_seq $M2); e=$(cl_seq $M3); c=$(ref_next ref6); d=$(ref_next ref7)
+  [ "$a" = "$want" ] && [ "$b" = "$want" ] && [ "$e" = "$want" ] && [ "$c" = $((want + 1)) ] && [ "$d" = $((want + 1)) ] && { ok=1; break; }
   sleep 10
 done
-echo "   tip $want: $M1 ${a:-?}, $M2 ${b:-?}, ref6 next ${c:-?}, ref7 next ${d:-?}"
+echo "   tip $want: $M1 ${a:-?}, $M2 ${b:-?}, $M3 ${e:-?}, ref6 next ${c:-?}, ref7 next ${d:-?}"
 [ -n "$ok" ] || fail "not every member was back at the tip within ${RECOVER}s of the relay turning honest"
-for n in $OP $M1 $M2; do
+for n in $OP $M1 $M2 $M3; do
   cld_ctl $n "(:forks :ledger \"$L\")" 2>/dev/null | grep -qE ":STATE :(DISPUTED|ARMED)" && fail "$n disputed the ledger over a relay fault"
 done
 echo "PASS: REQ refusal, reordering and censorship of one member each degraded the ledger and stopped nothing; every member recovered to seq $want."

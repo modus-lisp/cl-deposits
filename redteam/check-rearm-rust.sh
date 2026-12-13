@@ -66,8 +66,29 @@ HC=$(bcli getrawtransaction "$CONF" 1 | python3 -c 'import json,sys; print(json.
 HC=$(bcli getblockheader "$HC" | python3 -c 'import json,sys; print(json.load(sys.stdin)["height"])')
 echo "== confiscation $CONF at height $HC; round 2's window opens at $((HC + 72)), tier 0 at $((HC + 144))"
 slow_until() { while [ "$(bcli getblockcount)" -lt "$1" ]; do mine 1 >/dev/null; sleep "$2"; done; }
-# R passes over the dispute every 30-60 s: slowly through round 2's arm window.
-slow_until $((HC + 70)) 1; slow_until $((HC + 72 + 10)) 45; slow_until $((HC + 143)) 1
+# Round 2's arm windows are (o, o+w] for o = HC+72+144k (DEP-06, round 1 unrevealed).  Mine slowly
+# through each until R logs its arm, up to RR_WINDOWS of them (default 1: R must make the first),
+# and fast between.  The fixed schedule this replaces assumed R passes over the dispute every
+# 30-60 s; after its restart deposits-rust's re-arm driver first visited the dispute 42-43 min
+# later (fresh disputes queued behind due old ones: rearm.rs NEXT_REARM_TARGET, fixed on
+# n9g-fixes), so it never armed the k=0 window and the verdict was a coin flip on whether the
+# k=1 window fell inside the wait (regtest 1213-081019, 1213-085842 FAIL; 011144, 094651 PASS).
+rlhas0() { tail -c +"$RFROM" "$RLOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -aq "$1"; }
+ARMED=""
+for k in $(seq 0 $(( ${RR_WINDOWS:-1} - 1 ))); do
+  O=$((HC + 72 + 144 * k))
+  slow_until $((O - 2)) 1
+  while [ "$(bcli getblockcount)" -le $((O + 10)) ]; do
+    rlhas0 "re-arm ${W:0:16}: lottery round 1 unclaimed; armed round 2" && { ARMED=$O; break 2; }
+    mine 1 >/dev/null; sleep 45
+  done
+  rlhas0 "re-arm ${W:0:16}: lottery round 1 unclaimed; armed round 2" && { ARMED=$O; break; }
+  echo "   $R did not arm round 2 in the window opening at $O"
+  rlhas0 "re-arm ${W:0:16}: first pass" || echo "   $R's re-arm driver had not visited ${W:0:8} yet"
+done
+[ -n "$ARMED" ] || fail "$R never armed round 2 in ${RR_WINDOWS:-1} window(s): its re-arm driver did not reach ${W:0:8} in time"
+echo "== $R armed round 2 in the window opening at $ARMED"
+slow_until $((HC + 143)) 1
 echo "== waiting for the re-arm spend of $CONF:0 (tier 0 needs $R)"
 R2=""
 for i in $(seq 1 $((WAIT / 5))); do
@@ -76,7 +97,7 @@ for i in $(seq 1 $((WAIT / 5))); do
   sleep 5
 done
 if [ -z "$R2" ]; then
-  tail -c +"$RFROM" "$RLOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'lottery_rearm_sign|re-arm' | tail -5 | sed "s/^/   $R: /"
+  tail -c +"$RFROM" "$RLOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'lottery_rearm_sign|re-arm' | grep -F "${W:0:16}" | tail -5 | sed "s/^/   $R: /"
   cld_ctl $H '(:log)' 2>/dev/null | tr '"' '\n' | grep -F "dispute ${W:0:8}:" | tail -3 | sed "s/^/   $H: /"
   fail "the round-1 lottery output $CONF:0 was not spent within ${WAIT}s"
 fi

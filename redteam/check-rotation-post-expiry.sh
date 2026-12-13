@@ -84,11 +84,22 @@ fi
 # Keep what :check-expired answered: drive-load 1122-030936 failed with C1 (cld1007) not
 # disputing for 180 s, and its fork appeared only after the teardown restart (03:18:12Z vs the
 # FAIL at 03:17:08Z) -- with the answer discarded and the node restarted, nothing said why.
+# Each member's own view of the chain must be at the tip first: a node's height is cached for 3 s,
+# and in the rescue arm the ticker is paused, so a (:check-expired) that ran on a stale height had
+# nothing to retry it (the watch waits expiry+3): regtest 1213-104406 asked cld1716 at 85700 with
+# blocks 85699 and 85700 both mined at 10:48:38Z, got :DISPUTED NIL, and waited out 180 s.
+TIPX=$(bcli getblockcount)
+for n in $C1 $W; do for i in $(seq 1 30); do [ "$(sx "$(cld_ctl $n '(:info)')" ":HEIGHT")" -ge "$TIPX" ] 2>/dev/null && break; sleep 1; done; done
 declare -A CHKX; for n in $C1 $W; do CHKX[$n]=$(cld_ctl $n '(:check-expired)' 2>&1 | tr '\n' ' ' | cut -c1-300); done
 # Each disputant's fork, as C1 sees it (R1 disputes from its own expiry watch).
 fork_state() { cld_ctl $C1 "(:forks :ledger \"$X\")" | grep -oE "\(:OPERATOR \"$(pubkey_of $1 | cut -c1-16)\" [^)]*" | grep -oE ':STATE :[A-Z]+' | cut -d: -f3; }
 for n in $C1 $W $R1; do
-  for i in $(seq 1 60); do [ -n "$(fork_state $n)" ] && break; sleep 3; done
+  for i in $(seq 1 60); do
+    [ -n "$(fork_state $n)" ] && break
+    # (:check-expired) is idempotent (one proof per expiry, one fork per dispute): ask again
+    case $n in cld*) [ $((i % 5)) -eq 0 ] && CHKX[$n]=$(cld_ctl $n '(:check-expired)' 2>&1 | tr '\n' ' ' | cut -c1-300);; esac
+    sleep 3
+  done
   if [ -z "$(fork_state $n)" ]; then
     echo "== $n :check-expired answered: ${CHKX[$n]:-(not asked)}; at height $(bcli getblockcount), expiry $EXP"
     cld_ctl $n '(:log)' 2>/dev/null | tr '"' '\n' | grep -F -e "${X:0:8}" -e "expired" | tail -8 | sed "s/^/   $n: /"

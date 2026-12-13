@@ -21,15 +21,27 @@ setup_phase() { SCENARIO_PHASE=setup; }
 ref_signed_rotation() {
   grep -qaE "\[rotation_sign\] signed the [0-9]+ rungs of ${2:0:16}'s rotation" "$CLD_ROOT/$1/node.log" 2>/dev/null
 }
-# ref_cosigned NODE LEDGER TXID REF — REF's cosignature is on the update of LEDGER that names TXID
-# (the QuorumBegin recording that rotation), in cl NODE's replica file.  A reference member's
-# successful cosign leaves no INFO line (see ref_signed_rotation); the cosignatures are the record.
+# ref_cosigned NODE LEDGER TXID REF — REF cosigned the update of LEDGER that names TXID (the
+# QuorumBegin recording that rotation): its cosignature is on that update in cl NODE's replica file,
+# or NODE (the operator) logged REF's answer as a late cosignature of that sequence.  A reference
+# member's successful cosign leaves no INFO line (see ref_signed_rotation), and the file alone is a
+# race: the operator records only the first `required` answers, so a reference member that answered
+# after three cl members is in no record but that line (regtest 1213-045621, dormancy: Y's
+# QuorumBegin, seq 14 of def8bee1, carried cld1657, cld1650 and cld1655; cld1608 then logged "late
+# cosignature for seq 14 kept (4 held)").
 ref_cosigned() {
-  local f; f="$(cld_dir "$1")/ledger_${2:0:16}.json"
-  python3 -I "$CLD_SRC/redteam/cosigned-by.py" "$f" "$3" "$(pubkey_of "$4")" 2>/dev/null | awk 'NF > 2 { ok = 1 } END { exit !ok }'
+  local f out seq k; f="$(cld_dir "$1")/ledger_${2:0:16}.json"; k=$(pubkey_of "$4")
+  out=$(python3 -I "$CLD_SRC/redteam/cosigned-by.py" "$f" "$3" "$k" 2>/dev/null)
+  awk 'NF > 2 { ok = 1 } END { exit !ok }' <<<"$out" && return 0
+  seq=$(awk 'NR == 1 { print $1 }' <<<"$out"); [ -n "$seq" ] || return 1
+  cld_ctl "$1" '(:log)' 2>/dev/null | tr '"' '\n' | grep -qF "late cosignature for ${2:0:8} seq $seq from ${k:0:16} kept"
 }
 fault_landed() {   # fault_landed LEDGER DETAIL... — the fault is on chain or on the relay
   SCENARIO_PHASE=attack
+  # The marker redteam/scenarios.lisp reads: a known-open scenario that FAILs before it is a
+  # precondition that never held (INVALID), not the open attack (regtest 1213-063500: arm-equivocate
+  # and window-edge-late died in begin-quorum and were scored KNOWN-OPEN).
+  echo "== fault landed: $*" >&2
   [ -n "${ATTACK_NAME:-}" ] && echo "$(date +%s) $ATTACK_NAME $*" >>"$S/attack-landed.tsv"
   return 0
 }
@@ -37,6 +49,8 @@ fail() {
   if [ -n "${ATTACK_NAME:-}" ] && [ "$SCENARIO_PHASE" = setup ]; then echo "INVALID: setup: $*" >&2; exit 75; fi
   echo "FAIL: $*" >&2; exit 1
 }
+# invalid WHY — the run says nothing about the property (a precondition did not hold): INVALID, retried.
+invalid() { echo "INVALID: $*" >&2; exit 75; }
 # node_log NODE — NODE's log since log_mark NODE (the whole log if never marked).  The daemon takes
 # (:log :tail N) or (:log :since K); a (:log :n N) is NOT a bound, it returns every line since the node
 # started, earlier runs' included (signet, 2026-11-21: attack-vault-anchored saw the PREVIOUS run's
