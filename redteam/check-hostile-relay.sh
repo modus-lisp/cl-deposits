@@ -68,7 +68,11 @@ phase() {   # phase NAME: transfers for PHASE seconds; fail under MIN_OK %
   [ "$n" -gt 0 ] && [ $((100 * ok / n)) -ge "$MIN_OK" ] || fail "$name: only $ok of $n transfers committed (liveness stopped, not degraded)"
 }
 op_seq() { sx "$(cld_ctl $OP "(:tip :ledger \"$L\")")" ":SEQ"; }
-cl_seq() { cld_ctl "$1" '(:info)' | grep -oE "\(:ID \"$L\" :OWNED [A-Z]+ :SEQ [0-9]+" | grep -oE '[0-9]+$'; }
+# The replica's sequence, by (:tip) (the replica, never a fork).  (:info) lists every record with this
+# id, forks included, so its grep gave "21\n30\n30" once two reference members had forked L, and a
+# node at the valid tip read as behind (regtest 1213-200635: FAIL "not every node reached the valid
+# tip" with every replica at seq 21).
+cl_seq() { sx "$(cld_ctl "$1" "(:tip :ledger \"$L\")")" ":SEQ"; }
 ref_next() {
   curl -sf -m 10 -H "Authorization: Bearer $(cat "$(ref_dir "$1")/admin-token" 2>/dev/null)" "http://127.0.0.1:$(ref_port "$1")/api/ledgers" 2>/dev/null |
     python3 -c 'import json,sys

@@ -73,6 +73,14 @@ slow_until() { while [ "$(bcli getblockcount)" -lt "$1" ]; do mine 1 >/dev/null;
 # later (fresh disputes queued behind due old ones: rearm.rs NEXT_REARM_TARGET, fixed on
 # n9g-fixes), so it never armed the k=0 window and the verdict was a coin flip on whether the
 # k=1 window fell inside the wait (regtest 1213-081019, 1213-085842 FAIL; 011144, 094651 PASS).
+# n9h (58997dc) still failed 4 of 4 (1213-135619, 223349, 225028, 230739), never visiting W at all:
+# W's fork is made 29-55 s after R restarts, R's driver first looks ~2-2.5 min after, so W was
+# "first seen" with ~180 old forks and walked in id order at ~13 s a visit (n9g's passes were the
+# two W ids below 0x3a).  deposits-rust n9h-fixes orders that backlog by the block height of each
+# fork's newest update, so W is the first visit.  ONE window stays the requirement: DEP-06 lets R
+# arm a later window, but its driver passes over a live dispute every 30-60 s, and this script
+# mines the k=0 window (w blocks, 6 by default) at 45 s a block, ~4.5 min of wall clock, so a prompt driver arms
+# it; a driver that cannot is starving live rounds, which on a real chain costs a 144-block round.
 rlhas0() { tail -c +"$RFROM" "$RLOG" | sed 's/\x1b\[[0-9;]*m//g' | grep -aq "$1"; }
 ARMED=""
 for k in $(seq 0 $(( ${RR_WINDOWS:-1} - 1 ))); do

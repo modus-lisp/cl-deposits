@@ -49,7 +49,7 @@ for i in $(seq 1 $((WAIT / 5))); do
   [ $((i % 3)) -eq 0 ] && mine 1 >/dev/null; sleep 5
 done
 [ -n "$CONF" ] || fail "no confiscation confirmed within ${WAIT}s"
-HC=$(bcli getblockheader "$(bcli getrawtransaction "$CONF" 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["blockhash"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)["height"])')
+HC=$(confirmed_height "$CONF") || fail "the confiscation $CONF did not confirm"
 O=$((HC + 72)); echo "== confiscation $CONF at $HC: round 2's first window ($O, $((O + 6))], its spend needs $((HC + 144))"
 slow_until() { while [ "$(bcli getblockcount)" -lt "$1" ]; do mine 1 >/dev/null; sleep "$2"; done; }
 slow_until $((HC + 68)) 1
@@ -57,10 +57,14 @@ expect "$(cld_ctl $H2 "(:adversary :set :blind-relay \"${L:0:16}\")")" "blind $H
 XK=$(pubkey_of $X | cut -c1-16)
 arm_of() { cld_ctl "$1" "(:arm-of :ledger \"$L\" :by \"$XK\")"; }
 echo "== $H2 blind; mining through the window until $X's round-2 arm reaches $H"
+slow_until "$O" 1   # an arm signed at O is outside (o, o+w]: the waits start at O+1
+# One block at a time, and at each a wait for the arm (ARM_WAIT, default 240 s) BEFORE the next
+# block: X's re-arm driver arms on its own pass, and 15 s a block (the first cut) could carry the
+# chain through the six-block window between two passes.
 A=""
 while [ "$(bcli getblockcount)" -lt $((O + 6)) ]; do
   mine 1 >/dev/null
-  for j in 1 2 3; do a=$(arm_of $H); [[ "$a" == *":ROUND 2"* ]] && { A=$a; break 2; }; sleep 5; done
+  for j in $(seq 1 $(( ${ARM_WAIT:-240} / 5 ))); do a=$(arm_of $H); [[ "$a" == *":ROUND 2"* ]] && { A=$a; break 2; }; sleep 5; done
 done
 [ -n "$A" ] || fail "proves nothing: $X's round-2 arm never reached $H inside the window"
 AH=$(sx "$A" ":HEIGHT"); echo "   $H holds $X's arm A: $A"

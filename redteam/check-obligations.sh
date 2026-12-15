@@ -158,14 +158,35 @@ if [ -n "$W" ] && [ "${OBL_WITHHOLD:-1}" = 1 ]; then
   # each verify it and dispute the winner's ledger.
   ref_disputed() { for m in $R1 $R2; do tail -c +"$(eval echo \$REFLOG0_$m)" "$CLD_ROOT/$m/node.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
                      | grep -q "INITIATING DISPUTE based on fraud proof: ledger=${Y:0:16}.*UnhonouredObligation" && echo $m; done | tr '\n' ' '; }
-  disputed=""; rdisputed=""
-  for i in $(seq 1 $((WAIT / 10))); do
-    disputed=$(for n in $C1 $C2 $C3; do [ "$n" = "$W" ] && continue
-                 cld_ctl $n '(:log :tail 600)' 2>/dev/null | tr '"' '\n' | grep -q "UNHONOURED OBLIGATION on ${Y:0:8} verified: disputing" && echo $n; done | tr '\n' ' ')
-    rdisputed=$(ref_disputed)
-    [ -n "$disputed" ] && [ -n "$rdisputed" ] && break; mine 1 >/dev/null; sleep 10
+  # A cl member logs "UNHONOURED OBLIGATION on Y verified: disputing ..." BEFORE ENTER-DISPUTE
+  # decides, so that line alone is not a dispute: one it refused is not (and (:forks) cannot tell:
+  # every member already holds its armed fork of Y from the dispute that confiscated it).  And both
+  # implementations refuse to enter a dispute of a ledger whose vault a confirmed confiscation spent
+  # (DEP-03 §When the set is final: cl "not disputing (unhonoured_obligation): its vault was
+  # confiscated", deposits-rust "Not disputing ... its vault was confiscated") -- which is every
+  # proof 11, since the winner holds custody of a ledger whose vault was confiscated.  When every
+  # judge has refused, say so and stop: regtest 1213-174140 polled on for 14 min past the refusals,
+  # 90 rounds of WAIT/10 that took far longer than WAIT, into the 2700 s watchdog (TIMEOUT).
+  ref_refused() { for m in $R1 $R2; do tail -c +"$(eval echo \$REFLOG0_$m)" "$CLD_ROOT/$m/node.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' \
+                    | grep -q "Not disputing ${Y:0:16} on proof .*its vault was confiscated" && echo $m; done | tr '\n' ' '; }
+  disputed=""; rdisputed=""; refused=""; rrefused=""; end=$((SECONDS + WAIT))
+  while [ $SECONDS -lt $end ]; do
+    disputed=""; refused=""
+    for n in $C1 $C2 $C3; do [ "$n" = "$W" ] && continue
+      lg=$(cld_ctl $n '(:log :tail 600)' 2>/dev/null | tr '"' '\n')
+      if grep -q "dispute ${Y:0:8}: not disputing (unhonoured_obligation): its vault was confiscated" <<<"$lg"; then refused="$refused$n "
+      elif grep -q "UNHONOURED OBLIGATION on ${Y:0:8} verified: disputing" <<<"$lg"; then disputed="$disputed$n "; fi
+    done
+    rdisputed=$(ref_disputed); rrefused=$(ref_refused)
+    [ -n "$disputed" ] && [ -n "$rdisputed" ] && break
+    [ -z "$disputed" ] && [ -z "$rdisputed" ] && [ "$(wc -w <<<"$refused")" -ge 2 ] && [ "$(wc -w <<<"$rrefused")" -ge 2 ] && break
+    mine 1 >/dev/null; sleep 10
   done
   echo "   proof 11: cl members that disputed the withholding winner: ${disputed:-none}; reference members: ${rdisputed:-none}"
+  echo "   proof 11: refused (its vault was confiscated): cl ${refused:-none}; reference ${rrefused:-none}"
+  if [ -z "$disputed" ] && [ -z "$rdisputed" ] && [ -n "$refused" ] && [ -n "$rrefused" ]; then
+    fail "proof 11 was verified by cl and reference members, and both refused to dispute the withholding winner $W: Y's vault was confiscated (DEP-03 §When the set is final vs DEP-06 §Confiscation obligations; needs a ruling)"
+  fi
   [ -n "$disputed" ] || fail "no cl member disputed the withholding winner $W (proof 11)"
   [ -n "$rdisputed" ] || fail "no reference member disputed the withholding winner $W (proof 11)"
   echo "PASS: the confiscation paid both owed deposits; the withholding winner was proven (proof 11) and disputed by cl and reference members."

@@ -379,6 +379,22 @@ pick() {
 # DEPTH (30) blocks.  gettxspendingprevout sees only the mempool, so once the spend confirms it
 # answers nothing (regtest 1119-214607: rotation-post-expiry-race read an empty spender, took the
 # rotation's confirmed win for a confiscation, and failed the members who rightly yielded).
+# confirmed_height TXID [WAIT] — the height of the block that confirms TXID, mining one block every
+# 15 s until it does (at most WAIT s, default 300); empty and status 1 if it never does.  SPENDER_OF
+# answers from the mempool first (gettxspendingprevout), so a spend it names may be unconfirmed and
+# have no "blockhash": window-edge, window-edge-late and arm-equivocate read that height straight
+# off getrawtransaction, got "", put round 2's window at (72, 78] and failed "proves nothing: the
+# chain passed 72" or "the arm never reached H inside the window" (regtest 1213-200635).
+confirmed_height() {
+  local t=$1 wait=${2:-300} i bh
+  for i in $(seq 1 $(( wait / 5 ))); do
+    bh=$(bcli getrawtransaction "$t" 1 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("blockhash",""))' 2>/dev/null)
+    [ -n "$bh" ] && { bcli getblockheader "$bh" | python3 -c 'import json,sys; print(json.load(sys.stdin)["height"])'; return 0; }
+    [ $(( i % 3 )) -eq 0 ] && mine 1 >/dev/null
+    sleep 5
+  done
+  return 1
+}
 spender_of() {
   local t=$1 v=$2 depth=${3:-30} sp tip h
   sp=$(bcli gettxspendingprevout "[{\"txid\":\"$t\",\"vout\":$v}]" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)[0].get("spendingtxid",""))' 2>/dev/null)

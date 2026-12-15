@@ -37,7 +37,11 @@ mapfile -t DEPS < <(fresh_deposits "$ROW" $OP "$L" 2); FROM=${DEPS[0]:-}; TO=${D
 W="$CLD_SRC/devnet/cld-wallet.sh"
 xfer() { $W w1 "$L" transfer "$FROM" "$TO" 1000 "$(bcli getblockcount)" 2>&1 | tail -1; }
 op_seq() { sx "$(cld_ctl $OP "(:tip :ledger \"$L\")")" ":SEQ"; }
-cl_seq() { cld_ctl "$1" '(:info)' | grep -oE "\(:ID \"$L\" :OWNED [A-Z]+ :SEQ [0-9]+" | grep -oE '[0-9]+$'; }
+# The replica's sequence, by (:tip) (the replica, never a fork).  (:info) lists every record with this
+# id, forks included, so its grep gave "21\n30\n30" once two reference members had forked L, and a
+# node at the valid tip read as behind (regtest 1213-200635: FAIL "not every node reached the valid
+# tip" with every replica at seq 21).
+cl_seq() { sx "$(cld_ctl "$1" "(:tip :ledger \"$L\")")" ":SEQ"; }
 ref_next() {   # the reference node's next sequence for L, from its admin API
   local d; d=$(ref_dir "$1")
   curl -sf -m 10 -H "Authorization: Bearer $(cat "$d/admin-token" 2>/dev/null)" "http://127.0.0.1:$(ref_port "$1")/api/ledgers" 2>/dev/null |
@@ -79,7 +83,12 @@ for n in $OP $M1 $M2 $M3; do
   cld_ctl $n "(:forks :ledger \"$L\")" 2>/dev/null | grep -qE ":STATE :(DISPUTED|ARMED)" && fail "$n disputes the ledger (the branches are not the operator's)"
 done
 for r in ref6 ref7; do
-  lg=$(tail -c +$(( ${OFF[$r]} + 1 )) "$(ref_dir $r)/node.log" 2>/dev/null | grep -F "${L:0:16}")
+  lg=$(tail -c +$(( ${OFF[$r]} + 1 )) "$(ref_dir $r)/node.log" 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -F "${L:0:16}")
+  # A reference member that took the forged branch for the operator's equivocation disputes an
+  # honest ledger (regtest 1213-200635: both did, "EQUIVOCATION detected ... seq 12", armed, and
+  # refused every later cosign request: "deposed: we disputed this ledger").
+  grep -qE "EQUIVOCATION detected on ${L:0:16}|Created dispute fork: ${L:0:32}" <<<"$lg" \
+    && fail "$r disputes the ledger on the invalid branches: $(grep -m1 -E 'EQUIVOCATION detected|Created dispute fork' <<<"$lg" | cut -c1-200)"
   f=$(grep -cE "Failed to import ledger|keeping the local view|EMPTY chain|Apply updates failed" <<<"$lg")
   x=$(grep -c "fails its state transition" <<<"$lg")   # one per excluded update: a reimport that worked
   echo "   $r: $f reimport-failure line(s) for the ledger, $x excluded update(s)"

@@ -52,7 +52,7 @@ for i in $(seq 1 $((WAIT / 5))); do
   [ $((i % 3)) -eq 0 ] && mine 1 >/dev/null; sleep 5
 done
 [ -n "$CONF" ] || fail "no confiscation confirmed within ${WAIT}s"
-HC=$(bcli getblockheader "$(bcli getrawtransaction "$CONF" 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["blockhash"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)["height"])')
+HC=$(confirmed_height "$CONF") || fail "the confiscation $CONF did not confirm"
 O=$((HC + 72)); C=$((O + ARMW)); echo "== confiscation $CONF at $HC: round 2's first window ($O, $C]"
 slow_until() { while [ "$(bcli getblockcount)" -lt "$1" ]; do mine 1 >/dev/null; sleep "$2"; done; }
 at_height() {   # at_height N H: wait until N's own view of the chain is at H
