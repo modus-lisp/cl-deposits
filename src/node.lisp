@@ -2490,8 +2490,7 @@
       ;; Same sequence, different content, validly signed by the operator: equivocation.
       (let ((ours (record-update-at rec (up:update-seq update))))
         (when (and ours (not (record-fork-p rec))
-                   (equalp (up:update-operator-id ours) (up:update-operator-id update))   ; a fork's is not the operator's
-                   (not (equalp (up:content-hash ours) (up:content-hash update)))
+                   (fr:equivocation-pair-p ours update)   ; a fork's is not the operator's; both signed
                    (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp))
           ;; ...and only if it follows this ledger's chain.  ledger_id is unsigned and
           ;; the operator signs its other ledgers with the same key: one of their

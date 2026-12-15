@@ -14,7 +14,7 @@
                     (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
-           #:verify-equivocation #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
+           #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
@@ -191,6 +191,21 @@
    onto its tip; accusing itself, it froze an honest operator's ledger."
   (let ((key (operator-at history seq prefix-ledger-fn)))
     (or (eq key :genesis) (and key (string= (bytes->hex key) accused-hex)))))
+
+(defun equivocation-pair-p (ours update)
+  "OURS (an update we hold) and UPDATE are the operator double-signing one slot: same ledger,
+   sequence and operator, different content, and BOTH operator signatures verify.  An update whose
+   signature fails is no one's, never one side of an equivocation (DEP-06, vector
+   equivocation_detect.json): deposits-rust took a forged sibling under the operator's key for
+   one, disputed an honest ledger and stopped cosigning it (regtest 1213-200635, invalid-branch).
+   Binding to the ledger's chain is a separate test (UPDATE-BINDS-TO-LEDGER-P)."
+  (and (equalp (up:update-ledger-id ours) (up:update-ledger-id update))
+       (= (up:update-seq ours) (up:update-seq update))
+       (equalp (up:update-operator-id ours) (up:update-operator-id update))
+       (not (equalp (up:content-hash ours) (up:content-hash update)))
+       (up:verify-operator-signature ours)
+       (up:verify-operator-signature update)
+       t))
 
 (defun verify-equivocation (proof history &key (prefix-ledger-fn #'lg:replay))
   "Two updates, same ledger / sequence / operator, both validly signed, different

@@ -196,3 +196,18 @@
       (check "a QuorumBegin is in the first 52" seen-begin)
       (check-equal "after QuorumBegin, every update carries a member majority" (reverse violations) '())
       (check-bytes "the fold's tip is the chain's" (lg:ledger-chain-tip replay) (up:chain-hash (car (last chain)))))))
+
+;;; equivocation_detect.json (shared with deposits-rust and the spec; inspect/gen-equivocation-detect.lisp
+;;; writes it): a held update and an incoming one at the same slot are the operator double-signing it
+;;; only if both operator signatures verify.  deposits-rust disputed an honest ledger on a forged
+;;; sibling (regtest 1213-200635, invalid-branch).
+(with-gate ("equivocation: the shared detection vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "equivocation_detect.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          do (incf n)
+             (check-equal (format nil "equivocation_detect: ~a" (gethash "name" c))
+                          (and (fr:equivocation-pair-p (up:decode-update (hx (gethash "ours" c)))
+                                                       (up:decode-update (hx (gethash "incoming" c))))
+                               t)
+                          (and (gethash "equivocation" c) t)))
+    (check-equal "equivocation_detect: every case read" n 8)))
