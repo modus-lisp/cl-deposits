@@ -13,7 +13,7 @@
   (let* ((text (with-open-file (in (vector-path "calculus/01_pk_valid.json"))
                  (let ((s (make-string (file-length in)))) (subseq s 0 (read-sequence s in)))))
          (expected (hx (json-string-field text "operation_hex")))
-         (mine (d17:operation-preimage (make-array 32 :element-type '(unsigned-byte 8))
+         (mine (d17:operation-preimage nil (make-array 32 :element-type '(unsigned-byte 8))
                                        "spend" '(("amount" . (:int 100))) 0 #xffffffff)))
     (check-bytes "spend{amount:100}, deposit 0, nonce 0, expiry max" mine expected)
     (check-bytes "int is 16-byte BE two's complement" (d17:encode-value '(:int -1))
@@ -33,7 +33,7 @@
           ((:invoice-lock :transfer-lock :onchain-lock :deposit-key-rotate)
            (let* ((did (or (op:field o :deposit-id) (op:field o :source-deposit-id)))
                   (d (lg:find-deposit ledger did)))
-             (incf (gethash (list type (d17:verify-operation-witness o (lg:deposit-descriptor d) (op:field o :witness)))
+             (incf (gethash (list type (d17:verify-operation-witness nil o (lg:deposit-descriptor d) (op:field o :witness)))
                             results 0))))
           (:transfer-complete
            ;; completion_script "sha256(H)": the script witness must carry H's preimage.
@@ -57,22 +57,22 @@
            (fresh (lg:make-ledger)))
       (dolist (y chain) (when (< (up:update-seq y) (up:update-seq x)) (lg:apply-update fresh y :check-chain nil)))
       (let ((desc (lg:deposit-descriptor (lg:find-deposit fresh (op:field o :deposit-id)))))
-        (check-equal "baseline verifies" (d17:verify-operation-witness o desc (op:field o :witness)) :ok)
+        (check-equal "baseline verifies" (d17:verify-operation-witness nil o desc (op:field o :witness)) :ok)
         (dolist (field '(:amount :nonce :expiry))
           (let ((m (copy-list o)))
             (setf (getf m field) (logxor 1 (getf m field)))
             (check (format nil "changing ~a breaks the signature" field)
-                   (null (d17:verify-operation-witness m desc (op:field o :witness))))))
+                   (null (d17:verify-operation-witness nil m desc (op:field o :witness))))))
         (let ((m (copy-list o)))
           (remf m :fee)
           (check "dropping the optional fee arg breaks the signature (when present)"
-                 (or (null (op:field o :fee)) (null (d17:verify-operation-witness m desc (op:field o :witness))))))))
+                 (or (null (op:field o :fee)) (null (d17:verify-operation-witness nil m desc (op:field o :witness))))))))
     ;; Our own signing round-trips through the same verifier.
     (let* ((priv 777777777777777777777) (pub (up:compressed-pubkey (tk priv)))
            (o (list :type :invoice-lock :deposit-id (op:deposit-id "x") :amount 5 :payment-id (u:sha256 (hx "01"))
                     :sequence-number 1 :nonce 9 :expiry 100 :witness '())))
       (check-equal "sign-operation verifies under pk(K)"
-                   (d17:verify-operation-witness o (format nil "pk(~a)" (u:bytes->hex pub)) (d17:sign-operation o (tk priv)))
+                   (d17:verify-operation-witness nil o (format nil "pk(~a)" (u:bytes->hex pub)) (d17:sign-operation nil o (tk priv)))
                    :ok))))
 
 
@@ -148,3 +148,35 @@
                           (cl-deposits.operation:field o :max-op-expiry-blocks) (%vector-int (gethash "max_op_expiry_blocks" c)))
              (check-equal (format nil "~a: re-encoded" (gethash "name" c))
                           (cl-deposits.util:bytes->hex (cl-deposits.operation:encode-operation o)) (gethash "operation_hex" c)))))
+
+;;; inspect/vectors/operation_preimage_v2.json: the ledger-bound preimage (confirmed-vault-v10).
+(with-gate ("DEP-17 the ledger-bound preimage against the shared vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "operation_preimage_v2.json"))))
+         (descriptor (gethash "descriptor" v)) (id (hx (gethash "deposit_id" v)))
+         (forms (list (cons "v1" nil) (cons "ledger_a" (hx (gethash "ledger_a" v))) (cons "ledger_b" (hx (gethash "ledger_b" v))))))
+    (check-equal "the vector has its cases" (length (gethash "cases" v)) 10)
+    (loop for c across (gethash "cases" v)
+          for name = (gethash "name" c) for r = (gethash "receive" c)
+          for o = (and (null r) (op:decode-operation (hx (gethash "operation" c))))
+          do (loop for (key . form) in forms
+                   for want = (gethash key c)
+                   for p = (if o
+                               (multiple-value-bind (d type args nonce expiry) (d17:operation->dep16 o)
+                                 (d17:operation-preimage form d type args nonce expiry))
+                               (d17:operation-preimage form (d17:pad-deposit-id id) "receive"
+                                                       (let ((tid (gethash "transfer_id" r))) (and tid `(("transfer_id" . (:bytes ,(hx tid))))))
+                                                       (gethash "nonce" r) (gethash "expiry" r)))
+                   do (check-equal (format nil "~a, ~a: preimage" name key) (u:bytes->hex p) (gethash "preimage" want))
+                      (check-equal (format nil "~a, ~a: sighash" name key) (u:bytes->hex (d17:operation-sighash p)) (gethash "sighash" want)))
+             ;; what a depositor authorizes on a ledger, judged by the ledger's ruleset (a TransferComplete
+             ;; is authorized by its lock's script, a receive by the operator that holds the deposit)
+             (when (and o (op:field o :nonce))
+               (loop for j across (gethash "verdicts" v)
+                     for l = (lg:make-ledger)
+                     for signed = (alexandria:remove-from-plist o :witness)
+                     do (setf (lg::ledger-id l) (cdr (assoc (gethash "on" j) forms :test #'string=))
+                              (lg::ledger-active-ruleset l) (gethash "ruleset" j)
+                              (gethash id (lg:ledger-deposits l)) (lg::make-deposit :id id :descriptor descriptor))
+                        (setf signed (append signed (list :witness (list (hx (gethash "signature" (gethash (gethash "signed" j) c)))))))
+                        (check-equal (format nil "~a signed in ~a, on ~a under ~a" name (gethash "signed" j) (gethash "on" j) (gethash "ruleset" j))
+                                     (if (cl-deposits.conformance:violation l signed 1000) "refuse" "accept") (gethash "verdict" j)))))))

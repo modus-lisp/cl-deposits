@@ -11,6 +11,10 @@
 ;;;;                        || list<(symbol name, value)> args (sorted by name)
 ;;;;                        || u64 nonce || u32 expiry
 ;;;;   operation_sighash  = tagged_hash("dep17/operation", operation_preimage)
+;;;;
+;;;; On a ledger under confirmed-vault-v10 the version is 0x02 and the 32-byte ledger id follows it
+;;;; (§the ledger-bound preimage).  Everything here that makes or checks a signature takes that
+;;;; FORM: the ledger id (bytes), or NIL for version 0x01.  CF:LEDGER-FORM says which a ledger takes.
 
 (defpackage #:cl-deposits.dep17
   (:use #:cl #:cl-deposits.util)
@@ -45,9 +49,10 @@
     (:list (apply #'cat (octets 5) (put-u32 (length (second v))) (mapcar #'encode-value (second v))))
     (:symbol (cat (octets 6) (put-bytes (ascii->bytes (second v)))))))
 
-(defun operation-preimage (deposit-id32 op-type args nonce expiry)
+(defun operation-preimage (form deposit-id32 op-type args nonce expiry)
   "ARGS is an alist of (name-string . value); it is sorted here."
-  (apply #'cat (octets 1) deposit-id32 (put-bytes (ascii->bytes op-type))
+  (assert (or (null form) (= (length form) 32)) (form) "a ledger id is 32 bytes")
+  (apply #'cat (if form (cat (octets 2) form) (octets 1)) deposit-id32 (put-bytes (ascii->bytes op-type))
          (put-u32 (length args))
          (append (loop for (name . value) in (sort (copy-list args) #'string< :key #'car)
                        collect (cat (put-bytes (ascii->bytes name)) (encode-value value)))
@@ -130,15 +135,15 @@
   (and (= (length sig64) 64)
        (secp:ecdsa-verify (parse-pubkey pubkey33) msg32 (be->int sig64 :end 32) (be->int sig64 :start 32))))
 
-(defun verify-operation-witness (o descriptor witness)
+(defun verify-operation-witness (form o descriptor witness)
   "For a pk(K) deposit: does the witness's single element sign the operation's
-   DEP-17 sighash under K?  Returns :ok, :unsigned-kind (operation carries no
+   DEP-17 sighash, in FORM, under K?  Returns :ok, :unsigned-kind (operation carries no
    depositor signature), or NIL."
   (multiple-value-bind (id type args nonce expiry) (operation->dep16 o)
     (cond ((null id) :unsigned-kind)
           (t (let ((key (descriptor-key descriptor)))
                (and key witness (= (length witness) 1)
-                    (ecdsa-compact-verify key (operation-sighash (operation-preimage id type args nonce expiry))
+                    (ecdsa-compact-verify key (operation-sighash (operation-preimage form id type args nonce expiry))
                                           (first witness))
                     :ok))))))
 
@@ -147,9 +152,9 @@
   (multiple-value-bind (r s) (secp:ecdsa-sign-raw privkey (operation-sighash preimage))
     (list (cat (int->be r 32) (int->be s 32)))))
 
-(defun sign-operation (o privkey)
-  "A one-element witness: the compact ECDSA signature over the operation's sighash."
+(defun sign-operation (form o privkey)
+  "A one-element witness: the compact ECDSA signature over the operation's sighash in FORM."
   (multiple-value-bind (id type args nonce expiry) (operation->dep16 o)
     (unless id (error "operation ~a is not depositor-signed" (op:operation-type o)))
-    (multiple-value-bind (r s) (secp:ecdsa-sign-raw privkey (operation-sighash (operation-preimage id type args nonce expiry)))
+    (multiple-value-bind (r s) (secp:ecdsa-sign-raw privkey (operation-sighash (operation-preimage form id type args nonce expiry)))
       (list (cat (int->be r 32) (int->be s 32))))))

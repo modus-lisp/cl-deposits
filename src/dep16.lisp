@@ -548,11 +548,12 @@
     (let* ((deposit (take 32)) (type (d-sym)) (args (loop repeat (d-u32) collect (let ((n (d-sym))) (cons n (decode-value))))) (nonce (d-u64)) (expiry (d-u32)))
       (list :deposit-id deposit :op-type type :args args :nonce nonce :expiry expiry))))
 
-(defun make-operation (&key deposit-id op-type args (nonce 0) (expiry #xffffffff))
-  (list :deposit-id deposit-id :op-type op-type :args args :nonce nonce :expiry expiry))
+(defun make-operation (&key form deposit-id op-type args (nonce 0) (expiry #xffffffff))
+  "FORM is the DEP-17 form its signatures take: a ledger id, or NIL."
+  (list :form form :deposit-id deposit-id :op-type op-type :args args :nonce nonce :expiry expiry))
 
 (defun operation-preimage (o)
-  (d17:operation-preimage (getf o :deposit-id) (getf o :op-type) (getf o :args) (getf o :nonce) (getf o :expiry)))
+  (d17:operation-preimage (getf o :form) (getf o :deposit-id) (getf o :op-type) (getf o :args) (getf o :nonce) (getf o :expiry)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Descriptor introspection (keys, hashes, points it mentions)
