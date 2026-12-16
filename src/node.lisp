@@ -6061,12 +6061,12 @@
                          for (u o) = (multiple-value-list (fork-op f :dispute-enter))
                          when (and o (>= (record-fork-seq f) acquired))
                            collect (list :by (record-fork-operator f)
-                                                :last-valid (or (op:field o :last-valid-sequence) -1)
-                                                ;; by its ground: a legacy generic label on an expiry
-                                                ;; dispute stops freezing co-signing (DEP-05)
-                                                :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
-                                                :acquired (and (fork-op f :dispute-acquire) t)
-                                                :acquire-confirmed (acquire-confirmed-p node f))))
+                                         :last-valid (or (op:field o :last-valid-sequence) -1)
+                                         ;; by its ground: a legacy generic label on an expiry
+                                         ;; dispute stops freezing co-signing (DEP-05)
+                                         :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
+                                         :acquired (and (fork-op f :dispute-acquire) t)
+                                         :acquire-confirmed (acquire-confirmed-p node f))))
          (why (cosign-refusal (node-pubkey node)
                               (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec)))
                               qb-seq disputes :ruleset (lg:ledger-active-ruleset (record-ledger rec)))))
