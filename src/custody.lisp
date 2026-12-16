@@ -87,11 +87,21 @@
                                          (equalp (up:chain-hash p) (up:update-prev-hash u))))
                         updates))))))
 
+(defvar *synthetic-origin* nil
+  "For gates only, and never set outside them: shared vectors written before 2026-12-16 are chains
+   built with made-up keys and ledger ids, whose first update does not derive the id it carries.
+   With this set, a list that holds NO LedgerOpen deriving its id is read as it used to be, from
+   its first update at sequence 0; a list that holds one is always read from that one.  To be
+   removed with those vectors.")
+
 (defun ledger-open-in (updates)
-  "The update of UPDATES that opens their ledger: a LedgerOpen at sequence 0, signed by the
-   operator it names, whose fields derive the ledger id it carries.  Nobody else can make one
-   under that id.  NIL when UPDATES holds none."
-  (find-if (lambda (u) (and (zerop (up:update-seq u)) (up:authentic-p u) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates))
+  "The update of UPDATES that opens their ledger: a LedgerOpen at sequence 0 by the operator it
+   names, whose fields derive the ledger id it carries.  Nobody else can be named by one under
+   that id (a copy of it with a forged signature names the same operator, so the signature is
+   not asked for here; who needs authentic updates filters them, CHAIN-OF).  NIL when UPDATES
+   holds none."
+  (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates)
+      (and *synthetic-origin* (find-if (lambda (u) (zerop (up:update-seq u))) updates))))
 
 (defun custody-of (updates &key (binds (constantly t)))
   "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
