@@ -32,7 +32,7 @@
 
 (defun sd-judged (node updates vault)
   "UPDATES as a judge of a spend of VAULT (rpc txid, vout) reads them."
-  (nd::updates-as-of-vault (nd::settled-updates updates (nd::acquire-judge node updates)) (reverse (hx (car vault))) (cdr vault)))
+  (nd::updates-as-of-vault (nd::settled-updates updates (nd::acquire-judge node)) (reverse (hx (car vault))) (cdr vault)))
 
 (dolist (which '("first" "second"))
   (with-gate ((format nil "the ~a dispute, from the relays' updates" which))

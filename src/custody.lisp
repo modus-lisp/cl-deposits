@@ -130,21 +130,14 @@
         updates
         (remove-if (lambda (u) (and (not (custody-on-chain-p custody u)) (some (lambda (a) (%completes-p updates a u)) void))) updates))))
 
-(defun acquire-judge (node updates)
-  "SETTLED-UPDATES' judge on NODE's chain view: the claim confirmed, spends that dispute's lottery
-   (JUDGE-ACQUIRE), and is the acquirer's own, paying a target_reserves one of its arms in UPDATES
-   declared (a loser can name the winner's claim, which binds as well as its own would).  With no
-   view, every acquire as published."
+(defun acquire-judge (node)
+  "SETTLED-UPDATES' judge on NODE's chain view (JUDGE-OWN-ACQUIRE): the claim confirmed, spends that
+   dispute's lottery, and is the acquirer's own.  With no view, every acquire as published."
   (let ((tx-fn (lambda (txid) (multiple-value-bind (tx confs) (funcall (node-tx-fn node) txid)
                                 (and tx (values tx (and confs (plusp confs))))))))
     (lambda (a vaults claim)
       (or (null (node-tx-fn node))
-          (and (eq :binds (ignore-errors (judge-acquire tx-fn vaults claim)))
-               (let ((paid (ignore-errors (btx:txout-script (elt (btx:tx-outputs (funcall tx-fn claim)) 0)))))
-                 (some (lambda (u) (and (equalp (up:update-operator-id u) (up:update-operator-id a)) (< (up:update-seq u) (up:update-seq a))
-                                        (eq (%op-type u) :dispute-armed)
-                                        (equalp paid (ignore-errors (address->spk (op:field (op:update-op u) :target-reserves))))))
-                       updates)))))))
+          (eq :binds (ignore-errors (judge-own-acquire tx-fn vaults claim (up:update-operator-id a) (op:field (op:update-op a) :new-custodian))))))))
 
 (defun %custody-as-of (updates custody k)
   "UPDATES as they stood before custody left the Kth custodian: without the next one's updates past

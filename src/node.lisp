@@ -3061,7 +3061,7 @@
                (let ((r (lg:ledger-active-ruleset ledger)))
                  (when (and r (not (member r lg:+supported-rulesets+ :test #'string=)))
                    (fail "the ledger's ruleset ~a is not one we enforce" r)))
-               (unless (record-fork-p rec) (check-not-deposed node rec))
+               (if (record-fork-p rec) (check-fork-custody node rec) (check-not-deposed node rec))
                ;; DEP-02: our tip is only a bound.  A height a little above it we wait for (the
                ;; operator saw a block before we did); the hash is never judged against our chain.
                ;; Only a height within the tolerance is worth waiting for: one further above is
@@ -3189,6 +3189,7 @@
                   (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
                         (subseq their-id 0 8) (lg:ledger-sequence (record-ledger rec)) want)
                   (fail "history is not this operator's"))))
+          (check-fork-custody node rec)
           (unless (record-fork-p rec) (setf (gethash their-id (node-ledgers node)) rec))
           ;; Member policy: a seat on a quorum past its expiry is offered, never owed.
           (let ((e (lg:ledger-quorum-expiry (record-ledger rec))))
@@ -5505,13 +5506,13 @@
   (let ((u (record-latest rec :quorum-begin))) (if u (up:update-seq u) 0)))
 
 (defun fork-live-p (node fork)
-  "FORK still speaks for its ledger's current dispute: it has custody (DisputeAcquire: the
-   base chain is dead), or it is unconcluded and its DisputeEnter is at or after the base's
+  "FORK still speaks for its ledger's current dispute: it has custody (ACQUIRE-BINDS-P: the
+   base chain is dead; one that does not bind is absent), or it is unconcluded and its DisputeEnter is at or after the base's
    latest QuorumBegin.  A yielded fork, or one from before a later QuorumBegin, is history:
    it must not stop us detecting, disputing or acting on what happens on the ledger now."
   (let ((base (find-record node (record-fork-of fork))))
     (multiple-value-bind (enter eo) (fork-op fork :dispute-enter)
-      (cond ((fork-op fork :dispute-acquire) t)
+      (cond ((acquire-binds-p node fork) t)
             ((fork-op fork :dispute-yield) nil)
             ((null enter) t)
             ((null base) t)
@@ -5785,6 +5786,23 @@
                             (setf txid (btx:txin-prev-hash i) vout (btx:txin-prev-index i))))
                      finally (return :not-this-lottery)))))))
 
+(defun judge-own-acquire (tx-fn vaults claim author custodian)
+  "JUDGE-ACQUIRE for the DisputeAcquire AUTHOR signed, naming CUSTODIAN (33-byte keys): it binds only
+   when the claim is the author's own.  Who claimed is read from the claim's witness
+   (LOT:CLAIM-CLAIMANT), never from a target or a collateral an arm declared: those are public, and a
+   later arm can declare the winner's.  :NOT-A-CLAIM when the lottery was spent through no claim leaf;
+   :OTHERS-CLAIM when another participant claimed it.  A transaction given without its witness is
+   :UNCONFIRMED: no verdict."
+  (multiple-value-bind (v round) (judge-acquire tx-fn vaults claim)
+    (if (not (eq v :binds))
+        v
+        (let* ((tx (funcall tx-fn claim)) (witness (first (coerce (btx:tx-witnesses tx) 'list)))
+               (claimant (and witness (lot:claim-claimant witness))))
+          (cond ((null witness) :unconfirmed)
+                ((null claimant) :not-a-claim)
+                ((not (and (equalp claimant (up:x-only author)) (equalp author custodian))) :others-claim)
+                (t (values :binds round)))))))
+
 ;;; DEP-06 "What a yield must say" (yield-evidence-v9, ruled 2026-11-23): a DisputeYield names why
 ;;; its round ended, and a judge checks it from public state.  Shared vector
 ;;; inspect/vectors/yield_evidence.json (deposits-rust deposits-node judge_yield).
@@ -5886,20 +5904,25 @@
              (mapcar (lambda (r) (list r (op:field o :new-outpoint-vout))) (fr:rotation-rungs o))))))
 
 (defvar *acquire-verdicts* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> a final verdict: never re-read.")
+  "ACQUIRE-KEY -> a final verdict: never re-read.")
 (defvar *acquire-rounds* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> the round a binding claim closes (JUDGE-ACQUIRE's second value).")
+  "ACQUIRE-KEY -> the round a binding claim closes (JUDGE-ACQUIRE's second value).")
 (defvar *unconfirmed-claims* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> when we last judged it :UNCONFIRMED: asked again after a minute,
+  "ACQUIRE-KEY -> when we last judged it :UNCONFIRMED: asked again after a minute,
    not on every co-sign check (a phantom acquire's claim never confirms, and every check paid a
    getrawtransaction, which waits on the txindex).")
 
+(defun acquire-key (fork u)
+  "What the verdict on the DisputeAcquire U of FORK is remembered by: its claim, its dispute's vault
+   (rung 0), who signed it and whom it names.  Two participants can name one claim, and it is only
+   one's.  NIL without a claim or a vault."
+  (let* ((o (op:update-op u)) (txid (op:field o :claim-txid)) (vaults (and txid (fork-acquire-vaults fork u))))
+    (and vaults (list txid (first (first vaults)) (up:update-operator-id u) (op:field o :new-custodian)))))
+
 (defun acquire-round (fork)
   "The round FORK's binding DisputeAcquire closes, once judged (*ACQUIRE-ROUNDS*), else NIL."
-  (multiple-value-bind (u o) (fork-op fork :dispute-acquire)
-    (let* ((txid (and o (op:field o :claim-txid)))
-           (vaults (and txid (fork-acquire-vaults fork u))))
-      (and vaults (gethash (list txid (first (first vaults))) *acquire-rounds*)))))
+  (let* ((u (fork-op fork :dispute-acquire)) (key (and u (acquire-key fork u))))
+    (and key (gethash key *acquire-rounds*))))
 
 (defun acquire-confirmed-p (node fork)
   "%ACQUIRE-CLAIM-BINDS-P, and for an acquire after its author's own yield (DEP-06 \"A claim after
@@ -5913,7 +5936,7 @@
 
 (defun %acquire-claim-binds-p (node fork)
   "FORK carries a DisputeAcquire that binds: its claim_txid confirmed AND spending its dispute's
-   lottery outpoint (JUDGE-ACQUIRE).  With no TX-FN, the confirmation alone (TX-CONFS-FN); with
+   lottery outpoint by the acquire's own author (JUDGE-OWN-ACQUIRE).  With no TX-FN, the confirmation alone (TX-CONFS-FN); with
    neither, T: the acquire as published, the reading before the rule.  The round it closes is
    kept (ACQUIRE-ROUND)."
   (multiple-value-bind (u o) (fork-op fork :dispute-acquire)
@@ -5922,7 +5945,7 @@
            (cond
              ((node-tx-fn node)
               (let* ((vaults (and txid (fork-acquire-vaults fork u)))
-                     (key (and vaults (list txid (first (first vaults))))))
+                     (key (acquire-key fork u)))
                 (when key
                   (let ((v (gethash key *acquire-verdicts*)))
                     (if v
@@ -5931,10 +5954,10 @@
                           (unless (and seen (< (- (get-universal-time) seen) 60))
                             (let ((v (or (ignore-errors
                                           (multiple-value-bind (v round)
-                                              (judge-acquire (lambda (t1)
-                                                               (multiple-value-bind (tx confs) (funcall (node-tx-fn node) t1)
-                                                                 (and tx (values tx (and confs (plusp confs))))))
-                                                             vaults txid)
+                                              (judge-own-acquire (lambda (t1)
+                                                                   (multiple-value-bind (tx confs) (funcall (node-tx-fn node) t1)
+                                                                     (and tx (values tx (and confs (plusp confs))))))
+                                                                 vaults txid (up:update-operator-id u) (op:field o :new-custodian))
                                             (when (eq v :binds) (setf (gethash key *acquire-rounds*) round))
                                             v))
                                          :unconfirmed)))
@@ -5950,6 +5973,13 @@
               (let ((c (and txid (ignore-errors (funcall (node-tx-confs-fn node) txid)))))
                 (and c (plusp c))))
              (t t))))))
+
+(defun check-fork-custody (node rec)
+  "A member extends a fork past its DisputeAcquire only once that binds (DEP-06: one that does not is
+   absent): a lottery's loser that named the winner's claim seated a quorum of the winner's own members."
+  (when (and (record-fork-p rec) (fork-op rec :dispute-acquire) (not (acquire-binds-p node rec)))
+    (fail "not yet: the DisputeAcquire on this fork of ~a does not bind here (its claim unconfirmed, or not its author's)"
+          (subseq (record-id-hex rec) 0 8))))
 
 (defun cosign-refusal (own members qb-seq disputes &key ruleset)
   "DEP-05 \"Deposed operator\": a reason string when member OWN of MEMBERS must refuse to
@@ -7823,7 +7853,7 @@
     (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
-           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node updates))))
+           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
                       (if in (updates-as-of-vault settled (btx:txin-prev-hash in) (btx:txin-prev-index in)) settled)))
            (disputes (count-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed :obligation-record)))
                                updates))
