@@ -184,6 +184,9 @@
   (superseded '())                             ; what our superseded forks still hold (NOTE-SUPERSEDED)
   ;; "ledger_disputant" -> that member's updates not on the fork we hold of it (INGEST-MEMBER-UPDATE)
   (side-forks (make-hash-table :test #'equal :synchronized t))
+  ;; confirmed-vault-v10 (siblings.lisp): side-key -> AUTHOR-SIBLINGS' entries, what we hold of a
+  ;; member that signed twice on one parent of its fork.  Never pruned with the side forks.
+  (siblings (make-hash-table :test #'equal :synchronized t))
   (dispute-notes (make-hash-table :test #'equal :synchronized t))   ; ledger id -> the last dispute-driver state we logged
   (parent nil)                                 ; a DISPUTE-VIEW's node: whose records judge an arm's grounds
   (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict . why)
@@ -2398,7 +2401,12 @@
         ((not (equalp signer (node-pubkey node)))
          (ingest-member-update node rec id signer update)
          ;; the new custodian's QuorumBegin makes its fork the ledger's base
-         (when (eq (%op-type update) :quorum-begin) (promote-acquired node id)))))))
+         (when (eq (%op-type update) :quorum-begin) (promote-acquired node id)))
+        ;; ours, and not one our fork holds: another process signs with our key (confirmed-vault-v10)
+        (t (let ((f (find-fork node id signer)))
+             (when (and f (not (on-fork-p f update)) (> (up:update-seq update) (record-fork-seq f)) (<= (up:update-seq update) (up:update-seq (tip f))))
+               (hold-aside node (side-key id signer) update)
+               (note-siblings node rec id signer))))))))
 
 ;;; DEP-03 "The dispute": a disputant's counted DisputeEnter is a function of the SET of its
 ;;; updates, never of their order (two honest nodes receive them in different orders).
@@ -2472,7 +2480,8 @@
                  (log! node "fork of ~a by ~a at seq ~a" (subseq id 0 8) (subseq (bytes->hex signer) 0 8) (op:field o :last-valid-sequence)))
                (hold-aside node key update)))
           (t (hold-aside node key update)))
-    (recount-disputant node rec id signer)))
+    (recount-disputant node rec id signer)
+    (note-siblings node rec id signer)))
 
 (defun on-fork-p (fork update)
   "UPDATE continues FORK (its previous_hash is FORK's tip's chain hash), or FORK already holds it."
@@ -2496,6 +2505,8 @@
 
 (defun hold-aside (node key update)
   (let ((side (gethash key (node-side-forks node))))
+    ;; one its signer did not sign says nothing about it, and would take a place among the held
+    (unless (ignore-errors (up:verify-operator-signature update)) (fail "bad operator signature at seq ~a" (up:update-seq update)))
     (unless (find (up:content-hash update) side :key #'up:content-hash :test #'equalp)
       (setf (gethash key (node-side-forks node))
             (let ((l (cons update side))) (if (> (length l) *side-fork-limit*) (subseq l 0 *side-fork-limit*) l)))
@@ -2543,7 +2554,9 @@
   "Hold the fork SIGNER's counted DisputeEnter is on (POOL-COUNTED over the fork we hold and
    everything held aside): what continues the fork we hold is moved onto it first; when the counted
    entry is on another chain, and that chain is complete back to REC, swap: the fork we hold goes
-   aside and the counted one is rebuilt from its first entry with its whole chain."
+   aside and the counted one is rebuilt from its first entry with its whole chain.  Under
+   confirmed-vault-v10 that chain goes through the counted sibling (COUNTED-CHAIN), and a fork we
+   hold past another sibling is swapped the same way."
   (let ((key (side-key id signer)))
     (let ((f (find-fork node id signer))) (when f (drain-aside node key f)))
     (let* ((f (find-fork node id signer))
@@ -2551,17 +2564,150 @@
            (mine (and f (fork-own-pool f signer)))
            (pool (append mine side))
            (counted (and side (pool-counted rec pool)))
-           (root (and counted (not (member counted mine :test #'eq)) (chain-root pool counted))))
-      (when (and root (eq (%op-type root) :dispute-enter) (chains-to-base-p rec root))
-        (let ((chain (chain-from pool root)))
+           (top (and counted (chain-root pool counted)))
+           (chain (and top (eq (%op-type top) :dispute-enter) (chains-to-base-p rec top)
+                       (let ((all (chain-from pool top)))
+                         (if (and (shared-parent-p all) (canonical-arms-at-p rec (op:field (op:update-op top) :last-valid-sequence)))
+                             (counted-chain all top)
+                             all))))
+           (held (member counted mine :test #'eq))
+           (root (and chain
+                      (or (not held)
+                          ;; held, but past a sibling that does not count
+                          (and (shared-parent-p pool) (canonical-arms-at-p rec (op:field (op:update-op top) :last-valid-sequence))
+                               (some (lambda (u) (not (find (up:chain-hash u) chain :key #'up:chain-hash :test #'equalp))) mine)))
+                      top)))
+      (when root
+        (let ((lottery (and held (record-lottery f))) (confiscation (and held (record-confiscation f))))
           (when f (retire-fork node f :superseded t))
           (let ((fork (make-fork node rec (op:field (op:update-op root) :last-valid-sequence) signer)))
+            ;; the same dispute, so what we know of its confiscation stays
+            (when held (setf (record-lottery fork) lottery (record-confiscation fork) confiscation))
             (dolist (u chain) (ignore-errors (accept-update node fork u)))
             (setf (gethash key (node-side-forks node)) (set-difference pool chain :test #'eq))
             (save-side-forks node)
             (drain-aside node key fork))
           (log! node "fork of ~a by ~a: its counted DisputeEnter is seq ~a (DEP-03, set-wise)" (subseq id 0 8)
                 (subseq (bytes->hex signer) 0 8) (up:update-seq counted)))))))
+
+(defun canonical-arms-at-p (rec seq)
+  "The ruleset in force on REC at SEQ, a dispute's fork point, has rule 2 of confirmed-vault-v10."
+  (let ((l (ignore-errors (fork-point-ledger rec (record-id-hex rec) seq))))
+    (and l (lg:ruleset-rule-p (lg:ledger-active-ruleset l) :canonical-arms))))
+
+(defun member-pool (node id signer)
+  "Every update of SIGNER's forks of ID we hold: the fork we count, and what is held aside."
+  (let ((f (find-fork node id signer)))
+    (append (and f (fork-own-pool f signer)) (gethash (side-key id signer) (node-side-forks node)))))
+
+(defun note-siblings (node rec id signer)
+  "DEP-03 §\"Siblings on a fork\" (confirmed-vault-v10): keep what SIGNER's updates now prove of it
+   (AUTHOR-SIBLINGS), one entry a fork; on a new one, publish the updates that show it, so that every
+   member reaches the same cut, and the Equivocation against the ledgers SIGNER operates."
+  (let* ((key (side-key id signer)) (have (gethash key (node-siblings node))))
+    (dolist (e (author-siblings (member-pool node id signer) 0))
+      (let ((old (find (getf e :lvs) have :key (lambda (x) (getf x :lvs)))))
+        (when (and (canonical-arms-at-p rec (getf e :lvs))
+                   (or (null old) (and (getf e :arms) (null (getf old :arms)))))
+          (setf have (cons e (remove old have)) (gethash key (node-siblings node)) have)
+          (save-siblings node)
+          (log! node "SIBLINGS on ~a's fork of ~a: two updates signed on seq ~a~@[; its arms conflict, so it is out of this dispute's lottery~]"
+                (subseq (bytes->hex signer) 0 8) (subseq id 0 8)
+                (and (getf e :low) (1- (up:update-seq (getf e :low)))) (and (getf e :arms) t))
+          (relay-siblings node id signer)
+          (unless (equalp signer (node-pubkey node)) (prove-fork-equivocation node id signer e)))))))
+
+(defun sibling-evidence (entry)
+  "The updates that show ENTRY (AUTHOR-SIBLINGS) to another member: the chain, the two siblings, and
+   the two arms with everything before them (kept in :PATHS)."
+  (remove-duplicates (remove nil (append (getf entry :chain) (getf entry :paths) (list (getf entry :low) (getf entry :high)) (getf entry :arms)))
+                     :test #'equalp :key #'up:chain-hash))
+
+(defun relay-siblings (node id signer)
+  "Publish what we hold of SIGNER's siblings on ID: a member that has one of the pair needs the other."
+  (dolist (e (gethash (side-key id signer) (node-siblings node)))
+    (dolist (u (sibling-evidence e))
+      (handler-case (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))
+        (error (c) (log! node "siblings of ~a on ~a not relayed: ~a" (subseq (bytes->hex signer) 0 8) (subseq id 0 8) c))))))
+
+(defparameter *relay-arms-every-blocks* 6 "An unchanged set of arms is published again (RELAY-ARMS) only after this many blocks.")
+
+(defun relay-arms (node id-hex)
+  "We refused a spend of ID-HEX, or got ours refused: the other side may have counted another sibling
+   of an armer's, or lack one of a pair we hold (DEP-03 §\"Siblings on a fork\").  Publish every armer's
+   updates from its DisputeEnter through the arms we count, and every pair we hold, so that whoever
+   holds the other half sees both.  Under confirmed-vault-v10; again only when that set has changed
+   or *RELAY-ARMS-EVERY-BLOCKS* have passed."
+  (when (and (gethash id-hex (node-ledgers node)) (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :canonical-arms))
+    (let* ((updates (remove-duplicates
+                     (loop for f in (forks-of node id-hex)
+                           for by = (record-fork-operator f)
+                           append (let* ((own (fork-own-pool f by)) (last (position :dispute-armed own :key #'%op-type :from-end t)))
+                                    (and last (subseq own 0 (1+ last))))
+                           append (loop for e in (gethash (side-key id-hex by) (node-siblings node)) append (sibling-evidence e)))
+                     :test #'equalp :key #'up:chain-hash))
+           (key (cons :relayed-arms id-hex)) (was (gethash key (node-dispute-notes node)))
+           (now (sort (mapcar (lambda (u) (bytes->hex (up:chain-hash u))) updates) #'string<)))
+      (when (and updates (or (not (equal now (cdr was))) (>= (height node) (+ (car was) *relay-arms-every-blocks*))))
+        (setf (gethash key (node-dispute-notes node)) (cons (height node) now))
+        (log! node "published the ~a updates behind the arms we count on ~a" (length updates) (subseq id-hex 0 8))
+        (dolist (u updates) (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))))))
+
+(defun conflicting-arms-of (node id-hex key33)
+  "The entry of two conflicting arms we hold by KEY33 in ID-HEX's current dispute (a fork entered at or
+   above Q, counted or superseded), or NIL."
+  (let ((es (remove-if-not (lambda (e) (getf e :arms)) (gethash (side-key id-hex key33) (node-siblings node)))))
+    (when es
+      (let ((q (dispute-scope-q (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r)) (dispute-top node id-hex))))
+        (find-if (lambda (e) (>= (getf e :lvs) q)) es)))))
+
+(defun sibling-cut (node id-hex armers)
+  "DEP-03 \"Conflicting arms\": ARMERS (ARMERS-OF entries) without those we hold two conflicting arms
+   of, before grounds and the snapshot: (values kept excluded).  Only where we build or vote; a spend
+   that exists is judged by its manifest, and a judge's view holds no such entry."
+  (if (or (zerop (hash-table-count (node-siblings node)))
+          (not (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :canonical-arms)))
+      (values armers '())
+      (let ((kept '()) (out '()))
+        (dolist (a armers (values (nreverse kept) (nreverse out)))
+          (if (conflicting-arms-of node id-hex (first a))
+              (push (cons a "signed two conflicting arms") out)
+              (push a kept))))))
+
+(defun excluded-armers (node id-hex)
+  "The armers of ID-HEX's current dispute SIBLING-CUT leaves out, sorted: part of every key a cut is
+   remembered under."
+  (and (plusp (hash-table-count (node-siblings node)))
+       (sort (loop for f in (forks-of node id-hex)
+                   when (conflicting-arms-of node id-hex (record-fork-operator f))
+                     collect (bytes->hex (record-fork-operator f)))
+             #'string<)))
+
+(defun save-siblings (node)
+  (when (node-data-dir node)
+    (ensure-directories-exist (node-data-dir node))
+    (let* ((f (merge-pathnames "siblings.sexp" (node-data-dir node))) (tmp (make-pathname :type "tmp" :defaults f)))
+      (flet ((hex (u) (and u (bytes->hex (up:encode-update u)))))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax
+            (prin1 (loop for k being the hash-keys of (node-siblings node) using (hash-value es)
+                         collect (cons k (loop for e in es collect (list :lvs (getf e :lvs) :chain (mapcar #'hex (getf e :chain))
+                                                                         :low (hex (getf e :low)) :high (hex (getf e :high))
+                                                                         :arms (mapcar #'hex (getf e :arms)) :paths (mapcar #'hex (getf e :paths))))))
+                   out))
+          (finish-output out)))
+      (uiop:rename-file-overwriting-target tmp f))))
+
+(defun load-siblings (node)
+  (let ((f (and (node-data-dir node) (probe-file (merge-pathnames "siblings.sexp" (node-data-dir node))))))
+    (when f
+      (flet ((up (h) (and h (up:decode-update (hex->bytes h)))))
+        (with-open-file (in f)
+          (loop for (k . es) in (with-standard-io-syntax (let ((*read-eval* nil)) (read in nil '())))
+                do (setf (gethash k (node-siblings node))
+                         (loop for e in es collect (list :lvs (getf e :lvs) :chain (mapcar #'up (getf e :chain))
+                                                         :low (up (getf e :low)) :high (up (getf e :high))
+                                                         :arms (mapcar #'up (getf e :arms)) :paths (mapcar #'up (getf e :paths)))))))))))
 
 (defun save-side-forks (node)
   (when (node-data-dir node)
@@ -4473,7 +4619,9 @@
                 (and base (not (record-fork-p base)) (latest-quorum-begin-seq base))
                 (sort (loop for f in (forks-of node id-hex)
                             collect (list (bytes->hex (record-fork-operator f)) (lg:ledger-sequence (record-ledger f))))
-                      #'string< :key #'first))
+                      #'string< :key #'first)
+                ;; confirmed-vault-v10: an armer left out changes the cut and no fork's tip
+                (excluded-armers node id-hex))
           (length (gethash id-hex (node-arm-manifests node))))))
 
 (defun rebuild-miss-hit-p (node id-hex)
@@ -4616,7 +4764,7 @@
                    (and l (equalp (lot:lottery-spk l) spk) l))))))
       ;; DEP-06 §Arm manifests: the arm sets the confiscation's signers published first; then our
       ;; cut, then every subset of the latest arms (a judge without a manifest).
-      (or (let ((c (confiscation-height node id-hex)) (all (%all-arms node id-hex)))
+      (or (let ((c (confiscation-height node id-hex)) (all (all-chains-arms node id-hex)))
             (loop for m in (arm-manifests-of node id-hex 1)
                   thereis (let ((named (manifest-arms all m 1 -1 (or c most-positive-fixnum)))) (and named (try named)))))
           (try (ignore-errors (lottery-armers node id-hex)))
@@ -5099,6 +5247,7 @@
               ;; to +max-arms+ arms in all.
               ((and (null conf) (not (eq lstate :pending)) (not (getf (node-adversary node) :spend-pledge))
                     (< (count (node-pubkey node) (%all-arms node id) :key #'first :test #'equalp) +max-arms+)
+                    (not (conflicting-arms-of node id (node-pubkey node)))
                     (let ((ours (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
                       (and ours (fourth ours)
                            (or (and (dstep :custody-check (pledge-custody-rearm-p node (fourth ours) (not reserves-spent)))
@@ -5150,7 +5299,7 @@
                  (when i (note-dispute node id "confiscation not in the mempool; rebroadcast rung ~a" i) t)))
               (t
                (let* ((closes (dstep :arm-closes (dispute-arm-closes node base)))
-                      (armers (sort (mapcar #'first (armers-of node id)) #'bytes<))
+                      (armers (sort (mapcar #'first (sibling-cut node id (armers-of node id))) #'bytes<))
                       (q (dispute-lottery-n base (dispute-last-valid-seq node id))) (k (length armers)))
                  (cond ((< k 1) (note-dispute node id "armed; waiting for an armer"))
                        ((< h closes) (note-dispute node id "armed; arm window closes at ~a" closes))
@@ -6552,6 +6701,8 @@
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
   (let ((held (confiscation-held-p node (record-id-hex fork)))) (when held (fail "~a" held)))
+  (when (conflicting-arms-of node (record-id-hex fork) (node-pubkey node))
+    (fail "two of our arms of ~a conflict: we arm it no more (DEP-03 \"Conflicting arms\")" (subseq (record-id-hex fork) 0 8)))
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
     ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
@@ -6599,8 +6750,23 @@
             (subseq id-hex 0 8) (up:update-block-height u) (height node) (txid-hex (first p)) (second p))
       u)))
 
-(defun arm-sibling (node id-hex &key height replacement)
-  "Testing only (redteam/check-arm-equivocate.sh; docs/ADVERSARIAL.md §Arm equivocation, unruled):
+(defvar *held-siblings* (make-hash-table :test #'equal :synchronized t)
+  "Testing only: (node-pubkey-hex . ledger) -> the arm siblings ARM-SIBLING :HOLD signed and did not publish.")
+
+(defun release-sibling (node id-hex)
+  "Testing only: publish the held arm sibling of ID-HEX with the highest operator digest, so that a
+   series of them falls (\"the lowest counts\" changes its arm at each).  The update, or NIL."
+  (let* ((key (cons (node-pubkey-hex node) id-hex))
+         (held (sort (copy-list (gethash key *held-siblings*)) (lambda (a b) (bytes< (up:operator-digest b) (up:operator-digest a))))) (u (first held)))
+    (when u
+      (setf (gethash key *held-siblings*) (rest held))
+      (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))
+      (log! node "ADVERSARY: released a held arm sibling of ~a at seq ~a, ~a left" (subseq id-hex 0 8) (up:update-seq u) (length (rest held)))
+      u)))
+
+(defun arm-sibling (node id-hex &key height replacement hold)
+  "Testing only (redteam/check-arm-equivocate.sh; docs/ADVERSARIAL.md §Arm equivocation).  HOLD: sign it
+   and keep it for RELEASE-SIBLING, publish nothing.  It is
    a SECOND DisputeArmed at the sequence of our fork's latest arm of ID-HEX, a sibling of it (same
    sequence, same previous_hash, same round and commitment) that differs in what the cut reads:
    its signed HEIGHT (default the arm's own) and its declared pledge REPLACEMENT (txid vout sats;
@@ -6631,7 +6797,9 @@
       (when (equalp (up:content-hash u) (up:content-hash arm))
         (fail "the sibling would equal the arm: give a different :height or :pledge"))
       (up:sign-operator u (node-priv node))
-      (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))
+      (if hold
+          (push u (gethash (cons (node-pubkey-hex node) id-hex) *held-siblings*))
+          (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))
       (log! node "ADVERSARY: arm sibling on ~a at seq ~a (round ~a): height ~a (arm's ~a), pledge ~a:~a (arm's ~a:~a)"
             (subseq id-hex 0 8) (up:update-seq u) (or (op:field o :rearm-round) 1) h (up:update-block-height arm)
             (and (first p) (txid-hex (first p))) (second p)
@@ -6720,6 +6888,7 @@
    it yielded) is no part of the current dispute, so an arm on it counts in no round, against no
    bound and in no manifest.  Vector rearm_round_agree.json (in_dispute / out_of_dispute)."
   (cond ((null fork) "we hold no fork")
+        ((conflicting-arms-of node id-hex (record-fork-operator fork)) "two of our arms conflict (DEP-03 \"Conflicting arms\")")
         ((member fork (dispute-forks node id-hex)) nil)
         (t (let ((r (find-record node id-hex)))
              (format nil "our fork entered at ~a, below the dispute's QuorumBegin ~a (DEP-03 \"The dispute\")"
@@ -6948,22 +7117,26 @@
   "The arms MANIFEST names, as ARMS entries (%ALL-ARMS shape: first the armer, fifth the signed
    height, sixth the sequence, seventh the round), or (values NIL reason) when the manifest is not
    a valid arm set for ROUND's window (OPENS, CLOSES] (round 1: OPENS -1, CLOSES the confiscation
-   block).  MANIFEST is a list of (armer seq).  Valid: every entry names an arm we hold, no armer
+   block).  MANIFEST is a list of (armer seq [operator-digest]); without a digest, the armer's arm at SEQ with
+   the lowest one (an ARMS entry's eighth, confirmed-vault-v10).  Valid: every entry names an arm we hold, no armer
    twice, each arm among its armer's first +MAX-ARMS+ (by sequence, every round), of ROUND, and
    signed inside the window.  Omitting an armer is not a fault (signing policy)."
   (let ((by (make-hash-table :test #'equalp)) (out '()) (seen '()))
     (dolist (a arms) (push a (gethash (first a) by)))
     (when (null manifest) (return-from manifest-arms (values nil "empty manifest")))
     (dolist (m manifest (values (sort out (lambda (x y) (if (stringp x) (string< x y) (bytes< x y))) :key #'first) nil))
-      (destructuring-bind (armer seq) m
+      (destructuring-bind (armer seq &optional digest) m
         (when (member armer seen :test #'equalp)
           (return-from manifest-arms (values nil (format nil "armer ~a named twice" (%armer-label armer)))))
         (push armer seen)
         (let* ((counted (let ((l (sort (copy-list (gethash armer by)) #'< :key #'sixth)))
                           (subseq l 0 (min +max-arms+ (length l)))))
-               (a (find seq (gethash armer by) :key #'sixth)))
+               (at (remove seq (gethash armer by) :key #'sixth :test-not #'eql))
+               (a (cond (digest (find digest at :key #'eighth :test #'equalp))
+                        ((rest at) (first (sort (copy-list at) (lambda (x y) (and (eighth x) (eighth y) (bytes< (eighth x) (eighth y)))))))
+                        (t (first at)))))
           (cond ((null a) (return-from manifest-arms (values nil (format nil "no arm ~a/~a" (%armer-label armer) seq))))
-                ((not (member a counted)) (return-from manifest-arms (values nil (format nil "arm ~a/~a is past the ~a-arm bound" (%armer-label armer) seq +max-arms+))))
+                ((not (if (ninth a) (<= (ninth a) +max-arms+) (member a counted))) (return-from manifest-arms (values nil (format nil "arm ~a/~a is past the ~a-arm bound" (%armer-label armer) seq +max-arms+))))
                 ((not (eql (seventh a) round)) (return-from manifest-arms (values nil (format nil "arm ~a/~a is of round ~a" (%armer-label armer) seq (seventh a)))))
                 ((not (and (< opens (fifth a)) (<= (fifth a) closes)))
                  (return-from manifest-arms (values nil (format nil "arm ~a/~a signed at ~a, outside (~a, ~a]" (%armer-label armer) seq (fifth a) opens closes))))
@@ -6973,6 +7146,15 @@
   (if (and node (getf (node-adversary node) :invert-arm-selection))
       (inverted-round-arms arms round opens closes)
       (pick-round-arms arms round opens closes)))
+
+(defun arm-entry (u)
+  "The DisputeArmed U as (pubkey33 commitment target collateral arm-height seq round operator-digest)."
+  (let ((o (op:update-op u)))
+    (list (up:update-operator-id u) (op:field o :commitment-hash) (op:field o :target-reserves)
+          (and (op:field o :replacement-collateral-txid)
+               (list (op:field o :replacement-collateral-txid) (op:field o :replacement-collateral-vout)
+                     (op:field o :replacement-collateral-amount)))
+          (up:update-block-height u) (up:update-seq u) (or (op:field o :rearm-round) 1) (up:operator-digest u))))
 
 (defun %all-arms (node id-hex)
   "Every DisputeArmed on every fork of the ledger, newest first within each fork."
@@ -6986,13 +7168,29 @@
                      for o = (and (equalp (up:update-operator-id u) (record-fork-operator fork))
                                   (> (up:update-seq u) lvs)   ; an arm of an earlier dispute on this fork does not count
                                   (op:update-op u))
-                     when o
-                       collect (list (up:update-operator-id u) (op:field o :commitment-hash) (op:field o :target-reserves)
-                                     (and (op:field o :replacement-collateral-txid)
-                                          (list (op:field o :replacement-collateral-txid) (op:field o :replacement-collateral-vout)
-                                                (op:field o :replacement-collateral-amount)))
-                                     (up:update-block-height u) (up:update-seq u)
-                                     (or (op:field o :rearm-round) 1)))))
+                     when o collect (arm-entry u))))
+
+(defun all-chains-arms (node id-hex)
+  "%ALL-ARMS with the arms on every chain of each disputant's counted fork, not only the chain that
+   counts: what a spend signed before a pair was known may name (DEP-03 §\"Siblings on a fork\").  An
+   arm's ninth element is its place among the arms of its own chain, which the four-arm bound of a
+   named arm reads; absent on a fork without siblings."
+  (let ((arms (%all-arms node id-hex)))
+    (dolist (f (dispute-forks node id-hex) arms)
+      (let* ((by (record-fork-operator f))
+             (pool (if (record-fork-base f) (append (fork-own-segment f) (gethash (side-key id-hex by) (node-side-forks node)))
+                       (record-history f)))
+             (mine (remove-if-not (lambda (u) (equalp (up:update-operator-id u) by)) pool)))
+        (when (branched-p mine)
+          (let* ((enter (dispute-enter-of node id-hex f)) (root (and enter (chain-root mine enter)))
+                 (tree (and root (find (up:chain-hash root) (fork-trees (signed-updates mine))
+                                       :key (lambda (x) (up:chain-hash (ftree-root x))) :test #'equalp))))
+            (when tree
+              (let ((lvs (dispute-fork-point node id-hex f)))
+                (setf arms (append (remove by arms :key #'first :test #'equalp)
+                                   (loop for u in (ftree-updates tree)
+                                         when (and (eq (%op-type u) :dispute-armed) (> (up:update-seq u) lvs))
+                                           collect (append (arm-entry u) (list (arm-position tree u))))))))))))))
 
 ;;; DEP-03 §"Replacement collateral declaration": who is in the lottery is a
 ;;; deterministic function of the ledger and the confirmed chain.  E is the highest
@@ -7095,7 +7293,8 @@
   (let* ((id (getf proof :ledger-id))
          (hob (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))))
     (handler-case
-        (case (getf proof :type)
+        (case (if (fr:fork-equivocation-p proof) :fork-equivocation (getf proof :type))
+          (:fork-equivocation (judge-fork-equivocation node proof))
           (:unauthorized-vault-spend (vault-spend-proof-verdict node proof))
           (:non-conforming-cosignature
            (let* ((ev (getf proof :evidence))
@@ -7263,7 +7462,8 @@
   (let ((floor-sats (eligibility-floor-sats node id-hex))
         (c (confiscation-height node id-hex)))
     (multiple-value-bind (in out snapshot)
-        (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex (armers-of node id-hex :until c))
+       (multiple-value-bind (single conflicting) (sibling-cut node id-hex (armers-of node id-hex :until c))
+        (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex single)
           ;; DEP-03 §Lottery: a key the dispute's grounds convict never wins.  Dropped before the cut,
           ;; so the lottery is the cut of a subset of the arms, which every judge already accepts.
           ;; ADVERSARY :lottery-include-accused — a builder that keeps the accused in its lottery (the
@@ -7274,7 +7474,7 @@
                                                       (accused-cut grounded (dispute-accused-keys node id-hex)))
             (multiple-value-bind (in out snapshot)
                 (split-armers grounded floor-sats (node-pledge-fn node) :tip (height node) :confiscated-at c)
-              (values in (append ungrounded accused out) snapshot))))
+              (values in (append conflicting ungrounded accused out) snapshot)))))
       (dolist (x out)
         (log! node "armer ~a excluded from ~a's lottery: ~a" (subseq (bytes->hex (first (car x))) 0 8) (subseq id-hex 0 8) (cdr x)))
       ;; Comparable with the reference's "lottery participants of" line: the set and E.
@@ -7462,7 +7662,7 @@
 (defun confiscation-obligations (node id-hex participants snapshot)
   "Memoized for a minute per (ID-HEX, SNAPSHOT, PARTICIPANTS): a rebuild tries every shape
    and tier over the same set, and each computation can walk the chain."
-  (let ((key (list (node-pubkey node) id-hex snapshot (mapcar #'first participants) (height node))))
+  (let ((key (list (node-pubkey node) id-hex snapshot (mapcar (lambda (p) (list (first p) (sixth p) (eighth p))) participants) (height node))))
     (multiple-value-bind (hit found) (bt:with-lock-held (*obligations-memo-lock*) (gethash key *obligations-memo*))
       (if found
           (values-list hit)
@@ -7483,6 +7683,16 @@
         (let ((l (ledger-at base lvs)))
           (when (> (hash-table-count *fork-point-memo*) 256) (clrhash *fork-point-memo*))
           (setf (gethash key *fork-point-memo*) l)))))
+
+(defun on-arm-chain-p (fork u armer)
+  "U, below ARMER's arm (an ARMERS-OF entry) on FORK, is on that arm's own chain: always, except in a
+   judge's view, whose FORK holds every chain of a member that signed siblings."
+  (let ((mine (remove-if-not (lambda (x) (equalp (up:update-operator-id x) (first armer))) (fork-own-segment fork))))
+    (or (not (branched-p mine))
+        (let ((digest (eighth armer)))
+          (loop for x = (find digest mine :key #'up:operator-digest :test #'equalp)
+                  then (find (up:update-prev-hash x) mine :key #'up:chain-hash :test #'equalp)
+                while x thereis (equalp (up:chain-hash x) (up:chain-hash u)))))))
 
 (defun %confiscation-obligations (node id-hex participants snapshot)
   "DEP-06 §Confiscation obligations: (values swept splice-outs residue-sats) for the confiscation of
@@ -7506,7 +7716,7 @@
             (let ((fork (find-fork node id-hex (first p))))
               (dolist (u (and fork (reverse (dispute-fork-updates node id-hex fork :obligation-record))))
                 (let ((o (ignore-errors (op:update-op u))))
-                  (when (and o (< (up:update-seq u) (sixth p)))
+                  (when (and o (< (up:update-seq u) (sixth p)) (on-arm-chain-p fork u p))
                     (multiple-value-bind (notice qb qu to-us)
                         (ignore-errors (lg:migration-evidence l (op:field o :source-notice-update) (op:field o :source-qb-update)))
                       (when (and qb to-us
@@ -7532,7 +7742,7 @@
           (dolist (u (and fork (reverse (dispute-fork-updates node id-hex fork :obligation-record))))
             (let ((o (ignore-errors (op:update-op u))))
               (when (and o (op:field o :uncredited-proof)
-                         (< (up:update-seq u) (sixth p)))
+                         (< (up:update-seq u) (sixth p)) (on-arm-chain-p fork u p))
                 (unless hist (setf hist (reverse (record-history base))))   ; only when a proof needs judging
                 (let* ((proof (ignore-errors (fr:json->proof (w:parse-json (bytes->ascii (op:field o :uncredited-proof))))))
                        (txid (and proof (ignore-errors (hex->bytes (fr::e proof :txid)))))
@@ -7616,6 +7826,8 @@
         (broadcast node (nth i rungs))
         i))))
 
+(defparameter *confiscation-sign-timeout* 20 "Seconds CONFISCATE waits for the recovery quorum's signatures.")
+
 (defun confiscate (node id-hex &key respectful fee)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
    the relay (confiscation_sign), assemble each rung that reaches the tier's threshold, and
@@ -7641,7 +7853,7 @@
                                                    "unsigned_tx" (unsigned-tx-hex tx)
                                                    "unsigned_rungs" (coerce (mapcar #'unsigned-tx-hex rungs) 'vector)
                                                    "last_valid_sequence" (lg:ledger-sequence (record-ledger (or (find-fork node id-hex (node-pubkey node)) (find-record node id-hex)))))
-                                    :want (1- (rs:tier-threshold tier)) :timeout 20 :successes-only t)))
+                                    :want (1- (rs:tier-threshold tier)) :timeout *confiscation-sign-timeout* :successes-only t)))
       (dolist (r responses)
         (let ((res (w:jget r "result")))
           (unless (w:jget r "success") (log! node "confiscation_sign refused: ~a" (w:jget r "error")))
@@ -7674,6 +7886,7 @@
                                                                                             (and e (nth in (nth i (cdr e))))))
                                                                               keys))))))))
         (unless assembled
+          (ignore-errors (relay-arms node id-hex))
           (fail "only ~a of ~a confiscation signatures" (count-if (lambda (e) (first (cdr e))) sigs) (rs:tier-threshold tier)))
         (dolist (signed assembled)
           (dotimes (i (length prevouts))
@@ -8058,7 +8271,7 @@
          (tiers (rs:reserves-tiers reserves))
          (ti (position (btx:tx-locktime tx) tiers :key #'rs:tier-locktime))
          (c (confiscation-height view id-hex))
-         (named (and manifest (manifest-arms (%all-arms view id-hex) manifest 1 -1 (or c most-positive-fixnum))))
+         (named (and manifest (manifest-arms (all-chains-arms view id-hex) manifest 1 -1 (or c most-positive-fixnum))))
          (all (sort (copy-list (grounded-armers view id-hex (if manifest named (armers-of view id-hex :until c))))
                     #'bytes< :key #'first))
          (floor-sats (eligibility-floor-sats view id-hex))
@@ -8244,7 +8457,7 @@
                                                                                                     collect (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash r i prevouts leaf) (random-aux))))
                                                                                               'vector))
                                                                         'vector)))))))
-      (error (e) (log! node "refused confiscation_sign: ~a" e) (respond node event nil :error (princ-to-string e))))))
+      (error (e) (log! node "refused confiscation_sign: ~a" e) (ignore-errors (relay-arms node id)) (respond node event nil :error (princ-to-string e))))))
 
 (defun publish-reveal (node id-hex)
   "Our preimage, both ways it travels: the durable Kind 9106 event, and the
@@ -8577,10 +8790,11 @@
    same grounds, accused exclusion and eligibility cut as round 1.  (values participants excluded)."
   (let* ((arms (round-arms node (%all-arms node id-hex) round opens closes))
          (floor-sats (eligibility-floor-sats node id-hex)))
+   (multiple-value-bind (arms conflicting) (sibling-cut node id-hex arms)
     (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex arms)
       (multiple-value-bind (grounded accused) (accused-cut grounded (dispute-accused-keys node id-hex))
         (multiple-value-bind (in out) (split-armers grounded floor-sats (node-pledge-fn node) :tip (height node) :confiscated-at closes)
-          (values in (append ungrounded accused out)))))))
+          (values in (append conflicting ungrounded accused out))))))))
 
 (defun rearm-round-window-of (node id-hex round opens closes &optional (tip (height node)))
   "Round ROUND's window as of TIP (DEP-06 Phase 4 step 3, recurring windows): OPENS/CLOSES is the
@@ -8614,7 +8828,7 @@
    recurring ones) that closed by SPEND-HEIGHT, whose lottery pays SPK; NIL if none does."
   (let ((manifests (arm-manifests-of node id-hex round :refresh t)))
    (when manifests
-    (let ((arms (%all-arms node id-hex)) (w (- closes opens)))
+    (let ((arms (all-chains-arms node id-hex)) (w (- closes opens)))
     (multiple-value-bind (voters threshold) (ignore-errors (lottery-voters node id-hex))
      (when voters
       (loop for m in manifests
@@ -8673,7 +8887,7 @@
 
 (defun rearm-spend-for (node id-hex tx lottery round height &key tier)
   "REARM-SPEND-FOR*, remembered for the current block."
-  (let* ((key (list (node-pubkey node) id-hex (btx:tx-txid tx) round tier (height node)))
+  (let* ((key (list (node-pubkey node) id-hex (btx:tx-txid tx) round tier (height node) (excluded-armers node id-hex)))
          (hit (gethash key *rearm-spend-memo*)))
     (if hit
         (values-list hit)
@@ -8746,7 +8960,7 @@
                                    :on-publish (lambda (eid) (setf (gethash eid (node-rearm-late-requests node)) sh))))
             (keep-rearm-signature node sh r))))
       (let ((sigs (held)))
-        (when (< (length sigs) th) (fail "only ~a of ~a re-arm signatures" (length sigs) th))
+        (when (< (length sigs) th) (ignore-errors (relay-arms node id-hex)) (fail "only ~a of ~a re-arm signatures" (length sigs) th))
         ;; A threshold-1 leaf names only the lowest sorted voter: keep that voter's signature only.
         (if (= th 1)
             (let ((low (first voters))) (list (cdr (assoc low sigs :test #'equalp))))
@@ -8787,7 +9001,7 @@
                   (error (e) (log! node "arm manifest of ~a: ~a" (subseq id 0 8) e)))
                 (respond node event t :result (w:json-object "signer" (node-pubkey-hex node)
                                                              "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node) sighash (random-aux)))))))))
-      (error (e) (log! node "refused lottery_rearm_sign: ~a" e) (respond node event nil :error (princ-to-string e))))))
+      (error (e) (log! node "refused lottery_rearm_sign: ~a" e) (ignore-errors (relay-arms node id)) (respond node event nil :error (princ-to-string e))))))
 
 (defun lottery-spend-confirmed-p (node r)
   "The output of round R's lottery tx is spent in a block (not merely in the mempool).  Without a
@@ -9717,6 +9931,49 @@
                 (subseq (bytes->hex signer) 0 8) (subseq (record-id-hex rec) 0 8) (subseq target 0 8))
           (broadcast-fraud node (fr:make-non-conforming-cosignature-proof signer (hex->bytes target) update qb)))))))
 
+(defun prove-fork-equivocation (node id-hex signer entry)
+  "DEP-06 \"A fork author's equivocation\": SIGNER's two siblings (ENTRY, AUTHOR-SIBLINGS) on its fork
+   of ID-HEX, against every ledger it operates, as contagion.  Nothing to show when they are two
+   arms whose chains part at copies of one statement."
+  (when (getf entry :low)
+    (dolist (target (remove-if-not (lambda (id) (contagion-target-p node id))
+                                   (remove id-hex (ledgers-operated-by node signer) :test #'string=)))
+      (log! node "equivocation: ~a signed twice on its fork of ~a; proof against its ledger ~a"
+            (subseq (bytes->hex signer) 0 8) (subseq id-hex 0 8) (subseq target 0 8))
+      (broadcast-fraud node (fr:make-fork-equivocation-proof signer (hex->bytes target) (getf entry :chain) (getf entry :low) (getf entry :high))))))
+
+(defun judge-fork-equivocation (node proof)
+  "FR:VERIFY-FORK-EQUIVOCATION over the disputed ledger's history up to the fork point: (values ok why),
+   third value :UNKNOWN while we do not hold it."
+  (let* ((enter (first (fr:proof-fork-chain proof)))
+         (id (and enter (bytes->hex (up:update-ledger-id enter))))
+         (prefix (and id (fault-prefix node id enter))))
+    (if (and id (null prefix))
+        (values nil "the disputed ledger's history is not held" :unknown)
+        (fr:verify-fork-equivocation proof prefix :prefix-ledger-fn (prefix-ledger-fn (find-record node id))))))
+
+(defun handle-fork-equivocation (node proof)
+  "Dispute every ledger we cosign whose operator is the accused (HANDLE-COSIGNER-FRAUD)."
+  (let* ((accused (hex->bytes (getf proof :accused)))
+         (disputed (ignore-errors (bytes->hex (up:update-ledger-id (first (fr:proof-fork-chain proof))))))
+         (targets (loop for rec being the hash-values of (node-ledgers node)
+                        when (and (not (record-owned-p rec)) (not (record-fork-p rec))
+                                  (not (equal (record-id-hex rec) disputed))
+                                  (equalp (lg:ledger-operator-key (record-ledger rec)) accused)
+                                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
+                                  (not (blocking-fork node (record-id-hex rec) t)))
+                          collect rec)))
+    (when targets
+      (multiple-value-bind (ok why) (judge-fork-equivocation node proof)
+        (if (not ok)
+            (unless (judge-later-p node proof why)
+              (log! node "fork equivocation proof against ~a rejected: ~a" (subseq (getf proof :accused) 0 8) why))
+            (dolist (rec targets)
+              (log! node "equivocation: ~a signed twice on its fork of ~a; disputing its ledger ~a"
+                    (subseq (getf proof :accused) 0 8) (subseq disputed 0 8) (subseq (record-id-hex rec) 0 8))
+              (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "equivocation"
+                                                                               :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))))))
+
 (defun fault-prefix (node fault-id-hex fault)
   "The fault ledger's updates before FAULT, as FAULT's signed previous_hash pins them:
    walked back link by link from our replica or the relay.  Oldest first."
@@ -10096,6 +10353,10 @@
                                                                                                             (fork-own-segment f))))
                                                                             :test #'string=))))))))))
 
+(defun manifest->wire (manifest)
+  "MANIFEST ((armer seq [operator-digest]) ...) as W:CHALLENGE-ANSWER-EVENT takes it, in hex."
+  (mapcar (lambda (a) (list* (bytes->hex (first a)) (second a) (and (third a) (list (bytes->hex (third a)))))) manifest))
+
 (defun relay-arm-manifests (node id-hex txid anchor)
   "Publish, as Challenge Answers to the challenge of TXID, every round-1 arm manifest we hold of
    ID-HEX (DEP-03 §Arm manifests: permissionless, checked by the judge).  The number published."
@@ -10103,7 +10364,7 @@
     (dolist (m ms (length ms))
       (bus:bus-publish (node-bus node)
                        (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) '()
-                                                 :round 1 :arms (mapcar (lambda (a) (list (bytes->hex (first a)) (second a))) m)))
+                                                 :round 1 :arms (manifest->wire m)))
       (log! node "answering the challenge of ~a's spend ~a: an arm manifest (~a arms)" (subseq id-hex 0 8)
             (subseq (bytes->hex txid) 0 16) (length m)))))
 
@@ -10125,7 +10386,8 @@
           (arms (loop for a in (coerce (or (w:jget c "arms") #()) 'list)
                       for k = (ignore-errors (hex->bytes (w:jget a "armer")))
                       for q = (w:jget a "seq")
-                      when (and k (= (length k) 33) (integerp q)) collect (list k q))))
+                      for h = (ignore-errors (hex->bytes (w:jget a "digest")))   ; confirmed-vault-v10
+                      when (and k (= (length k) 33) (integerp q)) collect (list* k q (and h (= (length h) 32) (list h))))))
      (when (and arms (stringp id))
        (note-arm-manifest node id (or (w:jget c "round") 1) (w:jget c "txid") arms))
      (let* ((c c) (id id)
@@ -10168,7 +10430,8 @@
                                                   arms)
                                    #'< :key #'sixth)))
           unless a do (return nil)
-          collect (list (first a) (sixth a)))))
+          collect (list* (first a) (sixth a)
+                         (and (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :canonical-arms) (list (eighth a)))))))
 
 (defun publish-arm-manifest (node id-hex tx lottery &key (round 1) until window)
   "DEP-06 §Arm manifests: publish the arm set LOTTERY (in TX, a confiscation or a re-arm spend into
@@ -10186,7 +10449,7 @@
               (bus:bus-publish (node-bus node)
                                (w:challenge-answer-event (node-keypair node) id-hex txid (bytes->hex (or (ignore-errors (rot:anchor-of tx)) #()))
                                                          '() :round round
-                                                         :arms (mapcar (lambda (a) (list (bytes->hex (first a)) (second a))) arms)))
+                                                         :arms (manifest->wire arms)))
               (log! node "published the arm manifest of ~a's ~a (round ~a): ~{~a~^ ~}" (subseq id-hex 0 8) (subseq txid 0 16) round
                     (mapcar (lambda (a) (format nil "~a/~a" (subseq (bytes->hex (first a)) 0 8) (second a))) arms))))))))
 
@@ -10592,7 +10855,8 @@
     (dispatch-fraud node proof)))
 
 (defun dispatch-fraud (node proof)
-  (case (getf proof :type)
+  (case (if (fr:fork-equivocation-p proof) :fork-equivocation (getf proof :type))
+    (:fork-equivocation (handle-fork-equivocation node proof))
     (:non-conforming-cosignature (handle-cosigner-fraud node proof))
     (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))
     (t (handle-operator-fraud node proof))))
@@ -11238,6 +11502,7 @@
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))
     (handler-case (load-side-forks node) (error (e) (funcall log-fn "could not load side forks: ~a" e)))
+    (handler-case (load-siblings node) (error (e) (funcall log-fn "could not load siblings: ~a" e)))
     ;; killed between a promoted base's rename and the removal of its fork's file, or before it
     (handler-case (promote-all node) (error (e) (funcall log-fn "could not settle acquired forks: ~a" e)))
     (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))

@@ -78,15 +78,20 @@
                      :pledge (and (getf o :replacement-collateral-txid)
                                   (format nil "~a:~a" (txid-hex (getf o :replacement-collateral-txid)) (getf o :replacement-collateral-vout))))
                  (ok :seq nil)))))
-        (:arm-sibling   ; (:arm-sibling :ledger ID [:height H] [:pledge "txid:vout:sats"]) — testing only: a second,
+        (:arm-sibling   ; (:arm-sibling :ledger ID [:height H] [:pledge "txid:vout:sats"] [:hold t]) — testing only: a second,
                         ; conflicting DisputeArmed at our latest arm's sequence, published, never applied
          (let* ((pl (getf (cdr form) :pledge))
                 (parts (and pl (uiop:split-string pl :separator ":")))
                 (u (nd::arm-sibling node (getf (cdr form) :ledger) :height (getf (cdr form) :height)
                                     :replacement (and parts (list (reverse (hex->bytes (first parts)))
-                                                                  (parse-integer (second parts)) (parse-integer (third parts)))))))
+                                                                  (parse-integer (second parts)) (parse-integer (third parts))))
+                                    :hold (getf (cdr form) :hold))))
            (ok :seq (up:update-seq u) :height (up:update-block-height u)
-               :content-hash (bytes->hex (up:content-hash u)) :warning "published a conflicting arm")))
+               :content-hash (bytes->hex (up:content-hash u))
+               :warning (if (getf (cdr form) :hold) "signed a conflicting arm, held" "published a conflicting arm"))))
+        (:release-sibling   ; (:release-sibling :ledger ID) — testing only: publish the next arm held by :arm-sibling :hold t
+         (let ((u (nd::release-sibling node (getf (cdr form) :ledger))))
+           (if u (ok :seq (up:update-seq u) :content-hash (bytes->hex (up:content-hash u))) (ok :seq nil))))
         (:adversary   ; (:adversary :set KEY t|nil ...) / (:adversary) — red team switches, docs/REDTEAM.md
          (loop for (k v) on (cdr (member :set form)) by #'cddr
                do (setf (getf (nd:node-adversary node) k) v))

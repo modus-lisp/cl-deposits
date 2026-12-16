@@ -18,6 +18,7 @@
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
+           #:make-fork-equivocation-proof #:verify-fork-equivocation #:fork-equivocation-p #:proof-fork-chain
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
            #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
@@ -47,6 +48,8 @@
     (flet ((s (k) (ascii->bytes (getf ev k))) (b (k) (getf ev k)))
       (ecase (getf proof :type)
         (:equivocation
+         (when (getf ev :fork-chain)
+           (return-from evidence-bytes (cat (s :fork-chain) (s :sibling-low) (s :sibling-high))))
          (let ((lo (getf ev :update-a-hex)) (hi (getf ev :update-b-hex)))
            (when (string> lo hi) (rotatef lo hi))
            (cat (int->le (getf ev :sequence) 8) (ascii->bytes lo) (ascii->bytes hi))))
@@ -191,6 +194,58 @@
    onto its tip; accusing itself, it froze an honest operator's ledger."
   (let ((key (operator-at history seq prefix-ledger-fn)))
     (or (eq key :genesis) (and key (string= (bytes->hex key) accused-hex)))))
+
+;;; A fork author's equivocation (DEP-06, confirmed-vault-v10): two siblings on a member's own fork of a
+;;; ledger it disputes, presented on a ledger it operates.
+
+(defun fork-equivocation-p (proof)
+  (and (eq (getf proof :type) :equivocation) (getf (getf proof :evidence) :fork-chain) t))
+
+(defun make-fork-equivocation-proof (accused33 target-ledger-id32 chain low high)
+  "ACCUSED33 signed LOW and HIGH, both on the last update of CHAIN, its fork from its DisputeEnter;
+   slashed on TARGET-LEDGER-ID32."
+  (list :type :equivocation :accused (bytes->hex accused33) :ledger-id (bytes->hex target-ledger-id32)
+        :evidence (list :fork-chain (apply #'concatenate 'string
+                                           (loop for u in chain for b = (up:encode-update u)
+                                                 collect (bytes->hex (int->le (length b) 4)) collect (bytes->hex b)))
+                        :sibling-low (bytes->hex (up:encode-update low)) :sibling-high (bytes->hex (up:encode-update high)))))
+
+(defun proof-fork-chain (proof)
+  "The updates of PROOF's fork_chain, oldest first: each a 4-byte little-endian length, then its encoding."
+  (let ((b (hex->bytes (getf (getf proof :evidence) :fork-chain))) (at 0) (out '()))
+    (loop while (< at (length b))
+          do (let ((n (loop for i below 4 sum (ash (aref b (+ at i)) (* 8 i)))))
+               (push (up:decode-update (subseq b (+ at 4) (+ at 4 n))) out)
+               (incf at (+ 4 n))))
+    (nreverse out)))
+
+(defun verify-fork-equivocation (proof history &key (prefix-ledger-fn #'lg:replay))
+  "DEP-06 \"A fork author's equivocation\": (values ok why).  HISTORY is the disputed ledger's, oldest
+   first, through the fork point the chain's DisputeEnter names."
+  (handler-case
+      (let* ((chain (proof-fork-chain proof)) (enter (first chain)) (parent (car (last chain)))
+             (low (up:decode-update (hex->bytes (e proof :sibling-low)))) (high (up:decode-update (hex->bytes (e proof :sibling-high))))
+             (all (append chain (list low high)))
+             (o (and enter (op:update-op enter))) (lvs (and o (eq (op:operation-type o) :dispute-enter) (op:field o :last-valid-sequence)))
+             (prefix (and lvs (remove-if (lambda (u) (> (up:update-seq u) lvs)) history)))
+             (at (car (last prefix))))
+        (cond ((null lvs) (values nil "fork_chain does not open with a DisputeEnter"))
+              ((notevery (lambda (u) (equalp (up:update-ledger-id u) (up:update-ledger-id enter))) all) (values nil "updates of more than one ledger"))
+              ((notevery (lambda (u) (string= (bytes->hex (up:update-operator-id u)) (getf proof :accused))) all) (values nil "an update the accused did not sign"))
+              ((notevery #'up:verify-operator-signature all) (values nil "a signature does not verify"))
+              ((loop for (a b) on chain while b
+                     thereis (not (and (equalp (up:update-prev-hash b) (up:chain-hash a)) (= (up:update-seq b) (1+ (up:update-seq a))))))
+               (values nil "fork_chain is not hash-linked"))
+              ((notevery (lambda (u) (and (equalp (up:update-prev-hash u) (up:chain-hash parent)) (= (up:update-seq u) (1+ (up:update-seq parent)))))
+                         (list low high))
+               (values nil "the two updates do not follow fork_chain's last"))
+              ((equalp (up:operator-digest low) (up:operator-digest high)) (values nil "one operator digest: two copies of one statement"))
+              ((not (and at (= (up:update-seq at) lvs) (equalp (up:chain-hash at) (up:update-prev-hash enter))))
+               (values nil "the DisputeEnter does not fork from this ledger's update at its last_valid_sequence"))
+              ((not (lg:ruleset-rule-p (lg:ledger-active-ruleset (funcall prefix-ledger-fn prefix)) :canonical-arms))
+               (values nil "no ruleset with this rule at the fork point"))
+              (t (values t nil))))
+    (error (c) (values nil (princ-to-string c)))))
 
 (defun equivocation-pair-p (ours update)
   "OURS (an update we hold) and UPDATE are the operator double-signing one slot: same ledger,
@@ -1057,7 +1112,9 @@
                          (t v))))
     (w:json-object "proof_type" (cdr (assoc (getf proof :type) +type-names+))
                    "accused" (getf proof :accused) "ledger_id" (getf proof :ledger-id)
-                   "evidence" (w:json-object (evidence-variant (getf proof :type) (e proof :source-qb-update)) ev))))
+                   "evidence" (w:json-object (if (fork-equivocation-p proof) "ForkEquivocation"
+                                                 (evidence-variant (getf proof :type) (e proof :source-qb-update)))
+                                             ev))))
 
 (defun evidence-variant (type &optional source-qb-update)
   "The reference's serde variant for TYPE's evidence.  Only an UncreditedOnchainPayment's
@@ -1107,7 +1164,7 @@
    Vector: dispute_entry.txt (forkpoint rows)."
   (let ((ev (getf proof :evidence)))
     (min tip (case (getf proof :type)
-               (:equivocation (1- (getf ev :sequence)))
+               (:equivocation (if (getf ev :fork-chain) tip (1- (getf ev :sequence))))
                (:non-conforming-update (1- (getf ev :fault-sequence)))
                (t tip)))))
 
@@ -1125,7 +1182,12 @@
          (need (lambda (l s) (and l s (list (cons l (max 0 s)))))))
     (case (getf proof :type)
       (:non-conforming-update (funcall need id (1- (getf ev :fault-sequence))))
-      (:equivocation (funcall need id (1- (getf ev :sequence))))
+      (:equivocation
+       (if (getf ev :fork-chain)
+           ;; the disputed ledger's, through the fork point
+           (let ((enter (ignore-errors (first (proof-fork-chain proof)))))
+             (and enter (funcall need (bytes->hex (up:update-ledger-id enter)) (op:field (op:update-op enter) :last-valid-sequence))))
+           (funcall need id (1- (getf ev :sequence)))))
       (:non-conforming-cosignature (funcall need (getf ev :fault-ledger-id) (1- (getf ev :fault-sequence))))
       (:unauthorized-vault-spend (funcall need (getf ev :spent-ledger-id) (getf ev :governing-quorumbegin-seq)))
       (:dispute-dereliction (funcall need (getf ev :member-ledger-id) (getf ev :member-active-sequence)))
