@@ -1047,7 +1047,10 @@
                          :joined-at-sequence (1+ (ledger-sequence ledger)))
                    (ledger-joined-quorums ledger)))))
       (:ledger-close nil)
-      (:dispute-enter (setf (ledger-dispute-state ledger) :disputed (ledger-disputant ledger) *update-operator*)
+      (:dispute-enter   ; a dispute of a custodian (its acquire left the state :normal) starts at round 1,
+                      ;; whatever round the custodian won in
+                      (when (eq (ledger-dispute-state ledger) :normal) (setf (ledger-arm-round ledger) nil))
+                      (setf (ledger-dispute-state ledger) :disputed (ledger-disputant ledger) *update-operator*)
                       ;; a live fork cleared its quorum and set this already (MAKE-FORK); a replay sets it here
                       (when (ledger-quorum-members ledger)
                         (setf (ledger-quorum-at-fork ledger) (ledger-quorum-members ledger)))

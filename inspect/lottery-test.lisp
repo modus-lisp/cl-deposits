@@ -492,6 +492,8 @@
                    (lg:apply-operation l (list :type :dispute-acquire :new-custodian (make-array 33 :element-type '(unsigned-byte 8) :initial-element 2)
                                                :claim-txid (make-array 32 :element-type '(unsigned-byte 8) :initial-element 4)
                                                :new-reserves-address "")))
+                 (when (eq (gethash "enter_between" case) t)
+                   (lg:apply-operation l (list :type :dispute-enter :last-valid-sequence 6 :reason "equivocation")))
                  (check-equal (format nil "re-arm: ~a" (gethash "name" case))
                               (handler-case (progn (lg:apply-operation l (arm (gethash "next" case))) t)
                                 (lg:ledger-error () nil))
