@@ -1050,7 +1050,12 @@
       (:dispute-enter (setf (ledger-dispute-state ledger) :disputed (ledger-disputant ledger) *update-operator*)
                       ;; a live fork cleared its quorum and set this already (MAKE-FORK); a replay sets it here
                       (when (ledger-quorum-members ledger)
-                        (setf (ledger-quorum-at-fork ledger) (ledger-quorum-members ledger))))
+                        (setf (ledger-quorum-at-fork ledger) (ledger-quorum-members ledger)))
+                      ;; A fork has no active quorum and nothing staged (DEP-06 §Phase 4): what follows
+                      ;; is cosigned by the set its operator stages.  The replay of a ledger whose
+                      ;; custody moved (PROMOTE-FORK made the winner's fork its base) must fold as the
+                      ;; live fork did, or it judges the winner's QuorumBegin by the old quorum.
+                      (setf (ledger-quorum-members ledger) '() (ledger-next-quorum-members ledger) '()))
       (:dispute-armed
        ;; DEP-03 (vector dispute_rearm.json): a re-arm repeats the commitment and declares
        ;; collateral; a fresh pledge after a failed one is a valid re-arm.

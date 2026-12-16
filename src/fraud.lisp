@@ -464,12 +464,16 @@
    HISTORY (the spent ledger's chain, any order), or NIL.  The vault is output VOUT of whichever
    rung confirmed (DEP-03 §Fee ladder); RULESET is the one that QuorumBegin names, which judges
    spends of its vault (DEP-18)."
-  (let ((operator nil) (qb nil))
-    ;; One pass, decoding only the two updates it needs (the type is cached on each update).
+  (let ((operator nil) (qb nil) (acquired -1))
+    ;; One pass, decoding only the updates it needs (the type is cached on each update).
     (dolist (u history)
       (case (ignore-errors (op:update-type u))
         (:ledger-open (when (and (null operator) (zerop (up:update-seq u)))
                         (setf operator (op:field (op:update-op u) :operator-id))))
+        ;; DEP-06 §Phase 4: after a custody change the vault is the custodian's, whose key its script holds.
+        (:dispute-acquire (when (< acquired (up:update-seq u) governing-seq)
+                            (setf acquired (up:update-seq u)
+                                  operator (op:field (op:update-op u) :new-custodian))))
         (:quorum-begin (when (and (null qb) (eql (up:update-seq u) governing-seq))
                          (setf qb (op:update-op u))))))
     (when (and qb operator)
