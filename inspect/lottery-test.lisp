@@ -1485,6 +1485,8 @@
                                   '(t t))
                      (check (format nil "~a: who may dispute it before the QuorumBegin" name)
                             (same (lg:ledger-disputing-quorum x) (l (gethash "disputing" c))))
+                     (check-equal (format nil "~a: the inherited expiry is no ground" name)
+                                  (and (lg:ledger-expiry-ground-p x) t) (eq (gethash "expiry_ground" c) t))
                      (multiple-value-bind (need from) (lg:cosign-requirement x (begin signers (+ h 4000)) h)
                        (check-equal (format nil "~a: what its QuorumBegin needs" name)
                                     (list need (same from signers)) (list (gethash "required" (gethash "begin" c)) t)))
@@ -1493,7 +1495,8 @@
                      (on (begin signers (+ h 4000)))
                      (check (format nil "~a: the quorum after it" name)
                             (and (same (lg:ledger-quorum-members x) (l (gethash "quorum" (gethash "after" c))))
-                                 (same (lg:ledger-disputing-quorum x) (l (gethash "disputing" (gethash "after" c)))))))))))))
+                                 (same (lg:ledger-disputing-quorum x) (l (gethash "disputing" (gethash "after" c))))
+                                 (eq (and (lg:ledger-expiry-ground-p x) t) (eq (gethash "expiry_ground" (gethash "after" c)) t)))))))))))
 
 ;; The rest of it: whom a winner seats, what its vault holds, and what a member checks of it.
 (with-gate ("DEP-06 the acquirer's rotation: seats, amounts, descent and value (shared vector)")
