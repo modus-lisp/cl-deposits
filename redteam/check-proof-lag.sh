@@ -36,7 +36,7 @@ for i in 1 2 3; do   # updates R never sees: each credit is a cosigned update pa
   expect "$(cld_ctl $OP "(:credit :ledger \"$W\" :deposit \"$OTHER\" :msat 1000000 :txid \"$TXID\" :vout $VOUT)")" "credit $i without $R"
 done
 for n in $C2 $C3 $C4; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
-cld_ctl $OP "(:forge-lock :ledger \"$W\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
+forged "$(cld_ctl $OP "(:forge-lock :ledger \"$W\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"
 sleep 10
 for n in $C2 $C3 $C4; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
 taint "$OP" $C2 $C3 $C4

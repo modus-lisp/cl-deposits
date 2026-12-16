@@ -35,11 +35,11 @@ sleep 3
 for n in cld2 cld3 cld4 cld5; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
 pre=$(sx "$(cld_ctl $OP "(:tip :ledger \"$R\")")" ":SEQ")   # the last honest update: an honest fork must branch at or before it
 echo "== fraud: forged lock on R with the honest replicas down (honest tip seq $pre)"
-cld_ctl $OP "(:forge-lock :ledger \"$R\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
+forged "$(cld_ctl $OP "(:forge-lock :ledger \"$R\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"
 sleep 5
 # More updates on top, so the rollback has depth.
 for i in 1 2 3; do
-  cld_ctl $OP "(:forge-lock :ledger \"$R\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null; sleep 3
+  forged "$(cld_ctl $OP "(:forge-lock :ledger \"$R\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"; sleep 3
 done
 for n in cld2 cld3 cld4 cld5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
 taint "$OP"   # it committed the fraud

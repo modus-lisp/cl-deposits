@@ -47,7 +47,7 @@ trap cleanup EXIT
 
 case $FAULT in
   forge-lock)
-    blind t; cld_ctl $OP "(:forge-lock :ledger \"$E\" :from \"$D\" :to \"$D\" :msat 1000000)" >/dev/null; fault_landed "$E" forge-lock; sleep 15; blind nil
+    blind t; forged "$(cld_ctl $OP "(:forge-lock :ledger \"$E\" :from \"$D\" :to \"$D\" :msat 1000000)")"; fault_landed "$E" forge-lock; sleep 15; blind nil
     taint $OP $M1 $M2 $M3;;
   invalid-credit)
     RES=$(cld_ctl $OP "(:info)" | grep -oE "\(:ID \"$E\"[^)]*" | grep -oE ':RESERVES [0-9]+' | cut -d' ' -f2)

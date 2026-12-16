@@ -46,7 +46,7 @@ fi
 # reached the 4 cosignatures it needs and nothing was ever disputed.
 BLIND="$C2 $C3 $C4"; [ "$MODE" = veto ] && [ -n "$REFS" ] && BLIND="$C2 $C3 $C4 $H"
 for n in $BLIND; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
-cld_ctl $OP "(:forge-lock :ledger \"$V\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
+forged "$(cld_ctl $OP "(:forge-lock :ledger \"$V\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"
 sleep 10
 for n in $BLIND; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
 taint "$OP" $BLIND   # it committed the fraud; the blind cosigners signed it
