@@ -1116,7 +1116,7 @@ Rows with the evidence and the fix options are in docs/ADVERSARIAL.md.
 | `window-edge` | check-window-edge.sh | PASS | arms at exactly o and o+w; the tier-0 re-arm spend is signed by the reference voter |
 | `window-edge-late` | check-window-edge.sh `MODE=late` | **KNOWN-OPEN** | round 2's claim spends the counted arm's pledge, not a late arm's |
 | `arm-equivocate` | check-arm-equivocate.sh | **KNOWN-OPEN** | two DisputeArmed at one fork seq, held differently by two voters; round 2 still re-arms |
-| `quorum-freeze` | check-quorum-freeze.sh | **KNOWN-OPEN** (cl winner) | a lottery winner of an expired quorum records its acquisition rotation within 144 blocks |
+| `quorum-freeze` | check-quorum-freeze.sh | not yet run since the rotation was implemented | a lottery winner of an expired quorum rotates its claim into a fresh, confirmed, cosigned vault within `service_response_blocks`, and the ledger serves |
 
 Each script FAILs as "proves nothing" when its precondition did not happen (no split, arm not at the
 boundary height, relay ignores REQ rules, branches not published, spammer sent too little).
