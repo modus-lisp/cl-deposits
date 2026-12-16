@@ -54,6 +54,14 @@
                  (or (null best) (>= (up:update-seq u) (up:update-seq best))))
         (setf best u)))))
 
+(defun custody-seated-p (custody updates u seq)
+  "U's signer is a member of the QuorumBegin governing SEQ.  Anyone can sign a DisputeEnter (an
+   outsider may enter, and acquire); the dispute's fork point and its Q are read from the seated
+   members' entries, and from the others' only when no member has entered."
+  (let* ((qb (custody-quorum-begin-at custody updates seq))
+         (o (and qb (ignore-errors (op:update-op qb)))))
+    (and o (member (up:update-operator-id u) (op:field o :quorum-members) :test #'equalp) t)))
+
 (defun quorum-begin-vaults (qb)
   "The vault outpoint, (txid vout), of every rung of the QuorumBegin update QB (DEP-03 §Fee ladder)."
   (let ((o (op:update-op qb))) (mapcar (lambda (txid) (list txid (op:field o :new-outpoint-vout))) (fr:rotation-rungs o))))

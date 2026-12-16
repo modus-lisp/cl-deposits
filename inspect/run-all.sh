@@ -40,6 +40,7 @@ lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
+lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
@@ -54,5 +55,6 @@ lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
+lisp_gate ln-settle inspect/ln-settle-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

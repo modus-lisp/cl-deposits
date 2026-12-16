@@ -976,13 +976,14 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun onchain-credited-p (history upto-seq txid vout &optional (after-seq -1))
-  "An OnchainCredit of TXID:VOUT in HISTORY after AFTER-SEQ, at or before UPTO-SEQ."
+(defun onchain-credited-p (history upto-seq txid vout &optional (after-seq -1) (least 0))
+  "An OnchainCredit of TXID:VOUT, of LEAST msats or more, in HISTORY after AFTER-SEQ, at or before UPTO-SEQ."
   (some (lambda (u)
           (and (< after-seq (up:update-seq u) (1+ upto-seq))
                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                  (labels ((hit (o) (case (op:operation-type o)
-                                     (:onchain-credit (and (credits-txid-p (op:field o :txid) txid) (eql (op:field o :vout) vout)))
+                                     (:onchain-credit (and (credits-txid-p (op:field o :txid) txid) (eql (op:field o :vout) vout)
+                                                          (>= (op:field o :amount) least)))
                                      (:batch (some #'hit (op:batch-operations o))))))
                    (and o (hit o))))))
         history))
@@ -1072,7 +1073,7 @@
 (defun obligation-owed (history acquire-update evidence confiscation-tx output-in-block)
   "The owed obligation EVIDENCE (a plist: :source-notice-update/:source-qb-update hex, or
    :uncredited-proof JSON text) names: (values entries credited-p prefix), CREDITED-P a function
-   (pu-seq) true when the new operator credited it after the acquire, at or before PU-SEQ.  With
+   (pu-seq) true when the new operator credited it, whole, after the acquire, at or before PU-SEQ.  With
    OUTPUT-IN-BLOCK a payment proof is verified against the history before the acquire."
   (let ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
         (aseq (up:update-seq acquire-update)))
@@ -1088,7 +1089,9 @@
                     ((not paid) (error "the payment proof does not verify before the custody change: ~a" why)))
               (setf sats paid)))
           (values (list (payment-entry proof sats))
-                  (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq))
+                  ;; whole: the winner's reserves were held to it, so it has no want of room to plead, as an
+                  ;; operator paid more than it offered has (DEP-10 §Completion)
+                  (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq (* 1000 sats)))
                   prefix))
         (multiple-value-bind (notice qb) (obligation-context history acquire-update (getf evidence :source-notice-update)
                                                              (getf evidence :source-qb-update))
@@ -1099,21 +1102,93 @@
                   (lambda (pu-seq) (residue-credited-p history aseq pu-seq (op:field qb :new-outpoint-txid) (op:field qb :migration-vout)))
                   prefix)))))
 
-(defun unhonoured-obligation-proof (history acquire-update confiscation-tx &key notice-update qb-update uncredited-proof)
+(defun residue-due (acquire-height service-response-blocks quorum-begin-height)
+  "DEP-06 §Residue: the block a new operator's residue is due at.  Nothing is credited before its
+   QuorumBegin, so one whose quorum took most of the time keeps half of it from there.  Vector:
+   winner_residue.json, `due`."
+  (max (+ acquire-height service-response-blocks) (+ quorum-begin-height (ceiling service-response-blocks 2))))
+
+(defun acquirer-quorum-begin (history aseq)
+  "The first QuorumBegin in HISTORY after the DisputeAcquire at ASEQ, or NIL."
+  (let ((best nil))
+    (dolist (u history best)
+      (when (and (> (up:update-seq u) aseq) (or (null best) (< (up:update-seq u) (up:update-seq best)))
+                 (eq (ignore-errors (op:update-type u)) :quorum-begin))
+        (setf best u)))))
+
+(defun record-names-payment-p (json txid vout)
+  "JSON, an ObligationRecord's uncredited_proof, is about the payment TXID:VOUT."
+  (ignore-errors
+   (let ((p (json->proof (w:parse-json json))))
+     (and (equalp (hex->bytes (e p :txid)) txid) (eql (e p :vout) vout)))))
+
+(defun custody-vault-seq (history aseq)
+  "The sequence of the QuorumBegin in HISTORY whose vault was confiscated before the DisputeAcquire at
+   ASEQ: the last one below it; -1 with none."
+  (or (loop for u in history when (and (< (up:update-seq u) aseq) (eq (ignore-errors (op:update-type u)) :quorum-begin))
+            maximize (up:update-seq u))
+      -1))
+
+(defun uncredited-proofs-of (updates)
+  (loop for u in updates
+        for o = (and (eq (ignore-errors (op:update-type u)) :obligation-record) (op:update-op u))
+        when (and o (op:field o :uncredited-proof)) collect (bytes->ascii (op:field o :uncredited-proof))))
+
+(defun recorded-payments (history aseq)
+  "The uncredited_proofs (JSON texts) the custodian's own chain has on record for the custody change
+   at ASEQ: its ObligationRecords since the QuorumBegin whose vault was confiscated."
+  (let ((q (custody-vault-seq history aseq)))
+    (uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) history))))
+
+(defun fork-recorded-payments (updates vault-qb aseq)
+  "The same from UPDATES, of other forks of the ledger, each author's its own: those of a participant in
+   the dispute over VAULT-QB's vault (the QuorumBegin update) that the custody change at ASEQ ended, which
+   entered at a fork point from it to ASEQ and armed above the record.  A participant is one of the quorum
+   VAULT-QB seated, and each update carries its signature: anyone may publish a fork of any ledger, and a
+   stranger's record would convict a winner on what it had no cause to read."
+  (let* ((q (if vault-qb (up:update-seq vault-qb) -1))
+         (members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members)))
+         (updates (remove-if-not (lambda (u) (and (member (ignore-errors (op:update-type u)) '(:dispute-enter :obligation-record :dispute-armed))
+                                                  (member (up:update-operator-id u) members :test #'equalp) (up:verify-operator-signature u)))
+                                 updates)))
+   (flet ((by (u type test)
+           (loop for x in updates
+                 when (and (eq (ignore-errors (op:update-type x)) type) (equalp (up:update-operator-id x) (up:update-operator-id u))
+                           (funcall test (up:update-seq x) (up:update-seq u)))
+                   collect x)))
+    (uncredited-proofs-of
+     (remove-if-not
+      (lambda (u)
+        (and (eq (ignore-errors (op:update-type u)) :obligation-record)
+             (let ((enter (reduce (lambda (a b) (if (and a (> (up:update-seq a) (up:update-seq b))) a b)) (by u :dispute-enter #'<) :initial-value nil)))
+               (and enter (<= q (op:field (op:update-op enter) :last-valid-sequence)) (< (op:field (op:update-op enter) :last-valid-sequence) aseq)
+                    (by u :dispute-armed #'>)))))
+      updates)))))
+
+(defun payment-recorded-p (history aseq uncredited-proof records)
+  "The payment UNCREDITED-PROOF (JSON) proves is on record: on the custodian's own chain, or in
+   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue)."
+  (let* ((p (json->proof (w:parse-json uncredited-proof))) (txid (hex->bytes (e p :txid))) (vout (e p :vout)))
+    (some (lambda (json) (record-names-payment-p json txid vout)) (append records (recorded-payments history aseq)))))
+
+(defun unhonoured-obligation-proof (history acquire-update confiscation-tx &key notice-update qb-update uncredited-proof records)
   "DEP-06 producer: an UnhonouredObligation against the new operator (ACQUIRE-UPDATE's custodian)
-   whose HISTORY (ascending) has an update its governing service_response_blocks past the acquire
-   without crediting the residue — of a dangling migration (NOTICE-UPDATE, QB-UPDATE) or of a
-   proven-uncredited payment (UNCREDITED-PROOF, its JSON text) — that CONFISCATION-TX did not pay.
-   NIL otherwise."
+   whose HISTORY (ascending) has an update past the residue's deadline (RESIDUE-DUE) without
+   crediting it — of a dangling migration (NOTICE-UPDATE, QB-UPDATE) or of a
+   proven-uncredited payment (UNCREDITED-PROOF, its JSON text; on record, RECORDS as for
+   PAYMENT-RECORDED-P) — that CONFISCATION-TX did not pay.  NIL otherwise."
   (ignore-errors
    (let ((ev (if uncredited-proof
                  (list :uncredited-proof uncredited-proof)
                  (list :source-notice-update (bytes->hex (up:encode-update notice-update))
                        :source-qb-update (bytes->hex (up:encode-update qb-update))))))
      (multiple-value-bind (entries credited-p) (obligation-owed history acquire-update ev confiscation-tx nil)
-       (when (unpaid-in-tx entries confiscation-tx)
+       (when (and (unpaid-in-tx entries confiscation-tx)
+                  (or (null uncredited-proof) (payment-recorded-p history (up:update-seq acquire-update) uncredited-proof records)))
          (let* ((srb (governing-service-response-blocks history (up:update-seq acquire-update)))
-                (pu (car (last (remove-if (lambda (u) (< (up:update-block-height u) (+ (up:update-block-height acquire-update) srb))) history)))))
+                (qb (acquirer-quorum-begin history (up:update-seq acquire-update)))
+                (due (and qb (residue-due (up:update-block-height acquire-update) srb (up:update-block-height qb))))
+                (pu (and qb (car (last (remove-if (lambda (u) (or (<= (up:update-seq u) (up:update-seq qb)) (< (up:update-block-height u) due))) history))))))
            (when (and pu (not (funcall credited-p (up:update-seq pu))))
              (list :type :unhonoured-obligation
                    :accused (bytes->hex (op:field (op:decode-operation (up:update-message acquire-update)) :new-custodian))
@@ -1125,11 +1200,12 @@
                                    :confiscation-tx (bytes->hex (btx:serialize-tx confiscation-tx :witness nil))
                                    :proof-update (bytes->hex (up:encode-update pu)))))))))))
 
-(defun verify-unhonoured-obligation (proof history output-in-block)
+(defun verify-unhonoured-obligation (proof history output-in-block &optional records)
   "DEP-06 §Confiscation obligations: the accused took custody (DisputeAcquire naming the
    confiscation), a dangling obligation's residue was not paid by that confiscation, and the
-   accused signed PROOF-UPDATE its governing service_response_blocks after the acquire without
-   crediting it.  HISTORY is the accused ledger's; (values ok reason)."
+   accused began a quorum and signed PROOF-UPDATE past the residue's deadline (RESIDUE-DUE) without
+   crediting it.  A payment must be on record (PAYMENT-RECORDED-P, with RECORDS): one proven later
+   is nothing the accused could have known of.  HISTORY is the accused ledger's; (values ok reason)."
   (handler-case
       (let* ((au (up:decode-update (hex->bytes (e proof :acquire-update))))
              (ao (op:decode-operation (up:update-message au)))
@@ -1150,7 +1226,8 @@
                      (in0 (first (btx:tx-inputs tx)))
                      (ah (up:update-block-height au))        ; DEP-02: dated by signed heights
                      (ph (up:update-block-height pu))
-                     (srb (governing-service-response-blocks history (up:update-seq au))))
+                     (srb (governing-service-response-blocks history (up:update-seq au)))
+                     (qb (acquirer-quorum-begin history (up:update-seq au))))
                 (cond
                   ((not (and vo (equalp (btx:txin-prev-hash in0) (op:field vo :new-outpoint-txid))
                              (eql (btx:txin-prev-index in0) (op:field vo :new-outpoint-vout))))
@@ -1160,12 +1237,19 @@
                              (equalp (up:update-ledger-id pu) (up:update-ledger-id au)) (funcall in pu)))
                    (values nil "proof_update is not the accused's update in its history"))
                   ((< (- ph ah) srb) (values nil (format nil "the proof update is fewer than ~a blocks after the custody change" srb)))
+                  ((not (and qb (< (up:update-seq qb) (up:update-seq pu))))
+                   (values nil "the accused has begun no quorum before the proof update: no residue is due yet"))
+                  ((< ph (residue-due ah srb (up:update-block-height qb)))
+                   (values nil (format nil "the proof update is fewer than ~a blocks after the accused's QuorumBegin" (ceiling srb 2))))
                   ((funcall credited-p (up:update-seq pu)) (values nil "the residue was credited: not fraud"))
+                  ;; a fork that carries the record may yet reach us
+                  ((not (or (null (getf ev :uncredited-proof)) (payment-recorded-p history (up:update-seq au) (getf ev :uncredited-proof) records)))
+                   (values nil "no verdict yet: the payment is on no record before the custody change that we hold" :unknown))
                   (t (values t nil)))))))
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun verify-proof (proof &key history height-of-block (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay))
+(defun verify-proof (proof &key history height-of-block (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) records)
   "(values ok reason) from PROOF's own evidence and the accused's HISTORY; third value :UNKNOWN when it
    cannot be judged yet (NO-VERDICT), which is no reason to reject it."
   (case (getf proof :type)
@@ -1173,7 +1257,7 @@
     (:quorum-expired (verify-quorum-expired proof history height-of-block))
     (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn))
     (:dispute-dereliction (values nil "dereliction needs the defrauded ledger: verify-dispute-dereliction"))
-    (:unhonoured-obligation (verify-unhonoured-obligation proof history output-in-block))
+    (:unhonoured-obligation (verify-unhonoured-obligation proof history output-in-block records))
     (:uncredited-onchain-payment
      (if (e proof :source-qb-update)
          (verify-uncredited-migration proof history output-in-block)

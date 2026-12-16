@@ -198,9 +198,12 @@
             :note "a cl winner with two cl former members and one reference member: it needs, and must seat, the reference one")
    (make-sc :name "quorum-freeze-rust-cl" :script "check-quorum-freeze.sh" :args '("rust-cl") :ledger-var "REDTEAM_QF"
             :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
-            :note "a Rust winner with exactly three cl former members: it needs every one of them")))
+            :note "a Rust winner with exactly three cl former members: it needs every one of them")
+   (make-sc :name "quorum-freeze-residue" :script "check-quorum-freeze.sh" :args '("residue") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "an accused operator left a 400-sat payment uncredited; the winner, killed after its acquire, rotates and credits it under the new quorum")))
 
-(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-reveal))
+(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-credit :withhold-residue :withhold-reveal))
 
 ;;; --- the devnet, as devnet/_common.sh describes it -------------------------------------
 

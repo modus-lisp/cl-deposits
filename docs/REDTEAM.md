@@ -1121,6 +1121,7 @@ Rows with the evidence and the fix options are in docs/ADVERSARIAL.md.
 | `quorum-freeze-outsider` | check-quorum-freeze.sh outsider | not yet run | the same with two former members left: one outsider with collateral on chain takes the third seat |
 | `quorum-freeze-cl-rust` | check-quorum-freeze.sh cl-rust | not yet run (added 2026-12-16; regtest was in use) | a cl winner with two cl former members and one reference member: it needs the reference one and must seat it. Before `winner-seat` a cl winner asked every member at the acquired ledger's own id, which a reference member does not answer, so it could never seat one; no mode had a cl winner that needed a reference member |
 | `quorum-freeze-rust-cl` | check-quorum-freeze.sh rust-cl | not yet run (added 2026-12-16) | a Rust winner with exactly three cl former members: it needs every one (`quorum-freeze-rust` leaves it one to spare) |
+| `quorum-freeze-residue` | check-quorum-freeze.sh residue | not yet run | the operator left a 400-sat payment uncredited before it walked away; the winner is killed as soon as it wins; the payment is credited once, whole, after the QuorumBegin, under the new quorum, by its deadline |
 
 Each script FAILs as "proves nothing" when its precondition did not happen (no split, arm not at the
 boundary height, relay ignores REQ rules, branches not published, spammer sent too little).
