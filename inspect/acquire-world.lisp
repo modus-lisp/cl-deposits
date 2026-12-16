@@ -58,13 +58,26 @@
     (setf (gethash txid (w-txs w)) (list tx (- *height* 10)) (gethash (okey txid 0) (w-utxos w)) (list txid sats spk))
     txid))
 
+(defun w-block (height) (u:sha256 (hx (format nil "~8,'0x" height))))
+
+(defvar *chain-read* t "Whether a node's chain answers what it holds at an output.")
+(defun w-output (w)
+  "FR:NO-CHAIN-VIEW's contract over W's chain, whose block at each height is W-BLOCK of it."
+  (lambda (txid vout block)
+    (let ((h (position block (loop for h to *height* collect (w-block h)) :test #'equalp)) (e (gethash txid (w-txs w))))
+      (cond ((not *chain-read*) (values :unread "the chain is down"))
+            ((null h) (values :no-block *height*))
+            ((and e (eql (second e) h) (nth vout (btx:tx-outputs (first e))))
+             (let ((o (nth vout (btx:tx-outputs (first e))))) (values :paid h (btx:txout-script o) (btx:txout-value o))))
+            (t :absent)))))
+
 (defun w-node (w priv &key dir)
   (let* ((spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey (tk priv)))))))
          (n (nd:make-node :priv (tk priv) :bus (w-bus w) :height-fn (lambda () *height*)
                           :data-dir (and dir (format nil "/tmp/cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
                           :chain-fn (lambda (txid vout &optional (mempool t)) (declare (ignore mempool)) (w-utxo w txid vout))
                           :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
-                          :tx-confs-fn (lambda (txid) (confs w txid))
+                          :tx-confs-fn (lambda (txid) (confs w txid)) :output-in-block (w-output w)
                           :broadcast-fn (lambda (b) (w-broadcast w b))
                           :utxos-fn (lambda (addr) (declare (ignore addr))
                                       (loop for k being the hash-keys of (w-utxos w) using (hash-value u)
@@ -204,3 +217,51 @@
           do (dolist (m members) (nd:drive-disputes m)) (mine w 1))
     (mine w 1) (dolist (m members) (nd:drive-disputes m))
     win))
+
+(defun offer-world (name &key (members 3) dirs)
+  "A live ledger of node 0's with MEMBERS others in its quorum for 1000 blocks: (values world operator
+   its members its record), the wallet W-WALLET a depositor of it."
+  (let* ((w (make-world :name name :bus (bus:make-mock-bus)))
+         (nodes (loop for i to members collect (w-node w (gen-priv w i) :dir dirs))) (a (first nodes)) (ms (rest nodes)))
+    (setf (w-nodes w) nodes *height* 1000)
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (w-fund w (nd:node-pubkey m) *pledge* (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+    (let* ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves *res* :collateral *col*)))
+      (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
+      (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 1000))
+      (let* ((r (nd:prepare-quorum a la :expiry-blocks 1000)) (txid (w-fund w (hx "aa") (floor (+ *res* *col*) 1000) (rs:reserves-spk r))))
+        (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats *res* :collateral-msats *col*))
+      (setf (w-wallet w) (nd:make-wallet :priv (tk (gen-priv w 99)) :bus (w-bus w)) (w-dep w) (nd:wallet-open-deposit (w-wallet w) (w-id w)))
+      (values w a ms la))))
+
+(defun pay-offer (w offer sats &key (seed "a1"))
+  "SATS to OFFER's address, confirmed in the next block: (values txid block)."
+  (let ((txid (w-fund w (hx seed) sats (nd:address->spk (w:jget offer "funding_address")))))
+    (incf *height*)
+    (setf (second (gethash txid (w-txs w))) *height*)
+    (values txid (w-block *height*))))
+
+(defun offer-proof (w offer desc txid block sats &optional (vout 0))
+  "The wallet's evidence that the operator's latest update leaves the payment uncredited."
+  (fr:make-uncredited-offer-proof (w-id w) offer desc txid vout sats block 6 (first (nd:record-history (w-la w)))))
+
+(defun owe (w sats seed &key (wallet (w-wallet w)))
+  "A wallet pays SATS to an offer W's operator never credits: (list offer descriptor txid block sats)."
+  (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
+    (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
+
+(defun owed-world (name)
+  "An operator that left three payments uncredited, two of them to one deposit, and the member that
+   proved them: (values world members proofs), every member having entered, armed, and its arms closed."
+  (multiple-value-bind (w a ms la) (offer-world name)
+    (let* ((other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+           (owed (list (owe w 3000 "a1") (owe w 2000 "a2") (owe w 1500 "a3" :wallet other))))
+      (mine w 80)
+      (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+      (let ((proofs (mapcar (lambda (o) (apply #'offer-proof w o)) owed)))
+        ;; all of them out before any member can judge one: entering arms, and records what the relays hold
+        (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
+        (dolist (p proofs) (dolist (m ms) (nd::dispatch-fraud m p)))
+        (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
+        (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
+        (values w ms proofs)))))

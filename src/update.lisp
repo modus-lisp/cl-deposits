@@ -39,7 +39,7 @@
            #:decode-update #:encode-update #:sorted-cosignatures
            #:content-hash #:chain-hash #:header-violation
            #:cosign-digest #:operator-digest
-           #:verify-operator-signature #:verify-cosignature #:verify-cosignatures
+           #:verify-operator-signature #:verify-cosignature #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
            #:+cosign-tag+ #:+operator-tag+ #:encode-cosignatures-for-test))
 (in-package #:cl-deposits.update)
@@ -224,6 +224,14 @@ when checking a disclosed PTLC secret against its point)."
     (if (< (length seen) threshold)
         (values nil (format nil "~a of ~a cosignatures" (length seen) threshold))
         (values t nil))))
+
+(defun authentic-p (u)
+  "U is its operator's, whole: its signature verifies, and so does every cosignature U carries.
+   Anyone can publish under a ledger's tag, so nothing is read from an update before this.  The
+   cosignatures are part of it because the operator signs their signatures but not their
+   member_ledger_hash: a copy altered there has another chain hash, and would stand beside the
+   genuine update.  (content_hash is derived, never read off the wire.)"
+  (and (verify-operator-signature u) (values (verify-cosignatures u))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Signing

@@ -15,7 +15,7 @@
 (defpackage #:cl-deposits.operation
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:tlv #:cl-deposits.tlv) (#:up #:cl-deposits.update))
-  (:export #:message-type #:update-type #:update-op #:decode-operation #:encode-operation #:operation-type #:field
+  (:export #:message-type #:update-type #:update-op #:decode-operation #:batch-operations #:encode-operation #:operation-type #:field
            #:op-error #:discriminant #:type-of-discriminant
            #:deposit-id #:compute-ledger-id #:*operations*
            #:fees #:transfer-fees #:make-fees #:make-transfer-fees
@@ -344,6 +344,13 @@
                 (error 'op-error :detail (format nil "~a: unknown even tag ~a" (second entry) (car rec))))
               (add (car rec) (cdr rec))))))
       op)))
+
+(defun batch-operations (op)
+  "The operations in the Batch OP (DEP-02 §Batch): u16 count, then each with a u32 length before it."
+  (let* ((blob (field op :ops)) (n (be->int (subseq blob 0 2))) (pos 2))
+    (loop repeat n
+          collect (let ((len (be->int (subseq blob pos (+ pos 4)))))
+                    (prog1 (decode-operation (subseq blob (+ pos 4) (+ pos 4 len))) (incf pos (+ 4 len)))))))
 
 (defun message-type (bytes)
   "The operation type of encoded operation BYTES, from its discriminant alone.  TLV records are
