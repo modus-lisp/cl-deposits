@@ -10,11 +10,18 @@
                     (#:bus #:cl-deposits.bus) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
                     (#:secp #:secp256k1-fast.schnorr))
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
-           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path))
+           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id))
 (in-package #:cl-deposits.test)
 
 ;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
 (setf nd::*require-chain-view* nil)
+
+;; A fresh image's RANDOM repeats, so two suites running at once named the same scratch directory and
+;; one deleted the other's (2026-12-16: "cannot open /tmp/cld-scan-test-404711915/fake-cli.sh").
+(defvar *scratch-state* (make-random-state t))
+(defun scratch-id ()
+  "A name for a scratch directory that no other run, at the same time or before, has."
+  (format nil "~d-~d" (sb-posix:getpid) (random 1000000000 *scratch-state*)))
 
 (defvar *checks* 0)
 (defvar *failures* '())

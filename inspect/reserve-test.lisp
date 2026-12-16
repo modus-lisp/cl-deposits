@@ -109,16 +109,17 @@
            (owed (lambda (n) (lg:total-obligations (nd:record-ledger (nd:find-record n id)))))
            (invoice (lambda (msats) (nd:wallet-make-invoice w id dep msats :operator-pubkey (nd:node-pubkey a))))
            (seq (lambda () (lg:ledger-sequence (nd:record-ledger la)))))
-      (nd:credit-onchain a la dep 600000 :txid (u:sha256 (hx "4e5e01")))
-      ;; 15,000,000 of room.  Two invoices that each fit alone, and together do not.
-      (multiple-value-bind (bolt1 hash1) (funcall invoice 10000000)
+      (nd:credit-onchain a la dep 5600000 :txid (u:sha256 (hx "4e5e01")))
+      ;; 10,000,000 of room.  Two invoices that each fit alone, and together do not.  (The depositor's own
+      ;; key asks, and its 5,600,000 back most of them: the policy on unbacked promises is promise-test's.)
+      (multiple-value-bind (bolt1 hash1) (funcall invoice 6000000)
         (declare (ignore bolt1))
         (check-signals "a second invoice that fits alone but not beside the first is refused when asked for" nd:node-error
-          (funcall invoice 5000001))
+          (funcall invoice 4000001))
         (check-equal "the refused invoice was never made" (hash-table-count (ln::mock-ln-invoices mock-ln)) 1)
         (check-signals "so is an offer for the room the first invoice holds" nd:node-error
-          (nd::make-offer a la (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w))) 5001 1 144))
-        (multiple-value-bind (bolt2 hash2) (funcall invoice 5000000)
+          (nd::make-offer a la (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w))) 4001 1 144))
+        (multiple-value-bind (bolt2 hash2) (funcall invoice 4000000)
           (declare (ignore bolt2))
           (check "one for exactly the room left is made" (and hash2 t))
           (check-signals "and then not one msat more" nd:node-error (funcall invoice 1))

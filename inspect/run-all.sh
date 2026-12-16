@@ -6,10 +6,11 @@ ROOT="$(pwd -P)"
 SBCL="${SBCL:-sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""   # ahead of ~: see cld_registry in devnet/_common.sh
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
+LOGS="${GATE_LOG_DIR:-/tmp/cl-deposits-gates-$(basename "$ROOT")}"; mkdir -p "$LOGS"   # per checkout: several run at once
 pass=0; fail=0; failed=()
 run_gate () {
   local name="$1"; shift
-  local log="${GATE_LOG_DIR:-/tmp}/cl-deposits-gate-$name.log"; local start=$SECONDS
+  local log="$LOGS/cl-deposits-gate-$name.log"; local start=$SECONDS
   if "$@" >"$log" 2>&1; then printf "  %-22s PASS  (%ds)\n" "$name" "$((SECONDS-start))"; pass=$((pass+1))
   else printf "  %-22s FAIL  (%ds)  -> %s\n" "$name" "$((SECONDS-start))" "$log"; fail=$((fail+1)); failed+=("$name"); fi
 }
@@ -47,7 +48,9 @@ lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
+lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
+lisp_gate promise inspect/promise-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

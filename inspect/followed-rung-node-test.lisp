@@ -23,7 +23,7 @@
       (loop for o in (coerce (btx:tx-outputs tx) 'list) for i from 0
             do (setf (gethash (fw-key (btx:tx-txid tx) i) chain) (cons (btx:txout-value o) (btx:txout-script o)))))))
 
-(defun fw-net (tag &optional (ruleset "confirmed-vault-v10"))
+(defun fw-net (tag)
   "Operator A's ledger with members B, C and D, rotated to B, C and E: recorded, its rungs signed and
    broadcast, nothing mined."
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (chain (make-hash-table :test #'equalp)) (fw (make-fw :chain chain))
@@ -42,7 +42,7 @@
       (dolist (m (list b c d e)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
       (seat b c d)
       (setf (gethash (fw-key fund 0) chain) (cons 39000 nil))
-      (nd:begin-quorum a la :funding-txid fund :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 1000 :ruleset ruleset)
+      (nd:begin-quorum a la :funding-txid fund :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 1000 :ruleset "confirmed-vault-v10")
       (incf *height* 80)
       (seat b c e)
       (nd:rotate-vault a la :timeout 20)
@@ -128,22 +128,3 @@
       (when tx
         (check-equal "and nothing is followed" (nd::followed-rotation (fw-b fw) (fw-id fw)) nil)
         (check "a judge that followed nothing rebuilds it" (fw-judged fw tx))))))
-
-;;; Signet 5effb9e8, 2026-11-20: a proof of a fault older than the ledger's latest QuorumBegin drew another
-;;; DisputeEnter and another arm, at the same sequence, from each member for every copy of it that arrived.
-(with-gate ("DEP-06 §Enter: a proof that arrives again draws no second DisputeEnter at its fork point")
-  (let* ((*height* 1500) (rs "yield-evidence-v9") (lg:+current-ruleset+ rs) (fw (fw-net "again" rs)) (nd::*drive-dispute-on-enter* nil)
-         (a (fw-a fw)) (b (fw-b fw)) (la (fw-la fw)) (id (fw-id fw)) (qb2 (lg:ledger-sequence (nd:record-ledger la)))
-         (lvs (- qb2 3)) (old (nd::record-update-at la (1+ lvs)))
-         (u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id) :seq (1+ lvs)
-                                   :prev-hash (up:update-prev-hash old) :block-height (up:update-block-height old) :block-hash (up:update-block-hash old)
-                                   :message (op:encode-operation (list :type :deposit-open :deposit-id (subseq (re-txid "fw again") 0 16)
-                                                                       :descriptor (format nil "pk(~a)" (u:bytes->hex (nd:node-pubkey a))))))))
-    (up:sign-operator u (nd::node-priv a))
-    (check-equal "the rotation took effect after the fault" (nd::latest-quorum-begin-seq la) qb2)
-    (let ((proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) old u)) (entries '()))
-      (dotimes (i 5)
-        (incf *height*)
-        (nd::handle-operator-fraud b proof)
-        (pushnew (up:chain-hash (nd::fork-op (nd:find-fork b id (nd:node-pubkey b)) :dispute-enter)) entries :test #'equalp))
-      (check-equal "five copies, one entry" (length entries) 1))))

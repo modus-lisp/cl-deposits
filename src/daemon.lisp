@@ -263,6 +263,7 @@
            (ok :deposit (bytes->hex id))))
         (:credit
          (let ((rec (rec! node form)))
+           (nd::check-direct-credit-room node rec (arg form :msat))   ; never into room we have promised
            (nd:credit-onchain node rec (hex->bytes (arg form :deposit)) (arg form :msat)
                               :txid (txid-bytes (arg form :txid)) :vout (arg form :vout 0))
            (ok :seq (lg:ledger-sequence (nd:record-ledger rec)))))

@@ -1,0 +1,85 @@
+;;;; inspect/repeat-proof-test.lisp — DEP-06 §Enter: a member enters on a proof at most once at one fork
+;;;; point, however often anyone sends the proof, before and after a restart.  Signet 5effb9e8, 2026-11-20:
+;;;; a proof of a fault older than the ledger's latest QuorumBegin drew another DisputeEnter and another
+;;;; arm from each of four members for every copy of it.  Whole nodes (inspect/acquire-world.lisp); the
+;;;; rule's cases are expiry_dispute_ends.json's punitive_fork_reuse, shared with deposits-rust.
+(in-package #:cl-deposits.test)
+(load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+
+(defun rp-rival (w a seq n)
+  "Another update A signed at SEQ of W's ledger, published to nobody."
+  (let* ((old (nd::record-update-at (w-la w) seq))
+         (u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (hx (w-id w)) :seq seq :prev-hash (up:update-prev-hash old)
+                                   :block-height (up:update-block-height old) :block-hash (up:update-block-hash old)
+                                   :message (op:encode-operation (list :type :onchain-credit :txid (u:sha256 (u:cat (hx "e0") (list n))) :vout 0
+                                                                       :deposit-id (w-dep w) :amount 1 :funding-address "rival")))))
+    (up:sign-operator u (nd::node-priv a))
+    u))
+(defun rp-proof (w a seq n)
+  (fr:make-equivocation-proof (nd:node-pubkey a) (hx (w-id w)) (nd::record-update-at (w-la w) seq) (rp-rival w a seq n)))
+
+(defun rp-signed (w m type)
+  "What M published on W's ledger of TYPE, one for each different update."
+  (remove-duplicates
+   (loop for e in (bus:bus-fetch (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-update+)))
+         for u = (ignore-errors (w:event->update e))
+         when (and u (equalp (up:update-operator-id u) (nd:node-pubkey m)) (string= (u:bytes->hex (up:update-ledger-id u)) (w-id w))
+                   (eq (op:operation-type (op:decode-operation (up:update-message u))) type))
+           collect u)
+   :key #'up:chain-hash :test #'equalp))
+(defun rp-counts (w m) (list (length (rp-signed w m :dispute-enter)) (length (rp-signed w m :dispute-armed))))
+
+(defun rp-send (w m proof)
+  "A key that is nobody's sends PROOF to M; a block passes, and M does its passes."
+  (nd::handle-fraud m (w:fraud-event (w:nostr-keypair (w:even-y-privkey (tk 987654321987654321))) (w-id w) (getf proof :accused) (fr:broadcast->json proof)))
+  (nd:drive-disputes m) (mine w 1) (nd:drive-disputes m))
+
+(defun rp-world (name)
+  "A ledger that credited twice and then rotated: (values world operator members seqs), SEQS the credits'."
+  (multiple-value-bind (w a ms la) (offer-world name :dirs t)
+    (let ((seqs (loop for s in '("d1" "d2")
+                      do (nd:credit-onchain a la (w-dep w) 1000000 :txid (u:sha256 (hx s)))
+                      collect (lg:ledger-sequence (nd:record-ledger la)))))
+      (mine w 80)
+      (rotate-again w a)
+      (mine w 10)
+      (values w a ms seqs))))
+
+;; One member is sent the proofs and nobody joins it: its confiscation would wait 20 s of real time, every
+;; pass, for signatures that never come.
+(sb-int:encapsulate 'nd:confiscate 'alone (lambda (f &rest args) (declare (ignore f args)) (error "alone in this dispute")))
+(let ((lg:+current-ruleset+ "yield-evidence-v9"))
+  (with-gate ("a proof sent again and again draws one DisputeEnter and one arm, across a restart")
+    (multiple-value-bind (w a ms seqs) (rp-world "repeat")
+      (let* ((m (first ms)) (seq (first seqs)) (proof (rp-proof w a seq 1)) (other (rp-proof w a seq 2)))
+        (check-equal "under v9" (lg:ledger-active-ruleset (nd:record-ledger (base m w))) "yield-evidence-v9")
+        (check "the fault is older than the latest QuorumBegin" (< seq (nd::latest-quorum-begin-seq (base m w))))
+        (rp-send w m proof)
+        (check-equal "the first copy: entered and armed" (rp-counts w m) '(1 1))
+        (dotimes (i 8) (rp-send w m proof))
+        (check-equal "eight more copies: nothing more" (rp-counts w m) '(1 1))
+        (let ((m (w-restart w m (gen-priv w 1))))
+          (dotimes (i 4) (rp-send w m proof))
+          (check-equal "four more after a restart" (rp-counts w m) '(1 1))
+          (check "two proofs of one fault differ" (not (equalp (fr:proof-hash proof) (fr:proof-hash other))))
+          (dotimes (i 3) (rp-send w m other) (rp-send w m proof))
+          (check-equal "another proof of the same fault, and the two in turn" (rp-counts w m) '(1 1))))))
+
+  (with-gate ("proofs of two old faults, sent in turn, draw one DisputeEnter; a new fault draws another")
+    (multiple-value-bind (w a ms seqs) (rp-world "in-turn")
+      (let* ((m (second ms)) (one (rp-proof w a (first seqs) 1)) (two (rp-proof w a (second seqs) 1)))
+        (dotimes (i 4) (rp-send w m two) (rp-send w m one))
+        (check-equal "in turn: one entry, one arm" (rp-counts w m) '(1 1))
+        (let ((m (w-restart w m (gen-priv w 2))))
+          (dotimes (i 3) (rp-send w m one) (rp-send w m two))
+          (check-equal "nor more after a restart" (rp-counts w m) '(1 1))
+          ;; what the operator signs twice under the vault in effect is not for that fork to answer
+          (nd:credit-onchain a (w-la w) (w-dep w) 1000000 :txid (u:sha256 (hx "d3")))
+          (let* ((seq (lg:ledger-sequence (nd:record-ledger (w-la w)))) (three (rp-proof w a seq 1)))
+            (check "the new fault is after the latest QuorumBegin" (> seq (nd::latest-quorum-begin-seq (base m w))))
+            (rp-send w m three)
+            (check-equal "it draws an entry of its own" (first (rp-counts w m)) 2)
+            (let ((after (rp-counts w m)))
+              (dotimes (i 3) (rp-send w m one) (rp-send w m three) (rp-send w m two))
+              (check-equal "and all three in turn nothing more" (rp-counts w m) after))))))))
+(sb-int:unencapsulate 'nd:confiscate 'alone)
