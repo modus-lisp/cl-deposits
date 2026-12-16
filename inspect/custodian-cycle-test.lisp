@@ -10,19 +10,11 @@
 (defun sorted-hex (keys) (sort (mapcar #'u:bytes->hex keys) #'string<))
 (defun vault-of (update) (let ((o (op:update-op update))) (list (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))
 
-(defun rotate-again (w win &key (expiry 4000))
-  "WIN rotates its vault into the same members', as an ordinary operator: the QuorumBegin."
-  (let ((b (base win w)))
-    (dolist (m (members-of w win)) (nd:add-member win b (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks (+ expiry 10)))
-    (nd:rotate-vault win b :expiry-blocks expiry)
-    (prog1 (nd:begin-quorum win b) (mine w 1))))
-
 (with-gate ("a custodian rotates, rotates again, equivocates and is confiscated")
   (let* ((w (acquired-world "cycle")) (out (add-outsider w 50)) (win (winner w)) (id (w-id w)))
     (drive-all w 4)
     (check "its first quorum began" (settled-p w win))
     (push out (w-nodes w))
-    (dolist (n (w-nodes w)) (w-fund w (u:cat (nd:node-pubkey n) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey n)))))
     (let* ((first-qb (nd::record-latest (base win w) :quorum-begin)) (qb (rotate-again w win)) (ms (members-of w win)) (second-winner nil))
       (check-equal "the second rotation spent the first vault" (gethash (okey (first (vault-of first-qb)) 0) (w-spent w)) (first (vault-of qb)))
       (check "every node follows" (followers-agree-p w))
@@ -32,14 +24,10 @@
                        (declare (ignore sats)) (list txid vout operator (u:bytes->hex (rs:reserves-operator r))))
                      (append (vault-of qb) (list (nd:node-pubkey win) (nd:node-pubkey-hex win))))
         (check "and nothing holds its confiscation" (not (nd::confiscation-held-p m id))))
-      ;; Past its QuorumBegin: an equivocation on that one forks off before the vault it recorded.
-      (nd:credit-onchain win (base win w) (w-dep w) 1000 :txid (u:sha256 (hx "c1")))
-      (nd:equivocate win (base win w))
+      (cheat-and-arm w win)
       (check "its members dispute it" (every (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) ms))
       (check-equal "for that" (remove-duplicates (mapcar (lambda (m) (op:field (op:update-op (nd::fork-op (nd:find-fork m id (nd:node-pubkey m)) :dispute-enter)) :reason)) ms) :test #'equal)
                    '("equivocation"))
-      (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
-      (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (base (first ms) w)))))
       (check-equal "the accused is the custodian" (sorted-hex (nd::dispute-accused-keys (first ms) id)) (list (u:bytes->hex (up:x-only (nd:node-pubkey win)))))
       (check-equal "its quorum votes" (sorted-hex (nd::lottery-voters (first ms) id)) (sorted-hex (mapcar (lambda (m) (up:x-only (nd:node-pubkey m))) ms)))
       (push (add-outsider w 52 :quorum ms :stake 40000000) (w-nodes w))   ; a punitive claim is the whole vault

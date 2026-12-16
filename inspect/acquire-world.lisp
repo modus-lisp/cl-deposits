@@ -178,6 +178,25 @@
   (dolist (m members) (nd:drive-disputes m)) (mine w 1)
   (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first members) (nd:find-record (first members) (w-id w)))))))
 
+(defun rotate-again (w win &key (expiry 4000))
+  "WIN rotates its vault into the same members', as an ordinary operator: the QuorumBegin."
+  (let ((b (base win w)))
+    (dolist (m (members-of w win)) (nd:add-member win b (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks (+ expiry 10)))
+    (nd:rotate-vault win b :expiry-blocks expiry)
+    (prog1 (nd:begin-quorum win b) (mine w 1))))
+
+(defun cheat-and-arm (w win)
+  "WIN equivocates past its latest QuorumBegin; its quorum enters on that, arms, and the arms close.
+   Its members, none of which has confiscated yet."
+  (let ((id (w-id w)) (ms (members-of w win)))
+    (dolist (m ms) (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+    ;; An equivocation on the QuorumBegin itself forks off before the vault it recorded.
+    (nd:credit-onchain win (base win w) (w-dep w) 1000 :txid (u:sha256 (hx "c1")))
+    (nd:equivocate win (base win w))
+    (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
+    (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) id)))))
+    ms))
+
 (defun second-winner (w members)
   "Drive an armed second dispute to its winner's confirmed claim: the winner, or NIL."
   (let ((id (w-id w)) (win nil))
