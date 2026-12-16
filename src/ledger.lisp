@@ -23,7 +23,7 @@
            #:exit-dust-msats #:completion-satisfied-p #:fees-due #:spk-type #:dust-floor-sats #:standard-output-p #:*update-seq* #:ledger-reference-feerate #:rotation-feerate #:exit-cost
            #:ledger-dormancy-notice #:dormancy-spin-outs #:dormancy-amount-msats #:deposit-last-signed-activity
            #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:accept-taken-over #:dormancy-offer-entries #:segwit-address-spk
-           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
+           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:ledger-expiry-ground-p #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
            #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
@@ -1427,6 +1427,13 @@
   "The quorum that may dispute LEDGER: its active one, or, between a DisputeAcquire and its custodian's
    QuorumBegin, the one the dispute ended (DEP-06 §Phase 4; vector acquisition_quorum.json)."
   (or (ledger-quorum-members ledger) (ledger-quorum-at-fork ledger)))
+
+(defun ledger-expiry-ground-p (ledger)
+  "Whether LEDGER's quorum_expiry is a ground for a quorum_expired dispute.  Not between a
+   DisputeAcquire and its custodian's QuorumBegin: the ledger has no quorum of its own then, and the
+   expiry it still names is the one of the quorum the dispute ended (DEP-06 §Phase 4 \"The acquirer's
+   rotation\"; vector acquisition_quorum.json, expiry_ground)."
+  (not (and (null (ledger-quorum-members ledger)) (ledger-quorum-at-fork ledger))))
 
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the
