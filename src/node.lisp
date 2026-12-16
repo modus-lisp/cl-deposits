@@ -6249,15 +6249,24 @@
    ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
    delegate's responses (their \"delegation\"), never published.")
 
-(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x)
-  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement that DELEGATE-X answers
-   for LEDGER-ID-HEX."
-  (let ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation)))))
+(defparameter *delegation-max-validity* 86400 "The longest a responder delegation may say it is valid (seconds).")
+(defparameter *delegation-clock-tolerance* 300 "Clock difference allowed either way (seconds).")
+
+(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x &optional (now (- (get-universal-time) 2208988800)))
+  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement, valid at NOW (unix
+   seconds), that DELEGATE-X answers for LEDGER-ID-HEX.  It is valid from its created_at to its
+   expiration tag, which it must carry: a delegate key that leaked answers for the operator no
+   longer than that after the operator's node stops reissuing it."
+  (let* ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation))))
+         (from (and e (ev:event-created-at e)))
+         (until (and e (ignore-errors (parse-integer (ev:first-tag-value e "expiration"))))))
     (and e (eql (ev:event-kind e) +kind-responder-delegation+)
          (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
          (ev:valid-event-p e)
          (equal (ev:first-tag-value e "d") ledger-id-hex)
          (stringp (ev:first-tag-value e "p")) (string-equal (ev:first-tag-value e "p") delegate-x)
+         (integerp from) (integerp until) (> until from) (<= (- until from) *delegation-max-validity*)
+         (<= from (+ now *delegation-clock-tolerance*)) (<= now (+ until *delegation-clock-tolerance*))
          t)))
 
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
@@ -6311,7 +6320,7 @@
             ;; Someone answered, and we did not take their word: say so, it is not a timeout.
             ((waiter-held wt)
              (values nil nil
-                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator (DEP-04).  Not taken."
+                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now (DEP-04).  Not taken."
                              (car (first (waiter-held wt))))
                      h (eq from :anyone)))
             (t (values nil nil "timeout" h (eq from :anyone)))))))

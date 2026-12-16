@@ -12,14 +12,16 @@
 
 (with-gate ("delegated_response.json: whose word makes a delegate's answer count")
   (let ((v (delegated-vector)))
-    (check-equal "eight cases" (length (gethash "cases" v)) 8)
+    (check-equal "sixteen cases" (length (gethash "cases" v)) 16)
     (loop for c across (gethash "cases" v)
           do (check-equal (gethash "name" c)
-                          (and (nd::delegation-names-p (gethash "delegation" c) (gethash "operator" v) (gethash "ledger_id" v) (gethash "delegate" v)) t)
+                          (and (nd::delegation-names-p (gethash "delegation" c) (gethash "operator" v) (gethash "ledger_id" v) (gethash "delegate" v)
+                                                       (gethash "at" c))
+                               t)
                           (and (eq (gethash "counts" c) t) t)))
     (check "the content of a real deposits-rust response carries the word"
            (nd::delegation-names-p (w:jget (w:parse-json (gethash "response_content" v)) "delegation")
-                                   (gethash "operator" v) (gethash "ledger_id" v) (gethash "delegate" v)))))
+                                   (gethash "operator" v) (gethash "ledger_id" v) (gethash "delegate" v) (gethash "response_at" v)))))
 
 (with-gate ("a cl wallet and a deposits-rust node's answer, with no advertisement on the relay")
   (let* ((v (delegated-vector)) (id (gethash "ledger_id" v))
@@ -29,6 +31,18 @@
          (delegate (w:nostr-keypair (u:hex->bytes (gethash "delegate_secret" v))))
          (stranger (w:nostr-keypair (tk 6666666666666666)))
          (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus))
+         (operator (w:nostr-keypair (u:hex->bytes (gethash "operator_secret" v))))
+         (now (- (get-universal-time) 2208988800))
+         ;; the real response's content, its delegation replaced by one made at CREATED, valid VALID seconds
+         (answer (lambda (created valid)
+                   (let ((b (w:parse-json (gethash "response_content" v))))
+                     (setf (gethash "delegation" b)
+                           (w:parse-json (cl-nostr.event:event->json
+                                          (cl-nostr.event:build-event operator 9115 ""
+                                                                      :tags (list (list "d" id) (list "p" (gethash "delegate" v))
+                                                                                  (list "expiration" (princ-to-string (+ created valid))))
+                                                                      :created-at created))))
+                     (w:json b))))
          (content nil))                 ; what the node answers with: set per case
     (dolist (u us) (bus:bus-publish bus (w:update-event pub u :created-at 1000)))
     ;; the node: answers every request about the ledger with CONTENT, signed by its delegate key
@@ -42,7 +56,7 @@
     (check "no advertisement is on the relay"
            (null (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-advertisement+)))))
     ;; the answer as deposits-rust sends it, the operator's word in it
-    (setf content (cons delegate (gethash "response_content" v)))
+    (setf content (cons delegate (funcall answer (- now 10) 3600)))
     (multiple-value-bind (ok res err) (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 3)
       (check "the delegate's answer is taken" ok)
       (check-equal "and it is the answer" (and res (w:jget res "balance_msats")) 5)
@@ -53,8 +67,19 @@
       (declare (ignore res))
       (check "without the word it is not taken" (not ok))
       (check "and the wallet says why, not \"timeout\"" (and (stringp err) (search "does not vouch" err) (not (search "timeout" err)))))
+    ;; the word as it was when the vector was made: long expired
+    (setf content (cons delegate (gethash "response_content" v)))
+    (multiple-value-bind (ok res err) (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 2)
+      (declare (ignore res))
+      (check "an expired word is not taken" (not ok))
+      (check "and that answer is named too" (and (stringp err) (search "does not vouch" err))))
+    ;; one that expired an hour ago, and one valid for a week
+    (dolist (w2 (list (list (- now 7200) 3600) (list (- now 10) 604800)))
+      (setf content (cons delegate (apply answer w2)))
+      (check (format nil "a word made ~a s ago and valid ~a s is not taken" (- now (first w2)) (second w2))
+             (not (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 2))))
     ;; a stranger repeating the delegate's answer, word and all: the word is for the delegate's key
-    (setf content (cons stranger (gethash "response_content" v)))
+    (setf content (cons stranger (funcall answer (- now 10) 3600)))
     (multiple-value-bind (ok res err) (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 2)
       (declare (ignore res))
       (check "a stranger carrying the delegate's word is not taken" (not ok))
