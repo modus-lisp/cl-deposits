@@ -12053,17 +12053,19 @@
    relays (RELAY-BLIND-P)."
   (let ((running (gethash id (node-proof-catch-ups node))))
     (unless (or (and running (bt:thread-alive-p running)) (relay-blind-p node id))
-      (setf (gethash id (node-proof-catch-ups node))
-            (bt:make-thread
-             (lambda ()
-               (unwind-protect
-                    (let ((r (find-record node id)))
-                      (when r (ignore-errors (catch-up-to node r seq)))
-                      (if (node-worker node)
-                          (enqueue node (lambda () (rejudge-parked-proofs node)))
-                          (ignore-errors (rejudge-parked-proofs node))))
-                 (remhash id (node-proof-catch-ups node))))
-             :name "cld-proof-catch-up")))))
+      ;; Under the table's lock: a thread that finished before it was entered left its entry for good.
+      (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
+        (setf (gethash id (node-proof-catch-ups node))
+              (bt:make-thread
+               (lambda ()
+                 (unwind-protect
+                      (let ((r (find-record node id)))
+                        (when r (ignore-errors (catch-up-to node r seq)))
+                        (if (node-worker node)
+                            (enqueue node (lambda () (rejudge-parked-proofs node)))
+                            (ignore-errors (rejudge-parked-proofs node))))
+                   (remhash id (node-proof-catch-ups node))))
+               :name "cld-proof-catch-up"))))))
 
 (defun rejudge-parked-proofs (node &optional (now (get-universal-time)))
   "Drop expired parked proofs and judge again every one whose needs our replicas now meet, or

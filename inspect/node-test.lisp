@@ -4122,7 +4122,6 @@
                                          (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
              (parked (lambda (n) (length (gethash id (nd::node-parked-proofs n)))))
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
-             ;; (up to a minute: on a loaded machine ten seconds were not enough, 2026-12-16)
              (settle (lambda (n) (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
@@ -4131,6 +4130,10 @@
         (check-equal "the proof needs the update before its fault" (fr:proof-history-needs proof)
                      (list (cons id tip)))
         (check "on a caught-up replica the proof verifies" (fr:verify-proof proof :history history))
+        ;; A catch-up may end before the call that started it returns: it leaves no entry behind.
+        (let ((n (nd:make-node :priv (tk 44444444444444444483) :bus (bus:make-mock-bus) :height-fn hf)))
+          (dotimes (i 2000) (nd::kick-proof-catch-up n (format nil "~64,'0x" i) 1))
+          (check "2000 catch-ups with nothing to do leave no entry" (funcall settle n)))
         ;; Behind, with no relay to catch up from: parked, not refused.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof)
