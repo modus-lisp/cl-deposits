@@ -351,7 +351,7 @@
 (with-gate ("acquisition: a winner that names no fork (as deposits-rust) is cosigned on the chain it acquired")
   (let* ((w (acquired-world "nofork")) (out (add-outsider w 50)) (win (winner w)))
     (declare (ignorable out))
-    (let ((nd::*extra-cosign-params* (list "fork_operator" nil)))
+    (let ((nd::*extra-cosign-params* (list "fork_operator" 'null)))
       (drive-all w 4)
       (check "its QuorumBegin is cosigned and recorded" (settled-p w win))
       (check "every member follows" (followers-agree-p w))
