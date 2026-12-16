@@ -658,6 +658,8 @@
     (check "the anchor is 43 vB in the fee rule (9 + 34)"
            (= (- (cl-deposits.rotation:rotation-vsize 8 '(34 34) nil) (cl-deposits.rotation:rotation-vsize 8 '(34) nil)) 43))))
 
+;; a vector of made-up chains (nd::*synthetic-origin*); reset below
+(setf nd::*synthetic-origin* t)
 (with-gate ("DEP-06 recovery voters: the shared vector (deposits-rust generated, cl reproduces)")
   (let ((cases '()) (cur nil))
     (with-open-file (in (vector-path "lottery_recovery_voters.txt"))
@@ -701,9 +703,12 @@
           (check-equal (format nil "~a: voters" (car c)) ours voters)
           (check-equal (format nil "~a: threshold" (car c)) (lg:majority-threshold (length ours)) threshold))))))
 
+(setf nd::*synthetic-origin* nil)
 
 ;;; inspect/vectors/dispute_scope.txt: DEP-03 §"The dispute", shared with deposits-rust
 ;;; (deposits-core/tests/dispute_scope_vector.rs).
+;; a vector of made-up chains (nd::*synthetic-origin*); reset below
+(setf nd::*synthetic-origin* t)
 (with-gate ("dispute scope: only the current dispute's DisputeEnters count (shared vector)")
   (let ((ups '()) (withheld '()) (name nil) (cases 0) (keys (make-hash-table)))
     (flet ((key (c) (or (gethash c keys)
@@ -752,6 +757,7 @@
                           (incf cases)
                           (check-equal (format nil "dispute_scope ~a" name) got (rest w))))))))
     (check-equal "every dispute_scope case ran" cases 7)))
+(setf nd::*synthetic-origin* nil)
 
 (defun permutations-or-shuffles (n)
   "Every permutation of 0..N-1 when N <= 6, else the identity, its reverse and 300 fixed shuffles
@@ -773,6 +779,8 @@
 ;;; enter_after_yield_vector.rs; deposits-node enter_after_yield_pledge_tests).  The scope cases
 ;;; through DISPUTE-SCOPE; the pledge cases through what a superseded fork of ours keeps
 ;;; (SUPERSEDED-ENTRY, SUPERSEDED-PLEDGES-HELD) and FORK-PLEDGES-HELD for the forks still ours.
+;; a vector of made-up chains (nd::*synthetic-origin*); reset below
+(setf nd::*synthetic-origin* t)
 (with-gate ("enter after yield: latest counts, set-wise, and superseding ends no pledge (shared vector)")
   (let ((cases 0) (pledge-cases 0) (orderings 0) (keys (make-hash-table)))
     (labels ((key (c) (or (gethash c keys)   ; the public key of the secret 32 x <code of C>, as deposits-rust's
@@ -892,6 +900,7 @@
                               (check-equal (format nil "enter_after_yield ~a: ~a orders, the same scope" name (length orders)) bad 0)))))))
         (check-equal "every enter_after_yield case ran" (list cases pledge-cases) '(19 8))
         (check "every order was tried" (> orderings 1000))))))
+(setf nd::*synthetic-origin* nil)
 
 (defun split-sequence-simple (s)
   (let ((out '()) (cur '()))
