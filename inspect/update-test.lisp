@@ -210,4 +210,4 @@
                                                        (up:decode-update (hx (gethash "incoming" c))))
                                t)
                           (and (gethash "equivocation" c) t)))
-    (check-equal "equivocation_detect: every case read" n 8)))
+    (check-equal "equivocation_detect: every case read" n 13)))

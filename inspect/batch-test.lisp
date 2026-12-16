@@ -144,6 +144,16 @@
     (check "an expiry past the quorum's window, bare" (cl-deposits.conformance:expiry-window-refusal l lock 1000 nil))
     (check "and in a batch" (cl-deposits.conformance:expiry-window-refusal l (%batch open lock) 1000 nil))
     (check "not when our policy cosigns beyond it" (null (cl-deposits.conformance:expiry-window-refusal l (%batch lock) 1000 t)))
+    (let* ((credit (lambda (n) (list :type :invoice-credit :payment-hash (u:sha256 (u:octets n)) :deposit-id id :amount 1
+                                     :invoice-id "" :sequence-number 0)))
+           (kp (nd::node-keypair (nd:make-node :priv (tk 66666666666666666906) :bus (bus:make-mock-bus) :height-fn (lambda () 1))))
+           (u (up:make-signed-update :operator-id (u:hex->bytes (format nil "02~a" (u:bytes->hex (u:sha256 (hx "05")))))
+                                     :ledger-id (u:sha256 (hx "06")) :seq 1 :prev-hash (u:sha256 (hx "07"))
+                                     :message (op:encode-operation (%batch (funcall credit 1) lock (funcall credit 2)))))
+           (tags (cl-nostr.event:event-tags (w:update-event kp u))))
+      (check-equal "a batch's update is tagged with every payment it credits"
+                   (loop for l in tags when (equal (first l) "payment_hash") collect (second l))
+                   (list (u:bytes->hex (u:sha256 (u:octets 1))) (u:bytes->hex (u:sha256 (u:octets 2))))))
     (check "an invalid descriptor, bare" (cl-deposits.conformance:descriptor-refusal l open))
     (check "and in a batch" (cl-deposits.conformance:descriptor-refusal l (%batch lock open)))))
 

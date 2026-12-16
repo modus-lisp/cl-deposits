@@ -15,7 +15,7 @@
 (defpackage #:cl-deposits.operation
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:tlv #:cl-deposits.tlv) (#:up #:cl-deposits.update))
-  (:export #:message-type #:update-type #:update-op #:decode-operation #:encode-operation #:operation-type #:field
+  (:export #:message-type #:update-type #:update-op #:decode-operation #:batch-operations #:encode-operation #:operation-type #:field
            #:op-error #:discriminant #:type-of-discriminant
            #:leaves #:batchable-p #:batch-refusal #:+max-batch-ops+ #:+batchable+
            #:deposit-id #:compute-ledger-id #:*operations*
@@ -390,6 +390,10 @@
                 (error 'op-error :detail (format nil "~a: unknown even tag ~a" (second entry) (car rec))))
               (add (car rec) (cdr rec))))))
       op)))
+
+(defun batch-operations (op)
+  "The operations in the Batch OP (DEP-02 §Batch), decoded with it."
+  (field op :ops))
 
 (defun message-type (bytes)
   "The operation type of encoded operation BYTES, from its discriminant alone.  TLV records are
