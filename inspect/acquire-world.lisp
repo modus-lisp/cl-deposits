@@ -96,10 +96,11 @@
                                                         :network (nd::node-network n))))
     n))
 
-(defun acquired-world (name &key dirs exit members (membership 100))
+(defun acquired-world (name &key dirs exit members (membership 100) before-confiscation)
   "A ledger of node 0's with MEMBERS (3) others in its quorum, a funded deposit (and, with EXIT, an
    unpaid exit request), let lapse, confiscated by its members and claimed by one of them.  Every
-   node then holds the winner's DisputeAcquire on a confirmed claim and nobody has done anything more."
+   node then holds the winner's DisputeAcquire on a confirmed claim and nobody has done anything more.
+   BEFORE-CONFISCATION is called with the world and its armed members once the arms have closed."
   (let* ((w (make-world :name name :bus (bus:make-mock-bus))) (n (1+ (or members 3)))
          (nodes (loop for i below n collect (w-node w (gen-priv w i) :dir dirs)))
          (a (first nodes)) (ms (rest nodes)))
@@ -122,6 +123,7 @@
       (dolist (m ms) (nd:drive-disputes m))
       (mine w 1)
       (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) id)))))
+      (when before-confiscation (funcall before-confiscation w ms))
       (loop repeat 8 until (winner w) do (dolist (m ms) (nd:drive-disputes m)) (mine w 1))
       (mine w 1)
       (loop repeat 2 do (dolist (m ms) (nd:drive-disputes m)))
@@ -139,3 +141,25 @@
   (let* ((b (base n w)) (l (nd:record-ledger b)))
     (and (null (winner-fork w n)) (nd::record-latest b :dispute-acquire) (eq (lg:ledger-quorum-state l) :active)
          (lg:ledger-quorum-members l) (> (up:update-seq (nd::record-latest b :quorum-begin)) (up:update-seq (nd::record-latest b :dispute-acquire))))))
+
+(defun members-of (w n)
+  "The nodes of W seated in the quorum of N's view of its ledger."
+  (let ((l (nd:record-ledger (base n w))))
+    (remove-if-not (lambda (x) (member (nd:node-pubkey x) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'equalp)) (w-nodes w))))
+
+(defun lapse-and-arm (w members)
+  "W's current quorum lapses; MEMBERS enter, arm, and the arms close.  Nobody has confiscated yet."
+  (dolist (m members)
+    (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+  (setf *height* (+ (lg:ledger-quorum-expiry (nd:record-ledger (base (first members) w))) 4))
+  (dolist (m members) (nd:dispute-expired-quorums m :grace 3))
+  (dolist (m members) (nd:drive-disputes m)) (mine w 1)
+  (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first members) (nd:find-record (first members) (w-id w)))))))
+
+(defun second-winner (w members)
+  "Drive an armed second dispute to its winner's confirmed claim: the winner, or NIL."
+  (let ((id (w-id w)) (win nil))
+    (loop repeat 9 until (setf win (find-if (lambda (n) (let ((f (nd:find-fork n id (nd:node-pubkey n)))) (and f (nd::fork-op f :dispute-acquire)))) members))
+          do (dolist (m members) (nd:drive-disputes m)) (mine w 1))
+    (mine w 1) (dolist (m members) (nd:drive-disputes m))
+    win))

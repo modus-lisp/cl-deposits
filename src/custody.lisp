@@ -88,11 +88,11 @@
                         updates))))))
 
 (defun custody-of (updates &key (binds (constantly t)))
-  "(values custody refused) of the ledger UPDATES (any order, every signer's) belong to; NIL without
+  "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
    its sequence 0.  A custody change counts once it is complete (%COMPLETES-P); before that the
    dispute the acquire ends is still the current one.  BINDS, of (acquire vaults claim-txid), judges
-   each acquire that would move custody; REFUSED are those it did not accept."
-  (let ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates)) (refused '()))
+   each acquire that would move custody."
+  (let ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
             (acquires (sort (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash)
@@ -109,11 +109,10 @@
                                           (or (null at) (find (up:update-prev-hash (first fork)) at :key #'up:chain-hash :test #'equalp))))
                                (let ((qb (custody-quorum-begin-at custody updates lvs)) (o (op:update-op a)))
                                  (when (and qb (equalp (op:field o :new-custodian) (up:update-operator-id a))
-                                            (some (lambda (u) (%completes-p updates a u)) updates))
-                                   (if (funcall binds a (quorum-begin-vaults qb) (op:field o :claim-txid))
-                                       (return (list a fork lvs))
-                                       (pushnew a refused))))))))))
-            (unless next (return (values custody refused)))
+                                            (some (lambda (u) (%completes-p updates a u)) updates)
+                                            (funcall binds a (quorum-begin-vaults qb) (op:field o :claim-txid)))
+                                   (return (list a fork lvs))))))))))
+            (unless next (return custody))
             (destructuring-bind (a fork lvs) next
               (setf (span-end cur) lvs)
               (let ((s (make-span :custodian (up:update-operator-id a) :acquired (up:update-seq a))))
@@ -122,24 +121,30 @@
                       acquires (remove-if-not (lambda (x) (> (up:update-seq x) (up:update-seq a))) acquires))))))))))
 
 (defun settled-updates (updates binds)
-  "UPDATES without what follows a DisputeAcquire BINDS refuses: the custody change it claims (its
-   author's QuorumBegins past it, the disputes forking off them) never happened.  The acquire itself
-   stays, for the rules that read it."
-  (multiple-value-bind (custody refused) (custody-of updates :binds binds)
-    (if (null refused)
+  "UPDATES without what follows a DisputeAcquire that moved no custody (BINDS refused it, or another
+   ended that dispute): the change it claims, its author's QuorumBegins past it and the disputes
+   forking off them, never happened.  The acquire itself stays, for the rules that read it."
+  (let* ((custody (custody-of updates :binds binds))
+         (void (and custody (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-acquire) (not (custody-on-chain-p custody u)))) updates))))
+    (if (null void)
         updates
-        (remove-if (lambda (u) (and (not (custody-on-chain-p custody u)) (some (lambda (a) (%completes-p updates a u)) refused))) updates))))
+        (remove-if (lambda (u) (and (not (custody-on-chain-p custody u)) (some (lambda (a) (%completes-p updates a u)) void))) updates))))
 
-(defun acquire-judge (node)
-  "SETTLED-UPDATES' judge on NODE's chain view: the claim confirmed and spends that dispute's
-   lottery (JUDGE-ACQUIRE).  With no view, every acquire as published."
-  (lambda (a vaults claim)
-    (declare (ignore a))
-    (or (null (node-tx-fn node))
-        (eq :binds (or (ignore-errors (judge-acquire (lambda (txid) (multiple-value-bind (tx confs) (funcall (node-tx-fn node) txid)
-                                                                      (and tx (values tx (and confs (plusp confs))))))
-                                                     vaults claim))
-                       :unconfirmed)))))
+(defun acquire-judge (node updates)
+  "SETTLED-UPDATES' judge on NODE's chain view: the claim confirmed, spends that dispute's lottery
+   (JUDGE-ACQUIRE), and is the acquirer's own, paying a target_reserves one of its arms in UPDATES
+   declared (a loser can name the winner's claim, which binds as well as its own would).  With no
+   view, every acquire as published."
+  (let ((tx-fn (lambda (txid) (multiple-value-bind (tx confs) (funcall (node-tx-fn node) txid)
+                                (and tx (values tx (and confs (plusp confs))))))))
+    (lambda (a vaults claim)
+      (or (null (node-tx-fn node))
+          (and (eq :binds (ignore-errors (judge-acquire tx-fn vaults claim)))
+               (let ((paid (ignore-errors (btx:txout-script (elt (btx:tx-outputs (funcall tx-fn claim)) 0)))))
+                 (some (lambda (u) (and (equalp (up:update-operator-id u) (up:update-operator-id a)) (< (up:update-seq u) (up:update-seq a))
+                                        (eq (%op-type u) :dispute-armed)
+                                        (equalp paid (ignore-errors (address->spk (op:field (op:update-op u) :target-reserves))))))
+                       updates)))))))
 
 (defun %custody-as-of (updates custody k)
   "UPDATES as they stood before custody left the Kth custodian: without the next one's updates past

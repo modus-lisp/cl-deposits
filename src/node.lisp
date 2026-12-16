@@ -7823,7 +7823,7 @@
     (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
-           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
+           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node updates))))
                       (if in (updates-as-of-vault settled (btx:txin-prev-hash in) (btx:txin-prev-index in)) settled)))
            (disputes (count-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed :obligation-record)))
                                updates))

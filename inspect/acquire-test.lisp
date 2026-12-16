@@ -274,6 +274,11 @@
       (check "the new quorum's members dispute the new operator" (every (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) ms))
       (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
       (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) id)))))
+      (check-equal "its confiscation is voted on by the custodian's quorum, not the first operator's"
+                   (sort (mapcar #'u:bytes->hex (nd::lottery-voters (first ms) id)) #'string<)
+                   (sort (mapcar (lambda (m) (u:bytes->hex (up:x-only (nd:node-pubkey m)))) ms) #'string<))
+      (check "and every judge with the relays' updates recognises it"
+             (nd::rebuilt-confiscation-p (first ms) id (nd::build-confiscation (first ms) id :respectful t)))
       (loop repeat 9 until (setf second-winner (find-if (lambda (n) (let ((f (nd:find-fork n id (nd:node-pubkey n)))) (and f (nd::fork-op f :dispute-acquire)))) ms))
             do (dolist (m ms) (nd:drive-disputes m)) (mine w 1))
       (check "a second winner draws the lottery" second-winner)
