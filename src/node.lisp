@@ -70,6 +70,7 @@
   last-event-id                                ; Nostr id of the last update we published
   (persisted 0)                                ; how many history entries the file on disk holds (append-only save)
   (append-lock (bt:make-lock "append"))        ; one append at a time per owned ledger, cosign wait included
+  (drive-lock (bt:make-recursive-lock "dispute-drive"))   ; a fork of ours: one drive of it at a time (DRIVE-LOCK)
   ;; One writer at a time on a replica: the replica lane, a cosign or consent request and a
   ;; rotation check each caught up the same record from their own threads, applied the same
   ;; update twice, and the doubled balance read as a cl operator's BalanceCommitmentMismatch
@@ -1338,12 +1339,20 @@
 ;; Case C5 of the yield-builder audit, ruled 2026-11-24 (option B): an un-armed expiry fork
 ;; standing down for our punitive dispute of the same ledger yields naming that dispute's
 ;; DisputeEnter, reason 4 superseded_by (TLV 373: its content hash; DEP-06 "What a yield must say").
-;;; DEP-03 "MUST sign at most one update per parent": ONE lock per (node, disputed ledger) for
-;;; everything that signs on our fork of it: entering (ENTER-DISPUTE), driving (DRIVE-DISPUTE,
-;;; DRIVE-DISPUTE-NOW), re-arming (DRIVE-REARM) and standing down (YIELD-ONCE).  They had three:
-;;; DRIVE-LOCK, ENTER-LOCK and none for re-arms, so a re-arm pass and a drive, or an entry's
-;;; stand-down yield and the expiry watch's, could each find our fork's tip free and both sign
-;;; at its next sequence.  Recursive: entering drives and stands down while it holds it.
+;;; DEP-03 "MUST sign at most one update per parent": ONE lock per (node, disputed ledger), the
+;;; FORK-LOCK, for everything that signs on our fork of it, held from reading the fork's tip to
+;;; committing on it: entering (ENTER-DISPUTE), standing down (YIELD-ONCE), arming, recording and
+;;; acquiring (SIGNING-ON-FORK).  They had three locks, none for re-arms, so a re-arm pass and a
+;;; drive, or an entry's stand-down yield and the expiry watch's, could each find our fork's tip
+;;; free and both sign at its next sequence.  Recursive: entering stands down while it holds it.
+;;;   A drive does not hold it throughout: one waits on signatures and walks the chain for minutes
+;;; (signet logs: p99 366 s, the longest 1617 s, in CONFISCATE; regtest 1161 s, in FORK-LOTTERY),
+;;; and an entry waiting behind it would miss the arm window (6 blocks by default, and a member
+;;; may name fewer).  Its own lock, the DRIVE-LOCK of the fork's record, keeps two drives of one
+;;; fork (a re-arm pass is one) apart; a fork that replaces it has its own, so it is driven, and
+;;; arms, at once.  The drive of a fork that was replaced meanwhile signs no more on it, and
+;;; neither notes nor releases anything for the dispute that replaced it (FORK-REPLACED-P).
+;;; Order: DRIVE-LOCK before FORK-LOCK; whoever holds a FORK-LOCK only tries a DRIVE-LOCK.
 
 (defvar *fork-locks* (make-hash-table :test #'equalp))
 (defvar *fork-locks-lock* (bt:make-lock "fork-locks"))
@@ -1363,6 +1372,27 @@
 
 (defun release-fork-lock (lock taken)
   (when (eq taken t) (sb-thread:release-mutex lock)))
+
+(defun fork-replaced-p (node fork)
+  "Whether our table holds another fork where FORK was: a later DisputeEnter's, or a reload's."
+  (and (record-fork-of fork) (record-fork-operator fork)
+       (let ((now (gethash (fork-key (record-fork-of fork) (record-fork-operator fork)) (node-ledgers node))))
+         (and now (not (eq now fork))))))
+
+(defvar *driving-fork* nil "Inside a drive or a re-arm pass: the fork driven.")
+
+(defun drive-replaced-p (node)
+  "Inside a drive whose fork was replaced since: what it found is about a dispute of ours that is over."
+  (and *driving-fork* (fork-replaced-p node *driving-fork*)))
+
+(defmacro signing-on-fork ((node fork) &body body)
+  "BODY, which reads FORK's tip and signs on it, under its FORK-LOCK; an error when FORK was replaced."
+  (let ((n (gensym)) (f (gensym)))
+    `(let ((,n ,node) (,f ,fork))
+       (bt:with-recursive-lock-held ((fork-lock ,n (record-id-hex ,f)))
+         (when (fork-replaced-p ,n ,f)
+           (fail "not signing: a later dispute of ours replaced this fork of ~a" (subseq (record-id-hex ,f) 0 8)))
+         ,@body))))
 
 (defun stand-down-for-punitive (node expiry superseding)
   "Yield our un-armed expiry fork EXPIRY because our DisputeEnter SUPERSEDING (a signed update, not
@@ -1406,9 +1436,11 @@
                 v))))))
 
 (defun yield-once (node fork &key reason also)
-  "%YIELD-ONCE under FORK's FORK-LOCK (waiting for it: a stand-down is not skipped)."
+  "%YIELD-ONCE under FORK's FORK-LOCK (waiting for it: a stand-down is not skipped); NIL for a fork
+   replaced meanwhile, whose stand-down its replacement saw to."
   (bt:with-recursive-lock-held ((fork-lock node (record-id-hex fork)))
-    (%yield-once node fork :reason reason :also also)))
+    (unless (fork-replaced-p node fork)
+      (%yield-once node fork :reason reason :also also))))
 
 (defun %yield-once (node fork &key reason also)
   "Yield our FORK: adopt the DisputeYield of ours the relays already hold at its next sequence,
@@ -5022,7 +5054,7 @@
   "Log a dispute's state only when it changes: a stuck dispute is retried every
    pass and would otherwise fill the log."
   (let ((line (apply #'format nil fmt args)))
-    (unless (equal line (gethash id-hex (node-dispute-notes node)))
+    (unless (or (drive-replaced-p node) (equal line (gethash id-hex (node-dispute-notes node))))
       (setf (gethash id-hex (node-dispute-notes node)) line)
       (log! node "dispute ~a: ~a" (subseq id-hex 0 8) line))))
 
@@ -5266,7 +5298,7 @@
 (defun drive-timed (node fork thunk)
   "Run THUNK (a drive of FORK) timing it and its DSTEPs; log a slow one with its breakdown and
    the note it left, and add both into *DRIVE-STATS* (the :drive-stats control request)."
-  (let* ((*drive-steps* (list :steps)) (t0 (get-internal-real-time)) (id (record-id-hex fork))
+  (let* ((*drive-steps* (list :steps)) (t0 (get-internal-real-time)) (id (record-id-hex fork)) (*driving-fork* fork)
          (*drive-current* (list* id (get-universal-time) :start))
          (key (cons (node-pubkey node) (bt:with-lock-held (*drive-stats-lock*) (incf *drive-serial*)))))
     (setf (gethash key *drive-inflight-steps*) (cons (bt:current-thread) *drive-current*))
@@ -5441,9 +5473,10 @@
                                            t))
                                (and (node-pledge-fn node)
                                     (dstep :pledge-check (pledge-failure (node-pledge-fn node) (fourth ours) (height node) 0 nil)))))))
-               (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
-                                      (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp))))
-                        (node-pledges node))
+               (unless (drive-replaced-p node)
+                 (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
+                                        (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp))))
+                          (node-pledges node)))
                (let ((p (dstep :pledge (pledge-collateral node id))))
                  (if p
                      (progn (dstep :arm (arm-dispute node fork :replacement p))
@@ -5497,9 +5530,10 @@
                        (t (note-dispute node id "armed; another armer proposes first"))))))))))))
 
 (defun drive-lock (node fork)
-  "FORK-LOCK of FORK's ledger: a fork is never driven twice at once, and a long pass over old
-   forks never blocks arming a new one."
-  (fork-lock node (record-id-hex fork)))
+  "FORK's DRIVE-LOCK: a fork is never driven twice at once, and a long pass over old forks never
+   blocks entering, or arming a new one (the FORK-LOCK, above)."
+  (declare (ignore node))
+  (record-drive-lock fork))
 
 (defparameter *max-drive-threads* 3
   "Forks one node drives at once in the watch.  Unbounded, every fork of every node ran
@@ -5516,7 +5550,7 @@
                   (search "yielded" note)))))
 
 (defvar *drive-inflight* (make-hash-table :test #'equalp)
-  "(node pubkey . fork id) -> T while a watch thread is driving it.")
+  "(node pubkey . fork id) -> the fork a watch thread is driving: one that replaced it is not in flight.")
 (defvar *drive-waiting* (make-hash-table :test #'equalp)
   "(node pubkey . fork id) -> (since . warned): a live fork the watch skipped for want of a slot.")
 (defparameter *drive-starved-warn-seconds* 600
@@ -5560,8 +5594,8 @@
              (bt:with-lock-held (*drive-threads-lock*)
                (loop for e = (pop (gethash key *drive-queues*))
                      while e
-                     unless (gethash (cons pk (car e)) *drive-inflight*)
-                       do (setf (gethash (cons pk (car e)) *drive-inflight*) t)
+                     unless (eq (gethash (cons pk (car e)) *drive-inflight*) (cdr e))
+                       do (setf (gethash (cons pk (car e)) *drive-inflight*) (cdr e))
                           (remhash (cons pk (car e)) *drive-waiting*)
                           (return e)))
            (unless id (return))
@@ -5572,10 +5606,11 @@
                   (let ((taken (try-fork-lock lock)))
                     (when taken
                       (unwind-protect (handler-case (funcall *drive-fn* node rec)
-                                        (error (e) (note-dispute node id "error: ~a" e)))
+                                        (error (e) (let ((*driving-fork* rec)) (note-dispute node id "error: ~a" e))))
                         (release-fork-lock lock taken))))
                (bt:with-lock-held (*drive-threads-lock*)
-                 (remhash (cons pk id) *drive-inflight*))))))
+                 (when (eq (gethash (cons pk id) *drive-inflight*) rec)
+                   (remhash (cons pk id) *drive-inflight*)))))))
     (bt:with-lock-held (*drive-threads-lock*)
       (decf (gethash key *drive-threads*)))))
 
@@ -5620,7 +5655,7 @@
                                for id = (record-id-hex r) for k = (cons pk id)
                                do (setf (gethash id by-id) r)
                                unless (in-rearm-round-p node id)
-                                 collect (list id (dormant-dispute-p node r) (gethash k *drive-last*) (gethash k *drive-inflight*))))
+                                 collect (list id (dormant-dispute-p node r) (gethash k *drive-last*) (eq (gethash k *drive-inflight*) r))))
                    (order (drive-schedule rows most-positive-fixnum most-positive-fixnum)))
               (flet ((queue (dormant)
                        (loop for id in order
@@ -5667,7 +5702,7 @@
              (let ((taken (try-fork-lock lock)))
                (when taken
                  (unwind-protect (handler-case (drive-dispute node fork)
-                                   (error (e) (note-dispute node (record-id-hex fork) "error: ~a" e)))
+                                   (error (e) (let ((*driving-fork* fork)) (note-dispute node (record-id-hex fork) "error: ~a" e))))
                    (release-fork-lock lock taken))))))
       (when *drive-dispute-on-enter*
         (if *drive-dispute-async*
@@ -6648,7 +6683,8 @@
         ((and operator33 (equalp operator33 us)) "we operate the ledger")))
 
 (defun enter-lock (node id-hex)
-  "FORK-LOCK of ID-HEX, held across ENTER-DISPUTE."
+  "FORK-LOCK of ID-HEX, held across ENTER-DISPUTE: never by a running drive (above), so entering
+   waits only for what signs on our fork."
   (fork-lock node id-hex))
 
 (defun enter-dispute (node rec last-valid-seq &rest args &key reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
@@ -6903,18 +6939,19 @@
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
     (hold-entered-payment node fork)
-    ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
-    (handler-case (record-obligations node fork)
-      (error (e) (log! node "obligation record on ~a: ~a" (subseq (record-id-hex fork) 0 8) e)))
-    (setf (record-preimage fork) preimage)
-    (commit-update node fork (new-update node fork (%strip-nil-fields
-                                                    (list :type :dispute-armed :armed-block (height node)
-                                                          :commitment-hash (lot:commitment-of preimage)
-                                                          :target-reserves (our-target-address node)
-                                                          :replacement-collateral-txid (first replacement)
-                                                          :replacement-collateral-vout (second replacement)
-                                                          :replacement-collateral-amount (third replacement)
-                                                          :rearm-round (and (> round 1) round)))))
+    (signing-on-fork (node fork)
+      ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
+      (handler-case (record-obligations node fork)
+        (error (e) (log! node "obligation record on ~a: ~a" (subseq (record-id-hex fork) 0 8) e)))
+      (setf (record-preimage fork) preimage)
+      (commit-update node fork (new-update node fork (%strip-nil-fields
+                                                      (list :type :dispute-armed :armed-block (height node)
+                                                            :commitment-hash (lot:commitment-of preimage)
+                                                            :target-reserves (our-target-address node)
+                                                            :replacement-collateral-txid (first replacement)
+                                                            :replacement-collateral-vout (second replacement)
+                                                            :replacement-collateral-amount (third replacement)
+                                                            :rearm-round (and (> round 1) round))))))
     ;; ADVERSARY :spend-pledge — arm, then spend the pledged coin back to ourselves.
     ;; Under the old rule every cosigner then refused the confiscation: one armer
     ;; vetoed the dispute.  DEP-03 now excludes it instead (redteam/attack-veto-pledge.sh).
@@ -8834,10 +8871,11 @@
             (when (and (node-broadcast-fn node) (null (broadcast node signed)))
               (fail "claim ~a refused by the network" (txid-hex (btx:tx-txid signed))))
             (unless (node-broadcast-fn node) (broadcast node signed))
-            (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (node-pubkey node)
-                                                                 :claim-txid (btx:tx-txid signed) :new-reserves-address target
-                                                                 ;; DEP-06: the confiscation whose residue we now owe
-                                                                 :confiscation-txid txid)))
+            (signing-on-fork (node fork)
+              (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (node-pubkey node)
+                                                                   :claim-txid (btx:tx-txid signed) :new-reserves-address target
+                                                                   ;; DEP-06: the confiscation whose residue we now owe
+                                                                   :confiscation-txid txid))))
             ;; DEP-06 §Residue: we owe it now, within the ledger's service_response_blocks.
             ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
             (unless (getf (node-adversary node) :withhold-residue)
@@ -8875,8 +8913,9 @@
 (defun commit-with-balances (node fork op)
   "Commit OP on FORK declaring the balances it leaves (DEP-02 §Balance Commitments): the fold refuses
    a credit that declares none."
-  (let ((u (new-update node fork op)))
-    (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u))))))
+  (signing-on-fork (node fork)
+    (let ((u (new-update node fork op)))
+      (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u)))))))
 
 (defun credit-residue (node fork conf)
   "DEP-06 §Residue, as the new operator after DisputeAcquire on FORK: credit every owed entry
@@ -8891,10 +8930,11 @@
     (when (and a (not (getf a :resolved)) (getf a :source))
       (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
         (when (and qu (migration-paid-p node (op:update-op qu) conf))
-          (commit-update node fork (new-update node fork (list :type :migration-credit
-                                                               :source-notice-update (up:encode-update nu)
-                                                               :source-qb-update (up:encode-update qu)
-                                                               :confiscation-tx (btx:serialize-tx conf :witness nil))))
+          (signing-on-fork (node fork)
+            (commit-update node fork (new-update node fork (list :type :migration-credit
+                                                                 :source-notice-update (up:encode-update nu)
+                                                                 :source-qb-update (up:encode-update qu)
+                                                                 :confiscation-tx (btx:serialize-tx conf :witness nil)))))
           (log! node "residue of ~a: credited the migration's unpaid entries" (subseq id 0 8))
           (incf n))))
     (let ((jsons (remove-duplicates
@@ -9404,18 +9444,20 @@
         (fourth (first (sort (copy-list mine) #'> :key #'sixth))))))
 
 (defun drive-rearm (node id-hex)
-  "%DRIVE-REARM under ID-HEX's FORK-LOCK; skipped (NIL) this pass while another thread holds it."
-  (let* ((lock (fork-lock node id-hex)) (taken (try-fork-lock lock)))
+  "%DRIVE-REARM under the DRIVE-LOCK of our fork of ID-HEX; skipped (NIL) this pass while another
+   thread holds it."
+  (let* ((fork (find-fork node id-hex (node-pubkey node)))
+         (lock (and fork (drive-lock node fork))) (taken (and lock (try-fork-lock lock))))
     (when taken
-      (unwind-protect (%drive-rearm node id-hex)
+      (unwind-protect (let ((*driving-fork* fork)) (%drive-rearm node id-hex fork))
         (release-fork-lock lock taken)))))
 
-(defun %drive-rearm (node id-hex)
+(defun %drive-rearm (node id-hex &optional (fork (find-fork node id-hex (node-pubkey node))))
   "One pass of the re-arm round for ID-HEX (DEP-06 Phase 4, strict-lottery-v8): follow a spent
    lottery output into the next round; arm a round that has opened; past its window, as a voter,
    build and sign the recovery spend; in a later round, reveal and claim against its output."
   (unless (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery) (return-from %drive-rearm nil))
-  (let ((fork (find-fork node id-hex (node-pubkey node))))
+  (progn
     ;; A DisputeAcquire ends our part only when it is literal: the confiscation's lottery output is
     ;; spent.  One for a claim that never landed (751e6951's restart, before claims had to be
     ;; accepted first) took nothing, and must not keep us out of the round that recovers it.
@@ -9724,6 +9766,10 @@
           (setf (gethash (car p) (node-pledges node)) (cdr p)))))))
 
 (defun release-pledges (node id-hex)
+  (bt:with-recursive-lock-held ((fork-lock node id-hex))
+    (unless (drive-replaced-p node) (%release-pledges node id-hex))))
+
+(defun %release-pledges (node id-hex)
   (loop for k being the hash-keys of (node-pledges node) using (hash-value v)
         when (equal v id-hex) do (remhash k (node-pledges node)))
   (save-pledges node))
