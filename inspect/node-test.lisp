@@ -4117,6 +4117,14 @@
         (check-equal "the proof needs the update before its fault" (fr:proof-history-needs proof)
                      (list (cons id tip)))
         (check "on a caught-up replica the proof verifies" (fr:verify-proof proof :history history))
+        ;; A catch-up that ends before its starter has stored the thread leaves nothing behind.
+        (let ((n (funcall behind (bus:make-mock-bus))))
+          (sb-int:encapsulate 'bt:make-thread 'late
+                              (lambda (f fn &rest r) (prog1 (apply f fn r) (sleep 1/2))))
+          (unwind-protect (nd::kick-proof-catch-up n id tip)
+            (sb-int:unencapsulate 'bt:make-thread 'late))
+          (loop repeat 40 until (zerop (hash-table-count (nd::node-proof-catch-ups n))) do (sleep 0.05))
+          (check "a catch-up that ends at once is not kept as running" (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
         ;; Behind, with no relay to catch up from: parked, not refused.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof)
