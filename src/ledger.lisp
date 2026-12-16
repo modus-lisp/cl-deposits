@@ -396,8 +396,7 @@
                                                (getf (ledger-dormancy-accept ledger) :total) 0))))
 
 (defun %check-obligations-covered (ledger what)
-  "After an operation that sets the reserves (QuorumBegin) or credits outside the two paths above
-   (MigrationCredit): the invariant itself."
+  "After an operation that sets the reserves (QuorumBegin) or settles into a deposit (TransferComplete): the invariant itself."
   (when (> (total-obligations ledger) (ledger-reserves-amount ledger))
     (fail :over-obligation (format nil "~a leaves obligations ~a over reserves ~a"
                                    what (total-obligations ledger) (ledger-reserves-amount ledger)))))
@@ -782,9 +781,14 @@
   (let ((targets (and *check-balance-commitments* (commitment-targets ledger o)))
         (required (ruleset-rule-p (ledger-active-ruleset ledger) :missing-balance-commitment)))
     (prog1 (%apply-operation ledger o)
-      ;; DEP-05 §Co-Signer Obligations 3: the running total of obligations does not exceed reserves.
-      (when (member (op:operation-type o) '(:quorum-begin :migration-credit))
-        (%check-obligations-covered ledger (op:operation-type o)))
+      ;; DEP-05 §Co-Signer Obligations 3: the running total of obligations does not exceed reserves,
+      ;; here after a QuorumBegin set them, and after a TransferComplete (which raises nothing: it
+      ;; only bites a ledger already over, as in the reference).  A MigrationCredit is not held to
+      ;; it: it draws on its accept's reservation and is backed by the migration output it records
+      ;; (DEP-20 §8.3).
+      (case (op:operation-type o)
+        (:quorum-begin (%check-obligations-covered ledger "QuorumBegin"))
+        (:transfer-complete (%check-obligations-covered ledger "TransferComplete")))
       (%touch ledger o)
       (when targets (check-balance-commitments ledger o targets required)))))
 
@@ -999,7 +1003,7 @@
        ;; DEP-05 §Obligation Limits: total obligations (the sum of balances) must
        ;; not exceed the reserves amount.  Unchecked until the red team read this
        ;; arm (docs/REDTEAM.md #1): a cl cosigner would sign an operator crediting
-       ;; itself any amount.  (The reference additionally caps by collateral.)
+       ;; itself any amount.  Collateral is not a cap (DEP-05).
        ;; An outstanding DormancyAccept reserves its total (DEP-20 §8.3).
        (%check-credit-room ledger (f :amount))
        (%credit (find-deposit ledger (f :deposit-id)) (f :amount)))
