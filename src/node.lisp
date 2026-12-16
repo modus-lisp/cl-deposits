@@ -6447,12 +6447,24 @@
                                                          :claim-txid claim :new-reserves-address "")))
     claim))
 
+(defun hold-entered-payment (node fork)
+  "The uncredited payment our own DisputeEnter on FORK carries, kept to be recorded before we arm (a
+   restart forgets it).  While our chain cannot show it we do not arm: a fork armed without the
+   record never pays the debt it was entered for."
+  (let* ((u (record-latest fork :dispute-enter)) (json (and u (op:field (op:update-op u) :fraud-proof)))
+         (proof (and json (ignore-errors (fr:json->broadcast (w:parse-json json)))))
+         (base (find-record node (record-id-hex fork))))
+    (when (and proof base (offer-proof-p proof))
+      (multiple-value-bind (kept unknown) (note-obligation-proof node base proof)
+        (when (and unknown (not kept)) (fail "not arming yet: the payment we dispute over is not readable on our chain"))))))
+
 (defun arm-dispute (node fork &key seed replacement (round 1))
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
   (let ((held (confiscation-held-p node (record-id-hex fork)))) (when held (fail "~a" held)))
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
+    (hold-entered-payment node fork)
     ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
     (handler-case (record-obligations node fork)
       (error (e) (log! node "obligation record on ~a: ~a" (subseq (record-id-hex fork) 0 8) e)))
@@ -10655,11 +10667,13 @@
 
 (defun note-obligation-proof (node rec proof)
   "DEP-06: an offer-evidence proof against REC that verifies is owed at confiscation; keep it
-   to record on our fork before arming.  True when kept."
-  (when (and (offer-proof-p proof) (string-equal (getf proof :ledger-id) (record-id-hex rec))
-             (verify-proof-here node proof :history (reverse (record-history rec))))
-    (pushnew (w:json (fr:proof->json proof)) (gethash (record-id-hex rec) (node-obligation-proofs node)) :test #'string=)
-    t))
+   to record on our fork before arming.  True when kept; second value true when our chain cannot
+   say yet."
+  (when (and (offer-proof-p proof) (string-equal (getf proof :ledger-id) (record-id-hex rec)))
+    (multiple-value-bind (ok why unknown) (verify-proof-here node proof :history (reverse (record-history rec)))
+      (declare (ignore why))
+      (when ok (pushnew (w:json (fr:proof->json proof)) (gethash (record-id-hex rec) (node-obligation-proofs node)) :test #'string=))
+      (values (and ok t) (and unknown t)))))
 
 (defun dispute-new-operator (node chain proof)
   "A verified UnhonouredObligation (DEP-06) against the operator CHAIN's ledger has had since a

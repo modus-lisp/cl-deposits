@@ -948,7 +948,7 @@
         (labels ((hit (o) (case (op:operation-type o)
                             (:invoice-credit (equalp (op:field o :payment-hash) hash))
                             (:invoice-fulfill (equalp (sha256 (op:field o :preimage)) hash))
-                            (:batch (some #'hit (op:field o :operations))))))
+                            (:batch (some #'hit (op:batch-operations o))))))
           (when (some (lambda (u) (and (<= (up:update-seq u) seq)
                                        (let ((o (ignore-errors (op:decode-operation (up:update-message u))))) (and o (hit o)))))
                       history)
@@ -964,7 +964,7 @@
                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                  (labels ((hit (o) (case (op:operation-type o)
                                      (:onchain-credit (and (credits-txid-p (op:field o :txid) txid) (eql (op:field o :vout) vout)))
-                                     (:batch (some #'hit (op:field o :operations))))))
+                                     (:batch (some #'hit (op:batch-operations o))))))
                    (and o (hit o))))))
         history))
 
