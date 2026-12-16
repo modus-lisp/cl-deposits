@@ -6146,6 +6146,16 @@
           ((> (* 2 (length freezing)) (length members))
            (format nil "~a of ~a members disputed it" (length freezing) (length members)))))))
 
+(defun settled-by-custody-change-p (rec enter)
+  "The dispute opened by ENTER, a DisputeEnter, is of a chain that ended at a custody change REC has
+   been through: it forked below REC's latest DisputeAcquire, or off an update REC does not hold at
+   that sequence (the deposed operator's later ones)."
+  (let ((acquired (record-latest rec :dispute-acquire)) (seq (1- (up:update-seq enter))))
+    (and acquired
+         (or (< seq (up:update-seq acquired))
+             (let ((parent (record-update-at rec seq)))
+               (and parent (not (equalp (up:chain-hash parent) (up:update-prev-hash enter)))))))))
+
 (defun check-not-deposed (node rec)
   "A member refuses to extend REC's base chain once its operator is deposed (DEP-05):
    custody moved by a DisputeAcquire, or we, or a majority of the quorum, disputed it
@@ -6153,13 +6163,12 @@
    and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
    chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
    the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
-  (let* ((acquired (let ((u (record-latest rec :dispute-acquire))) (if u (up:update-seq u) 0)))
-         (qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
+  (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
          (disputes (loop for f in (forks-of node (record-id-hex rec))
                          for (u o) = (multiple-value-list (fork-op f :dispute-enter))
-                         when (and o (>= (record-fork-seq f) acquired))
+                         when (and o (not (settled-by-custody-change-p rec u)))
                            collect (list :by (record-fork-operator f)
                                          :last-valid (or (op:field o :last-valid-sequence) -1)
                                          ;; by its ground: a legacy generic label on an expiry
