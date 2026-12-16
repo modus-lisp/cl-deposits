@@ -13,6 +13,9 @@
            #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path))
 (in-package #:cl-deposits.test)
 
+;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
+(setf nd::*require-chain-view* nil)
+
 (defvar *checks* 0)
 (defvar *failures* '())
 (defvar *gate* "")

@@ -1,6 +1,7 @@
 ;;;; inspect/acquire-world.lisp — whole nodes over a mock bus and a mock chain that mines, and a ledger
 ;;;; taken through a dispute to its winner's DisputeAcquire (ACQUIRED-WORLD).  Shared by
 ;;;; inspect/acquire-test.lisp, inspect/second-dispute-test.lisp and inspect/gen-second-dispute.lisp.
+(load (asdf:system-relative-pathname "cl-deposits" "redteam/quorum-freeze-verdict.lisp"))
 (in-package #:cl-deposits.test)
 (defvar *height* 1000)
 (defvar *mining* t "Whether broadcast transactions confirm in the next block.")
@@ -88,13 +89,34 @@
 (defun winner (w) (find-if (lambda (n) (let ((f (nd:find-fork n (w-id w) (nd:node-pubkey n)))) (and f (nd::fork-op f :dispute-acquire)))) (w-nodes w)))
 (defun last-log (n text) (find-if (lambda (l) (search text l)) (nd::node-log n)))
 
-(defun add-outsider (w i &key (advertise t) dir)
-  "A node that operates a ledger of its own and has nothing to do with W's."
-  (let* ((n (w-node w (gen-priv w i) :dir dir)) (l (nd:open-ledger n :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex n)))))
+(defun add-outsider (w i &key (advertise t) dir (stake 23400000) (quorum (subseq (w-nodes w) 1 4)))
+  "A node that operates a ledger of its own and has nothing to do with W's.  STAKE: the collateral, msats,
+   beside as much in reserves, in that ledger's vault, whose quorum is QUORUM; NIL for a ledger with
+   no quorum and no vault."
+  (let* ((n (w-node w (gen-priv w i) :dir dir))
+         (l (nd:open-ledger n :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex n)) :reserves (or stake 0) :collateral (or stake 0))))
+    (when stake
+      (dolist (m quorum)
+        (nd:add-member n l (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+      (let ((txid (w-fund w (u:cat (nd:node-pubkey n) (hx "aa")) (floor (* 2 stake) 1000) (rs:reserves-spk (nd:prepare-quorum n l)))))
+        (nd:begin-quorum n l :funding-txid txid :funding-vout 0 :amount-msats stake :collateral-msats stake)))
     (when advertise
       (bus:bus-publish (w-bus w) (w:advertisement-event (nd::node-keypair n) (w:json-object "ledger_id" (nd:record-id-hex l) "operator_pubkey" (nd:node-pubkey-hex n))
                                                         :network (nd::node-network n))))
     n))
+
+(defun %capture-acq (node thunk)
+  "(success error) of the last response NODE makes during THUNK."
+  (let ((got nil))
+    (sb-int:encapsulate 'nd::respond 'capture
+                        (lambda (f n request success &rest kw)
+                          (when (eq n node) (setf got (list success (getf kw :error))))
+                          (apply f n request success kw)))
+    (unwind-protect (funcall thunk) (sb-int:unencapsulate 'nd::respond 'capture))
+    got))
+
+(defvar *res* 15600000 "msats of reserves the ledger opens with") (defvar *col* 23400000 "its collateral")
+(defvar *credit* 3000000 "what it owes its depositor") (defvar *pledge* 50000 "each member's replacement collateral, sats")
 
 (defun acquired-world (name &key dirs exit members (membership 100) before-confiscation)
   "A ledger of node 0's with MEMBERS (3) others in its quorum, a funded deposit (and, with EXIT, an
@@ -106,14 +128,14 @@
          (a (first nodes)) (ms (rest nodes)))
     (setf (w-nodes w) nodes *height* 1000)
     (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
-      (w-fund w (nd:node-pubkey m) 50000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
-    (let* ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
+      (w-fund w (nd:node-pubkey m) *pledge* (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+    (let* ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves *res* :collateral *col*)) (id (nd:record-id-hex la)))
       (setf (w-id w) id (w-la w) la)
       (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks membership))
-      (let* ((r (nd:prepare-quorum a la :expiry-blocks membership)) (txid (w-fund w (hx "aa") 39000 (rs:reserves-spk r))))
-        (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000))
+      (let* ((r (nd:prepare-quorum a la :expiry-blocks membership)) (txid (w-fund w (hx "aa") (floor (+ *res* *col*) 1000) (rs:reserves-spk r))))
+        (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats *res* :collateral-msats *col*))
       (setf (w-wallet w) (nd:make-wallet :priv (tk (gen-priv w 99)) :bus (w-bus w)) (w-dep w) (nd:wallet-open-deposit (w-wallet w) id))
-      (nd:credit-onchain a la (w-dep w) 3000000 :txid (u:sha256 (hx "c0")))
+      (nd:credit-onchain a la (w-dep w) *credit* :txid (u:sha256 (hx "c0")))
       (when exit
         (setf (w-exit-addr w) (nd::our-target-address a))
         (nd:wallet-exit (w-wallet w) id (w-dep w) 1000000 (w-exit-addr w) :height *height*))

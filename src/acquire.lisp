@@ -290,11 +290,15 @@
 (defparameter *acquisition-consent-margin* 432
   "A consent counts toward an acquisition's quorum while its commitment runs at least this many blocks
    past our tip: the vault is funded before its QuorumBegin can be cosigned, and one funded for a
-   quorum that then lapses is reachable only through its post-expiry tiers.  Below 1000: that is all
-   a deposits-rust member ever commits to, whatever it is asked for.")
+   quorum that then lapses is reachable only through its own tiers (PLAN-RESCUE).  Below 1000: that is
+   all a deposits-rust member ever commits to, whatever it is asked for.  The same in deposits-rust.")
 (defparameter *acquisition-outsiders-per-pass* 8 "Operators outside the old quorum asked for consent in one pass.")
 (defparameter *acquisition-membership-blocks* 4320 "The membership an acquisition asks its members for.")
-(defparameter *acquisition-min-feerate* 2 "sat/vB, the least the spend of a claim output pays.")
+(defparameter *acquisition-min-feerate* 2 "sat/vB, the least the spend of a claim output pays by choice.")
+(defparameter *min-member-collateral-msats*
+  (ignore-errors (parse-integer (or (uiop:getenv "CLD_MIN_MEMBER_COLLATERAL_MSATS") "")))
+  "DEP-05 min_member_collateral, what an outsider must have at stake to be seated in an acquisition's
+   quorum; NIL: the default, a third of the claim output (OUTSIDER-COLLATERAL-FLOOR).")
 (defparameter *acquisition-async* nil "Drive each acquisition on its own thread (the daemon sets it; tests drive inline).")
 (defvar *acquisition-plans* (make-hash-table :test #'equalp :synchronized t) "(node pubkey . ledger id) -> plan (see PLAN-ACQUISITION).")
 (defvar *acquisition-asked* (make-hash-table :test #'equalp :synchronized t)
@@ -339,6 +343,7 @@
 (defun clear-acquisition-plan (node id-hex)
   (remhash (acquisition-key node id-hex) *acquisition-plans*)
   (remhash (acquisition-key node id-hex) *acquisition-asked*)
+  (release-pledges node (acquisition-coin-holder id-hex))
   (when (acquisition-plan-file node id-hex)
     (set-aside-file node (file-namestring (acquisition-plan-file node id-hex)))))
 
@@ -350,43 +355,103 @@
                       #'< :key #'up:update-seq)))
     (+ (up:update-block-height acq) (fr::governing-service-response-blocks terms (up:update-seq acq)))))
 
+;;; Whom the winner seats (DEP-06 §Phase 4, "Whom it seats").  The vault holds every depositor's funds,
+;;; and an outsider is a stranger: an advertisement costs nothing and neither does a key.
+
+(defun shuffled (list)
+  "LIST in an order nobody outside can predict or grind for: a key chosen to sort first gains nothing."
+  (let ((keyed (mapcar (lambda (x) (cons (random-aux) x)) list)))
+    (mapcar #'cdr (sort keyed #'bytes< :key #'car))))
+
+(defun seat-acquisition (former outsiders)
+  "DEP-06 §Phase 4: the members a winner seats, from FORMER (those of the quorum the dispute ended that
+   consent, in order) and OUTSIDERS (operators outside it that consent and have the collateral, in the
+   winner's random order).  Three former members or more seat a quorum by themselves, the largest valid
+   size; fewer are completed to the smallest one (3), never past it.  With no former member the
+   outsiders alone would meet the new vault's tier-0 threshold, so nobody is seated.  (values seats
+   missing): SEATS NIL while it cannot be met, MISSING the outsiders it still needs.  Shared with
+   deposits-rust; vector acquisition_quorum.json, `seats`."
+  (let* ((smallest (first lg:+valid-quorum-sizes+)) (need (- smallest (length former)))
+         (threshold (lg:majority-threshold (1+ smallest))))
+    (cond ((<= need 0) (values (lg:seat-consenting '() former) 0))
+          ((>= need threshold) (values nil 0))
+          ((< (length outsiders) need) (values nil (- need (length outsiders))))
+          (t (values (append former (subseq outsiders 0 need)) 0)))))
+
 (defun acquisition-candidates (node rec)
-  "(values FIRST OTHERS): whom to ask into the quorum of REC, a ledger we took custody of.  FIRST is
-   the quorum it had when the dispute began; OTHERS every other operator or member of a ledger we
-   hold, or that the relays advertise (a quorum of three leaves the winner two: its third is always
-   an outsider).  Never us, nor an operator this ledger was taken from."
+  "(values FORMER OTHERS): whom to ask into the quorum of REC, a ledger we took custody of.  FORMER is
+   the quorum it had when the dispute began; OTHERS, shuffled, every other operator of a ledger we hold
+   or that the relays advertise.  Never us, nor an operator this ledger was taken from."
   (let* ((qb (record-latest rec :quorum-begin)) (us (node-pubkey node))
          (deposed (cons (op:field (op:update-op (record-update-at rec 0)) :operator-id)
                         (loop for u in (record-updates-of rec :dispute-acquire) collect (op:field (op:update-op u) :new-custodian))))
          (barred (cons us deposed))
-         (first (and qb (op:field (op:update-op qb) :quorum-members)))
+         (former (and qb (op:field (op:update-op qb) :quorum-members)))
          (others '()))
     (loop for r being the hash-values of (node-ledgers node)
-          do (let ((l (record-ledger r)))
-               (dolist (k (cons (lg:ledger-operator-key l) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))))
-                 (when k (pushnew k others :test #'equalp)))))
-    (dolist (k (advertised-operators node)) (pushnew k others :test #'equalp))
+          do (let ((k (lg:ledger-operator-key (record-ledger r)))) (when k (pushnew k others :test #'equalp))))
+    (dolist (a (advertised-ledgers node)) (pushnew (car a) others :test #'equalp))
     (flet ((ok (k) (not (member k barred :test #'equalp))))
-      (values (remove-if-not #'ok first)
-              (sort (remove-if-not (lambda (k) (and (ok k) (not (member k first :test #'equalp)))) others)
-                    #'string< :key #'bytes->hex)))))
+      (values (remove-if-not #'ok former)
+              (shuffled (remove-if-not (lambda (k) (and (ok k) (not (member k former :test #'equalp)))) others))))))
 
-(defun advertised-operators (node)
-  "The operators whose ledgers the relays advertise on our network (Kind 39100, tag o).  A lead only:
-   the event proves nothing, and a seat takes the key's own consent signature."
+(defun advertised-ledgers (node)
+  "((operator33 . ledger-id-hex) ...) the relays advertise on our network (Kind 39100, tags o and d).
+   A lead only: the event proves nothing."
   (remove-duplicates
    (loop for e in (ignore-errors (bus:bus-fetch (node-bus node) (flt:make-filter :kinds (list w:+kind-advertisement+)
                                                                                   :tags (list (cons "n" (list (node-network node)))))))
-         for o = (ev:first-tag-value e "o")
+         for o = (ev:first-tag-value e "o") for d = (ev:first-tag-value e "d")
          for k = (and (stringp o) (= (length o) 66) (ignore-errors (hex->bytes o)))
-         when k collect k)
+         when (and k (stringp d) (= (length d) 64)) collect (cons k d))
    :test #'equalp))
 
+(defun vault-collateral (node operator qb)
+  "The msats of collateral behind the QuorumBegin QB of a ledger OPERATOR operates, as our chain view
+   shows it: a rung of it is confirmed and unspent at the script OPERATOR's key and QB's own fields give,
+   and what it holds beyond the reserves, at most the collateral QB declares.  0 when any of that fails."
+  (let ((spk (rs:reserves-spk (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
+                                                 :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
+                                                 :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")
+                                                 :network (intern (string-upcase (node-network node)) :keyword)))))
+    (loop for txid in (fr:rotation-rungs qb)
+          for info = (funcall (node-chain-fn node) txid (op:field qb :new-outpoint-vout))
+          when info
+            return (if (and (equalp (getf info :spk) spk) (>= (or (getf info :confirmations) 0) (acquisition-min-confs node)))
+                       (max 0 (min (op:field qb :collateral-amount) (- (* 1000 (getf info :value-sats)) (op:field qb :amount))))
+                       0)
+          finally (return 0))))
+
+(defun operator-collateral (node operator &optional except)
+  "The msats OPERATOR has at stake on ledgers of its own (DEP-05 min_member_collateral): the sum of
+   VAULT-COLLATERAL over the newest QuorumBegin of each ledger we hold that it operates, or that the
+   relays advertise as its (then read from the relays: its signature, and the chain).  Not EXCEPT's."
+  (let ((ids '()))
+    (loop for r being the hash-values of (node-ledgers node)
+          when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) operator))
+            do (pushnew (record-id-hex r) ids :test #'string=))
+    (dolist (a (advertised-ledgers node)) (when (equalp (car a) operator) (pushnew (cdr a) ids :test #'string=)))
+    (loop for id in (remove except ids :test #'equal)
+          for held = (find-record node id)
+          for qu = (if held
+                       (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin))
+                       (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+                                                   (ignore-errors (relay-updates-of-type node id :quorum-begin)))
+                                    #'> :key #'up:update-seq)))
+          when qu sum (or (ignore-errors (vault-collateral node operator (op:update-op qu))) 0))))
+
+(defun outsider-collateral-floor (claim-sats)
+  "DEP-05 min_member_collateral for a seat in the quorum that will hold CLAIM-SATS: the operator's own
+   figure, else a third of it (a quorum of three holds it)."
+  (or *min-member-collateral-msats* (ceiling (* 1000 claim-sats) 3)))
+
 (defun live-consents (node rec margin)
+  "The staged members of REC whose commitment runs past our tip by MARGIN.  One with no commitment
+   recorded consented to nobody we can hold it to."
   (loop with h = (height node)
         for m in (lg:ledger-next-quorum-members (record-ledger rec))
         for until = (lg:member-membership-until m)
-        when (or (null until) (> until (+ h margin))) collect (lg:member-pubkey m)))
+        when (and until (> until (+ h margin))) collect (lg:member-pubkey m)))
 
 (defun ask-consents (node rec keys)
   "Ask KEYS into REC's next quorum, all at once; each that consents is staged.  A member's silence
@@ -403,89 +468,236 @@
         (mapc #'bt:join-thread (mapcar (lambda (k) (bt:make-thread (lambda () (funcall ask k)) :name "acquisition-consent")) keys))
         (mapc ask keys))))
 
-(defun stage-quorum (node rec margin)
-  "Collect the consents REC's next quorum needs and cut the staged set to the quorum they seat
-   (TRIM-STAGED).  Everyone of the quorum it had is asked once before we settle for fewer; others only
-   when those seat none."
-  (multiple-value-bind (first others) (acquisition-candidates node rec)
-    (let* ((k (acquisition-key node (record-id-hex rec))))
+(defun unstage-except (node rec keep)
+  (dolist (m (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger rec))))
+    (unless (member m keep :test #'equalp)
+      (append-operation node rec (list :type :quorum-remove-member :quorum-member m
+                                       :operator-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))))))
+
+(defun stage-quorum (node rec margin claim-sats)
+  "Collect the consents REC's next quorum needs and cut the staged set to the members SEAT-ACQUISITION
+   seats.  Everyone of the quorum it had is asked once before we settle for fewer; outsiders only for the
+   seats those leave short of three, each with OUTSIDER-COLLATERAL-FLOOR of CLAIM-SATS verified on chain
+   before it is asked and again before it is seated.  Signals, and is retried, while it cannot be met."
+  (multiple-value-bind (former others) (acquisition-candidates node rec)
+    (let* ((k (acquisition-key node (record-id-hex rec))) (floor-msats (outsider-collateral-floor claim-sats)) (verified '()))
       (labels ((live () (live-consents node rec margin))
                (missing (keys) (remove-if (lambda (m) (member m (live) :test #'equalp)) keys))
                (unasked (keys) (remove-if (lambda (m) (member m (gethash k *acquisition-asked*) :test #'equalp)) keys))
                (ask (keys) (when keys
                              (ask-consents node rec keys)
-                             (setf (gethash k *acquisition-asked*) (union keys (gethash k *acquisition-asked*) :test #'equalp)))))
-        (let ((new (unasked (missing first))))
-          (ask (if (< (length (live)) 3) (missing first) new)))
-        ;; outsiders a few at a time, the ones not yet asked first, then everyone again
-        (when (< (length (live)) 3)
-          (unless (unasked (missing others))
-            (setf (gethash k *acquisition-asked*) (set-difference (gethash k *acquisition-asked*) others :test #'equalp)))
-          (let ((next (unasked (missing others)))) (ask (subseq next 0 (min (length next) *acquisition-outsiders-per-pass*)))))
-        (when (< (length (live)) 3)
-          (fail "only ~a members consent to its new quorum (3 needed)" (length (live))))
-        ;; consents inside the margin go with the rest TRIM-STAGED drops
-        (dolist (m (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger rec))))
-          (unless (member m (live) :test #'equalp)
-            (append-operation node rec (list :type :quorum-remove-member :quorum-member m
-                                             :operator-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))))
-        (trim-staged node rec)))))
+                             (setf (gethash k *acquisition-asked*) (union keys (gethash k *acquisition-asked*) :test #'equalp))))
+               (worth (m) (let ((v (or (assoc m verified :test #'equalp)
+                                       (first (push (cons m (>= (operator-collateral node m (record-id-hex rec)) floor-msats)) verified)))))
+                            (cdr v)))
+               (former-live () (let ((live (live))) (remove-if-not (lambda (m) (member m live :test #'equalp)) former)))
+               (outsiders-live () (remove-if-not #'worth (set-difference (live) former :test #'equalp)))
+               (seats () (seat-acquisition (former-live) (outsiders-live))))
+        (let ((new (unasked (missing former))))
+          (ask (if (< (length (former-live)) 3) (missing former) new)))
+        (unless (unasked (missing others))     ; all asked: round again
+          (setf (gethash k *acquisition-asked*) (set-difference (gethash k *acquisition-asked*) others :test #'equalp)))
+        (loop with pool = (let ((p (unasked (missing others)))) (subseq p 0 (min (length p) *acquisition-outsiders-per-pass*)))
+              for need = (nth-value 1 (seats))
+              while (and pool (plusp need))
+              do (let ((batch (loop while (and pool (< (length b) need)) for m = (pop pool) when (worth m) collect m into b finally (return b))))
+                   (ask batch)))
+        (let ((seats (seats)))
+          (unless seats
+            (if (null (former-live))
+                (fail "no member of its former quorum consents; strangers alone would control the vault, so nobody is seated")
+                (fail "only ~a of its former quorum and ~a operators with ~a msat of collateral consent (3 needed)"
+                      (length (former-live)) (length (outsiders-live)) floor-msats)))
+          ;; everyone else, consents inside the margin included
+          (unstage-except node rec seats)
+          seats)))))
+
+;;; What the new vault must hold, and who pays to get it there.
+
+(defun acquisition-floor-bps (ledger) (lg:collateral-floor-bps (lg:ledger-next-quorum-members ledger)))
+
+(defun divide-vault (vault-msats reserves collateral owed floor-bps)
+  "How a vault of VAULT-MSATS divides into (values reserves collateral): in the proportion the ledger had
+   (RESERVES : COLLATERAL), but reserves never below what it owes, and collateral never below the floor the
+   staged members ask (DEP-05).  NIL when the vault cannot do both.  Shared with deposits-rust; vector
+   acquisition_quorum.json, `amounts`."
+  (let* ((floor-c (ceiling (* vault-msats floor-bps) 10000)) (all (+ reserves collateral))
+         (coll (if (plusp all) (floor (* vault-msats collateral) all) 0))
+         (coll (max floor-c (min coll (- vault-msats owed)))))
+    (if (< (- vault-msats coll) owed) nil (values (- vault-msats coll) coll))))
+
+(defun least-vault-sats (owed floor-bps)
+  "The smallest vault, in sats, DIVIDE-VAULT can divide."
+  (let ((s (ceiling (* owed 10000) (* 1000 (- 10000 floor-bps)))))
+    (loop until (divide-vault (* 1000 s) 0 0 owed floor-bps) do (incf s))
+    s))
 
 (defun acquisition-amounts (ledger vault-msats)
-  "How VAULT-MSATS divide into (values reserves collateral): in the proportion the ledger had, but
-   reserves never below what it owes, and collateral never below the floor the staged members ask
-   (DEP-05).  Signals when the vault cannot do both."
-  (let* ((r (lg:ledger-reserves-amount ledger)) (c (lg:ledger-collateral-amount ledger))
-         (owed (lg:total-obligations ledger))
-         (floor-c (ceiling (* vault-msats (lg:collateral-floor-bps (lg:ledger-next-quorum-members ledger))) 10000))
-         (coll (if (plusp (+ r c)) (floor (* vault-msats c) (+ r c)) 0))
-         (coll (max floor-c (min coll (- vault-msats owed)))))
-    (when (< (- vault-msats coll) owed)
-      (fail "the claim's ~a msat cannot hold the ~a owed and ~a collateral" vault-msats owed floor-c))
-    (values (- vault-msats coll) coll)))
-
-(defun acquisition-spend (node claim sats vault-spk fee)
-  "The signed key-path spend of the claim output (CLAIM:0, SATS, our key) into VAULT-SPK."
-  (let* ((unsigned (btx:parse-tx (bw:make-reader
-                                  (btx:serialize-tx
-                                   (btx:make-tx :version 2 :locktime 0 :segwit-p t
-                                                :inputs (list (btx:make-txin :prev-hash claim :prev-index 0 :script (octets) :sequence rot:+sequence-rbf+))
-                                                :outputs (list (btx:make-txout :value (- sats fee) :script vault-spk))
-                                                :witnesses (list nil))))))
-         (prevouts (vector (cons sats (lot:key-path-spk (up:x-only (node-pubkey node))))))
-         (tx (attach-key-path-witness unsigned 0 (key-path-signature node unsigned 0 prevouts))))
-    (unless (rot:verify-spend tx 0 prevouts) (fail "the claim output's spend does not verify"))
-    tx))
+  "DIVIDE-VAULT for LEDGER; signals when the vault is too small."
+  (multiple-value-bind (r c) (divide-vault vault-msats (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)
+                                           (lg:total-obligations ledger) (acquisition-floor-bps ledger))
+    (unless r (fail "a vault of ~a msat cannot hold the ~a owed and the collateral floor" vault-msats (lg:total-obligations ledger)))
+    (values r c)))
 
 (defconstant +acquisition-spend-vbytes+ 111 "One key-path input, one taproot output.")
+(defconstant +acquisition-coin-vbytes+ 101 "A coin of ours added to a spend: its key-path input and the change.")
+(defconstant +dust-sats+ 330)
 
-(defun plan-acquisition (node fork claim)
-  "FORK's staged quorum and the spend of its claim output CLAIM:0 into that quorum's vault, saved."
-  (let* ((id (record-id-hex fork))
-         (info (or (and (node-chain-fn node) (funcall (node-chain-fn node) claim 0))
-                   (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim))))
-         (sats (getf info :value-sats)) (ours (lot:key-path-spk (up:x-only (node-pubkey node)))))
-    (unless (plusp (or (getf info :confirmations) 0)) (fail "the claim ~a is not confirmed yet" (txid-hex claim)))
-    (when (and (getf info :spk) (not (equalp (getf info :spk) ours)))
-      (fail "the claim output ~a:0 does not pay our key" (txid-hex claim)))
-    (let* ((reserves (progn (setf (record-pinned fork) nil)
-                            (prepare-quorum node fork :expiry-blocks *acquisition-membership-blocks*)))
-           (expiry (cdr (record-pinned fork)))
-           (feerate (max *acquisition-min-feerate* (or (ignore-errors (median-feerate node (height node))) 0)))
-           (fee (* feerate +acquisition-spend-vbytes+))
-           (tx (acquisition-spend node claim sats (rs:reserves-spk reserves) fee)))
-      (acquisition-amounts (record-ledger fork) (* 1000 (- sats fee)))   ; or signal before spending anything
-      (save-acquisition-plan node id (list :claim (bytes->hex claim) :sats sats :fee fee
-                                           :members (mapcar #'bytes->hex (rs:reserves-members reserves))
-                                           :ledger-hash (bytes->hex (rs:reserves-ledger-hash reserves))
-                                           :expiry expiry :ruleset (rs:reserves-ruleset reserves)
-                                           :height (height node)
-                                           :txs (list (bytes->hex (btx:serialize-tx tx))))))))
+(defun acquisition-fee-allowance (source-sats)
+  "What one spend may take from the value it moves (DEP-06 §Phase 4): 2%, or 500 sats if that is more."
+  (max 500 (floor source-sats 50)))
+
+(defun acquisition-fee (source-sats least feerate vbytes &optional (last 0))
+  "What the next version of a spend of SOURCE-SATS pays, and who pays it: (values fee coin-sats).  It pays
+   FEERATE over VBYTES, and over LAST, the previous version's fee, half as much again.  The source pays
+   while that leaves the vault LEAST sats and stays within the allowance; else a coin of ours pays, of at
+   least COIN-SATS: that fee, its own input's included, and what the vault is short."
+  (flet ((want (vb) (max (* feerate vb) (if (plusp last) (+ last (max (floor last 2) (* 2 vb))) 0))))
+    (if (<= (want vbytes) (min (acquisition-fee-allowance source-sats) (- source-sats least)))
+        (values (want vbytes) nil)
+        (let ((fee (want (+ vbytes +acquisition-coin-vbytes+))))
+          (values fee (+ fee (max 0 (- least source-sats))))))))
+
+(defun acquisition-coin-holder (id-hex) (concatenate 'string "acquisition:" id-hex))
+
+(defun acquisition-coin (node id-hex need)
+  "A confirmed coin of ours of at least NEED sats, (txid vout sats), that no dispute of ours pledges and
+   that is no ledger's custody; held for this acquisition (NODE-PLEDGES), so no dispute pledges it either."
+  (let* ((holder (acquisition-coin-holder id-hex))
+         (held (loop for r being the hash-values of (node-ledgers node)
+                     when (and (record-fork-p r) (record-owned-p r))
+                       append (destructuring-bind (&optional declared custody &rest ignore)
+                                  (multiple-value-list (fork-pledges-held (fork-pledge-events node r)
+                                                                          :others (mapcar #'second (others-binding-acquires node r))))
+                                (declare (ignore ignore))
+                                (if custody (cons custody declared) declared))))
+         (taken (append held (superseded-holds node)
+                        (loop for k being the hash-keys of (node-pledges node) using (hash-value v) unless (equal v holder) collect k)))
+         (pick (pick-pledge (loop for u in (without-custody-coins node (our-utxos node))
+                                  collect (list* :key (outpoint-key (getf u :txid) (getf u :vout)) u))
+                            need (node-min-confs node) nil taken)))
+    (when pick
+      (release-pledges node holder)
+      (setf (gethash (getf pick :key) (node-pledges node)) holder)
+      (save-pledges node)
+      (list (getf pick :txid) (getf pick :vout) (getf pick :sats)))))
+
+(defun unsigned-spend (inputs outputs locktime)
+  "INPUTS ((txid vout) ...), OUTPUTS ((sats . spk) ...)."
+  (btx:parse-tx (bw:make-reader
+                 (btx:serialize-tx
+                  (btx:make-tx :version 2 :locktime locktime :segwit-p t
+                               :inputs (loop for (txid vout) in inputs
+                                             collect (btx:make-txin :prev-hash txid :prev-index vout :script (octets) :sequence rot:+sequence-rbf+))
+                               :outputs (loop for (sats . spk) in outputs collect (btx:make-txout :value sats :script spk))
+                               :witnesses (make-list (length inputs) :initial-element nil))))))
 
 (defun plan-reserves (node plan)
   (rs:build-reserves :operator (node-pubkey node) :members (mapcar #'hex->bytes (getf plan :members))
                      :ledger-hash (hex->bytes (getf plan :ledger-hash)) :quorum-expiry (getf plan :expiry)
                      :ruleset (getf plan :ruleset) :network (intern (string-upcase (node-network node)) :keyword)))
+
+(defun plan-vault-json (plan)
+  "The fields of PLAN's vault an acquisition_sign names (DEP-06 §Phase 4)."
+  (w:json-object "members" (coerce (getf plan :members) 'vector) "quorum_expiry" (getf plan :expiry)
+                 "ledger_hash" (getf plan :ledger-hash) "protocol_version" (getf plan :ruleset)))
+
+(defun open-tier (reserves height)
+  "The index of RESERVES's tier open at HEIGHT that takes the fewest signatures."
+  (let ((best nil))
+    (loop for tier in (rs:reserves-tiers reserves) for i from 0
+          when (and (<= (rs:tier-locktime tier) height)
+                    (or (null best) (<= (rs:tier-threshold tier) (rs:tier-threshold (nth best (rs:reserves-tiers reserves))))))
+            do (setf best i))
+    best))
+
+(defun sign-vault-input (node rec tx prevouts source-plan plan tier-index)
+  "TX with input 0, the vault SOURCE-PLAN funded, signed through its tier TIER-INDEX: our signature, and
+   its members' (acquisition_sign) while the tier asks for more."
+  (let* ((cur (plan-reserves node source-plan)) (tier (nth tier-index (rs:reserves-tiers cur)))
+         (hash (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))))
+         (me (up:x-only (node-pubkey node)))
+         (keys (if (and (= (rs:tier-threshold tier) 1) (rs:tier-tie-breaker-p tier)) (list me) (rs:tier-keys tier)))
+         (sigs (list (cons me (schnorr:schnorr-sign (node-priv node) hash (random-aux))))) (need (rs:tier-threshold tier)))
+    (when (< (length sigs) need)
+      (flet ((valid (resp)
+               (let* ((res (w:jget resp "result")) (res (if (stringp res) (w:parse-json res) res))
+                      (pk (and res (ignore-errors (up:x-only (hex->bytes (w:jget res "signer"))))))
+                      (sig (and pk (ignore-errors (hex->bytes (w:jget res "signature"))))))
+                 (and sig (= (length sig) 64) (member pk keys :test #'equalp) (schnorr:schnorr-verify pk hash sig) (cons pk sig)))))
+        (dolist (r (send-request node (record-id-hex rec) "acquisition_sign"
+                                 (w:json-object "unsigned_tx" (unsigned-tx-hex tx) "tier_index" tier-index
+                                                "ledger_sequence" (lg:ledger-sequence (record-ledger rec))
+                                                "vault" (plan-vault-json source-plan) "next_vault" (plan-vault-json plan))
+                                 :want (- need (length sigs)) :successes-only t
+                                 :counts (lambda (r) (and (valid r) t))))
+          (let ((s (valid r))) (when (and s (not (assoc (car s) sigs :test #'equalp))) (push s sigs))))))
+    (when (< (length sigs) need)
+      (fail "the vault it funded for a quorum that lapsed at ~a: ~a of ~a signatures to move it through tier ~a"
+            (getf source-plan :expiry) (length sigs) need tier-index))
+    (rot:attach-tier-witness tx 0 cur tier-index (mapcar (lambda (k) (cdr (assoc k sigs :test #'equalp))) keys))))
+
+(defun acquisition-spend (node rec plan feerate &optional (last 0))
+  "The signed transaction that moves PLAN's source (the claim output, or a vault of an earlier plan whose
+   quorum lapsed before its QuorumBegin) into PLAN's vault: (values tx fee).  The source is input 0 and the
+   vault output 0, and a coin of ours, when one pays, is input 1 with its change output 1."
+  (let* ((source-plan (getf plan :from)) (ledger (record-ledger rec)) (sats (getf plan :sats))
+         (ours (lot:key-path-spk (up:x-only (node-pubkey node))))
+         (cur (and source-plan (plan-reserves node source-plan)))
+         (tier-index (and cur (open-tier cur (height node))))
+         (locktime (if cur (rs:tier-locktime (nth tier-index (rs:reserves-tiers cur))) 0))
+         (vbytes (if cur (rot:rotation-vsize (length (rs:reserves-voters cur)) (list 34) nil) +acquisition-spend-vbytes+))
+         (least (least-vault-sats (lg:total-obligations ledger) (acquisition-floor-bps ledger)))
+         (spk (rs:reserves-spk (plan-reserves node plan))))
+    (multiple-value-bind (fee need) (acquisition-fee sats least feerate vbytes last)
+      (let ((coin (and need (acquisition-coin node (record-id-hex rec) need))) (value 0))
+        (cond ((null need) (setf value (- sats fee)))
+              (coin (setf value (max sats least)))
+              ;; no coin: what the source can spare, while that still relays (and replaces what went before)
+              (t (setf fee (min (acquisition-fee-allowance sats) (- sats least)) value (- sats fee))
+                 (when (< fee (+ last vbytes))
+                   (fail "its ~a sats must leave ~a in the new vault, and a coin of ours must pay the rest: send ~a sats or more to ~a"
+                         sats least need (our-target-address node)))))
+        (let* ((change (if coin (- (+ sats (third coin)) value fee) 0))
+               (value (if (and coin (< change +dust-sats+)) (+ value change) value))
+               (tx (unsigned-spend (cons (list (hex->bytes (getf plan :source)) 0) (and coin (list (subseq coin 0 2))))
+                                   (cons (cons value spk) (and (>= change +dust-sats+) coin (list (cons change ours))))
+                                   locktime))
+               (prevouts (coerce (cons (cons sats (if cur (rs:reserves-spk cur) ours)) (and coin (list (cons (third coin) ours)))) 'vector))
+               (signed (if cur
+                           (sign-vault-input node rec tx prevouts source-plan plan tier-index)
+                           (attach-key-path-witness tx 0 (key-path-signature node tx 0 prevouts))))
+               (signed (if coin (attach-key-path-witness signed 1 (key-path-signature node tx 1 prevouts)) signed)))
+          (dotimes (i (length prevouts))
+            (unless (rot:verify-spend signed i prevouts) (fail "input ~a of the spend does not verify" i)))
+          (values signed fee))))))
+
+(defun acquisition-feerate (node)
+  (max *acquisition-min-feerate* (or (ignore-errors (median-feerate node (height node))) 0)))
+
+(defun plan-acquisition (node fork claim source sats &key from replaces)
+  "FORK's staged quorum and the spend of SOURCE:0 (SATS: the claim output, or the vault the plan FROM
+   funded) into that quorum's vault, saved.  REPLACES: the plan whose unconfirmed spend of the same
+   source this one outbids; kept, for that one may confirm all the same."
+  (let* ((id (record-id-hex fork))
+         (reserves (progn (setf (record-pinned fork) nil)
+                          (prepare-quorum node fork :expiry-blocks *acquisition-membership-blocks*)))
+         (plan (list :claim (bytes->hex claim) :source (bytes->hex source) :sats sats :from from :replaces replaces
+                     :members (mapcar #'bytes->hex (rs:reserves-members reserves))
+                     :ledger-hash (bytes->hex (rs:reserves-ledger-hash reserves))
+                     :expiry (cdr (record-pinned fork)) :ruleset (rs:reserves-ruleset reserves)
+                     :height (height node))))
+    (multiple-value-bind (tx fee) (acquisition-spend node fork plan (acquisition-feerate node) (if replaces (getf replaces :fee) 0))
+      (save-acquisition-plan node id (list* :fee fee :txs (list (bytes->hex (btx:serialize-tx tx))) plan)))))
+
+(defun claim-output-sats (node claim)
+  "The value of our confirmed, unspent claim output, or a signalled reason."
+  (let ((info (funcall (node-chain-fn node) claim 0)) (ours (lot:key-path-spk (up:x-only (node-pubkey node)))))
+    (unless info (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim)))
+    (unless (plusp (or (getf info :confirmations) 0)) (fail "the claim ~a is not confirmed yet" (txid-hex claim)))
+    (when (and (getf info :spk) (not (equalp (getf info :spk) ours)))
+      (fail "the claim output ~a:0 does not pay our key" (txid-hex claim)))
+    (getf info :value-sats)))
 
 (defun acquisition-min-confs (node)
   "Confirmations every cosigner will ask of the vault (DEP-03: 6 on mainnet, 3 on signet, 1 on regtest)."
@@ -493,46 +705,50 @@
        (let ((n (string-downcase (node-network node))))
          (cond ((member n '("mainnet" "bitcoin" "main") :test #'string=) 6) ((string= n "regtest") 1) (t 3)))))
 
-(defun drive-acquisition-spend (node id plan)
-  "The plan's transaction that confirmed, as (txid sats), or NIL while none has: the newest is
-   rebroadcast, and replaced at a higher fee every *RUNG-BUMP-BLOCKS* blocks it stays unconfirmed."
-  (let* ((txs (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h)))) (getf plan :txs)))   ; newest first
-         (infos (mapcar (lambda (tx) (funcall (node-chain-fn node) (btx:tx-txid tx) 0)) txs))
-         (seen (position-if (lambda (i) (and i (plusp (or (getf i :confirmations) 0)))) infos)))
-    (cond (seen
-           (let ((confs (getf (nth seen infos) :confirmations)) (want (acquisition-min-confs node)))
-             (if (>= confs want)
-                 (list (btx:tx-txid (nth seen txs)) (getf (nth seen infos) :value-sats))
-                 (progn (note-acquisition node id "its vault ~a:0 has ~a of ~a confirmations" (txid-hex (btx:tx-txid (nth seen txs))) confs want) nil))))
-          (t
-           (when (>= (- (height node) (getf plan :height)) *rung-bump-blocks*)
-             (let ((fee (max (+ (getf plan :fee) (* 2 +acquisition-spend-vbytes+)) (floor (* 3 (getf plan :fee)) 2))))
-               ;; never past 2% of what is being moved
-               (when (<= fee (floor (getf plan :sats) 50))
-                 (let ((tx (acquisition-spend node (hex->bytes (getf plan :claim)) (getf plan :sats) (rs:reserves-spk (plan-reserves node plan)) fee)))
-                   (setf plan (copy-list plan)
-                         (getf plan :txs) (cons (bytes->hex (btx:serialize-tx tx)) (getf plan :txs))
-                         (getf plan :fee) fee (getf plan :height) (height node))
-                   (save-acquisition-plan node id plan)
-                   (push tx txs)))))
-           (if (or (some #'identity infos) (funcall (node-chain-fn node) (hex->bytes (getf plan :claim)) 0))
-               (note-acquisition node id "spending its claim output into its new vault: ~a" (txid-hex (btx:tx-txid (first txs))))
-               (note-acquisition node id "its claim output ~a:0 is spent, and by none of our ~a transactions" (txid-hex (hex->bytes (getf plan :claim))) (length txs)))
-           (broadcast node (first txs))
-           nil))))
+(defun plan-transactions (plan) (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h)))) (getf plan :txs)))
+
+(defun plan-vault (node plan)
+  "The vault of PLAN that confirmed, (txid sats confirmations), or NIL."
+  (dolist (tx (plan-transactions plan))
+    (let ((i (funcall (node-chain-fn node) (btx:tx-txid tx) 0)))
+      (when (and i (plusp (or (getf i :confirmations) 0))) (return (list (btx:tx-txid tx) (getf i :value-sats) (getf i :confirmations)))))))
+
+(defun settled-plan (node plan)
+  "PLAN, or the plan it replaced (or that one's) when a spend of that one confirmed instead."
+  (loop for p = plan then (getf p :replaces) while p when (plan-vault node p) return p finally (return plan)))
+
+(defun bump-acquisition (node fork plan)
+  "PLAN's newest transaction is broadcast again, replaced at a higher fee every *RUNG-BUMP-BLOCKS* blocks
+   it stays unconfirmed, while the fee is not past 2% of what is moved or four times the going rate."
+  (let ((id (record-id-hex fork)) (rate (acquisition-feerate node)))
+    (when (and (>= (- (height node) (getf plan :height)) *rung-bump-blocks*)
+               (< (floor (* 3 (getf plan :fee)) 2) (max (acquisition-fee-allowance (getf plan :sats)) (* 4 rate +acquisition-spend-vbytes+))))
+      (handler-case
+          (multiple-value-bind (tx fee) (acquisition-spend node fork plan rate (getf plan :fee))
+            (setf plan (copy-list plan)
+                  (getf plan :txs) (cons (bytes->hex (btx:serialize-tx tx)) (getf plan :txs))
+                  (getf plan :fee) fee (getf plan :height) (height node))
+            (save-acquisition-plan node id plan))
+        ;; what is broadcast stands: a fee it cannot raise is no reason to stop sending it
+        (error (e) (note-acquisition node id "its spend waits at ~a sats of fee: ~a" (getf plan :fee) e))))
+    (let ((txs (plan-transactions plan)))
+      (if (or (getf plan :replaces) (some (lambda (tx) (funcall (node-chain-fn node) (btx:tx-txid tx) 0)) txs)
+              (funcall (node-chain-fn node) (hex->bytes (getf plan :source)) 0))
+          (note-acquisition node id "spending ~a:0 into its new vault: ~a" (txid-hex (hex->bytes (getf plan :source))) (txid-hex (btx:tx-txid (first txs))))
+          (note-acquisition node id "its source ~a:0 is spent, and by none of our ~a transactions" (txid-hex (hex->bytes (getf plan :source))) (length txs)))
+      (broadcast node (first txs)))))
 
 (defun record-acquisition (node fork plan vault)
-  "FORK's QuorumBegin over VAULT, (txid sats), confirmed."
-  (let ((reserves (plan-reserves node plan)) (members (mapcar #'hex->bytes (getf plan :members))))
-    (when (<= (getf plan :expiry) (height node))
-      (fail "its vault ~a:0 was funded for a quorum whose expiry ~a has passed unrecorded; it can be spent only through that vault's own tiers"
-            (txid-hex (first vault)) (getf plan :expiry)))
-    ;; whoever else was staged meanwhile is not in the vault
-    (dolist (m (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger fork))))
-      (unless (member m members :test #'equalp)
-        (append-operation node fork (list :type :quorum-remove-member :quorum-member m
-                                          :operator-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))))
-    (setf (record-pinned fork) (cons reserves (getf plan :expiry)))
+  "FORK's QuorumBegin over VAULT, (txid sats ...), confirmed, seating exactly PLAN's members: whoever else
+   was staged meanwhile is not in the vault, and one unstaged meanwhile is asked again."
+  (let ((members (mapcar #'hex->bytes (getf plan :members))))
+    (flet ((staged () (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger fork)))))
+      (unstage-except node fork members)
+      (ask-consents node fork (set-difference members (staged) :test #'equalp))
+      (let ((staged (staged)))
+        (unless (= (length staged) (length members)) (fail "its vault is funded for ~a members and only ~a of them are staged" (length members) (length staged)))
+        ;; the same script, its keys sorted, with the members in the order they are staged in now
+        (setf (record-pinned fork) (cons (plan-reserves node (list* :members (mapcar #'bytes->hex staged) plan)) (getf plan :expiry)))))
     (multiple-value-bind (r c) (acquisition-amounts (record-ledger fork) (* 1000 (second vault)))
       (begin-quorum node fork :funding-txid (first vault) :funding-vout 0 :amount-msats r :collateral-msats c))))
 
@@ -545,22 +761,143 @@
                  ;; a plan of an earlier custody of this ledger says nothing of this one
                  (if (and p (not (equalp (hex->bytes (getf p :claim)) claim))) (progn (clear-acquisition-plan node id) nil) p))))
     (unless (node-chain-fn node) (fail "no chain view"))
-    (unless plan
-      (unless (gethash (acquisition-key node id) *acquisition-notes*)
-        (note-acquisition node id "collecting consents for its new quorum (due by block ~a)" (acquisition-deadline fork)))
-      ;; nothing asked of anyone for a claim output that is not there to spend
-      (unless (funcall (node-chain-fn node) claim 0)
-        (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim)))
-      (stage-quorum node fork *acquisition-consent-margin*)
-      (setf plan (plan-acquisition node fork claim)))
-    (let ((vault (drive-acquisition-spend node id plan)))
-      (cond ((null vault) :funding)
-            (t (let ((u (record-acquisition node fork (acquisition-plan node id) vault)))
+    (if (null plan)
+        (let ((sats (claim-output-sats node claim)))   ; nothing asked of anyone for an output that is not there to spend
+          (unless (gethash (acquisition-key node id) *acquisition-notes*)
+            (note-acquisition node id "collecting consents for its new quorum (due by block ~a)" (acquisition-deadline fork)))
+          (stage-quorum node fork *acquisition-consent-margin* sats)
+          (setf plan (plan-acquisition node fork claim claim sats)))
+        (let ((p (settled-plan node plan)))
+          (unless (eq p plan) (setf plan (save-acquisition-plan node id p)))))
+    (let ((vault (plan-vault node plan)) (lapsed (<= (getf plan :expiry) (height node))) (want (acquisition-min-confs node)))
+      (when lapsed
+        ;; Its quorum lapsed before its QuorumBegin was recorded.  A vault that stands is moved through its
+        ;; own tiers into a fresh quorum's; a spend that never confirmed is outbid by one into it.
+        (stage-quorum node fork *acquisition-consent-margin* (if vault (second vault) (getf plan :sats)))
+        (note-acquisition node id "the quorum of its vault lapsed at ~a unrecorded; another is seated" (getf plan :expiry))
+        (setf plan (if vault
+                       (plan-acquisition node fork claim (first vault) (second vault) :from plan)
+                       (plan-acquisition node fork claim (hex->bytes (getf plan :source)) (getf plan :sats) :from (getf plan :from) :replaces plan))
+              vault nil))
+      (cond ((null vault) (bump-acquisition node fork plan) :funding)
+            ((< (third vault) want)
+             (note-acquisition node id "its vault ~a:0 has ~a of ~a confirmations" (txid-hex (first vault)) (third vault) want)
+             :funding)
+            (t (let ((u (record-acquisition node fork plan vault)))
                  (clear-acquisition-plan node id)
                  (note-acquisition node id "its quorum began at seq ~a over ~a:0 (~a sats); due by block ~a, now ~a"
                                    (up:update-seq u) (txid-hex (first vault)) (second vault) (acquisition-deadline fork) (height node))
                  (promote-acquired node id)
                  :recorded))))))
+
+;;; ---------------------------------------------------------------------------
+;;; What a member checks (DEP-05 §QuorumBegin, DEP-06 §Phase 4)
+
+(defconstant +acquisition-max-hops+ 8 "Spends between a claim and the vault a QuorumBegin names that a member follows back.")
+
+(defun claim-descent (tx-fn claim funding)
+  "DEP-06 §Phase 4: how many transactions moved output 0 of CLAIM into output 0 of FUNDING, each with the
+   one before it as input 0: 1 when FUNDING spends the claim itself.  :UNKNOWN when our chain view lacks
+   one of them, NIL when they do not lead there.  TX-FN: txid -> parsed transaction or NIL.  Shared with
+   deposits-rust; vector acquisition_quorum.json, `descent`."
+  (loop with txid = funding for hops from 1 to +acquisition-max-hops+
+        do (let ((tx (funcall tx-fn txid)))
+             (unless tx (return :unknown))
+             (let ((in (first (coerce (btx:tx-inputs tx) 'list))))
+               (unless (and in (eql (btx:txin-prev-index in) 0)) (return nil))
+               (when (equalp (btx:txin-prev-hash in) claim) (return hops))
+               (setf txid (btx:txin-prev-hash in))))))
+
+(defun least-moved-sats (claim-sats hops)
+  "What is left of CLAIM-SATS after HOPS spends that each took no more than ACQUISITION-FEE-ALLOWANCE."
+  (loop repeat hops do (decf claim-sats (acquisition-fee-allowance claim-sats)))
+  claim-sats)
+
+(defun acquisition-value-refusal (claim-sats hops vault-sats reserves owed)
+  "Why a member refuses the amounts of an acquirer's first QuorumBegin, or NIL: the vault holds the claim
+   whole but for the fees, and the reserves what the ledger owes.  Vector: `values`."
+  (cond ((< vault-sats (least-moved-sats claim-sats hops)) :vault-below-claim)
+        ((< reserves owed) :reserves-below-obligations)))
+
+(defun before-quorum-op-p (type)
+  "May an operation of TYPE stand between a DisputeAcquire and the custodian's QuorumBegin (DEP-06 §Phase 4)?"
+  (and (member type '(:quorum-add-member :quorum-remove-member :quorum-join)) t))
+
+(defun check-acquisition-chain (rec acquire)
+  "No value moved on REC since ACQUIRE: the custodian's signature alone would have moved it."
+  (loop for s from (1+ (up:update-seq acquire)) to (lg:ledger-sequence (record-ledger rec))
+        for u = (or (record-update-at rec s) (fail "not yet: our replica lacks seq ~a" s))
+        unless (before-quorum-op-p (%op-type u))
+          do (fail "seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it" s (%op-type u))))
+
+(defun check-claim-vault (node rec acquire funding vault-sats reserves)
+  "FUNDING:0, VAULT-SATS, is the output ACQUIRE's claim paid, moved whole."
+  (let* ((claim (op:field (op:update-op acquire) :claim-txid))
+         (txs (or (node-tx-fn node) (fail "not yet: no chain view to follow the claim with")))
+         (tx-fn (lambda (txid) (values (ignore-errors (funcall txs txid)))))
+         (claim-tx (or (funcall tx-fn claim) (fail "not yet: the claim ~a is unknown to our chain view" (txid-hex claim))))
+         (hops (claim-descent tx-fn claim funding)))
+    (case hops
+      (:unknown (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
+      ((nil) (fail "the vault is not funded by output 0 of the claim ~a" (txid-hex claim))))
+    (case (acquisition-value-refusal (btx:txout-value (elt (btx:tx-outputs claim-tx) 0)) hops vault-sats reserves
+                                     (lg:total-obligations (record-ledger rec)))
+      (:vault-below-claim (fail "the vault's ~a sats are less than the claim output, whole but for the fees" vault-sats))
+      (:reserves-below-obligations (fail "reserves ~a are below the ~a msat the ledger owes" reserves (lg:total-obligations (record-ledger rec)))))))
+
+(defun json-vault-reserves (node operator v)
+  "The reserves the object V of an acquisition_sign names, under OPERATOR."
+  (rs:build-reserves :operator operator :members (map 'list #'hex->bytes (w:jget v "members"))
+                     :ledger-hash (hex->bytes (w:jget v "ledger_hash")) :quorum-expiry (w:jget v "quorum_expiry")
+                     :ruleset (w:jget v "protocol_version") :network (intern (string-upcase (node-network node)) :keyword)))
+
+(defun handle-acquisition-sign (node event params)
+  "DEP-06 §Phase 4: a custodian moves a vault it funded, whose quorum lapsed before its QuorumBegin was
+   recorded, into the vault of the quorum staged now.  We sign for a vault we are a member of, that
+   descends from the claim, spent through an open tier, into exactly the next quorum's vault, whole."
+  (let* ((id (w:event-ledger-id event)) (rec (progn (promote-acquired node id) (or (acquired-fork node id) (find-record node id)))))
+    (unless rec (return-from handle-acquisition-sign nil))
+    (when (record-owned-p rec) (return-from handle-acquisition-sign nil))
+    (handler-case
+        (let* ((want (w:jget params "ledger_sequence")) (ledger (record-ledger rec)))
+          (when (and (integerp want) (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
+          (unless (custody-acquired-p rec) (fail "its custody did not change, or its custodian has begun a quorum"))
+          (let* ((operator (lg:ledger-operator-key ledger)) (acq (record-latest rec :dispute-acquire)) (h (height node))
+                 (tx (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))
+                 (tier-index (w:jget params "tier_index"))
+                 (cur (json-vault-reserves node operator (w:jget params "vault")))
+                 (next (json-vault-reserves node operator (w:jget params "next_vault")))
+                 (tier (or (and (integerp tier-index) (<= 0 tier-index) (nth tier-index (rs:reserves-tiers cur))) (fail "no such tier")))
+                 (staged (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members ledger)))
+                 (prevouts (map 'vector (lambda (in)
+                                          (let* ((p (or (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (btx:txin-prev-hash in))))
+                                                        (fail "not yet: an input of the spend is unknown to our chain view")))
+                                                 (out (elt (btx:tx-outputs p) (btx:txin-prev-index in))))
+                                            (cons (btx:txout-value out) (btx:txout-script out))))
+                                (btx:tx-inputs tx)))
+                 (in0 (elt (btx:tx-inputs tx) 0)) (out0 (elt (btx:tx-outputs tx) 0)))
+            (check-acquisition-chain rec acq)
+            (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the vault"))
+            (unless (and (eql (btx:txin-prev-index in0) 0) (equalp (cdr (aref prevouts 0)) (rs:reserves-spk cur))) (fail "input 0 is not the vault named"))
+            (unless (<= (rs:reserves-quorum-expiry cur) h) (fail "the vault's quorum has not lapsed: its QuorumBegin can be recorded"))
+            (unless (and (= (btx:tx-locktime tx) (rs:tier-locktime tier)) (<= (rs:tier-locktime tier) h)) (fail "nLockTime ~a is not that of an open tier" (btx:tx-locktime tx)))
+            (unless (equalp (btx:txout-script out0) (rs:reserves-spk next)) (fail "output 0 is not the next vault"))
+            (unless (and (= (length staged) (length (rs:reserves-members next))) (null (set-exclusive-or staged (rs:reserves-members next) :test #'equalp)))
+              (fail "the next vault's members are not the ones staged"))
+            (unless (lg:quorum-expiry-ok-p (lg:ledger-next-quorum-members ledger) (rs:reserves-quorum-expiry next) h)
+              (fail "the next vault's quorum_expiry ~a is past, or past its members' commitments" (rs:reserves-quorum-expiry next)))
+            (let ((hops (claim-descent (lambda (txid) (values (funcall (node-tx-fn node) txid))) (op:field (op:update-op acq) :claim-txid) (btx:txin-prev-hash in0))))
+              (unless (integerp hops) (fail "the vault does not descend from the claim")))
+            (unless (>= (btx:txout-value out0) (max (- (car (aref prevouts 0)) (acquisition-fee-allowance (car (aref prevouts 0))))
+                                                    (least-vault-sats (lg:total-obligations ledger) (acquisition-floor-bps ledger))))
+              (fail "the next vault would hold less than the vault, whole but for the fee, or than the ledger owes"))
+            (log! node "signing ~a's move of its lapsed vault to its next quorum's" (subseq id 0 8))
+            (respond node event t
+                     :result (w:json-object "signer" (node-pubkey-hex node)
+                                            "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node)
+                                                                                          (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))) (random-aux)))))))
+      (error (e) (log! node "refused acquisition_sign for ~a: ~a" (subseq id 0 8) e)
+        (respond node event nil :error (princ-to-string e))))))
 
 (defun acquired-exits-due-p (node rec)
   "REC, ours, is in the first quorum after we took custody of it, and exits are due (DEP-20)."
