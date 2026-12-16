@@ -6148,12 +6148,16 @@
           v))))
 
 (defun %recovery-voters (rec fork-point)
-  (let* ((genesis (record-update-at rec 0))
-         (operator (and genesis (up:update-operator-id genesis)))
+  ;; The custodian in force when the vault's quorum began, not the key LedgerOpen names (DEP-06
+  ;; §Phase 4 "The acquirer's rotation").  NIL between a DisputeAcquire and the custodian's first
+  ;; QuorumBegin: the confiscation spent the vault the earlier ones name.
+  (let* ((below (if fork-point (1+ fork-point) most-positive-fixnum))
+         (acq (record-latest rec :dispute-acquire :below below))
+         (operator (chain-operator-at rec below))
          (qb (and operator
-                  (find-if (lambda (u) (and (equalp (up:update-operator-id u) operator)
-                                            (or (null fork-point) (<= (up:update-seq u) fork-point))))
-                           (record-updates-of rec :quorum-begin))))
+                  (record-latest rec :quorum-begin :below below
+                                 :test (lambda (u) (and (equalp (up:update-operator-id u) operator)
+                                                        (or (null acq) (> (up:update-seq u) (up:update-seq acq))))))))
          (members (and qb (op:field (op:update-op qb) :quorum-members))))
     (remove-duplicates (mapcar #'up:x-only (remove operator members :test #'equalp)) :test #'equalp)))
 
@@ -6371,9 +6375,13 @@
 ;;; Mirrors deposits-rust's rotation_order::dispute_scope; vector inspect/vectors/dispute_scope.txt.
 
 (defun dispute-scope-q (base-rec top-lvs)
-  "The sequence of BASE-REC's latest QuorumBegin at or below TOP-LVS, or 0."
-  (let ((qb (and base-rec top-lvs (record-latest base-rec :quorum-begin :below (1+ top-lvs)))))
-    (if qb (up:update-seq qb) 0)))
+  "The sequence of BASE-REC's latest QuorumBegin at or below TOP-LVS, or 0.  Between a DisputeAcquire
+   and the custodian's first QuorumBegin, the acquire's: the disputes before it are over."
+  (if (and base-rec top-lvs)
+      (loop for type in '(:quorum-begin :dispute-acquire)
+            for u = (record-latest base-rec type :below (1+ top-lvs))
+            maximize (if u (up:update-seq u) 0))
+      0))
 
 (defun fork-enters (node id-hex fork)
   "FORK's own DisputeEnters that may count in ID-HEX's dispute, newest first: all of them, and
@@ -6501,7 +6509,10 @@
   (let* ((eo (op:update-op enter)) (yo (op:update-op yield))
          (lvs (or (op:field eo :last-valid-sequence) -1))
          (named (loop for k in '(:lost-to :reestablished :excluded-by :superseded-by) when (op:field yo k) collect k))
-         (origin (let ((o (find-if (lambda (u) (zerop (up:update-seq u))) updates))) (and o (up:update-operator-id o)))))
+         ;; The operator this fork disputes, and its chain; a later custodian's QuorumBegin answers
+         ;; nothing of an earlier one's.
+         (custody (custody-of (updates-as-of-enter updates enter)))
+         (now (custody-of updates)))
     (cond ((null named) :valid)
           ((rest named) :invalid)
           (t (let ((v (op:field yo (first named))))
@@ -6514,9 +6525,10 @@
                             ((> (first c) (up:update-block-height yield)) :invalid)
                             (t :valid))))
                    (:reestablished
-                    (let ((q (find-if (lambda (u) (and (equalp (up:update-operator-id u) origin)
-                                                       (equalp (up:content-hash u) v)
-                                                       (eq (%op-type u) :quorum-begin)))
+                    (let ((q (find-if (lambda (u) (and (equalp (up:content-hash u) v)
+                                                       (eq (%op-type u) :quorum-begin)
+                                                       (custody-on-chain-p custody u)
+                                                       (>= (up:update-seq u) (custody-start custody))))
                                       updates)))
                       (cond ((not (expiry-reason-p (op:field eo :reason))) :invalid)
                             ((null q) :pending)
@@ -6536,7 +6548,7 @@
                                       (>= (up:update-seq n) (up:update-seq enter))))
                              :invalid)
                             (t (let* ((nl (op:field (op:update-op n) :last-valid-sequence))
-                                      (base (find-if (lambda (u) (and (equalp (up:update-operator-id u) origin) (eql (up:update-seq u) nl)))
+                                      (base (find-if (lambda (u) (and (eql (up:update-seq u) nl) (custody-on-chain-p now u)))
                                                      updates)))
                                  (cond ((null base) :pending)
                                        ((not (equalp (up:chain-hash base) (up:update-prev-hash n))) :invalid)
@@ -6548,22 +6560,22 @@
    (COUNTED-ENTRY: canonical order, latest counts, an acquired fork never superseded) and the
    updates on the chain it is on, from that chain's first entry (CHAIN-ROOT, CHAIN-FROM), past its
    fork point; superseding ends no pledge
-   (DEP-03 \"When a pledge is live\").  As deposits-rust's rotation_order::dispute_scope.  Vector
-   inspect/vectors/enter_after_yield.txt."
-  (let* ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates))
-         (origin (and open (up:update-operator-id open)))
-         (enters (and origin
-                      (remove-if-not (lambda (u) (and (not (equalp (up:update-operator-id u) origin))
-                                                      (eq (%op-type u) :dispute-enter)))
+   (DEP-03 \"When a pledge is live\").  A ledger that has changed hands is every custodian's part of
+   its chain (CUSTODY-OF), and only a dispute of the latest counts.  As deposits-rust's
+   rotation_order::dispute_scope.  Vectors inspect/vectors/enter_after_yield.txt, second_dispute.json."
+  (let* ((custody (custody-of updates))
+         (enters (and custody
+                      (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-enter)
+                                                      (custody-disputant-p custody u)
+                                                      (>= (%enter-lvs u) (custody-start custody))))
                                      updates))))
     (if (null enters)
-        updates
+        (if (custody-changed-p custody)
+            (remove-if-not (lambda (u) (custody-on-chain-p custody u)) updates)
+            updates)
         (let* ((top (reduce #'max enters :key (lambda (u) (op:field (op:update-op u) :last-valid-sequence))))
-               (q (or (loop for u in updates
-                            when (and (equalp (up:update-operator-id u) origin) (<= (up:update-seq u) top)
-                                      (eq (%op-type u) :quorum-begin))
-                              maximize (up:update-seq u))
-                      0))
+               ;; between an acquire and the custodian's QuorumBegin there is none: the acquire stands for it
+               (q (let ((qb (custody-quorum-begin-at custody updates top))) (if qb (up:update-seq qb) (custody-start custody))))
                (by (make-hash-table :test #'equalp))
                (keep (make-hash-table :test #'eq)))
           (dolist (e enters)
@@ -6581,7 +6593,7 @@
                      (dolist (u (chain-from mine (chain-root mine cur)))
                        (when (and (> (up:update-seq u) lvs) (not (eq (%op-type u) :dispute-enter)))
                          (setf (gethash u keep) t)))))
-          (remove-if-not (lambda (u) (or (equalp (up:update-operator-id u) origin) (gethash u keep))) updates)))))
+          (remove-if-not (lambda (u) (or (gethash u keep) (custody-on-chain-p custody u))) updates)))))
 
 (defun node-chain-view (node)
   "NODE's chain view for REENTRY-YIELD-VERDICT: txid -> the height of the block confirming it,
@@ -7261,7 +7273,9 @@
    CLTV.  Its lottery is over ARMERS, by default the DEP-03 eligibility cut
    (lottery-armers).  Returns (values tx lottery prevouts reserves tier-index rungs): TX is rung 0
    of RUNGS, the fee ladder (DEP-03 §Confiscation ladder)."
-  (let* ((base (or (find-record node id-hex) (fail "unknown ledger")))
+  (let* ((base (let ((r (or (find-record node id-hex) (fail "unknown ledger"))))
+                 ;; what its last QuorumBegin names is the vault the dispute before already spent
+                 (if (custody-acquired-p r) (fail "~a's custodian has seated no quorum: there is no vault to confiscate" (subseq id-hex 0 8)) r)))
          (armers (sort (copy-list (or armers (lottery-armers node id-hex))) #'bytes< :key #'first))
          (voters (recovery-voters base (dispute-last-valid-seq node id-hex)))   ; the vault's members, for the fee
          (participants (loop for (pk c target) in armers collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target)))
@@ -7663,8 +7677,8 @@
 
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
-   operator's) give them: the original operator's chain, and for each member that entered a
-   dispute, the base to its DisputeEnter's fork point then its own updates.  It shares NODE's
+   operator's) give them: its own chain (every custodian's part of it, CUSTODY-OF), and for each
+   member that entered a dispute of the operator in force, the base to its DisputeEnter's fork point then its own updates.  It shares NODE's
    chain functions, so the eligibility cut and obligations are judged on the same chain.
    Linear in UPDATES: the chain is walked by a sequence table (a search of every operator update
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
@@ -7672,15 +7686,20 @@
   (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
          (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
-         (origin (up:update-operator-id open))
-         (by-operator (make-hash-table :test #'equalp))   ; operator -> its updates, ascending
+         (custody (custody-of updates))
+         (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
+         (by-operator (make-hash-table :test #'equalp))   ; disputant -> its updates, ascending
          (base nil))
-    (dolist (u (reverse sorted)) (push u (gethash (up:update-operator-id u) by-operator)))
+    ;; Past a custody change, a disputant's updates of an earlier dispute (below the acquire, or
+    ;; chained from a DisputeEnter below it) are no part of this one; DISPUTE-SCOPE has dropped them.
+    (dolist (u (reverse sorted))
+      (when (and (custody-disputant-p custody u) (or (not (custody-changed-p custody)) (> (up:update-seq u) (custody-start custody))))
+        (push u (gethash (up:update-operator-id u) by-operator))))
     ;; The operator's chain by its hash links, from LedgerOpen until it forks (an equivocation):
     ;; every dispute forks before its fault, so that prefix is the one the forks share.
     (let ((at-seq (make-hash-table)) (chain (list open))
           (ours (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
-      (dolist (u (gethash origin by-operator)) (push u (gethash (up:update-seq u) at-seq)))
+      (dolist (u chain-updates) (push u (gethash (up:update-seq u) at-seq)))
       (loop for tip = (first chain)
             ;; TIP's chain hash, without hashing when our replica holds the same update (the
             ;; operator's signature commits to its content): our next update's previous_hash
@@ -7698,8 +7717,8 @@
       ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
       ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
       (let ((fork-points (loop for op being the hash-keys of by-operator using (hash-value mine)
-                               for e = (and (not (equalp op origin)) (find :dispute-enter mine :key #'op:update-type))
-                               when e collect (op:field (op:update-op e) :last-valid-sequence))))
+                               for e = (find :dispute-enter mine :key #'op:update-type)
+                               when (and op e) collect (op:field (op:update-op e) :last-valid-sequence))))
         (when fork-points
           (let ((last-fork (reduce #'max fork-points)))
             (setf chain (or (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
@@ -7721,7 +7740,6 @@
                      (index-record (make-record :id-hex id-hex :ledger (lg:replay (reverse base)) :history base)))))
       (setf (gethash id-hex (node-ledgers s)) brec)
       (loop for op being the hash-keys of by-operator using (hash-value mine)
-            unless (equalp op origin)
               do (let ((enter (find :dispute-enter mine :key #'op:update-type)))
                    (when enter
                      (let* ((lvs (op:field (op:update-op enter) :last-valid-sequence))
@@ -7803,6 +7821,10 @@
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p nil)))
     (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
+           ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
+           ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
+           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
+                      (if in (updates-as-of-vault settled (btx:txin-prev-hash in) (btx:txin-prev-index in)) settled)))
            (disputes (count-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed :obligation-record)))
                                updates))
            (miss (gethash txid *rebuilt-misses*)))
@@ -7819,7 +7841,8 @@
              (verdict (or (manifest-confiscation-p node id-hex tx scoped spend-height)
                           (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
                             (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
-                          (and (/= (length scoped) (length updates))
+                          ;; no confiscation of a ledger that had changed hands was built under that reading
+                          (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
                                (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
                                  (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))))))
         ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
