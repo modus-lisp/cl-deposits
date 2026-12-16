@@ -156,7 +156,7 @@
   ;; refuses ("expected seq N"), so the updates it chains onto must arrive on the
   ;; same lane ahead of it.  Owned ledgers are never replicas, so the two lanes
   ;; mutate disjoint records.
-  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil)
+  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil) (fast-busy nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
   (not-ours (make-hash-table :test #'equal :synchronized t))   ; ledger id -> retry-after, for refollow-if-member
@@ -298,7 +298,10 @@
       (setf (node-fast-worker node)
             (bt:make-thread (lambda () (fast-worker-loop node)) :name "cld-cosigner"))
       (when (typep bus 'bus:chaos-bus)
-        (bus:bus-add-idle-hook bus (lambda () (and (null (node-inbox node)) (not (node-busy node)))))))
+        ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
+        ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
+        (bus:bus-add-idle-hook bus (lambda () (and (null (node-fast-inbox node)) (not (node-fast-busy node))
+                                                   (null (node-inbox node)) (not (node-busy node)))))))
     (setf (node-subscription node)
           ;; SINCE a minute ago: the relay would otherwise replay its whole store
           ;; (tens of thousands of events) into this subscription at every start;
@@ -381,8 +384,10 @@
   (loop
     (let ((event (bt:with-lock-held ((node-fast-lock node))
                    (loop until (node-fast-inbox node) do (bt:condition-wait (node-fast-cv node) (node-fast-lock node)))
+                   (setf (node-fast-busy node) t)
                    (pop (node-fast-inbox node)))))
-      (handle-event node event))))
+      (unwind-protect (handle-event node event)
+        (setf (node-fast-busy node) nil)))))
 
 (defun inbox-depths (node)
   "(:inbox N :cosign-inbox N) — how far behind the two lanes are."
@@ -3733,10 +3738,12 @@
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
+                    ;; by its new vault while that is unspent, and by the transaction itself: a rung
+                    ;; whose vault was spent on (the next rotation, a confiscation) is settled too
                     (confs (loop for b in rungs
-                                 maximize (or (and b (getf (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))
-                                                           :confirmations))
-                                              0))))
+                                 for txid = (and b (btx:tx-txid (btx:parse-tx (bw:make-reader b))))
+                                 maximize (max (or (and b (getf (ignore-errors (funcall (node-chain-fn node) txid 0)) :confirmations)) 0)
+                                               (or (and b (node-tx-confs-fn node) (ignore-errors (funcall (node-tx-confs-fn node) txid))) 0)))))
                ;; The rungs are let go of only once one is settled: one that a reorganisation
                ;; unconfirms is sent again, and so is the rung the schedule names by then.
                (cond
@@ -8430,7 +8437,17 @@
                           (when (>= (or (getf info :confirmations) 0) (acquisition-min-confs node))
                             (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
                           (return (values txid sats)))
-                   finally (return (values (first rungs) recorded)))))))
+                   ;; None is unspent.  The vault was the rung that confirmed, if our chain view
+                   ;; can still say which (a vault spent before it was settled was never remembered).
+                   finally (return
+                             (loop for txid in rungs for i from 0
+                                   do (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) txid)))
+                                        (when (and tx (plusp (or confs 0)) (< vout (length (btx:tx-outputs tx))))
+                                          (let ((sats (if (zerop i) recorded (btx:txout-value (elt (btx:tx-outputs tx) vout)))))
+                                            (when (>= confs (acquisition-min-confs node))
+                                              (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
+                                            (return (values txid sats)))))
+                                   finally (return (values (first rungs) recorded)))))))))
 
 (defun confiscation-tier (reserves h)
   "The reserves tier a confiscation signs at height H: the lowest threshold whose

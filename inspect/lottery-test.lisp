@@ -434,7 +434,7 @@
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
 (defun authorised-confiscation-vector (file)
-  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()))
+  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()))
     (with-open-file (in (vector-path file))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
@@ -445,6 +445,9 @@
                          ((string= (first w) "case") (push (rest w) cases))
                          ;; an update the accused signed beside its chain: every case again with it added
                          ((string= (first w) "sibling") (push (cons (second w) (up:decode-update (u:hex->bytes (third w)))) siblings))
+                         ;; a seated member's further DisputeEnter, and the fork point with it added
+                         ((string= (first w) "entry")
+                          (push (list (second w) (parse-integer (third w)) (up:decode-update (u:hex->bytes (fourth w)))) entries))
                          (t (setf (gethash (first w) kv) (second w)))))))
     (let* ((proto (nd:make-node :priv (tk 424242) :bus (bus:make-mock-bus) :network (gethash "network" kv)
                                 :height-fn (let ((h (parse-integer (gethash "spend_height" kv)))) (lambda () h))
@@ -469,6 +472,21 @@
                                          :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence (1- fork) :reason "quorum_expired")))))
            (up:sign-operator u k)
            (push (cons "a stranger's DisputeEnter one below the fork point" u) siblings))))
+     (let ((base-fork (nd::dispute-last-valid-seq
+                       (nd::dispute-view proto id (reverse updates) :confiscated-at (parse-integer (gethash "spend_height" kv))) id)))
+       (dolist (e (reverse entries))
+         (destructuring-bind (which fork u) e
+           (let ((view (nd::dispute-view proto id (append (reverse updates) (list u)) :confiscated-at (parse-integer (gethash "spend_height" kv)))))
+             (check-equal (format nil "the fork point with the entry ~a" which) (nd::dispute-last-valid-seq view id) fork)
+             (dolist (c (reverse cases))
+               (destructuring-bind (name verdict hex) c
+                 (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
+                        (in0 (first (btx:tx-inputs tx)))
+                        (known (gethash (btx:txin-prev-hash in0) pledges))
+                        (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
+                   (check-equal (format nil "~a, with the entry ~a" name which)
+                                (and (nd::rebuild-matches-p view id tx) t)
+                                (and (string= verdict "1") (= fork base-fork))))))))))
      (dolist (sib (cons nil (reverse siblings)))
       (let ((view (nd::dispute-view proto id (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))
                                     :confiscated-at (parse-integer (gethash "spend_height" kv)))))
@@ -493,6 +511,12 @@
 ;;; accused operator signed beside its chain (below, at and above the fork point; dated before the
 ;;; dispute, between the arms and the confiscation, and after it).  None changes a verdict: the
 ;;; chain judged is the one the dispute forked from (written by inspect/reader-poison-test.lisp).
+;;; inspect/vectors/confiscation_entries.txt: two seated entries naming different sequences; the
+;;; fork point (the lowest a counted entry names) and every verdict, as deposits-rust reads them.
+;;; Its second case pins the present reading of an open hole (docs/ADVERSARIAL.md).
+(with-gate ("DEP-06 authorised confiscation: a seated member's further entry naming a lower sequence")
+  (authorised-confiscation-vector "confiscation_entries.txt"))
+
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
 
