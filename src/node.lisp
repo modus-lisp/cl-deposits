@@ -3771,43 +3771,141 @@
 (defparameter +offer-grace-blocks+ 6 "An offer still counts this many blocks past its deadline (its payment confirms by the deadline; we may see it late).")
 (defparameter +invoice-grace-seconds+ 600 "An invoice still counts this long past its expiry.")
 
+;;; Operator policy (DEP-10 §Obligation Limits, "MAY refuse"): make_offer and make_invoice are
+;;; anyone's to ask, and a promise holds room until it lapses.  Unbounded, one free request for all
+;;; the room, open for years, stops every deposit on the ledger (2026-12).  So an offer is open for
+;;; at most *MAX-OFFER-BLOCKS*, and at most *UNBACKED-PROMISE-SHARE-BPS* of the free room is held
+;;; for deposits that do not hold as much themselves.  A promise is backed, up to its deposit's
+;;; balance, when the deposit's own key asked for it.  Nothing here is judged: it only refuses.
+;;; Pinned by inspect/vectors/promise_policy.json, shared with deposits-rust.
+
+(defparameter *max-offer-blocks* 144 "The most blocks an offer we make stays open (about a day).")
+(defparameter *unbacked-promise-share-bps* 5000
+  "Of the free room (reserves less obligations and an accepted migration), the share, in basis
+   points, that promises not backed by their deposit's own balance may hold.")
+
+(defun requester-keys (event)
+  "The x-only keys (hex) EVENT speaks with: its sender, and the account it is attested for (DEP-04
+   §Subkeys: v, and va its BIP-340 signature over SHA256(\"nostr301:\" || sender))."
+  (let ((sender (ev:event-pubkey event)) (v (ev:first-tag-value event "v")) (va (ev:first-tag-value event "va")))
+    (cons sender
+          (and (stringp v) (= (length v) 64) (stringp va) (= (length va) 128)
+               (ignore-errors (schnorr:schnorr-verify (hex->bytes v) (sha256 (ascii->bytes (concatenate 'string "nostr301:" sender)))
+                                                      (hex->bytes va)))
+               (list v)))))
+
+(defun descriptor-names-key-p (descriptor x-only-hex)
+  "Whether X-ONLY-HEX is the x coordinate of a compressed key written in DESCRIPTOR."
+  (let ((d (string-downcase descriptor)) (x (string-downcase x-only-hex)))
+    (and (= (length x) 64)
+         (or (search (concatenate 'string "02" x) d) (search (concatenate 'string "03" x) d))
+         t)))
+
+(defun requester-owns-p (event descriptor)
+  "Whether EVENT was sent by a key of DESCRIPTOR (or by one attested for it)."
+  (and event descriptor (some (lambda (k) (descriptor-names-key-p descriptor k)) (requester-keys event)) t))
+
+(defun offer-open-p (node offer)
+  "Whether OFFER may still be owed a payment we have not read.  Only its deadline ends an offer
+   (DEP-10 §Completion), whatever we hold it as: it is open until the tip is +OFFER-GRACE-BLOCKS+
+   past the deadline and, where we watch blocks, the watch has read through the deadline."
+  (let ((tip (height node)) (deadline (getf offer :deadline)))
+    (or (<= tip (+ deadline +offer-grace-blocks+))
+        (and (node-block-outputs-fn node)
+             (let ((scanned (ow-scanned (offer-watch-state node)))) (or (null scanned) (< scanned deadline)))))))
+
+(defun open-promises (node rec &key (now (get-universal-time)))
+  "((deposit-id amount-msats by-owner) ...): what REC may still have to credit.  Unpaid invoices
+   not yet expired; every offer still open, at its maximum, completed or not (a second payment is
+   owed as the first); and payments the watch read for an offer since closed and has not credited."
+  (append
+   (loop for inv being the hash-values of (node-invoices node)
+         when (and (eq (getf inv :rec) rec)
+                   (<= now (+ (or (getf inv :created) now) (or (getf inv :expiry) 3600) +invoice-grace-seconds+)))
+           collect (list (getf inv :deposit-id) (getf inv :amount) (getf inv :by-owner)))
+   (loop for offer being the hash-values of (record-offers rec)
+         when (offer-open-p node offer)
+           collect (list (getf offer :deposit-id) (* 1000 (getf offer :max)) (getf offer :by-owner)))
+   (and (node-block-outputs-fn node)
+        (loop for (oid txid vout sats) in (ow-owed (offer-watch-state node))
+              for offer = (gethash oid (record-offers rec))
+              when (and offer (not (offer-open-p node offer)) (not (offer-credit rec offer txid vout)))
+                collect (list (getf offer :deposit-id) (* 1000 (min sats (getf offer :max))) (getf offer :by-owner))))))
+
+(defun accepted-msats (node rec)
+  (let ((ledger (record-ledger rec)))
+    (if (lg::accept-outstanding-p ledger (height node)) (getf (lg:ledger-dormancy-accept ledger) :total) 0)))
+
 (defun promised-msats (node rec &key (now (get-universal-time)))
-  "What REC's open promises could still add to its obligations: unpaid invoices not yet expired,
-   pending offers at their maximum, and an outstanding DormancyAccept's total."
-  (let ((ledger (record-ledger rec)) (h (height node)))
-    (+ (loop for inv being the hash-values of (node-invoices node)
-             when (and (eq (getf inv :rec) rec)
-                       (<= now (+ (or (getf inv :created) now) (or (getf inv :expiry) 3600) +invoice-grace-seconds+)))
-               sum (getf inv :amount))
-       (loop for offer being the hash-values of (record-offers rec)
-             when (and (eq (getf offer :status) :pending) (<= h (+ (getf offer :deadline) +offer-grace-blocks+)))
-               sum (* 1000 (getf offer :max)))
-       (if (lg::accept-outstanding-p ledger h) (getf (lg:ledger-dormancy-accept ledger) :total) 0))))
+  "What REC's open promises could still add to its obligations, an outstanding DormancyAccept's
+   total included."
+  (+ (reduce #'+ (open-promises node rec :now now) :key #'second) (accepted-msats node rec)))
 
 (defun promise-refusal (reserves owed promised more what)
   "NIL, or why a promise of MORE msats may not be made on a ledger with RESERVES, OWED to its
-   deposits and PROMISED in promises still open.  Pinned by reserve_rules.json (`promises`), shared with deposits-rust."
+   deposits and PROMISED in promises still open.  Pinned by reserve_rules.json (`promises`) and
+   promise_policy.json, shared with deposits-rust."
   (when (> (+ owed promised more) reserves)
-    (format nil "~a would exceed reserves: ~a owed + ~a promised + ~a > ~a" what owed promised more reserves)))
+    (format nil "~a refused: would exceed reserves: ~a owed + ~a promised + ~a > ~a msat" what owed promised more reserves)))
 
-(defun check-promise-room (node rec amount-msats what)
-  "Fail unless REC's reserves cover its obligations, its open promises and AMOUNT-MSATS more."
+(defun unbacked-msats (promises balance-of)
+  "Of PROMISES ((deposit-id amount by-owner) ...), what their deposits' own balances do not back:
+   a deposit backs, up to its balance (BALANCE-OF its id), the promises its own key asked for."
+  (let ((by-owner (make-hash-table :test #'equalp)) (total 0))
+    (loop for (id amount owner) in promises
+          do (incf total amount) (when owner (incf (gethash id by-owner 0) amount)))
+    (- total (loop for id being the hash-keys of by-owner using (hash-value asked)
+                   sum (min asked (funcall balance-of id))))))
+
+(defun promise-policy-refusal (&key what reserves owed accepted open balance-of deposit amount owner blocks-valid
+                                 (max-offer-blocks *max-offer-blocks*) (share-bps *unbacked-promise-share-bps*))
+  "NIL, or why this operator does not promise AMOUNT msats to DEPOSIT (WHAT: \"offer\" or
+   \"invoice\"; OWNER: its own key asks; BLOCKS-VALID: an offer's lifetime) on a ledger with
+   RESERVES, OWED to its deposits, ACCEPTED for a migration and OPEN promises
+   ((deposit-id amount by-owner) ...).  In order: the offer's lifetime, the reserves (never a
+   promise we could not credit), then the share of the free room left to unbacked promises."
+  (or (and blocks-valid (> blocks-valid max-offer-blocks)
+           (format nil "~a refused: open for ~a blocks, the most is ~a" what blocks-valid max-offer-blocks))
+      (promise-refusal reserves owed (+ accepted (reduce #'+ open :key #'second)) amount what)
+      (let* ((before (unbacked-msats open balance-of))
+             (after (unbacked-msats (cons (list deposit amount owner) open) balance-of))
+             (cap (floor (* (max 0 (- reserves owed accepted)) share-bps) 10000)))
+        (and (> after before) (> after cap)
+             (format nil "~a refused: ~a msat would be held for deposits that do not hold as much, the most is ~a" what after cap)))))
+
+(defun check-promise-room (node rec deposit-id amount-msats what &key owner blocks-valid)
+  "Fail unless we may promise AMOUNT-MSATS to DEPOSIT-ID on REC (PROMISE-POLICY-REFUSAL).  A ledger
+   the fold does not hold to its reserves is held only to the offer lifetime."
   (let* ((ledger (record-ledger rec))
-         (why (and (lg::%reserves-bind-p ledger)   ; what the fold would not hold to reserves, we may promise
-                   (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
-                                    (promised-msats node rec) amount-msats what))))
+         (why (if (lg::%reserves-bind-p ledger)
+                  (promise-policy-refusal
+                   :what what :reserves (lg:ledger-reserves-amount ledger) :owed (lg:total-obligations ledger)
+                   :accepted (accepted-msats node rec) :open (open-promises node rec)
+                   :balance-of (lambda (id) (let ((d (gethash id (lg:ledger-deposits ledger)))) (if d (lg:deposit-balance d) 0)))
+                   :deposit deposit-id :amount amount-msats :owner owner :blocks-valid blocks-valid)
+                  (and blocks-valid (> blocks-valid *max-offer-blocks*)
+                       (format nil "~a refused: open for ~a blocks, the most is ~a" what blocks-valid *max-offer-blocks*)))))
     (when why (fail "~a" why))))
 
-(defun make-offer (node rec descriptor max-sats min-sats blocks-valid)
+(defun check-direct-credit-room (node rec amount-msats)
+  "An operator's own credit (the control socket's) must leave room for what it has promised."
+  (let* ((ledger (record-ledger rec))
+         (why (and (lg::%reserves-bind-p ledger)
+                   (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
+                                    (promised-msats node rec) amount-msats "credit"))))
+    (when why (fail "~a" why))))
+
+(defun make-offer (node rec descriptor max-sats min-sats blocks-valid &key by-owner)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
-   active.  Returns the response object."
+   active.  BY-OWNER: the deposit's own key asked.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
-  (check-promise-room node rec (* 1000 max-sats) "offer")
+  (unless (and (integerp blocks-valid) (plusp blocks-valid)) (fail "blocks_valid must be a positive number of blocks"))
+  (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
     (multiple-value-bind (address spk) (offer-address node offer-id)
       (let ((offer (list :offer-id offer-id :descriptor descriptor :deposit-id (op:deposit-id descriptor)
                          :address address :spk spk :deadline deadline :min min-sats :max max-sats :status :pending
-                         :created (- deadline blocks-valid)))
+                         :created (- deadline blocks-valid) :by-owner by-owner))
             (cosign nil))
         (when (eq (lg:ledger-quorum-state (record-ledger rec)) :active)
           (let ((r (first (send-request node (record-id-hex rec) "cosign_offer"
@@ -3856,7 +3954,7 @@
                                         :deposit-id (bytes->hex (getf o :deposit-id)) :address (getf o :address)
                                         :spk (bytes->hex (getf o :spk)) :deadline (getf o :deadline)
                                         :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
-                                        :created (getf o :created)
+                                        :created (getf o :created) :by-owner (getf o :by-owner)
                                         :credits (loop for (txid vout msat) in (getf o :credits)
                                                        collect (list (bytes->hex txid) vout msat))))))
         (with-open-file (out tmp :direction :output :if-exists :supersede)
@@ -3877,7 +3975,7 @@
                               (list :offer-id id :descriptor (getf o :descriptor) :deposit-id (hex->bytes (getf o :deposit-id))
                                     :address (getf o :address) :spk (hex->bytes (getf o :spk)) :deadline (getf o :deadline)
                                     :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
-                                    :created (getf o :created)
+                                    :created (getf o :created) :by-owner (getf o :by-owner)
                                     :credits (loop for (txid vout msat) in (getf o :credits)
                                                    collect (list (hex->bytes txid) vout msat))))))))))))
 
@@ -4292,9 +4390,11 @@
            (append-operation node rec o)
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
-         (respond node event t :result (make-offer node rec (or (w:jget params "descriptor") (fail "descriptor required"))
-                                                   (or (w:jget params "max_sats") (fail "max_sats required"))
-                                                   (or (w:jget params "min_sats") 1) (or (w:jget params "blocks_valid") 144))))
+         (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required"))))
+           (respond node event t :result (make-offer node rec descriptor
+                                                     (or (w:jget params "max_sats") (fail "max_sats required"))
+                                                     (or (w:jget params "min_sats") 1) (or (w:jget params "blocks_valid") 144)
+                                                     :by-owner (requester-owns-p event descriptor)))))
         ((string= action "complete_offer")
          (let* ((tx (w:jget params "txid"))
                 ;; display or internal hex: try the display order (what wallets print) first
@@ -4516,12 +4616,13 @@
   (let* ((amount (or (w:jget params "amount_msats") (let ((s (w:jget params "amount_sats"))) (and s (* 1000 s)))
                      (fail "amount_msats required")))
          (deposit-id (deposit-id-param params))
-         (ledger (record-ledger rec)))
-    (lg:find-deposit ledger deposit-id)
-    (check-promise-room node rec amount "invoice")
+         (ledger (record-ledger rec))
+         (by-owner (requester-owns-p event (lg:deposit-descriptor (lg:find-deposit ledger deposit-id)))))
+    (unless (and (integerp amount) (plusp amount)) (fail "amount_msats must be a positive number"))
+    (check-promise-room node rec deposit-id amount "invoice" :owner by-owner)
     (multiple-value-bind (bolt11 hash) (ln:ln-make-invoice (node-ln node) amount (w:jget params "description"))
       (setf (gethash hash (node-invoices node))
-            (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time)
+            (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time) :by-owner by-owner
                   :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
       (let* ((operator-hash (tip-content-hash rec))
              (operator-sig (schnorr:schnorr-sign (node-priv node)
