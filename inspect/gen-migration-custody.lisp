@@ -1,0 +1,86 @@
+;;;; inspect/gen-migration-custody.lisp — writes inspect/vectors/migration_custody.json, shared with deposits-rust:
+;;;; DEP-20 §8.3 Splice across a custody change.  Each case folds operations on a receiver's ledger and says,
+;;;; after each, whether it applies, the migration outpoint the next rotation must splice, and the balances.
+;;;; Run after harness.lisp.
+(in-package #:cl-deposits.test)
+(let* ((hex #'u:bytes->hex) (id (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x7b))
+       (op1 (up:compressed-pubkey (tk 1111))) (w1 (tk 2222)) (w2 (tk 3333)) (src (tk 4444)) (sid (u:sha256 (hx "5c"))) (reserves 10000000000)
+       (keys (list (cons op1 (tk 1111)) (cons (up:compressed-pubkey w1) w1) (cons (up:compressed-pubkey w2) w2))) (w1p (up:compressed-pubkey w1)) (w2p (up:compressed-pubkey w2)))
+  (labels ((desc (n) (format nil "pk(~a)" (funcall hex (up:compressed-pubkey (tk n)))))
+           (entry (n msats) (list :deposit-id (op:deposit-id (desc n)) :amount msats :fees (op:make-fees) :descriptor (desc n)))
+           (signed (priv ledger seq height o)
+             (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey priv) :ledger-id ledger :seq seq :prev-hash (u:sha256 (hx "06"))
+                                             :message (op:encode-operation o) :block-height height :block-hash (u:sha256 (hx "0b")))))
+               (up:sign-operator u priv) u))
+           (accept (m &optional premium-deposit)
+             (%strip (list :type :dormancy-accept :deposit-id premium-deposit :exit-address (u:cat (hx "5120") (u:sha256 (hx "01"))) :expires-at-height 900
+                   :manifest-hash (u:sha256 (op:encode-manifest m)) :offer-event-id (u:sha256 (hx "0f")) :accepted-total 50000000 :source-ledger-id sid)))
+           (out (seed) (u:sha256 (hx seed)))
+           (credit (to m seed &key conf premium (accept (accept m)))
+             (let* ((acc (signed (cdr (assoc to keys :test #'equalp)) id 5 100 accept))
+                    (n (signed src sid 7 110 (%strip (list :type :dormancy-notice :rotation-height 120 :migration-receiver to :manifest-hash (op:field accept :manifest-hash)
+                                                           :migration-manifest m :dormancy-accept (up:encode-update acc) :premium premium))))
+                    (q (signed src sid 8 130 (list :type :quorum-begin :reserves-id "bcrt1qsrc" :spending-txid (out seed) :new-outpoint-txid (out seed) :new-outpoint-vout 0
+                                                   :amount 0 :collateral-amount 0 :quorum-expiry 9000 :ledger-hash (out "1a") :quorum-members '()
+                                                   :migration-manifest m :migration-receiver to :migration-vout 1 :consumed-notice (u:sha256 (up:update-message n))))))
+               (%strip (list :type :migration-credit :source-notice-update (up:encode-update n) :source-qb-update (up:encode-update q) :confiscation-tx conf))))
+           (%strip (o) (loop for (k v) on o by #'cddr when (or v (eq k :type)) append (list k v)))
+           ;; a confiscation that pays the splice-outs of PAID
+           (confiscation (seed paid)
+             (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :inputs (list (btx:make-txin :prev-hash (out seed) :prev-index 0 :script (hx "") :sequence #xfffffffd))
+                                            :outputs (cons (btx:make-txout :value 40000 :script (hx "51"))
+                                                           (loop for e in paid collect (multiple-value-bind (spk sats) (lg:owed-spk-sats e) (btx:make-txout :value sats :script spk)))))
+                               :witness nil))
+           (txid (bytes) (btx:tx-txid (tx-of* bytes)))
+           (tx-of* (bytes) (btx:parse-tx (cl-consensus.wire:make-reader bytes)))
+           (change (at to conf)
+             (list (list at (list :type :dispute-enter :last-valid-sequence 3 :reason "quorum_expired"))
+                   (list (+ at 2) (list :type :dispute-armed :armed-block (+ at 2) :commitment-hash (subseq (out "c0") 0 20) :target-reserves "t"))
+                   (list (+ at 10) (list :type :dispute-acquire :new-custodian to :claim-txid (out "c1") :new-reserves-address "bcrt1qclaim" :confiscation-txid (txid conf)))))
+           (folded (name watched &rest steps)
+             (let ((l (lg:make-ledger)))
+               (setf (lg::ledger-id l) id (lg:ledger-operator-key l) op1 (lg::ledger-reserves-amount l) reserves)
+               (w:json-object
+                "case" name
+                "steps" (map 'vector (lambda (s)
+                                       (destructuring-bind (at o) s
+                                         (let* ((next (lg:copy-ledger l))
+                                                (ok (handler-case (let ((lg:*block-height* at)) (lg:apply-operation next (op:decode-operation (op:encode-operation o))) t)
+                                                      (error (e) (format t "~&~a, ~(~a~) at ~a: ~a~%" name (op:operation-type o) at e) nil))))
+                                           (when ok (setf l next))
+                                           (let ((a (getf (lg:ledger-dormancy-accept l) :outpoint)))
+                                             (w:json-object "height" at "op" (funcall hex (op:encode-operation o)) "applies" (if ok "yes" "no")
+                                                            "splice" (if a (format nil "~a:~a" (funcall hex (car a)) (cdr a)) 'null))))))
+                             (reduce #'append steps))
+                "balances" (map 'vector (lambda (e) (let ((d (gethash (getf e :deposit-id) (lg:ledger-deposits l))))
+                                                      (w:json-object "deposit_id" (funcall hex (getf e :deposit-id)) "msats" (if d (lg:deposit-balance d) 0))))
+                                watched)))))
+    (let* ((e1 (entry 71 1500000)) (e2 (entry 72 2500000)) (dust (entry 73 100000)) (m1 (list e1 dust)) (m2 (list e2))
+           (c1 (confiscation "f1" (list e1))) (c2 (confiscation "f2" '())) (swept (confiscation "f3" '())) (a1 (accept m1)) (a2 (accept m2)))
+      (with-open-file (o (vector-path "migration_custody.json") :direction :output :if-exists :supersede)
+        (write-string
+         (w:json
+          (w:json-object
+           "ledger" (funcall hex id) "operator" (funcall hex op1) "reserves" reserves
+           "cases"
+           (vector
+            (folded "credited and not spliced when custody changes" (list e1 dust e2)
+                    (list (list 100 a1) (list 160 (credit op1 m1 "a1")) (list 165 a2)) (change 200 w1p swept)
+                    (list (list 400 a2) (list 460 (credit w1p m2 "a2"))))
+            (folded "taken over dangling: credited what the confiscation did not pay, and no splice" (list e1 dust)
+                    (list (list 100 a1)) (change 200 w1p c1) (list (list 300 (credit op1 m1 "a1")) (list 301 (credit op1 m1 "a1" :conf c1))))
+            (folded "the winner's own, paid alike by the confiscation it won by: whole, and spliced" (list e1 dust)
+                    (change 200 w1p c1) (list (list 400 a1) (list 460 (credit w1p m1 "a3")) (list 470 a2)))
+            (folded "the winner's own, with a confiscation it need not carry" (list e1 dust)
+                    (change 200 w1p c1) (list (list 400 a1) (list 460 (credit w1p m1 "a3" :conf c1))))
+            (let ((a (accept m2 (getf e1 :deposit-id))))
+              (folded "the winner's own, its premium credited" (list e1 e2)
+                      (change 200 w1p c1) (list (list 250 (list :type :deposit-open :deposit-id (getf e1 :deposit-id) :descriptor (getf e1 :descriptor)))
+                                                (list 400 a) (list 460 (credit w1p m2 "a2" :premium 7000 :accept a)))))
+            (folded "the winner's own, credited and not spliced when custody changes again" (list e2)
+                    (change 200 w1p c1) (list (list 400 a2) (list 460 (credit w1p m2 "a2"))) (change 500 w2p c2))
+            (folded "the winner's own, dangling when custody changes again" (list e2)
+                    (change 200 w1p c1) (list (list 400 a2)) (change 500 w2p c2)
+                    (list (list 600 (credit w1p m2 "a2")) (list 601 (credit w1p m2 "a2" :conf c1)) (list 602 (credit w1p m2 "a2" :conf c2)))))))
+         o)
+        (terpri o)))))

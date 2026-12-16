@@ -160,7 +160,7 @@
   ;; refuses ("expected seq N"), so the updates it chains onto must arrive on the
   ;; same lane ahead of it.  Owned ledgers are never replicas, so the two lanes
   ;; mutate disjoint records.
-  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil)
+  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil) (fast-busy nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
   (not-ours (make-hash-table :test #'equal :synchronized t))   ; ledger id -> retry-after, for refollow-if-member
@@ -302,7 +302,10 @@
       (setf (node-fast-worker node)
             (bt:make-thread (lambda () (fast-worker-loop node)) :name "cld-cosigner"))
       (when (typep bus 'bus:chaos-bus)
-        (bus:bus-add-idle-hook bus (lambda () (and (null (node-inbox node)) (not (node-busy node)))))))
+        ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
+        ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
+        (bus:bus-add-idle-hook bus (lambda () (and (null (node-fast-inbox node)) (not (node-fast-busy node))
+                                                   (null (node-inbox node)) (not (node-busy node)))))))
     (setf (node-subscription node)
           ;; SINCE a minute ago: the relay would otherwise replay its whole store
           ;; (tens of thousands of events) into this subscription at every start;
@@ -385,8 +388,10 @@
   (loop
     (let ((event (bt:with-lock-held ((node-fast-lock node))
                    (loop until (node-fast-inbox node) do (bt:condition-wait (node-fast-cv node) (node-fast-lock node)))
+                   (setf (node-fast-busy node) t)
                    (pop (node-fast-inbox node)))))
-      (handle-event node event))))
+      (unwind-protect (handle-event node event)
+        (setf (node-fast-busy node) nil)))))
 
 (defun inbox-depths (node)
   "(:inbox N :cosign-inbox N) — how far behind the two lanes are."
@@ -8615,7 +8620,8 @@
                  ;; what its last QuorumBegin names is the vault the dispute before already spent
                  (if (custody-acquired-p r) (fail "~a's custodian has seated no quorum: there is no vault to confiscate" (subseq id-hex 0 8)) r)))
          (armers (sort (copy-list (or armers (lottery-armers node id-hex))) #'bytes< :key #'first))
-         (voters (recovery-voters base (dispute-last-valid-seq node id-hex)))   ; the vault's members, for the fee
+         (lvs (dispute-last-valid-seq node id-hex))
+         (voters (recovery-voters base lvs))   ; the vault's members, for the fee
          (participants (loop for (pk c target) in armers collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target)))
          (lottery (progn (when (null participants) (fail "no armer is a lottery participant"))
                          (multiple-value-bind (lvoters threshold) (lottery-voters node id-hex)
@@ -8628,7 +8634,9 @@
                                                :anchor (dispute-anchor node id-hex)
                                                :voters (1+ (length voters)) :locktime (rs:tier-locktime (nth tier-index (rs:reserves-tiers reserves)))
                                                :respectful respectful :fee fee
-                                               :obligations-sats (floor (lg:total-obligations (record-ledger base)) 1000)
+                                               ;; DEP-06: the state at the dispute's fork point, never the
+                                               ;; replica's tip (vector confiscation_respectful_spread.txt)
+                                               :obligations-sats (floor (lg:total-obligations (if lvs (fork-point-ledger base id-hex lvs) (record-ledger base))) 1000)
                                                :residue-sats residue :splice-outs splice-outs :operator-pubkey33 operator
                                                :collateral-msats collateral-msats :feerate feerate))
                (tx (first rungs)))
@@ -11319,7 +11327,7 @@
                  (let* ((history nil)   ; the whole chain, built only when a candidate needs a proof
                         (au (record-latest rec :dispute-acquire))
                         (conf (and au (ignore-errors (residue-confiscation node rec au))))
-                        (a (lg:ledger-dormancy-accept l))
+                        (a (lg:accept-taken-over l))
                         (candidates '()))
                    (when (and au conf)
                      (when (and a (not (getf a :resolved)) (getf a :source))
