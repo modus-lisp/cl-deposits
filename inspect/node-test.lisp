@@ -1596,7 +1596,8 @@
                                (nd::drive-timed node fork
                                                 (lambda ()
                                                   (sb-thread:signal-semaphore driving)
-                                                  (sb-thread:wait-on-semaphore go-on :timeout 60)
+                                                  ;; until the test lets it go, however slow the machine
+                                                  (sb-thread:wait-on-semaphore go-on :timeout 900)
                                                   (setf armed (handler-case (progn (nd:arm-dispute node fork) t) (error (e) (princ-to-string e))))
                                                   (nd::release-pledges node id)
                                                   (nd::note-dispute node id "concluded")))
@@ -1604,7 +1605,10 @@
         (unwind-protect
              (progn
                (nd::drive-disputes b :parallel t)
-               (check "a slot drives b's expiry fork" (sb-thread:wait-on-semaphore driving :timeout 20))
+               ;; These two waits are for a thread to get there, not a bound on anything: on a loaded
+               ;; machine a drive slot took over 20 s to start and the gate failed (2026-12-16, twice).
+               ;; What the gate times is the entry, below, and that bound stands.
+               (check "a slot drives b's expiry fork" (sb-thread:wait-on-semaphore driving :timeout 300))
                (let* ((tip (first (nd:record-history la)))
                       (mk (lambda (tag)
                             (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
@@ -1622,7 +1626,7 @@
                                                                  (nd::release-fork-lock (nd::drive-lock b f) taken) (eq taken t)))
                  (setf (gethash "the new dispute's pledge" (nd::node-pledges b)) id)
                  (sb-thread:signal-semaphore go-on)
-                 (check "the old drive ends" (sb-thread:wait-on-semaphore done :timeout 20))
+                 (check "the old drive ends" (sb-thread:wait-on-semaphore done :timeout 300))
                  (check "it did not arm the replaced fork" (and (stringp armed) (search "replaced this fork" armed)))
                  (check "nor release the new dispute's pledge" (gethash "the new dispute's pledge" (nd::node-pledges b)))
                  (check-equal "nor note the new dispute concluded" (gethash id (nd::node-dispute-notes b)) note)
@@ -3995,7 +3999,8 @@
                                          (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
              (parked (lambda (n) (length (gethash id (nd::node-parked-proofs n)))))
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
-             (settle (lambda (n) (loop repeat 200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
+             ;; (up to a minute: on a loaded machine ten seconds were not enough, 2026-12-16)
+             (settle (lambda (n) (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
              (logged (lambda (n what) (some (lambda (l) (search what l)) (nd::node-log n)))))

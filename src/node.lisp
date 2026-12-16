@@ -167,6 +167,7 @@
   (output-in-block nil)                        ; FR:NO-CHAIN-VIEW's contract: what our chain holds at (txid vout block-hash)
   (block-outputs-fn nil)                       ; height -> (values hash prev-hash ((txid vout sats spk) ...)), NIL above the tip (DRIVE-OFFER-WATCH)
   (offer-watch nil)                            ; (scanned-height . ((height . hash) ...)) newest first, once loaded
+  (offer-watch-lock (bt:make-lock "offer-watch"))  ; one pass of the offer watch at a time: it owns the scan state and its file
   (height-of-block nil)                        ; (lambda (hash32)) -> height or NIL (fraud-proof anchors)
   (block-hash-fn nil)                          ; (lambda (height)) -> hash32 or NIL (TransferFail anchors)
   (reveals (make-hash-table :test #'equal :synchronized t))    ; ledger id hex -> alist (member-pubkey33 . preimage)
@@ -1152,6 +1153,7 @@
 (defstruct waiter (lock (bt:make-lock)) (cv (bt:make-condition-variable)) (responses '()) (done nil) want (successes-only nil) (ids '()) (counts nil)
   (settled nil)                                ; (lambda (responses)): nothing more is coming
   (from nil)                                   ; a wallet's: the x-only keys whose response counts (a list), or anyone's
+  (about nil)                                  ; a wallet's: the ledger asked about, when its operator is asked
   (held '()))                                  ; and what others answered: (pubkey . response), newest first                               ; (lambda (responses)): nothing more is coming
 
 (defun waiter-count (wt)
@@ -2292,9 +2294,38 @@
                                          (subseq (record-id-hex rec) 0 8) (up:update-seq update) c)
                           nil)))))))))
 
-(defun credit-onchain (node rec deposit-id amount-msats &key txid (vout 0) (funding-address ""))
-  (append-operation node rec (list :type :onchain-credit :txid txid :vout vout :deposit-id deposit-id
-                                   :amount amount-msats :funding-address funding-address)))
+(defun repeat-credit-refusal (rec o)
+  "Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded with
+   hundreds of credits naming one): NIL, or why we do not cosign O.  An OnchainCredit that names a
+   funding address is the credit of a payment to an offer (DEP-10 §Completion), owed once; a second
+   one for the same output and address, in the history we hold, is an operator crediting one
+   payment twice.  A credit that names no address (the operator's own word, a seeded balance) is
+   not looked at."
+  (flet ((same (a b) (and (eq (op:operation-type a) :onchain-credit) (eq (op:operation-type b) :onchain-credit)
+                          (equalp (op:field a :txid) (op:field b :txid)) (eql (op:field a :vout) (op:field b :vout))
+                          (equal (op:field a :funding-address) (op:field b :funding-address)))))
+    (let ((new (remove-if-not (lambda (l) (and (eq (op:operation-type l) :onchain-credit)
+                                               (plusp (length (or (op:field l :funding-address) "")))))
+                              (op:leaves o))))
+      (when new
+        (or (loop for (l . rest) on new when (some (lambda (m) (same l m)) rest)
+                    return "refused: one payment credited twice in one update")
+            (loop for u in (record-hot rec)
+                  when (and (member (ignore-errors (op:update-type u)) '(:onchain-credit :batch))
+                            (let ((p (ignore-errors (op:update-op u))))
+                              (and p (some (lambda (old) (some (lambda (l) (same l old)) new)) (op:leaves p)))))
+                    return (format nil "refused: the payment this credits was credited at sequence ~a" (up:update-seq u))))))))
+
+(defun credit-onchain (node rec deposit-id amount-msats &key txid (vout 0) (funding-address "") direct)
+  "An OnchainCredit on REC.  DIRECT: the operator's own word (the control socket), which must leave
+   what it has promised alone; that room is read under the append lock, where the credit is built."
+  (let ((op (list :type :onchain-credit :txid txid :vout vout :deposit-id deposit-id
+                  :amount amount-msats :funding-address funding-address)))
+    (if direct
+        (append-operation node rec nil :op-fn (lambda (tip) (declare (ignore tip))
+                                                (check-direct-credit-room node rec amount-msats)
+                                                op))
+        (append-operation node rec op))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: dispatch
@@ -2878,12 +2909,23 @@
   (note-cosigned node rec (1- (up:update-seq update)))
   :held)
 
+(defun parity-copy-p (ledger update)
+  "UPDATE names a key that is one LEDGER seats (its operator, a member of its quorum or of the next)
+   but for the parity byte: a copy someone altered (PARITY-COPIES), never an update of its own."
+  (let ((seated (cons (lg:ledger-operator-key ledger)
+                      (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger))))))
+    (flet ((altered (k) (some (lambda (s) (and s (not (equalp s k)) (equalp (subseq s 1) (subseq k 1)))) seated)))
+      (or (altered (up:update-operator-id update))
+          (some (lambda (c) (altered (up:cosig-pubkey c))) (up:update-cosignatures update))))))
+
 (defun hold-update (node rec update)
   (let ((key (record-id-hex rec)) (table (node-early node)))
-    (unless (record-fork-p rec)
+    ;; Not a parity copy, and the same update only once, by its whole encoding: held by chain
+    ;; hash, a copy that came first was all that was replayed when the gap closed.
+    (unless (or (record-fork-p rec) (parity-copy-p (record-ledger rec) update))
       (sb-ext:with-locked-hash-table (table)
         (let ((held (gethash key table)))
-          (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
+          (unless (find (up:encode-update update) held :key #'up:encode-update :test #'equalp)
             (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
               (setf (gethash key table) (subseq l 0 (min *early-max* (length l)))))))))))
 
@@ -3350,7 +3392,8 @@
                    (let ((v (or (cf:violation (record-ledger rec) o block-height)
                                 (cf:descriptor-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
-                                (cf:lock-timeout-refusal (record-ledger rec) o block-height))))
+                                (cf:lock-timeout-refusal (record-ledger rec) o block-height)
+                                (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
                  (multiple-value-bind (required signers tier operator-alone allowed)
@@ -4021,29 +4064,50 @@
 
 (defun credit-offer-output (node rec offer-id txid vout sats confirmed-height)
   "DEP-10 §Completion: credit output VOUT of TXID, SATS to the offer's address, confirmed at
-   CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited."
+   CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited,
+   and T as a second value when another caller had credited it already."
   (let ((offer (or (gethash offer-id (record-offers rec)) (fail "unknown offer"))))
     (let ((done (offer-credit rec offer txid vout))) (when done (return-from credit-offer-output done)))
     (when (> confirmed-height (getf offer :deadline))
       (error 'offer-refused :format-control "funding confirmed after the offer's deadline ~a" :format-arguments (list (getf offer :deadline))))
     (when (< sats (getf offer :min))
       (error 'offer-refused :format-control "funding ~a sats below the minimum ~a" :format-arguments (list sats (getf offer :min))))
-    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id))
-           (ledger (record-ledger rec))
-           ;; what the ledger can still take once every other promise is kept: this offer's own
-           ;; maximum is held while it is open, and is this payment's to use
-           (room (if (lg::%reserves-bind-p ledger)
-                     (- (promisable-reserves ledger) (lg:total-obligations ledger)
-                        (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
-                     full))
-           (msat (if (<= full room) full (max 1 room))))
+    ;; Decided and committed as one step (2026-12-16: one payment was credited twice when a named
+    ;; completion overlapped the watch).  Whether the output is credited already, and the room it
+    ;; may take, were read before the append lock and never again under it, so two callers each
+    ;; found it uncredited and each appended a credit, which the members cosigned.  Both are read
+    ;; where the operation is built, under the lock, on the history the credit extends.
+    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil))
+      (catch 'deposit-open
+        (append-operation node rec nil
+                          :op-fn (lambda (tip) (declare (ignore tip))
+                                   (when (gethash id (lg:ledger-deposits (record-ledger rec))) (throw 'deposit-open nil))
+                                   (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
+                                         :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil))))
+      (let ((before (catch 'credited
+                      (append-operation
+                       node rec nil
+                       :op-fn (lambda (tip) (declare (ignore tip))
+                                (let* ((offer (gethash offer-id (record-offers rec)))
+                                       (done (offer-credit rec offer txid vout))
+                                       (ledger (record-ledger rec)))
+                                  (when done (throw 'credited done))
+                                  ;; what the ledger can still take once every other promise is kept: this
+                                  ;; offer's own maximum is held while it is open, and is this payment's to use
+                                  (let ((room (if (lg::%reserves-bind-p ledger)
+                                                  (- (promisable-reserves ledger) (lg:total-obligations ledger)
+                                                     (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
+                                                  full)))
+                                    (setf msat (if (<= full room) full (max 1 room))))
+                                  (list :type :onchain-credit :txid txid :vout vout :deposit-id id
+                                        :amount msat :funding-address (getf offer :address)))))
+                      nil)))
+        (when before (return-from credit-offer-output (values before t))))
       (when (< msat full)
         (log! node "offer ~a: payment ~a:~a credited ~a msat of ~a: the ledger has no room for more; ~a msat of it are owed back to its payer on the chain"
               (subseq (bytes->hex offer-id) 0 16) (subseq (txid-hex txid) 0 16) vout msat full (- (* 1000 sats) msat)))
-      (unless (gethash id (lg:ledger-deposits (record-ledger rec)))
-        (append-operation node rec (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
-                                         :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil)))
-      (credit-onchain node rec id msat :txid txid :vout vout :funding-address (getf offer :address))
+      ;; The offer's own record follows the ledger and is not what says "credited": lost in a crash
+      ;; here, the OnchainCredit on the ledger still answers OFFER-CREDIT.
       (let ((o (gethash offer-id (record-offers rec))))
         (push (list txid vout msat) (getf o :credits))
         (unless (eq (getf o :status) :completed) (setf (getf o :status) :completed (getf o :credited) msat))
@@ -4152,8 +4216,8 @@
    owed a credit), or :owed (it failed for now: no cosigner answered, the ledger is frozen)."
   (handler-case
       (cond ((offer-credit rec (gethash oid (record-offers rec)) txid vout) :settled)
-            (t (credit-offer-output node rec oid txid vout sats h)
-               (log! node "offer ~a: credited its payment ~a:~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout)
+            ((nth-value 1 (credit-offer-output node rec oid txid vout sats h)) :settled)
+            (t (log! node "offer ~a: credited its payment ~a:~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout)
                :credited))
     (offer-refused (e)
       (log! node "offer ~a: payment ~a:~a is not owed a credit: ~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout e)
@@ -4174,6 +4238,7 @@
    many outputs were credited."
   (let ((n 0) (read (node-block-outputs-fn node)))
     (when read
+     (bt:with-lock-held ((node-offer-watch-lock node))
       (let* ((tip (height node))
              (last (- tip (1- (max 1 (or (node-min-confs node) 1)))))
              (st (offer-watch-state node))
@@ -4224,7 +4289,7 @@
                        (push (cons h hash) (ow-hashes st))
                        (when (> (length (ow-hashes st)) *offer-watch-kept-hashes*)
                          (setf (ow-hashes st) (subseq (ow-hashes st) 0 *offer-watch-kept-hashes*)))))))
-        (when dirty (save-offer-watch node))))
+        (when dirty (save-offer-watch node)))))
     n))
 
 (defun dormancy-offer (node rec)
@@ -6062,6 +6127,19 @@
 
 (defparameter +chain-max-exclusions+ 64)
 
+(defun parity-copies (updates)
+  "chain hash -> the updates of UPDATES that share it, where more than one distinct update does.
+   The parity byte of an update's operator key and of its cosigners' keys is in no hash and under
+   no signature: a copy with one flipped has the update's content hash and chain hash and
+   verifies, but names a key nobody seated.  Whoever keeps, bans or deduplicates by hash lets the
+   copy stand in for the update (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
+  (let ((groups (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)))
+    (dolist (u updates)
+      (let ((k (up:encode-update u)))
+        (unless (gethash k seen) (setf (gethash k seen) t) (push u (gethash (up:chain-hash u) groups)))))
+    (maphash (lambda (h us) (if (rest us) (setf (gethash h groups) (reverse us)) (remhash h groups))) groups)
+    groups))
+
 (defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p))
   "The ledger ID-HEX as UPDATES prove it: (values ledger chain), the fold and the updates of the
    best valid chain from the LedgerOpen that derives the id; or (values NIL NIL why).  AUTHENTIC
@@ -6069,15 +6147,24 @@
   (let* ((id (hex->bytes id-hex))
          (mine (remove-if-not (lambda (u) (and (equalp (up:update-ledger-id u) id) (funcall authentic u))) updates))
          (open (find-if (lambda (u) (fr:update-opens-ledger-p u id)) mine))
-         (banned (make-hash-table :test #'equalp)))
+         (banned (make-hash-table :test #'equalp))
+         (copies (parity-copies mine)))
     (unless open
       (return-from verified-ledger
         (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" (length mine)))))
     (loop for excluded from 0
           do (let ((ledger (lg:make-ledger)) (taken '()) (bad nil))
                (dolist (u (best-chain mine banned (up:update-operator-id open)))
-                 (let ((why (handler-case
-                                (or (chain-may-follow ledger (and taken (up:update-operator-id (first taken))) u)
+                 ;; Where the state refuses U's signers, a copy of U with other parity bytes is
+                 ;; asked in its place (PARITY-COPIES): the refusal that stands is of them all.
+                 (let* ((after (and taken (up:update-operator-id (first taken))))
+                        (u (if (ignore-errors (null (chain-may-follow ledger after u)))
+                               u
+                               (or (find-if (lambda (c) (ignore-errors (null (chain-may-follow ledger after c))))
+                                            (gethash (up:chain-hash u) copies))
+                                   u)))
+                        (why (handler-case
+                                (or (chain-may-follow ledger after u)
                                     (up:header-violation (first taken) u (lg:signed-header-applies-p ledger u))
                                     (cf:violation ledger (op:decode-operation (up:update-message u)) (up:update-block-height u))
                                     (progn (lg:apply-update ledger u) nil))
@@ -6112,7 +6199,13 @@
                                         ;; another said is held, in case the ledger has changed hands
                                         ;; since we read it (WALLET-REQUEST reads it again, once).
                                         (if (and (listp (waiter-from wt))
-                                                 (not (member (ev:event-pubkey event) (waiter-from wt) :test #'string=)))
+                                                 (not (member (ev:event-pubkey event) (waiter-from wt) :test #'string=))
+                                                 ;; nor vouched for by the one asked, in the answer itself
+                                                 ;; (DEP-04 §Delegated responders)
+                                                 (not (and (waiter-about wt)
+                                                           (delegation-names-p
+                                                            (ignore-errors (w:jget (w:parse-json (ev:event-content event)) "delegation"))
+                                                            (first (waiter-from wt)) (waiter-about wt) (ev:event-pubkey event)))))
                                             (push (cons (ev:event-pubkey event) (ignore-errors (w:parse-json (ev:event-content event))))
                                                   (waiter-held wt))
                                             (push (w:parse-json (ev:event-content event)) (waiter-responses wt)))
@@ -6133,17 +6226,20 @@
                                                      :tags (list (cons "d" (list (subseq ledger-id-hex 0 16))))
                                                      :since (and had (max 0 (- (car had) 60))))))
              (seen (let ((h (make-hash-table :test #'equalp)))
-                     (dolist (u (cdr had) h) (setf (gethash (up:chain-hash u) h) t))))
+                     (dolist (u (cdr had) h) (setf (gethash (up:encode-update u) h) t))))
+             ;; by the whole encoding, never by a hash (PARITY-COPIES): kept by chain hash, a copy
+             ;; that came first kept the update out, and the wallet stopped short of the tip
              (updates (append (cdr had)
                               (loop for e in events for u = (ignore-errors (w:event->update e))
-                                    when (and u (not (gethash (up:chain-hash u) seen)))
-                                      do (setf (gethash (up:chain-hash u) seen) t) and collect u)))
+                                    for k = (and u (up:encode-update u))
+                                    when (and u (not (gethash k seen)))
+                                      do (setf (gethash k seen) t) and collect u)))
              (checked (wallet-checked wal)))
         (setf (gethash ledger-id-hex (wallet-read wal))
               (cons (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0)) updates))
         (multiple-value-bind (ledger chain why)
             (verified-ledger updates ledger-id-hex
-                             :authentic (lambda (u) (let ((h (up:chain-hash u)))
+                             :authentic (lambda (u) (let ((h (up:encode-update u)))
                                                       (or (gethash h checked)
                                                           (and (up:authentic-p u) (setf (gethash h checked) t))))))
           (setf known
@@ -6167,6 +6263,22 @@
   "The requests that change nothing and release nothing: an unverified ledger may still be asked
    these, and the answer is whoever's that sends one.")
 
+(defconstant +kind-responder-delegation+ 9115
+  "DEP-04 §Delegated responders: \"this key answers for my ledger\", a Nostr event signed by the
+   ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
+   delegate's responses (their \"delegation\"), never published.")
+
+(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x)
+  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement that DELEGATE-X answers
+   for LEDGER-ID-HEX."
+  (let ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation)))))
+    (and e (eql (ev:event-kind e) +kind-responder-delegation+)
+         (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
+         (ev:valid-event-p e)
+         (equal (ev:first-tag-value e "d") ledger-id-hex)
+         (stringp (ev:first-tag-value e "p")) (string-equal (ev:first-tag-value e "p") delegate-x)
+         t)))
+
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
   "Send a request; return (values success result error request-hash unverified-p).  The answer
    that counts is the ledger's operator's (WALLET-LEDGER), or, for a request addressed to an
@@ -6186,7 +6298,7 @@
                                                         (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why action)
                                         nil t)))))))
          (event (w:request-event (wallet-keypair wal) ledger-id-hex action params :extra-tags extra-tags))
-         (wt (make-waiter :want 1 :from from)))
+         (wt (make-waiter :want 1 :from from :about (and (not addressee) ledger-id-hex))))
     (setf (gethash (ev:event-id event) (wallet-pending wal)) wt)
     (bus:bus-publish (wallet-bus wal) event)
     (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
@@ -6202,7 +6314,11 @@
                (bt:with-lock-held ((waiter-lock wt))
                  (setf (waiter-from wt) (or now (waiter-from wt)))
                  (dolist (h (reverse (waiter-held wt)))
-                   (when (and (cdr h) (member (car h) (waiter-from wt) :test #'string=))
+                   (when (and (cdr h)
+                              (or (member (car h) (waiter-from wt) :test #'string=)
+                                  ;; DEP-04 §Delegated responders: the answer carries its
+                                  ;; operator's signed word for the key that signed it
+                                  (and now (delegation-names-p (w:jget (cdr h) "delegation") (first now) ledger-id-hex (car h)))))
                      (push (cdr h) (waiter-responses wt)))))))
     (remhash (ev:event-id event) (wallet-pending wal))
     ;; The FIRST response is the answer.  An operator that receives the request twice
@@ -6210,9 +6326,14 @@
     ;; already accepted": the signet soak (2026-10-21) took that one, since responses
     ;; are pushed newest first, and logged a committed lock as a failure.
     (let ((r (car (last (waiter-responses wt)))) (h (sha256 (ascii->bytes (ev:event-content event)))))
-      (if r
-          (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone))
-          (values nil nil "timeout" h (eq from :anyone))))))
+      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone)))
+            ;; Someone answered, and we did not take their word: say so, it is not a timeout.
+            ((waiter-held wt)
+             (values nil nil
+                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator (DEP-04).  Not taken."
+                             (car (first (waiter-held wt))))
+                     h (eq from :anyone)))
+            (t (values nil nil "timeout" h (eq from :anyone)))))))
 
 (defun wallet-request-hash (wal ledger-id-hex action params)
   "The request hash DEP-12 anchors: SHA256 of the signed request's content."
@@ -8739,7 +8860,7 @@
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
    chain its state is taken from a checkpoint instead of replayed."
   (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
-         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
+         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)) (up:authentic-p u))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
          (custody (custody-of updates))
          (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
@@ -9258,16 +9379,18 @@
             (let* ((proof (fr:json->proof (w:parse-json json)))
                    (e (fr::payment-entry proof (residue-payment-sats node fork proof)))
                    (txid (hex->bytes (fr::e proof :txid))) (vout (fr::e proof :vout)))
-              (when (and (string-equal (getf proof :ledger-id) id)
-                         (fr::unpaid-in-tx (list e) conf)
-                         (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
-                (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
-                  (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
-                (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
-                                                      :deposit-id (getf e :deposit-id) :amount (getf e :amount)
-                                                      :funding-address (fr::e proof :funding-address)))
-                (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
-                (incf n)))
+              ;; one step under the fork's lock: two passes each found the payment uncredited otherwise
+              (signing-on-fork (node fork)
+                (when (and (string-equal (getf proof :ledger-id) id)
+                           (fr::unpaid-in-tx (list e) conf)
+                           (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
+                  (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
+                    (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
+                  (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
+                                                        :deposit-id (getf e :deposit-id) :amount (getf e :amount)
+                                                        :funding-address (fr::e proof :funding-address)))
+                  (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
+                  (incf n))))
           (error (err) (log! node "residue of ~a: a payment not credited: ~a" (subseq id 0 8) err)))))
     n))
 
@@ -11334,7 +11457,11 @@
             (if (and hit (not lapsed) (< (- (get-universal-time) (first hit)) *vault-spend-verdict-ttl*))
                 (values (second hit) (third hit))
                 (let* ((srec (find-record node spent-id))
-                       (relay (ledger-updates-from-relays node spent-id))
+                       ;; The relay's are every signer's and unjudged: the spent vault, its operator and
+                       ;; its quorum are read from the ledger's own chain among them (CHAIN-OF).  Read
+                       ;; from the set, a stranger's LedgerOpen or DisputeAcquire under the id named
+                       ;; another operator's vault (review 2026-12-16).
+                       (relay (chain-of (ledger-updates-from-relays node spent-id)))
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))

@@ -273,4 +273,55 @@
           (check "and still convicts (OPEN: what such a payment is owed needs a ruling)"
                  (nd::verify-proof-here (first ms) (offer-proof w offer desc txid block max) :history (reverse (nd:record-history la)))))))))
 
+;;; One payment, credited once (2026-12-16, found by review).  A wallet names its payment (complete_offer)
+;;; as the operator's watch reads the block.  Each found the output uncredited before the append lock
+;;; and neither looked again under it: two OnchainCredits naming one outpoint, both cosigned, and 3000
+;;; sats paid stood as 6000 on every replica.  An honest wallet does this by accident.
+(with-gate ("a payment named by its wallet as the watch reads it is credited once")
+  (multiple-value-bind (w a ms la) (offer-world "once" :dirs t)
+    (declare (ignorable ms))
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (offer (nd:wallet-make-offer wallet (w-id w) 4000)) (oid (w:jget offer "offer_id"))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (credits (lambda () (length (nd::record-updates-of la :onchain-credit)))))
+      (nd::drive-offer-watch a)
+      (let ((txid (pay-offer w offer 3000 :seed "d1")) (answers '()))
+        ;; a cosigner's answer takes a third of a second, as on a real relay
+        (sb-int:encapsulate 'nd::handle-cosign 'slow (lambda (f &rest r) (sleep 0.3) (apply f r)))
+        (unwind-protect
+             (let ((threads (append (list (bt:make-thread (lambda () (nd::drive-offer-watch a))))
+                                    ;; the wallet's own request, through the node's handler, twice over
+                                    (loop repeat 2 collect (bt:make-thread (lambda () (push (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid)) 0)) answers))))
+                                    (list (bt:make-thread (lambda () (nd::drive-offer-watch a)))))))
+               (mapc #'bt:join-thread threads))
+          (sb-int:unencapsulate 'nd::handle-cosign 'slow))
+        (check-equal "one credit on the ledger" (funcall credits) 1)
+        (check-equal "3000 sats paid are 3000 sats owed, at the operator and at a member"
+                     (list (funcall balance a) (funcall balance (first ms))) '(3000000 3000000))
+        (check-equal "and the offer's own record holds it once" (length (getf (gethash (u:hex->bytes oid) (nd::record-offers (base a w))) :credits)) 1)
+        ;; a crash between the credit and its record: the ledger holds the credit, the offer file does not
+        (let ((txid2 (pay-offer w offer 1000 :seed "d2")))
+          (sb-int:encapsulate 'nd::save-offers 'crash (lambda (f &rest r) (declare (ignore f r)) (error "the process died here")))
+          (unwind-protect (nd::drive-offer-watch a) (sb-int:unencapsulate 'nd::save-offers 'crash))
+          (check-equal "the second payment's credit is on the ledger" (funcall credits) 2)
+          (let ((a (w-restart w a (gen-priv w 0))))
+            (check-equal "restarted, the offer's record does not hold it"
+                         (length (getf (gethash (u:hex->bytes oid) (nd::record-offers (base a w))) :credits)) 1)
+            (setf (nd::node-offer-watch a) (nd::make-offer-watch))      ; and the watch reads the block again
+            (loop repeat 20 do (nd::drive-offer-watch a))
+            (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid2)) 0))
+            (check-equal "and still it is credited once"
+                         (list (length (nd::record-updates-of (base a w) :onchain-credit))
+                               (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)))
+                         '(2 4000000))
+            ;; Member policy (never judged): no cosignature for a second credit of a payment to an offer.
+            ;; A credit that names no address is the operator's own word, and may repeat its outpoint.
+            (let ((la (base a w)) (seed (u:sha256 (hx "5eed"))))
+              (check-signals "the members cosign no second credit of the same payment to the same address" nd:node-error
+                (nd:credit-onchain a la dep 1000 :txid txid2 :vout 0 :funding-address (w:jget offer "funding_address")))
+              (check-equal "nothing was committed" (length (nd::record-updates-of la :onchain-credit)) 2)
+              (check "a credit naming no address is cosigned" (nd:credit-onchain a la dep 1000 :txid seed))
+              (check "and again, for the same outpoint, as ledgers were seeded" (nd:credit-onchain a la dep 1000 :txid seed))
+              (check-equal "both on every replica" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) dep)) 4002000))))))))
+
 (report)
