@@ -4592,9 +4592,23 @@
                 ((gethash pid (lg:ledger-open-invoice-locks (record-ledger rec)))
                  (respond node event nil :error "payment pending; the lock stays until it settles or fails"))
                 (t (respond node event nil :error "payment failed; lock released"))))))
-    (append-operation node rec o)
+    ;; One payment per hash.  The Lightning node pays a hash once, so a second lock for it is a
+    ;; second debit for the one payment (and the ledger keeps one open lock per payment id: the
+    ;; first would be lost, its amount locked for good).  Refused before anything is locked: a
+    ;; hash with a lock open on any of our ledgers, or one the Lightning node already holds as
+    ;; in flight or paid; and nothing is locked while it cannot be asked.
+    (let ((pid (op:field o :payment-id)))
+      (when (or (gethash pid (node-ln-polling node))
+                (loop for r being the hash-values of (node-ledgers node)
+                        thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r)))))
+        (fail "this invoice is already being paid; its lock stays until it settles or fails"))
+      (case (handler-case (ln:ln-payment-record (node-ln node) pid)
+              (error (e) (fail (format nil "Lightning node unavailable: ~a" e))))
+        (:pending (fail "the operator's Lightning node is already paying this invoice"))
+        (:succeeded (fail "the operator's Lightning node has already paid this invoice"))))
     (let ((pid (op:field o :payment-id)) (outcome :pending) (preimage nil))
       (setf (gethash pid (node-ln-polling node)) t)
+      (append-operation node rec o)
       (unwind-protect
            (progn
              (handler-case
@@ -4607,7 +4621,12 @@
                                      (t (sleep 0.5))))))
                ;; Declined before any HTLC went out: nothing was sent, so the lock
                ;; can be released.
-               (ln:ln-refused (e) (log! node "pay refused: ~a" e) (setf outcome :failed))
+               ;; Unless the Lightning node holds the payment on record all the same (in flight,
+               ;; or paid), or cannot say: then its record decides, later.
+               (ln:ln-refused (e)
+                 (log! node "pay refused: ~a" e)
+                 (when (member (ignore-errors (ln:ln-payment-record (node-ln node) pid)) '(:unknown :failed))
+                   (setf outcome :failed)))
                ;; Anything else (a dropped socket, a status we could not read) says
                ;; nothing about whether the payment is in flight: keep the lock.
                (error (e) (log! node "pay ~a: ~a — the lock stays until it resolves" (subseq (bytes->hex pid) 0 8) e)))

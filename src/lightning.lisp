@@ -9,9 +9,9 @@
 
 (defpackage #:cl-deposits.lightning
   (:use #:cl #:cl-deposits.util)
-  (:export #:ln-make-invoice #:ln-invoice-status #:ln-pay #:ln-payment-status #:clp-backend #:make-clp-backend
+  (:export #:ln-make-invoice #:ln-invoice-status #:ln-pay #:ln-payment-status #:ln-payment-record #:clp-backend #:make-clp-backend
            #:mock-ln #:make-mock-ln #:mock-ln-settle #:mock-ln-external-invoice #:invoice-cosign-message
-           #:invoice-payment-hash #:invoice-amount-msat #:ln-refused #:mock-ln-hold #:mock-ln-resolve))
+           #:invoice-payment-hash #:invoice-amount-msat #:ln-refused #:mock-ln-hold #:mock-ln-resolve #:mock-ln-pay-error))
 (in-package #:cl-deposits.lightning)
 
 (defgeneric ln-make-invoice (backend amount-msat description)
@@ -25,6 +25,11 @@
    when the backend says the payment definitively failed; anything it cannot
    vouch for (unknown, error, in flight) is :pending, because releasing a lock on a
    payment that may still settle pays it twice."))
+
+(defgeneric ln-payment-record (backend payment-hash)
+  (:documentation "What the backend holds on record for a payment hash, before anything is
+   locked for it: :unknown (no record), :pending, :succeeded or :failed.  An error if it
+   cannot be asked."))
 
 (define-condition ln-refused (error)
   ((reason :initarg :reason :reader ln-refused-reason))
@@ -88,6 +93,15 @@
       (:failed (values :failed nil))
       (t (values :pending nil)))))
 
+(defmethod ln-payment-record ((b clp-backend) payment-hash)
+  (let ((r (clp-call b (format nil "(:payment-status :payment-hash ~s)" (bytes->hex payment-hash)))))
+    (case (getf r :status)
+      ((:succeeded :complete :completed :paid) :succeeded)
+      (:failed :failed)
+      (:unknown :unknown)
+      ((nil) (error "no reply from cl-payments to :payment-status"))
+      (t :pending))))
+
 (defmethod ln-invoice-status ((b clp-backend) payment-hash)
   (let ((r (clp-call b (format nil "(:invoice-status :payment-hash ~s)" (bytes->hex payment-hash)))))
     (values (case (getf r :status) (:paid :paid) (:unknown :unknown) (t :unpaid))
@@ -125,9 +139,27 @@
          (hash (sha256 preimage)))
     (setf (gethash hash *mock-external*) preimage)
     (values (format nil "lnmock1~a~a" amount-msat (bytes->hex hash)) hash preimage)))
+(defvar *mock-sent* (make-hash-table :test #'equalp) "payment hash -> T once a pay call for it was taken.")
+(defvar *mock-pay-errors* (make-hash-table :test #'equalp)
+  "payment hash -> :dropped (no reply to the pay call: the payment may be out), :refused,
+   or :refused-sent.")
+(defun mock-ln-pay-error (payment-hash kind) (setf (gethash payment-hash *mock-pay-errors*) kind))
 (defmethod ln-pay ((b mock-ln) bolt11 &key amount-msat height)
   (declare (ignore amount-msat height))
-  (hex->bytes (subseq bolt11 (- (length bolt11) 64))))
+  (let ((hash (hex->bytes (subseq bolt11 (- (length bolt11) 64)))))
+    (case (gethash hash *mock-pay-errors*)
+      (:dropped (setf (gethash hash *mock-sent*) t) (error "no reply from the Lightning node to :pay"))
+      (:refused (error 'ln-refused :reason "refused"))
+      ;; An error answered after the payment went out.
+      (:refused-sent (setf (gethash hash *mock-sent*) t) (mock-ln-hold hash) (error 'ln-refused :reason "error after sending")))
+    (setf (gethash hash *mock-sent*) t)
+    hash))
+(defmethod ln-payment-record ((b mock-ln) payment-hash)
+  (let ((held (gethash payment-hash *mock-held*)))
+    (cond ((member held '(:pending :failed)) held)
+          ((not (gethash payment-hash *mock-sent*)) :unknown)
+          ((gethash payment-hash *mock-external*) :succeeded)
+          (t :failed))))
 (defvar *mock-held* (make-hash-table :test #'equalp)
   "payment hash -> :pending, or (:succeeded . preimage) / :failed once resolved.")
 (defun mock-ln-hold (payment-hash) (setf (gethash payment-hash *mock-held*) :pending))
