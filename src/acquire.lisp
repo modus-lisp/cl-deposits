@@ -729,7 +729,7 @@
         ;; what is broadcast stands: a fee it cannot raise is no reason to stop sending it
         (error (e) (note-acquisition node id "its spend waits at ~a sats of fee: ~a" (getf plan :fee) e))))
     (let ((txs (plan-transactions plan)))
-      (if (or (some (lambda (tx) (funcall (node-chain-fn node) (btx:tx-txid tx) 0)) txs)
+      (if (or (getf plan :replaces) (some (lambda (tx) (funcall (node-chain-fn node) (btx:tx-txid tx) 0)) txs)
               (funcall (node-chain-fn node) (hex->bytes (getf plan :source)) 0))
           (note-acquisition node id "spending ~a:0 into its new vault: ~a" (txid-hex (hex->bytes (getf plan :source))) (txid-hex (btx:tx-txid (first txs))))
           (note-acquisition node id "its source ~a:0 is spent, and by none of our ~a transactions" (txid-hex (hex->bytes (getf plan :source))) (length txs)))
@@ -770,8 +770,8 @@
       (when lapsed
         ;; Its quorum lapsed before its QuorumBegin was recorded.  A vault that stands is moved through its
         ;; own tiers into a fresh quorum's; a spend that never confirmed is outbid by one into it.
-        (note-acquisition node id "the quorum of its vault lapsed at ~a unrecorded; seating another" (getf plan :expiry))
         (stage-quorum node fork *acquisition-consent-margin* (if vault (second vault) (getf plan :sats)))
+        (note-acquisition node id "the quorum of its vault lapsed at ~a unrecorded; another is seated" (getf plan :expiry))
         (setf plan (if vault
                        (plan-acquisition node fork claim (first vault) (second vault) :from plan)
                        (plan-acquisition node fork claim (hex->bytes (getf plan :source)) (getf plan :sats) :from (getf plan :from) :replaces plan))
