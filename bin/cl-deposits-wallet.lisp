@@ -27,7 +27,10 @@
           ((string= action "open") (format t "~s~%" (list :deposit (funcall hex (cl-deposits.node:wallet-open-deposit wal ledger)))))
           ((string= action "balance")
            (multiple-value-bind (b l) (cl-deposits.node:wallet-balance wal ledger (funcall hx (first rest)))
-             (format t "~s~%" (list :balance b :locked l))))
+             ;; :unverified t: the ledger's chain could not be built from the relays, so this is
+             ;; whoever answered, not known to be its operator
+             (format t "~s~%" (append (list :balance b :locked l)
+                                      (unless (cl-deposits.node:wallet-ledger wal ledger) (list :unverified t))))))
           ((string= action "transfer")
            (multiple-value-bind (tid pre)
                (cl-deposits.node:wallet-transfer wal ledger (funcall hx (first rest)) (funcall hx (second rest))

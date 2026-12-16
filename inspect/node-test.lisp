@@ -4517,6 +4517,117 @@
                               (and (gethash "accepted" c) t))))
       (check-equal "update_acceptance: every case read" n 17))))
 
+;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
+;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.
+(with-gate ("wallet reads: the shared verified_chain vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for updates = (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))
+          do (incf n)
+             (multiple-value-bind (ledger chain) (nd::verified-ledger updates (gethash "ledger_id" c))
+               (check-equal (format nil "verified_chain: ~a" (gethash "name" c))
+                            (list (and ledger t)
+                                  (and ledger (u:bytes->hex (lg:ledger-operator-key ledger)))
+                                  (mapcar (lambda (u) (u:bytes->hex (up:chain-hash u))) chain))
+                            (list (and (gethash "verified" c) t)
+                                  (gethash "operator" c)
+                                  (coerce (gethash "chain" c #()) 'list)))))
+    (check-equal "verified_chain: every case read" n 10)))
+
+;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
+(with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
+         (pub (w:nostr-keypair (tk 4242424242424242)))
+         (operator (w:nostr-keypair (make-array 32 :element-type '(unsigned-byte 8) :initial-element 1))) ; the vector's
+         (stranger (w:nostr-keypair (tk 6666666666666666))))
+    (labels ((case-of (name) (find name (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
+             (updates (c) (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)))
+             (relay (c) (let ((bus (bus:make-mock-bus)))
+                          (dolist (u (updates c) bus) (bus:bus-publish bus (w:update-event pub u))))))
+      (let* ((forged (case-of "beside it: a stranger's lock, the operator's alone, and one with a bad signature"))
+             (cosigned (case-of "the lock a majority cosigned, among the forged ones"))
+             (id (gethash "ledger_id" forged))
+             (lock (find :transfer-lock (mapcar (lambda (u) (op:decode-operation (up:update-message u))) (updates forged))
+                         :key #'op:operation-type))
+             (hash (hx (subseq (op:field lock :completion-script) 7 71))) (us (op:field lock :destination-deposit-id)))
+        ;; three TransferLocks to us behind our hash sit under the ledger's tag, none on its chain
+        (let ((wal (nd:make-wallet :priv (tk 5151515151515151) :bus (relay forged))))
+          (check "the ledger verifies" (nd:wallet-ledger wal id))
+          (check "a forged lock is no lock to reveal against" (null (nd:wallet-verified-lock wal id hash us)))
+          ;; DEP-10: a funding address is taken only from an offer a seated member cosigned
+          (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
+                (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
+            (flet ((offer (by signed shown &optional (operator op33))
+                     (let ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
+                           (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6)))
+                       (w:json-object "offer_id" (u:bytes->hex offer-id) "operator_id" (u:bytes->hex operator)
+                                      "funding_address" shown "deadline_block" 400
+                                      "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey by))
+                                      "cosigner_ledger_hash" (u:bytes->hex mh)
+                                      "cosign_signature"
+                                      (u:bytes->hex
+                                       (secp:schnorr-sign by (lg:offer-cosign-digest id offer-id (op:deposit-id (nd::wallet-descriptor wal))
+                                                                                         op33 signed 400 mh)
+                                                             (nd::random-aux)))))))
+              (check "an offer a member cosigned is taken" (eq t (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund"))))
+              (check-signals "not with the address swapped after the member signed" error
+                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qthief")))
+              (check-signals "nor one a stranger cosigned" error
+                             (nd::wallet-check-offer wal id (offer (tk 6666666666666666) "bcrt1qthief" "bcrt1qthief")))
+              (check-signals "nor one that names another operator" error
+                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund" (up:compressed-pubkey (tk 6666666666666666)))))
+              (check-signals "nor one with no cosignature" error
+                             (nd::wallet-check-offer wal id (w:json-object "operator_id" (u:bytes->hex op33)
+                                                                           "funding_address" "bcrt1qthief" "deadline_block" 400))))))
+        (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
+          (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
+          ;; anyone sees the request's id: a stranger answers first, then the operator
+          (bus:bus-subscribe bus (cl-nostr.filter:make-filter :kinds (list w:+kind-request+))
+                             (lambda (e)
+                               (bus:bus-publish bus (w:response-event stranger (cl-nostr.event:event-id e) id t :result (w:json-object "balance_msats" 21000000)))
+                               (bus:bus-publish bus (w:response-event operator (cl-nostr.event:event-id e) id t :result (w:json-object "balance_msats" 5)))))
+          (multiple-value-bind (ok result error hash unverified) (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 5)
+            (declare (ignore error hash))
+            (check-equal "the operator's answer is the answer, not the stranger's before it"
+                         (list (and ok t) (and result (w:jget result "balance_msats")) unverified) (list t 5 nil))))
+        ;; without its LedgerOpen nothing is proven: a question is asked of anyone and marked, a transfer is not sent
+        (let* ((bus (relay (case-of "without its LedgerOpen"))) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (asked 0))
+          (bus:bus-subscribe bus (cl-nostr.filter:make-filter :kinds (list w:+kind-request+))
+                             (lambda (e) (incf asked)
+                               (bus:bus-publish bus (w:response-event stranger (cl-nostr.event:event-id e) id t :result (w:json-object "balance_msats" 7)))))
+          (check "it is unverified" (null (nd:wallet-ledger wal id)))
+          (check "no lock is read off it" (null (nd:wallet-verified-lock wal id hash us)))
+          (check-equal "a balance is whoever's that answers, and says so"
+                       (nth-value 4 (nd:wallet-request wal id "balance_query" (w:json-object) :timeout 5)) t)
+          (multiple-value-bind (ok result error) (nd:wallet-request wal id "transfer_lock" (w:json-object) :timeout 5)
+            (declare (ignore result))
+            (check "a request that moves value is not sent" (and (null ok) (search "UNVERIFIED" error) (= asked 1)))))))))
+
+;;; What this replica does with an update its operator signed, its quorum cosigned, and that breaks a
+;;; rule: pinned so that a change is a decision.  It REFUSES the update, stays at the sequence before
+;;; it, holds what is built on it without applying it, and publishes a NonConformingUpdate proof.
+;;; deposits-rust applies the same update and goes on (rule_break_tests.rs), so the two hold different
+;;; states for one ledger.  DEP-05 §Co-signing and DEP-06 §Verify before publishing read as this does.
+(with-gate ("a cosigned update that breaks a rule: the replica refuses it and what is built on it")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
+         (c (find "a cosigned update that breaks a rule, and one built on it" (gethash "cases" v)
+                  :key (lambda (c) (gethash "name" c)) :test #'string=))
+         (us (sort (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)) #'< :key #'up:update-seq))
+         (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)) (proofs 0)
+         (d (nd:make-node :priv (tk 77777777777777777777) :bus bus :height-fn (lambda () 100)))
+         (rec (nd::make-record :id-hex id :ledger (lg:make-ledger))))
+    (bus:bus-subscribe bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))
+                       (lambda (e) (declare (ignore e)) (incf proofs)))
+    (setf (gethash id (nd:node-ledgers d)) rec)
+    (let ((nd::*replaying* t)) (dolist (x (subseq us 0 9)) (nd::accept-update d rec x)))
+    (check-equal "it holds the chain before it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
+    (check-signals "the update that breaks a rule is refused" lg:ledger-error
+                   (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+    (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 10 us))))
+    (check-equal "the replica stays where it was, through what is built on it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
+    (check-equal "and its history with it" (length (nd::record-history rec)) 9)
+    (check "a NonConformingUpdate proof is published" (plusp proofs))))
+
 (with-gate ("C1: our own cosign requests carry previous_updates, as the reference's do")
   (multiple-value-bind (a d la id) (%gap-setup "c1b")
     (declare (ignore a d id))

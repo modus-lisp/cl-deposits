@@ -462,6 +462,31 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 | An offer made before its height was recorded (cl) | Offers saved before this change have no `:created`; the watch takes them as a difficulty period (2016 blocks) older than their deadline, and only when no scan is on record. One made longer before its deadline than that, already paid and unscanned, is missed |
 
 
+## What a reader takes off a relay (wallet reads, 2026-12)
+
+A relay returns whatever anyone published under a ledger's tag, and a response is matched to its
+request by an id that is public. A reader with no replica (a wallet, a gateway, a tool) builds the
+chain first (DEP-02 §Co-signing, A reader without a replica; `nd:verified-ledger`, the reference's
+`deposits_core::chain`; vector `verified_chain.json`) and takes an answer only from the operator
+that chain names (DEP-04 §Wallet trust path).
+
+| Attack | Status | Notes |
+|---|---|---|
+| A forged `TransferLock` makes a swap, a courier send or a bridge receive publish its preimage | have | `inspect/node-test.lisp` "wallet reads"; reference `wallet_verify_tests.rs` |
+| Anyone answers a wallet's request (a balance, a funding address, a confirmed exit) | have | same gates; `wallet-request` counts the chain's operator, or the addressed agent |
+| A stranger's advertisement names itself operator or delegate | have | the advertisement taken is the one the chain's operator signed |
+| An ousted operator goes on answering after a dispute moved the ledger | have | `wallet-ledger` reads the chain afresh before each request |
+| `make_offer` answered with the attacker's funding address (a leaked delegate key suffices) | have | `wallet-check-offer`; reference `offer_vouched`: the member's cosignature over the address |
+| A courier forwards 1 msat, or a lock about to lapse, and takes leg 1 with the reveal | have (reference) | reference wallet checks recipient, amount, script and timeout; cl has no path that reveals by itself: `wallet-verified-lock` returns amount and timeout for its caller to judge |
+| LNURL gateway serves a stranger's invoice, or a zap receipt for a tagged event | have (reference) | `deposits-lnurl` `verified_tests` |
+| A cosigned update that breaks a rule: the reference's replica applies it, ours refuses it | **open, pinned** | the two hold different states for one ledger. `inspect/node-test.lisp` "a cosigned update that breaks a rule"; reference `rule_break_tests.rs`. Ruling pending |
+| Our replica keeps part of a refused update (a refused `TransferLock` leaves its pending transfer behind) | **open** | `%accept-update` folds in place and the balance commitment is judged after the fold; the state then differs from a replay of its own history |
+| Hub admin client takes any Kind 20102 that quotes its request | **open** | the daemon answers under its delegate key, which the hub learns only from an advertisement that may not exist yet; Register must carry it |
+| `deposits-tools` (`audit-balances`, `replay-ledger`, `legacy-recover`, `migrate-snapshot`, `discover`) read unverified updates | **open** | a recovery or migration run against a hostile relay rebuilds what the relay says |
+| Explorer pages show relay contents as the ledger | **open** | display only; no banner says so |
+| Web wallet proves only who opened a ledger, not its chain | **open** | after a custody change it refuses the new custodian; a relay's credit is reported as unverified; an offer's cosigner is not checked against the quorum |
+| A relay withholds the newest updates from a reader | idea | the chain read is true but stale; a reader cannot tell, short of asking several relays |
+
 ## Infrastructure attacks
 
 | Attack | Status | Notes |
