@@ -406,7 +406,7 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 - *What cl must add.* cl offers carry no operator signature (Rust's do, over another message, never checked by a
   verifier). `make-offer` signs; `handle-cosign-offer` refuses a request whose statement the operator did not sign;
   the proof builder, both verifiers, the `ObligationRecord` fold and the confiscation rebuild read the new fields.
-  In Rust the same places, plus the wallet and `deposits-lnurl`.
+  In Rust the same places, and the wallets that check an offer before paying it.
 - *What wallets must refuse.* An offer without the operator's signature under the ledger's current operator, one
   whose cosignature covers other terms, and a payment outside the signed range. A wallet that pays an unsigned
   offer on a ledger under the new ruleset holds no evidence.
@@ -445,6 +445,8 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 | `complete_offer` parameters (Rust) | DEP-10 names `offer_id`, `txid`, `vout`. Rust requires `amount_sats`, ignores it and `vout`, and credits every output of `txid` that pays the address; cl takes `vout`. The same payments are credited; the request differs |
 | Three recorded `DisputeDereliction` proofs | Found in the 2026-12 rescan, not judged again under the new rules |
 | The lightning invoice digest does not name the operator (both) | A member's cosignature on an invoice binds no operator. Closed by the design above |
+| The type-3 end-to-end test has not run since it was rewritten | `deposits-test` `fraud_proof_stale_cosig` (`#[ignore]`) asserts that a forged stale cosignature arms nobody. It needs the docker cluster of `./bin/setup.sh 3` (bitcoind, electrs, two relays, the node daemons); without it the test prints "skipping" and passes, which is all it did here (no docker on this host) |
+| A member signs rungs before their `QuorumBegin` is final? | DEP-03 §Rotation ordering forbids it, and proof 10's answer rests on it: a signer of a rung holds the `QuorumBegin` that names it. Not audited here against either implementation's `rotation_sign` handler beyond the request-authorization table above |
 | An offer watch that never ends for a busy operator | Each offer is scanned once a block until 144 past its deadline; `scantxoutset` is slow on mainnet. A descriptor wallet import would be cheaper |
 
 
