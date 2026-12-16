@@ -150,7 +150,9 @@
 (defun migration-cases ()
   (let* ((ls (uiop:read-file-lines (vector-path "migration_proof.txt")))
          (get (lambda (pre) (subseq (find-if (lambda (l) (eql 0 (search pre l))) ls) (length pre))))
-         (history (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (credited (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (through (lambda (n us) (remove-if (lambda (u) (> (up:update-seq u) n)) us)))
+         (history (funcall through 11 credited))   ; what it signed before it credited the migration
          (proof (fr:json->proof (w:jget (w:parse-json (funcall get "json ")) "proof")))
          (out (uiop:split-string (funcall get "output ") :separator " ")) (spk (hx (fourth out))) (sats (parse-integer (fifth out)))
          (qu (up:decode-update (hx (fr::e proof :source-qb-update)))) (vault (fr::migration-vault-spk qu (op:update-op qu))))
@@ -166,12 +168,14 @@
                     (c "a migration, the chain silent" (w:json-object "answer" "unread") :unknown)
                     (c "a migration, its block unknown below the last height" (no-block 157) :unknown)
                     (c "a migration, its block unknown at it" (no-block 158) :invalid)
+                    (list "a migration credited after the proof update" "migration, credited at last" proof (paid :height 150 :spk spk :sats sats) :invalid)
                     (multiple-value-bind (notice qb history) (migration-fixture :sourced nil)
                       (list "a migration whose accept names no source" "migration, its source unnamed"
                             (migration-fixture-proof notice qb history 11 :block (fr::e proof :confirmed-at-block-hash))
                             (paid :height 150 :spk spk :sats sats) :invalid)))
               (list (list "migration" history)
-                    (list "migration, its source unnamed" (nth-value 2 (migration-fixture :sourced nil))))))))
+                    (list "migration, credited at last" credited)
+                    (list "migration, its source unnamed" (funcall through 11 (nth-value 2 (migration-fixture :sourced nil)))))))))
 
 (multiple-value-bind (migrations migration-histories) (migration-cases)
   (let ((hs (append (histories) migration-histories)) (cs (append (cases) migrations)))

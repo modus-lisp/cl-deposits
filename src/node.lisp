@@ -218,6 +218,7 @@
   ;; ledger id hex -> proofs we could not judge yet: our replica was behind the sequence they
   ;; rest on (JUDGE-LATER-P).  Each a plist (:hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
+  (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
@@ -6157,6 +6158,7 @@
                (ignore-errors (funcall fn))
                (push (cons name (ms-since s0)) steps))))
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
+      (wstep :accusations (lambda () (drive-accusations node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
@@ -8387,7 +8389,7 @@
               (case class
                 (:expiry (values :grounded why))
                 (:ungrounded (values :ungrounded why))
-                (t (multiple-value-bind (ok vwhy unknown) (verify-received-proof judge class)
+                (t (multiple-value-bind (ok vwhy unknown) (let ((fr:*answers-through* lvs)) (verify-received-proof judge class))
                      (cond (ok (values :grounded "its proof verifies"))
                            (unknown (values :unknown vwhy))
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))
@@ -12104,6 +12106,74 @@
       (let ((*received-broadcast* (getf p :content)))
         (ignore-errors (dispatch-fraud node (getf p :proof)))))))
 
+;;; An uncredited migration can still be answered (docs/RULINGS.md 16): by a MigrationCredit at any time.  A
+;;; member that could judge such a proof waits the accused's own service_response_blocks from then before it
+;;; enters, and looks again.  Without it a source that paid a migration and kept its QuorumBegin to itself
+;;; until the deadline had passed convicted a receiver that could not have credited it.
+
+(defun accusations-file (node) (and (node-data-dir node) (merge-pathnames "accusations.sexp" (node-data-dir node))))
+
+(defun accusations (node)
+  "Proof hash hex -> (:until HEIGHT :proof JSON :content BROADCAST :mine BOOLEAN), loaded from disk once."
+  (or (node-accusations node)
+      (let* ((f (accusations-file node)) (h (make-hash-table :test #'equal :synchronized t)))
+        (dolist (a (and f (probe-file f) (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in)))))))
+          (setf (gethash (car a) h) (cdr a)))
+        (setf (node-accusations node) h))))
+
+(defun save-accusations (node)
+  (let ((f (accusations-file node)))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f)))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (prin1 (loop for k being the hash-keys of (accusations node) using (hash-value a)
+                                                collect (list k :until (getf a :until) :mine (getf a :mine) :proof (getf a :proof) :content (getf a :content)))
+                                          out)))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun note-accusation (node rec proof &key mine)
+  "PROOF's entry, made now when it is new: its window runs from here."
+  (let ((key (bytes->hex (fr:proof-hash proof))) (h (accusations node)))
+    (or (gethash key h)
+        (prog1 (setf (gethash key h) (list :until (+ (height node) (fr:answer-window proof (reverse (record-history rec)))) :mine mine
+                                           :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
+          (save-accusations node)))))
+
+(defun forget-accusation (node proof)
+  (when (remhash (bytes->hex (fr:proof-hash proof)) (accusations node)) (save-accusations node)))
+
+(defun answer-accusation (node rec proof)
+  "We are accused of not crediting a migration.  Credit it, if we can: our members look for a credit until
+   their window closes.  What the proof carries of the source's ledger is published first, for them and
+   us to read: a source that kept it from the relays is how an honest receiver came to be accused."
+  (let* ((a (note-accusation node rec proof :mine t)) (qu (up:decode-update (hex->bytes (fr::e proof :source-qb-update)))))
+    (unless (getf a :published)
+      (setf (gethash (bytes->hex (fr:proof-hash proof)) (accusations node)) (list* :published t a))
+      (dolist (u (append (ignore-errors (fr::carried-source-chain proof)) (list (up:decode-update (hex->bytes (fr::e proof :source-notice-update))) qu)))
+        (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))))
+    (if (let ((accept (lg:ledger-dormancy-accept (record-ledger rec)))) (or (null accept) (getf accept :resolved)))
+        (forget-accusation node proof)
+        (handler-case (progn (dormancy-credit node rec (bytes->hex (up:update-ledger-id qu)))
+                             (log! node "credited the migration we were accused of not crediting on ~a" (subseq (record-id-hex rec) 0 8))
+                             (forget-accusation node proof))
+          (error (c) (log! node "accused of not crediting a migration on ~a, and cannot credit it yet: ~a" (subseq (record-id-hex rec) 0 8) c))))))
+
+(defun drive-accusations (node)
+  "Each proof whose window has closed is judged again, and acted on now if it still stands; one against us
+   is answered, once a block."
+  (let ((h (accusations node)) (tip (height node)))
+    (loop for k in (loop for k being the hash-keys of h collect k)
+          for a = (gethash k h)
+          for proof = (and a (fr:json->proof (w:parse-json (getf a :proof))))
+          for rec = (and proof (find-record node (getf proof :ledger-id)))
+          do (cond ((null a))
+                   ((or (null rec) (> tip (+ (getf a :until) 144))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
+                   ((getf a :mine) (unless (eql (getf a :tried) tip)
+                                     (setf (gethash k h) (list* :tried tip (alexandria:remove-from-plist a :tried)))
+                                     (answer-accusation node rec proof)))
+                   ((>= tip (getf a :until)) (let ((*received-broadcast* (getf a :content))) (ignore-errors (dispatch-fraud node proof))))))))
+
 (defun offer-proof-p (proof)
   (and (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update))))
 
@@ -12169,6 +12239,8 @@
     ;; (equalp accused us) itself).
     (when (and rec (self-dispute-refusal (node-pubkey node) (ignore-errors (hex->bytes (getf proof :accused)))
                                          (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l)))))
+      (when (and (record-owned-p rec) (not (record-fork-p rec)) (fr:migration-proof-p proof) (verify-proof-here node proof :history (reverse (record-history rec))))
+        (answer-accusation node rec proof))
       (return-from handle-operator-fraud nil))
     ;; Already disputing (another proof came first): an offer proof is still owed at confiscation.
     (when (and rec (not (record-owned-p rec)) (offer-proof-p proof) (live-fork node id (node-pubkey node)))
@@ -12197,6 +12269,12 @@
         (when (and ok (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update)))
           ;; DEP-06: a proven-uncredited payment is owed at confiscation: keep it to record before arming
           (pushnew (w:json (fr:proof->json proof)) (gethash id (node-obligation-proofs node)) :test #'string=))
+        (when (fr:migration-proof-p proof)
+          (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
+                 (log! node "an uncredited migration on ~a, verified: the accused has until ~a to credit it" (subseq id 0 8)
+                       (getf (note-accusation node rec proof) :until))
+                 (return-from handle-operator-fraud nil))
+                ((not unknown) (forget-accusation node proof))))
         (if ok
             (let ((last-valid (fr:dispute-fork-point proof (lg:ledger-sequence (record-ledger rec)))))
               (log! node "fraud proof ~a on ~a verified: disputing from seq ~a" (getf proof :type) (subseq id 0 8) last-valid)
