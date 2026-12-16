@@ -397,7 +397,11 @@
         (or (loop for x being the hash-values of (node-ledgers node)
                   when (and (record-owned-p x) (not (record-fork-p x))) return x)
             r))))
-(defun tip (rec) (car (record-hot rec)))
+(defun tip (rec)
+  "REC's newest update.  A fork with none of its own yet whose fork point is in its base's cold store
+   holds nothing in memory: without reading it there, its first update was built at sequence 0."
+  (or (car (record-hot rec))
+      (and (record-fork-base rec) (record-update-at rec (record-fork-seq rec)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Record indexes.  Every update a record gains goes through RECORD-PUSH, which keeps the
@@ -2926,7 +2930,10 @@
                          ;; or — no history sent (a long ledger) — from the relay.
                          (if history
                              (let ((b (make-record :id-hex their-id :ledger (lg:make-ledger))))
-                               (dolist (u (if forked (subseq history 0 div) history)) (accept-update node b u))
+                               ;; its first operator's own part; what later custodians signed is on
+                               ;; their forks, followed below
+                               (dolist (u (loop for u in history while (equalp (up:update-operator-id u) genesis-operator) collect u))
+                                 (accept-update node b u))
                                (setf (gethash their-id (node-ledgers node)) b)
                                b)
                              (follow-ledger node their-id))))
@@ -2937,7 +2944,10 @@
                           ((equalp (lg:ledger-operator-key (record-ledger base)) operator) base)
                           ;; The history is a prefix that ends before the fork (the operator
                           ;; sends at most a few dozen updates): the relays hold the fork.
-                          ((and (not div) (fork-from-relays node base operator)))
+                          ((fork-from-relays node base operator))
+                          ;; or it took the ledger from a custodian we never followed
+                          ((progn (ignore-errors (adopt-custodian node base))
+                                  (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator))))
                           ((not div) (fail "not yet: no replica of ~a's fork of ~a; retry once it reaches us"
                                            (subseq (bytes->hex operator) 0 8) (subseq their-id 0 8)))
                           (t (make-fork node base (1- (up:update-seq (nth div history))) operator)))))
@@ -3913,7 +3923,7 @@
   ;; (751e6951).  The txid of a confiscation we saw confirm is kept (known-confiscations): take
   ;; the block from it first.
   (when (node-chain-fn node)
-    (dolist (txid (gethash id-hex (node-known-confiscations node)))
+    (dolist (txid (current-confiscations node id-hex))
       (note-confiscation-height node id-hex (funcall (node-chain-fn node) txid 0))))
   ;; One rebuild is up to 2 shapes x 4 tiers x 247 armer sets, and each build used to ask the
   ;; chain again which rung of the (spent) vault confirmed and recompute the eligibility cut twice,
@@ -3967,11 +3977,20 @@
                                        (error () :unknown))
                                      nil))))))))))
 
+(defun current-confiscations (node id-hex)
+  "The confiscations of ID-HEX we saw confirmed (known-confiscations) less those its own chain has
+   settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
+   next dispute's it put that dispute's whole set above its cut."
+  (let* ((base (find-record node id-hex))
+         (settled (and base (not (record-fork-p base))
+                       (loop for u in (record-updates-of base :dispute-acquire) collect (op:field (op:update-op u) :confiscation-txid)))))
+    (remove-if (lambda (txid) (member txid settled :test #'equalp)) (gethash id-hex (node-known-confiscations node)))))
+
 (defun lottery-output-spent-p (node id-hex)
   "Literal: a confiscation of ID-HEX we know confirmed (known-confiscations) has its lottery
    output (output 0) spent."
   (and (node-chain-fn node)
-       (loop for txid in (gethash id-hex (node-known-confiscations node))
+       (loop for txid in (current-confiscations node id-hex)
              thereis (null (funcall (node-chain-fn node) txid 0)))))
 
 (defun confiscation-on-chain (node id-hex)
@@ -4097,7 +4116,7 @@
    point, its grounds, its later rounds) until something rebuilt the confiscation.  The chain is
    asked at most once a block while it has no answer."
   (or (gethash id-hex (node-confiscation-heights node))
-      (let ((known (gethash id-hex (node-known-confiscations node))) (h (height node)))
+      (let ((known (current-confiscations node id-hex)) (h (height node)))
         (when (and known (or (node-chain-fn node) (node-tx-confs-fn node) (node-tx-height-fn node))
                    (not (eql (gethash id-hex (node-confiscation-height-probes node)) h)))
           (setf (gethash id-hex (node-confiscation-height-probes node)) h)
@@ -9240,7 +9259,7 @@
   "REC's reserves are spent and we know a confirmed confiscation of its ledger: no vault is left
    to dispute.  A later custodian's reserves are a new outpoint, unspent, so this is NIL for them."
   (and rec (node-chain-fn node)
-       (gethash (record-id-hex rec) (node-known-confiscations node))
+       (current-confiscations node (record-id-hex rec))
        (multiple-value-bind (r txid vout) (ignore-errors (disputed-reserves node rec))
          (and r txid (not (funcall (node-chain-fn node) txid vout))))))
 

@@ -168,7 +168,12 @@
     (remhash (fork-key id winner) (node-ledgers node))
     ;; The dispute is over: what it left behind must not answer for the next one.
     (remhash id (node-reveals node)) (remhash id (node-rearms node))
-    (remhash id (node-confiscation-heights node)) (remhash id (node-refused node))
+    (dolist (table (list (node-confiscation-heights node) (node-confiscation-height-probes node) (node-refused node)
+                         (node-signed-confiscations node) (node-seen-confiscations node) (node-arm-manifests node)
+                         (node-dispute-notes node)))
+      (remhash id table))
+    (remhash (cons (node-pubkey node) id) *confiscation-ladders*)
+    (bt:with-lock-held (*rebuild-misses-lock*) (remhash (cons (node-pubkey node) id) *rebuild-misses*))
     (remhash (side-key id winner) (node-side-forks node))
     (when (node-data-dir node)
       (save-side-forks node)
