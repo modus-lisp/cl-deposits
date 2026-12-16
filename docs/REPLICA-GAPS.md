@@ -21,7 +21,12 @@ Fixed in three independent ways:
    is fetched by ledger + sequence, with backoff up to 15 min.
 3. **The operator.** We send `ledger_history` with `from_sequence`/`to_sequence`, addressed with a
    `p` tag. The answer is `result.updates`, base64 TLV, at most 64. We serve it as operator, and as
-   a member when the request is addressed to us.
+   a member when the request is addressed to us. Answers are budgeted, because one request makes
+   us encode, sign and publish up to 64 updates. Each quorum member (current or staged) gets one
+   answer per 2 s, the interval of DEP-05's catch-up gate. Everyone else shares a single budget per
+   ledger, one answer per 10 s, so more keys buy no more answers and strangers cannot starve a
+   member. Over budget there is no answer at all. A member whose Nostr key is a DEP-04 delegate
+   counts as a stranger.
 
 **Spec gaps (need a sentence each):**
 - `previous_updates` is in neither DEP-04 nor DEP-05. Proposed sentence for DEP-05 §Cosign Rounds:
@@ -63,11 +68,40 @@ existed.
 
 `LIVE-VAULT-QUORUM-BEGIN` returns `:named`, `:never-confirmed` (the vault that exists, and the
 QuorumBegins skipped), or `:spent`. `DISPUTED-RESERVES`, which the dispute and confiscation code
-asks, now targets the vault that exists. `NAMED-RESERVES` (the latest QuorumBegin regardless)
-serves the rotation and DormancyAccept checks, whose behaviour is unchanged.
+asks, names the vault that exists and returns the status. `NAMED-RESERVES` (the latest QuorumBegin
+regardless) serves the rotation and DormancyAccept checks, whose behaviour is unchanged.
+
+**The hold.** While the status is `:never-confirmed`, nothing confiscates either vault
+(`CONFISCATION-HELD-P`):
+- the drive does not pledge, arm or propose;
+- `arm-dispute` and `confiscate` refuse;
+- `confiscation_sign` is refused;
+- no ladder rung is bumped or broadcast.
+
+The dispute stays open, neither concluded nor "reserves spent". Its note says once: "holding: the
+rungs of QuorumBegin N never confirmed (vault … still unspent); waiting for the recorded rotation to
+complete, P1 open". It is re-judged on every pass. Once a rung confirms, the status is `:named` and
+the dispute goes on or ends as normal.
+
+Neither target is safe before P1 is ruled:
+- **The vault that exists.** Confiscating it pays the ledger at its fork point, which no longer owes
+  the exits and dormancy outputs settled only in the rungs that never existed. Those depositors
+  would go unpaid; the C3 hold gate measures it with a 1000 sat exit. Its armers and lottery voters
+  also come from the final QuorumBegin, not from the quorum in its script. And it races the
+  operator completing the recorded rotation (deposits-rust `rung-recovery`).
+- **The vault the ledger names.** That outpoint never existed, so a confiscation of it can never
+  confirm.
+
+A healthy rotation, recorded but with its rungs not yet in the mempool, is the same state. Outside
+a dispute nothing changes: the hold is asked only by the dispute and confiscation paths. A dispute
+open in that window waits for the rotation's first rung.
+
+**Not covered: recognising a confiscation of the older vault.** If one ever confirms, the walk
+answers `:spent` and names the latest QuorumBegin, so the rebuild and match paths do not recognise
+it. With the hold, cl never builds one, and deposits-rust builds the latest's.
 
 **Depends on P1** (which vault a ledger names when a final rotating QuorumBegin's rungs never
-confirm). None of this is decided here:
+confirm). What the hold is waiting on; none of it is decided here:
 - **Who signs and who wins.** The confiscation's script, tiers and CLTVs are the previous
   QuorumBegin's, a chain fact. But the dispute's armers, lottery voters and the voter count in the
   confiscation fee are still read from the governing (final) QuorumBegin.

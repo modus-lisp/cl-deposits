@@ -194,6 +194,8 @@
   ;; replica key -> plist (:seq :since :next :tries): the highest sequence we cosigned that our
   ;; replica does not hold yet (NOTE-COSIGNED, CHASE-COSIGNED-GAPS).
   (cosigned-ahead (make-hash-table :test #'equal :synchronized t))
+  ;; ledger_history budget key -> the time (ms) of the last answer under it (HANDLE-LEDGER-HISTORY)
+  (history-answers (make-hash-table :test #'equal :synchronized t))
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
   (tx-confs-fn nil)                            ; (lambda (txid)) -> confirmations (0 in the mempool), or NIL when unknown
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
@@ -2845,6 +2847,29 @@
                                  (getf cur :seq) (subseq (record-id-hex rec) 0 8) (or at "?")))))))))
     missing))
 
+(defparameter *history-member-interval-ms* 2000
+  "Least time between two ledger_history answers to one member of the ledger's quorum (current or
+   staged): the interval of DEP-05's catch-up gate.")
+(defparameter *history-stranger-interval-ms* 10000
+  "Least time between two ledger_history answers to anyone outside the quorum, all of them
+   together, per ledger.  Strangers share one budget so that no number of keys buys more answers,
+   and they do not share the members' so that they cannot starve one.")
+
+(defun history-admit-p (last-ms now-ms interval-ms)
+  "An answer is due: none given under this key (LAST-MS NIL), or the last INTERVAL-MS ago.  Pure."
+  (or (null last-ms) (>= (- now-ms last-ms) interval-ms)))
+
+(defun history-requester-key (rec author-xhex)
+  "The budget a ledger_history request from AUTHOR-XHEX (its Nostr key, x-only hex) draws on: the
+   member's own, or the ledger's one stranger budget.  (A member whose Nostr key is a DEP-04 delegate
+   is a stranger here.)"
+  (let* ((l (record-ledger rec))
+         (member (find author-xhex (append (lg:ledger-quorum-members l) (lg:ledger-next-quorum-members l))
+                       :key (lambda (m) (x-hex (lg:member-pubkey m))) :test #'string-equal)))
+    (if member
+        (values (concatenate 'string (record-id-hex rec) ":" (string-downcase author-xhex)) *history-member-interval-ms*)
+        (values (concatenate 'string (record-id-hex rec) ":stranger") *history-stranger-interval-ms*))))
+
 (defun handle-ledger-history (node event params)
   "DEP-04 ledger_history / DEP-11 §History Service: sequences from_sequence..to_sequence (at most
    *LEDGER-HISTORY-MAX*) of the ledger the request names, as base64 TLV updates.  Answered by its
@@ -2854,6 +2879,15 @@
          (from (w:jget params "from_sequence")) (to (w:jget params "to_sequence")))
     (when (and rec (not (record-fork-p rec))
                (or (record-owned-p rec) (ev:first-tag-value event "p")))
+      ;; One unauthenticated request made us encode, sign and publish up to 64 updates: answer each
+      ;; member at most once per *HISTORY-MEMBER-INTERVAL-MS*, everyone else together once per
+      ;; *HISTORY-STRANGER-INTERVAL-MS*; over budget, no answer at all (a refusal is a signed event too).
+      (multiple-value-bind (key interval) (history-requester-key rec (ev:event-pubkey event))
+        (let ((table (node-history-answers node)) (now (%now-ms)))
+          (unless (sb-ext:with-locked-hash-table (table)
+                    (when (history-admit-p (gethash key table) now interval)
+                      (setf (gethash key table) now)))
+            (return-from handle-ledger-history nil))))
       (if (not (and (integerp from) (>= from 0)))
           (respond node event nil :error "from_sequence must be a sequence")
           (let* ((tip (lg:ledger-sequence (record-ledger rec)))
@@ -4766,13 +4800,12 @@
                                     (disputed-reserves node base)
                                   (declare (ignore r sats operator collateral feerate))
                                   ;; A QuorumBegin whose rungs never confirmed named a vault that never
-                                  ;; existed: never "spent".  The dispute targets the vault that is.
+                                  ;; existed: never "spent".  And no confiscation either, of any vault,
+                                  ;; until P1 is ruled (CONFISCATION-HELD-P): the dispute stays open, not
+                                  ;; concluded, re-judged every pass, and goes on once a rung confirms.
                                   (when (eq status :never-confirmed)
-                                    (let ((line (format nil "the rungs of QuorumBegin~p ~{~a~^, ~} never confirmed: its vault never existed; the dispute targets ~a:~a, unspent (P1 open)"
-                                                        (length skipped) (mapcar #'up:update-seq skipped) (txid-hex txid) vout)))
-                                      (unless (equal line (gethash (cons :vault id) (node-dispute-notes node)))
-                                        (setf (gethash (cons :vault id) (node-dispute-notes node)) line)
-                                        (log! node "dispute ~a: ~a" (subseq id 0 8) line))))
+                                    (return-from %drive-dispute
+                                      (note-dispute node id "~a" (hold-reason skipped txid vout))))
                                   (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))))))
             (cond
               ;; Nothing left to confiscate (a stranded rotation spent it): arming
@@ -6165,6 +6198,7 @@
 (defun arm-dispute (node fork &key seed replacement (round 1))
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
+  (let ((held (confiscation-held-p node (record-id-hex fork)))) (when held (fail "~a" held)))
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
     ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
@@ -6944,6 +6978,25 @@
                      return (values qbu (if (zerop i) :named :never-confirmed) (subseq qbs 0 i))
                    finally (return (values (first qbs) :spent nil)))))))
 
+(defun hold-reason (skipped txid vout)
+  (format nil "holding: the rungs of QuorumBegin~p ~{~a~^, ~} never confirmed (vault ~a:~a still unspent); waiting for the recorded rotation to complete, P1 open"
+          (length skipped) (mapcar #'up:update-seq skipped) (txid-hex txid) vout))
+
+(defun confiscation-held-p (node id-hex)
+  "C3 hold (docs/REPLICA-GAPS.md): while the governing QuorumBegin's rungs never confirmed
+   (LIVE-VAULT-QUORUM-BEGIN :NEVER-CONFIRMED) we arm, propose, sign and broadcast no confiscation
+   of ID-HEX.  Confiscating the vault that exists would pay the ledger at its fork point (which
+   counts exits and dormancy outputs settled only in the rungs that never existed), with armers
+   and voters of another quorum than its script's, and race the operator completing the recorded
+   rotation; confiscating the vault the ledger names spends an outpoint that never existed.
+   Which is right is P1.  A string saying why, or NIL."
+  (let ((rec (find-record node id-hex)))
+    (when (and rec (not (record-fork-p rec)) (node-chain-fn node))
+      (multiple-value-bind (r txid vout sats operator collateral feerate status skipped)
+          (ignore-errors (disputed-reserves node rec))
+        (declare (ignore r sats operator collateral feerate))
+        (and (eq status :never-confirmed) (hold-reason skipped txid vout))))))
+
 (defun %disputed-reserves (node rec &key (resolve t))
   (let* ((open (record-latest rec :ledger-open))
          (operator (and open (op:field (op:update-op open) :operator-id)))
@@ -7172,7 +7225,7 @@
   "Broadcast the rung of our assembled confiscation of ID-HEX that the schedule names (a BIP-125
    replacement of the one below), while no rung has confirmed.  Returns the rung index, or NIL."
   (destructuring-bind (&optional rungs h-c) (gethash (cons (node-pubkey node) id-hex) *confiscation-ladders*)
-    (when (and rungs (node-chain-fn node)
+    (when (and rungs (node-chain-fn node) (not (confiscation-held-p node id-hex))
                (notany (lambda (r) (let ((info (funcall (node-chain-fn node) (btx:tx-txid r) 0)))
                                      (and info (plusp (or (getf info :confirmations) 0)))))
                        rungs))
@@ -7185,6 +7238,7 @@
    the relay (confiscation_sign), assemble each rung that reaches the tier's threshold, and
    broadcast the one the schedule names (DEP-03 §Confiscation ladder).  Returns (values tx
    lottery), TX rung 0."
+  (let ((held (confiscation-held-p node id-hex))) (when held (fail "~a" held)))
   (multiple-value-bind (tx lottery prevouts reserves tier-index rungs) (build-confiscation node id-hex :respectful respectful :fee fee)
     (setf fee (- (reduce #'+ prevouts :key #'car) (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
     (let* ((leaf (nth tier-index (rs:reserves-leaves reserves)))
@@ -7718,6 +7772,7 @@
         (let* ((proposed (progn
                            ;; ADVERSARY :hold-arm — holding our arm, we sign no confiscation either.
                            (when (getf (node-adversary node) :hold-arm) (fail "holding our arm (:hold-arm)"))
+                           (let ((held (confiscation-held-p node id))) (when held (fail "~a" held)))
                            (btx:parse-tx (bw:make-reader (hex->bytes (or (w:jget params "unsigned_tx") (w:jget params "tx_hex") (fail "no unsigned_tx")))))))
                ;; DEP-03: the fee is the rule's and the shape our own dispute's reason, never the proposer's.
                (fee nil)

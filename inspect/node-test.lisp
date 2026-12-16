@@ -405,7 +405,7 @@
                           (list b c d)))))
         ;; --- Confiscation, built by b, signed by the recovery quorum over the relay.
         (multiple-value-bind (ctx lottery)
-            (handler-case (nd:confiscate b id)
+            (handler-case (nd::confiscate b id)
               (error (e) (format t "      confiscate failed: ~a~%      c log: ~{~a~^ | ~}~%      d log: ~{~a~^ | ~}~%" e (reverse (nd:node-log c)) (reverse (nd:node-log d))) (error e)))
           (check "confiscation spends the reserves via tier 0 (verified under consensus)" (and ctx t))
           (check-equal "punitive: the lottery output, then the anchor" (length (btx:tx-outputs ctx)) 2)
@@ -1069,7 +1069,7 @@
         ;; A too-small declaration is refused by the cosigners' rebuild.
         (let ((short (nd:make-node :priv (tk 88888888888888888888) :bus bus :height-fn hf :chain-fn cf)))
           (declare (ignore short)))
-        (multiple-value-bind (ctx lottery) (nd:confiscate b id)
+        (multiple-value-bind (ctx lottery) (nd::confiscate b id)
           (declare (ignore lottery))
           (check "confiscation signed with collateral checks passing" (and ctx t))
           (dolist (m (list b c d)) (nd:publish-reveal m id))
@@ -4200,9 +4200,11 @@
     (check-equal "d's replica holds what it cosigned" (lg:ledger-sequence (nd:record-ledger rd)) (1+ n))
     (check "and the chase is forgotten" (null (gethash id (nd::node-cosigned-ahead d))))
     ;; ledger_history refuses nonsense and is capped
+    (clrhash (nd::node-history-answers a))   ; the budget is tested on its own, below
     (let ((rs (nd::send-request d id "ledger_history" (w:json-object "from_sequence" "x") :want 1 :timeout 2
                                 :extra-tags (list (list "p" (nd::x-hex (nd:node-pubkey a)))))))
       (check "a from_sequence that is not a sequence is refused" (and rs (not (w:jget (first rs) "success")))))
+    (clrhash (nd::node-history-answers a))
     (let* ((rs (nd::send-request d id "ledger_history" (w:json-object "from_sequence" 0 "to_sequence" 100000) :want 1 :timeout 2
                                  :extra-tags (list (list "p" (nd::x-hex (nd:node-pubkey a))))))
            (items (and rs (w:jget (first rs) "result" "updates"))))
@@ -4319,6 +4321,110 @@
         (let ((r (resolved)))
           (check-equal "no vault unspent: spent" (eighth r) :spent)
           (check-bytes "named: the latest's rung 0, as before" (second r) (first rungs)))))))
+
+;;; C3 hold: while the governing QuorumBegin's rungs never confirmed, no confiscation of any vault
+;;; (P1 open).  The hazard is concrete: an exit due at the rotation is settled only in its rungs, so
+;;; the ledger at the fork point no longer owes it, and a confiscation built from it would not pay
+;;; that depositor.  Once a rung confirms (it pays the exit), the dispute goes on.
+(defun %capture-respond (node thunk)
+  "Call THUNK; NODE's last respond as (success error)."
+  (let ((answer nil))
+    (sb-int:encapsulate 'nd::respond 'capture
+                        (lambda (f n request success &rest kw)
+                          (when (eq n node) (setf answer (list success (getf kw :error))))
+                          (apply f n request success kw)))
+    (unwind-protect (funcall thunk) (sb-int:unencapsulate 'nd::respond 'capture))
+    answer))
+
+(with-gate ("C3 hold: no arm, proposal, signature or broadcast while the rotation never executed; resumed once a rung confirms")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111171) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (b (nd:make-node :priv (tk 22222222222222222272) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333373) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444474) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:c3hold" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (w (nd:make-wallet :priv (tk 77777777777777777771) :bus bus))
+         (addr1 (cl-consensus.encoding:segwit-encode "bcrt" 0 (u:sha256 (hx "c3a1"))))
+         (unspent (make-hash-table :test #'equalp))
+         (broadcasts 0))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "c3e0")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+    (let ((dep (nd:wallet-open-deposit w id)))
+      (nd:credit-onchain a la dep 3000000 :txid (u:sha256 (hx "c3c1")))
+      (nd:wallet-exit w id dep 1000000 addr1 :height *height*))
+    (let* ((rb (nd:find-record b id))
+           (owed-before (lg:total-obligations (nd:record-ledger rb))))
+      (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+      (nd:rotate-vault a la :timeout 20)
+      (nd:begin-quorum a la)
+      (let* ((qbs (nd::record-updates-of rb :quorum-begin))
+             (qb2 (op:update-op (first qbs))) (qb1 (op:update-op (second qbs)))
+             (rungs (fr:rotation-rungs qb2))
+             (old (list (op:field qb1 :new-outpoint-txid) (op:field qb1 :new-outpoint-vout))))
+        (check "the rotating QuorumBegin settles the due exit" (op:field qb2 :exit-outputs))
+        (check-equal "negative control (the hazard): the ledger after it no longer owes the exit"
+                     (- owed-before (lg:total-obligations (nd:record-ledger rb))) 1000000)
+        ;; the rotation never executed: the old vault is unspent, no rung exists
+        (setf (gethash old unspent) (list :value-sats 39000 :confirmations 10))
+        (setf (nd::node-chain-fn b) (lambda (txid vout &optional (mempool t)) (declare (ignore mempool))
+                                      (gethash (list txid vout) unspent))
+              (nd::node-broadcast-fn b) (lambda (bytes) (declare (ignore bytes)) (incf broadcasts) t))
+        (check "held" (nd::confiscation-held-p b id))
+        (let ((nd::*drive-dispute-on-enter* nil))
+          (nd:enter-dispute b rb (lg:ledger-sequence (nd:record-ledger rb)) :reason "test"))
+        (let ((fork (nd:find-fork b id (nd:node-pubkey b))))
+          (check "b disputes" fork)
+          (nd::drive-dispute b fork)
+          (let ((note (gethash id (nd::node-dispute-notes b))))
+            (check "the drive holds, and says why" (and note (search "holding" note) (search "P1 open" note)) note)
+            (check "not concluded, not 'reserves spent'" (not (or (search "concluded" note) (search "reserves spent" note)))))
+          (check "no arm" (null (nd::fork-op fork :dispute-armed)))
+          (check "no pledge" (notany (lambda (v) (equal v id)) (alexandria:hash-table-values (nd::node-pledges b))))
+          (check-signals "arming by hand is refused" nd:node-error
+            (nd::arm-dispute b fork :replacement (list (u:sha256 (hx "c3b0")) 0 10000000)))
+          (check-signals "proposing is refused" nd:node-error (nd::confiscate b id))
+          (let ((answer (%capture-respond b (lambda ()
+                                              (nd::handle-confiscation-sign
+                                               b (w:request-event (nd::node-keypair c) id "confiscation_sign" (w:json-object "unsigned_tx" "00"))
+                                               (w:json-object "unsigned_tx" "00"))))))
+            (check "a confiscation_sign is refused" (and answer (not (first answer)) (search "holding" (second answer))) answer))
+          (check-equal "nothing broadcast" broadcasts 0)
+          (check-equal "no confiscation signed" (gethash id (nd::node-signed-confiscations b)) nil)
+          ;; drive again: still held (re-judged each pass), still nothing
+          (nd::drive-dispute b fork)
+          (check "a second pass still holds" (search "holding" (gethash id (nd::node-dispute-notes b))))
+          ;; rung 1 confirms (it pays the exit): the old vault is spent by it
+          (remhash old unspent)
+          (setf (gethash (list (second rungs) 0) unspent) (list :value-sats 38500 :confirmations 1))
+          (check "no longer held" (null (nd::confiscation-held-p b id)))
+          (nd::drive-dispute b fork)
+          (let ((note (gethash id (nd::node-dispute-notes b))))
+            (check "the dispute resumes: on to arming" (and note (not (search "holding" note))
+                                                            (or (search "waiting for collateral" note) (search "armed" note)))
+                   note)))))))
+
+(with-gate ("ledger_history: answers are budgeted per member, strangers share one budget and cannot starve a member")
+  (multiple-value-bind (a d la id) (%gap-setup "c1f")
+    (declare (ignore la))
+    (let* ((stranger (nd:make-node :priv (tk 99999999999999999991) :bus (nd::node-bus a) :height-fn (lambda () *height*)))
+           (to-a (list (list "p" (nd::x-hex (nd:node-pubkey a)))))
+           (ask (lambda (n) (nd::send-request n id "ledger_history" (w:json-object "from_sequence" 0) :want 1 :timeout 0.3 :extra-tags to-a))))
+      (check "pure gate: none given yet" (nd::history-admit-p nil 5 2000))
+      (check "pure gate: inside the interval, no" (not (nd::history-admit-p 1000 2999 2000)))
+      (check "pure gate: at the interval, yes" (nd::history-admit-p 1000 3000 2000))
+      (check "a stranger's first request is answered" (funcall ask stranger))
+      (check "its second, at once, is not" (null (funcall ask stranger)))
+      (check "nor five more (well inside its interval)" (notany #'identity (loop repeat 5 collect (funcall ask stranger))))
+      (check "a member is still answered while the stranger spams" (funcall ask d))
+      (check "the member's own second, at once, is not" (null (funcall ask d)))
+      (setf (gethash (concatenate 'string id ":" (string-downcase (nd::x-hex (nd:node-pubkey d)))) (nd::node-history-answers a))
+            (- (nd::%now-ms) nd::*history-member-interval-ms*))
+      (check "after its interval, the member is answered again" (funcall ask d))
+      ;; negative control: no stranger budget, and the stranger is answered every time
+      (let ((nd::*history-stranger-interval-ms* 0))
+        (check "negative control: unbudgeted, every stranger request is answered"
+               (every #'identity (loop repeat 3 collect (funcall ask stranger))))))))
 
 ;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
 ;; 2026-12-12, unexecuted).
