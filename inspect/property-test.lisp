@@ -128,19 +128,37 @@
     (check "the generator exercises refusals too" (> refused 50))
     (check "every rejection is a typed ledger error" (loop for k being the hash-keys of kinds always (keywordp k)))))
 
-(with-gate ("reference quirk: FeeCollect from locked funds lets a later completion mint obligations")
-  ;; Documented in UPSTREAM-NOTES: FeeCollect uses saturating subtraction on the
-  ;; whole balance, ignoring locked_balance.  Our fold mirrors it.
-  (let* ((l (lg:make-ledger)) (d (op:deposit-id "q")))
-    (lg:apply-operation l (list :type :ledger-open :operator-id (up:compressed-pubkey (tk 7)) :reserves-id "g" :genesis-block 0 :reserves-amount 1000000000 :collateral-amount 0))
-    (lg:apply-operation l (list :type :deposit-open :deposit-id d :descriptor "q" :receive-requires-sig nil))
-    (lg:apply-operation l (list :type :onchain-credit :txid (rbytes 32) :vout 0 :deposit-id d :amount 1000 :funding-address "x"))
-    (lg:apply-operation l (list :type :invoice-lock :deposit-id d :amount 800 :payment-id (rbytes 32) :sequence-number 1 :nonce 1 :expiry 9 :witness '() :fee 0))
-    (lg:apply-operation l (list :type :fee-collect :deposit-id d :amount 900 :block-height 1))
-    (check-equal "the fold lets FeeCollect take locked funds (balance 100 < locked 800)"
-                 (list (lg:deposit-balance (lg:find-deposit l d)) (lg:deposit-locked-balance (lg:find-deposit l d))) '(100 800))
-    (check "locked > balance: the invariant a conforming ledger keeps is already broken"
-           (> (lg:deposit-locked-balance (lg:find-deposit l d)) (lg:deposit-balance (lg:find-deposit l d))))))
+(with-gate ("the ledger's accounts: what no lock, fee or close may do")
+  ;; FeeCollect took locked funds and a later completion minted them (UPSTREAM-NOTES 6); the same
+  ;; shortfall came from a failed lock's fixed fee, and closing a deposit forgot its locks and nonces.
+  (let* ((l (lg:make-ledger)) (d (op:deposit-id "q")) (e (op:deposit-id "r")) (pre (rbytes 32)) (tid (rbytes 32)) (pay (rbytes 32)) (lg::*block-height* 10))
+    (flet ((ap (&rest o) (lg:apply-operation l o))
+           (pair (id) (let ((x (lg:find-deposit l id))) (list (lg:deposit-balance x) (lg:deposit-locked-balance x)))))
+      (ap :type :ledger-open :operator-id (up:compressed-pubkey (tk 7)) :reserves-id "g" :genesis-block 0 :reserves-amount 2000 :collateral-amount 0)
+      (dolist (x (list (cons d "q") (cons e "r")))
+        (ap :type :deposit-open :deposit-id (car x) :descriptor (cdr x) :receive-requires-sig nil :transfer-fees (op:make-transfer-fees :fixed-msats 500 :rate-bps 0)))
+      (ap :type :onchain-credit :txid (rbytes 32) :vout 0 :deposit-id d :amount 1000 :funding-address "x")
+      (check-signals "an InvoiceCredit past the reserves is refused" lg:ledger-error
+        (ap :type :invoice-credit :payment-hash (rbytes 32) :deposit-id d :amount 1001 :invoice-id "i" :sequence-number 1))
+      (ap :type :transfer-lock :transfer-nonce (rbytes 32) :source-deposit-id d :destination-deposit-id e :amount 800 :fee 0
+          :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 pre))) :timeout-height 100 :transfer-id tid :nonce 1 :expiry 90 :witness '())
+      (check-signals "a second lock under an open transfer's id is refused" lg:ledger-error
+        (ap :type :transfer-lock :transfer-nonce (rbytes 32) :source-deposit-id d :destination-deposit-id e :amount 1 :fee 0
+            :completion-script "sha256(00)" :timeout-height 100 :transfer-id tid :nonce 2 :expiry 90 :witness '()))
+      (check-signals "FeeCollect takes nothing that is locked" lg:ledger-error (ap :type :fee-collect :deposit-id d :amount 201 :block-height 10))
+      (check-signals "FeeCollect at a height past its update's is refused" lg:ledger-error (ap :type :fee-collect :deposit-id d :amount 1 :block-height 11))
+      (check-signals "a FeeChange the deposit never negotiated is refused" lg:ledger-error
+        (ap :type :fee-change :deposit-id d :new-fees (op:make-fees :annualized-bps 1) :effective-block 5000))
+      (ap :type :invoice-lock :deposit-id d :amount 100 :payment-id pay :sequence-number 1 :nonce 3 :expiry 90 :witness '() :fee 0)
+      (ap :type :invoice-fail :deposit-id d :payment-id pay :sequence-number 1)
+      (check-equal "a failed lock's fixed fee stops at what is available" (pair d) '(800 800))
+      (check-signals "the deposit a transfer will pay cannot close" lg:ledger-error (ap :type :deposit-close :deposit-id e))
+      (ap :type :transfer-complete :transfer-id tid :script-witness (list pre))
+      (check-equal "the transfer still pays in full" (list (pair d) (pair e)) '((0 0) (800 0)))
+      (ap :type :deposit-close :deposit-id d)
+      (ap :type :deposit-open :deposit-id d :descriptor "q" :receive-requires-sig nil)
+      (check "a deposit closed and opened again remembers its live nonces"
+             (and (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 10) (not (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 91)))))))
 
 (with-gate ("property: replay is deterministic and errors leave state untouched")
   (let ((bad 0))

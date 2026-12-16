@@ -371,6 +371,8 @@
   (confiscation-txid nil)           ; DEP-06: the confiscation a custody change followed (DisputeAcquire)
   (quorum-at-fork '())              ; the quorum at the fork point (DisputeEnter), which a fork's records are judged by
   (arm-commitment nil)              ; the commitment_hash of this fork's DisputeArmed, which a re-arm must repeat (DEP-03)
+  ;; DEP-17 §nonce and expiry: a closed deposit's live nonces, by id, for when it is opened again
+  (closed-nonces (make-hash-table :test #'equalp))
   (disputant nil))                  ; the author of the fork's DisputeEnter (*UPDATE-OPERATOR*), NIL when unknown
 
 (defun make-ledger () (%make-ledger))
@@ -393,11 +395,51 @@
   (%unlock d amount)
   (setf (deposit-balance d) (max 0 (- (deposit-balance d) amount))))
 (defun %charge-fixed (ledger d)
-  "On a failed lock the deposit pays its fixed transfer fee, capped at its balance."
-  (let ((charged (min (op:transfer-fees-fixed-msats (deposit-transfer-fees d)) (deposit-balance d))))
+  "On a failed lock the deposit pays its fixed transfer fee, capped at what it has available: what
+   its other locks reserve is promised to their recipients (DEP-07 §Fee on Failure)."
+  (let ((charged (min (op:transfer-fees-fixed-msats (deposit-transfer-fees d)) (deposit-available-balance d))))
     (decf (deposit-balance d) charged)
     (incf (ledger-fees-accumulated ledger) charged)))
 (defvar *block-height* 0 "The block height of the update being applied (for descriptor snapshots).")
+
+(defun deposit-in-flight-p (ledger id)
+  "Some open lock draws on deposit ID or will pay it: a transfer either way, an invoice, a
+   withdrawal or an exit (DEP-08: DepositClose needs none)."
+  (flet ((names (table &rest keys)
+           (loop for p being the hash-values of table
+                 thereis (some (lambda (k) (equalp (getf p k) id)) keys))))
+    (or (names (ledger-pending-transfers ledger) :source :destination)
+        (names (ledger-open-invoice-locks ledger) :deposit-id)
+        (names (ledger-pending-withdrawals ledger) :deposit-id)
+        (names (ledger-pending-exits ledger) :deposit-id))))
+
+(defun %free-lock-id (table id kind)
+  "A lock's id names no open lock: a second under one id would replace the record of the first,
+   whose money nothing could then settle or release."
+  (when (gethash id table) (fail :lock-exists (format nil "~(~a~) ~a is still open" kind (bytes->hex id)))))
+
+(defun %keep-nonces (ledger d)
+  "Deposit D closes.  The signatures it accepted stay spent until they expire (DEP-17 §nonce and expiry),
+   or closing and reopening it would let the operator play one again."
+  (let ((live (if (plusp *block-height*) (nonce-set-prune (deposit-nonces d) *block-height*) (deposit-nonces d))))
+    (when (nonce-set-pairs live) (setf (gethash (deposit-id d) (ledger-closed-nonces ledger)) live))))
+(defun %recall-nonces (ledger d)
+  "Deposit D opens under an id that may have been open before."
+  (let ((kept (gethash (deposit-id d) (ledger-closed-nonces ledger))))
+    (when kept (setf (deposit-seen-nonces d) kept) (remhash (deposit-id d) (ledger-closed-nonces ledger)))))
+
+(defun fee-change-refusal (d new-fees effective height)
+  "NIL, or why deposit D's schedule may not change to NEW-FEES from block EFFECTIVE in an update at
+   HEIGHT (DEP-07 §FeeChange).  A deposit that negotiated no change keeps the schedule it opened with."
+  (let ((after (deposit-fee-change-after-blocks d)) (notice (deposit-fee-change-notice-blocks d))
+        (limit (deposit-fee-change-limit-bps d)) (fees (deposit-fees d)))
+    (flet ((beyond (old new) (> (* 10000 (abs (- new old))) (* limit old))))
+      (cond ((not (and after notice limit)) "the deposit negotiated no fee change")
+            ((< height (+ (deposit-opened-at-block d) after)) (format nil "before block ~a" (+ (deposit-opened-at-block d) after)))
+            ((< effective (+ height notice)) (format nil "effective ~a gives less than ~a blocks' notice" effective notice))
+            ((or (beyond (op:fees-annualized-bps fees) (op:fees-annualized-bps new-fees))
+                 (beyond (op:fees-annualized-msats fees) (op:fees-annualized-msats new-fees)))
+             (format nil "more than ~a bps of the current fees" limit))))))
 (defvar *update-seq* 0 "The sequence of the update being applied.")
 (defvar *update-operator* nil "The operator_id of the update being applied (NIL: an operation applied bare).")
 
@@ -634,6 +676,7 @@
   (let ((d (make-deposit :id (getf e :deposit-id) :descriptor (getf e :descriptor) :opened-at-block *block-height*
                          :last-fee-assessment *block-height* :last-activity-block *block-height*
                          :last-signed-activity *block-height*)))
+    (%recall-nonces ledger d)
     (when (getf e :fees) (setf (deposit-fees d) (getf e :fees)))
     (setf (gethash (getf e :deposit-id) (ledger-deposits ledger)) d)))
 
@@ -969,6 +1012,7 @@
          (let ((d (make-deposit :id id :descriptor (f :descriptor) :opened-at-block *block-height*
                                 :last-fee-assessment (if (zerop *block-height*) (ledger-genesis-block ledger) *block-height*)
                                 :last-activity-block *block-height* :last-signed-activity *block-height*)))
+           (%recall-nonces ledger d)
            (when (f :fees) (setf (deposit-fees d) (f :fees)))
            (when (f :transfer-fees) (setf (deposit-transfer-fees d) (f :transfer-fees)))
            (setf (deposit-receive-requires-sig d) (f :receive-requires-sig)
@@ -979,9 +1023,14 @@
       (:deposit-close
        (let ((d (find-deposit ledger (f :deposit-id))))
          (when (plusp (deposit-balance d)) (fail :non-zero-balance (deposit-balance d)))
+         (when (deposit-in-flight-p ledger (f :deposit-id)) (fail :deposit-in-flight (bytes->hex (f :deposit-id))))
+         (%keep-nonces ledger d)
          (remhash (f :deposit-id) (ledger-deposits ledger))))
       (:fee-change
        (let ((d (gethash (f :deposit-id) (ledger-deposits ledger))))
+         (when d
+           (let ((why (fee-change-refusal d (f :new-fees) (f :effective-block) *block-height*)))
+             (when why (fail :fee-change why))))
          (when d (setf (deposit-pending-fee-change d) (cons (f :new-fees) (f :effective-block))))))
       (:deposit-key-rotate
        (let ((d (gethash (f :deposit-id) (ledger-deposits ledger))))
@@ -1000,6 +1049,7 @@
          (setf (gethash (f :payment-hash) (ledger-credited-payments ledger)) t)))
       (:invoice-lock
        (let* ((d (find-deposit ledger (f :deposit-id))) (fee (or (f :fee) 0)))
+         (%free-lock-id (ledger-open-invoice-locks ledger) (f :payment-id) :payment)
          (%lock d (+ (f :amount) fee))
          (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (f :payment-id) (ledger-open-invoice-locks ledger))
@@ -1038,6 +1088,7 @@
        (%credit (find-deposit ledger (f :deposit-id)) (f :amount)))
       (:onchain-lock
        (let ((d (find-deposit ledger (f :deposit-id))))
+         (%free-lock-id (ledger-pending-withdrawals ledger) (f :withdrawal-id) :withdrawal)
          (%lock d (+ (f :amount) (f :fee-sats)))
          (note-nonce d (f :nonce) (f :expiry))
          (setf (gethash (f :withdrawal-id) (ledger-pending-withdrawals ledger))
@@ -1062,10 +1113,16 @@
       (:fee-collect
        (let ((d (gethash (f :deposit-id) (ledger-deposits ledger))))
          (when d
+           ;; DEP-07: the collection's height is no later than the update's, or periods that have not
+           ;; passed are billed; and it takes only what no lock reserves, booking what it takes.
+           (when (and (plusp *block-height*) (> (f :block-height) *block-height*))
+             (fail :fee-collect (format nil "height ~a is past the update's ~a" (f :block-height) *block-height*)))
+           (when (> (f :amount) (deposit-available-balance d))
+             (fail :fee-collect (format nil "~a exceeds the available ~a" (f :amount) (deposit-available-balance d))))
            (let ((pending (deposit-pending-fee-change d)))
              (when (and pending (>= (f :block-height) (cdr pending)))
                (setf (deposit-fees d) (car pending) (deposit-pending-fee-change d) nil)))
-           (setf (deposit-balance d) (max 0 (- (deposit-balance d) (f :amount)))
+           (setf (deposit-balance d) (- (deposit-balance d) (f :amount))
                  (deposit-last-fee-assessment d) (f :block-height))
            (incf (ledger-fees-accumulated ledger) (f :amount)))))
       (:quorum-add-member
@@ -1322,6 +1379,8 @@
       (:transfer-lock
        (let* ((d (find-deposit ledger (f :source-deposit-id)))
               (total (+ (f :amount) (f :fee))))
+         (%free-lock-id (ledger-pending-transfers ledger) (f :transfer-id) :transfer)
+         (find-deposit ledger (f :destination-deposit-id))   ; someone to pay
          (when (< (deposit-available-balance d) total)
            (fail :insufficient-balance (format nil "available ~a, need ~a" (deposit-available-balance d) total)))
          (incf (deposit-locked-balance d) total)
