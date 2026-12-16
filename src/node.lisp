@@ -3876,16 +3876,38 @@
         (and (> after before) (> after cap)
              (format nil "~a refused: ~a msat would be held for deposits that do not hold as much, the most is ~a" what after cap)))))
 
+;;; An offer paid again and again (2026-12-16).  Every output that pays an offer's address by its
+;;; deadline is owed its own credit (DEP-10 §Completion) and convicts us uncredited (DEP-06), while
+;;; a promise holds its maximum once.  Whoever held one offer paid it until the credits filled the
+;;; reserves, then once more: we could not credit that payment, our members disputed us on it, and
+;;; the confiscation paid the payer back.  What DEP-06 judges is that an OnchainCredit names the
+;;; output, not its amount.  So a payment the room cannot hold in full is credited what the room
+;;; holds, and one it cannot hold at all is credited 1 msat out of a slack that nothing else may
+;;; take: promises and our own credits stop *REPEAT-CREDIT-SLACK-MSAT* short of the reserves.  The
+;;; rest of such a payment stays with us on the chain, owed back to its payer by hand (logged);
+;;; nothing here refunds it.  The slack is that many payments nobody was promised.
+(defparameter *repeat-credit-slack-msat* 1000
+  "Room, in msat, kept from every promise and direct credit, for the 1 msat credits that answer
+   payments the ledger has no room for.")
+
+(defun promisable-reserves (ledger)
+  "LEDGER's reserves less the slack kept for payments nobody was promised."
+  (max 0 (- (lg:ledger-reserves-amount ledger) *repeat-credit-slack-msat*)))
+
 (defun check-promise-room (node rec deposit-id amount-msats what &key owner blocks-valid)
   "Fail unless we may promise AMOUNT-MSATS to DEPOSIT-ID on REC (PROMISE-POLICY-REFUSAL).  A ledger
    the fold does not hold to its reserves is held only to the offer lifetime."
   (let* ((ledger (record-ledger rec))
          (why (if (lg::%reserves-bind-p ledger)
-                  (promise-policy-refusal
-                   :what what :reserves (lg:ledger-reserves-amount ledger) :owed (lg:total-obligations ledger)
-                   :accepted (accepted-msats node rec) :open (open-promises node rec)
-                   :balance-of (lambda (id) (let ((d (gethash id (lg:ledger-deposits ledger)))) (if d (lg:deposit-balance d) 0)))
-                   :deposit deposit-id :amount amount-msats :owner owner :blocks-valid blocks-valid)
+                  ;; The slack stays free: the reserves a promise may count on are that much less.  The
+                  ;; share left to unbacked promises is of the whole free room, as the shared vector has it.
+                  (or (and (not (and blocks-valid (> blocks-valid *max-offer-blocks*)))
+                           (promise-refusal (promisable-reserves ledger) (lg:total-obligations ledger) (promised-msats node rec) amount-msats what))
+                      (promise-policy-refusal
+                       :what what :reserves (lg:ledger-reserves-amount ledger) :owed (lg:total-obligations ledger)
+                       :accepted (accepted-msats node rec) :open (open-promises node rec)
+                       :balance-of (lambda (id) (let ((d (gethash id (lg:ledger-deposits ledger)))) (if d (lg:deposit-balance d) 0)))
+                       :deposit deposit-id :amount amount-msats :owner owner :blocks-valid blocks-valid))
                   (and blocks-valid (> blocks-valid *max-offer-blocks*)
                        (format nil "~a refused: open for ~a blocks, the most is ~a" what blocks-valid *max-offer-blocks*)))))
     (when why (fail "~a" why))))
@@ -3894,7 +3916,7 @@
   "An operator's own credit (the control socket's) must leave room for what it has promised."
   (let* ((ledger (record-ledger rec))
          (why (and (lg::%reserves-bind-p ledger)
-                   (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
+                   (promise-refusal (promisable-reserves ledger) (lg:total-obligations ledger)
                                     (promised-msats node rec) amount-msats "credit"))))
     (when why (fail "~a" why))))
 
@@ -4002,7 +4024,18 @@
       (error 'offer-refused :format-control "funding confirmed after the offer's deadline ~a" :format-arguments (list (getf offer :deadline))))
     (when (< sats (getf offer :min))
       (error 'offer-refused :format-control "funding ~a sats below the minimum ~a" :format-arguments (list sats (getf offer :min))))
-    (let ((msat (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)))
+    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id))
+           (ledger (record-ledger rec))
+           ;; what the ledger can still take once every other promise is kept: this offer's own
+           ;; maximum is held while it is open, and is this payment's to use
+           (room (if (lg::%reserves-bind-p ledger)
+                     (- (promisable-reserves ledger) (lg:total-obligations ledger)
+                        (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
+                     full))
+           (msat (if (<= full room) full (max 1 room))))
+      (when (< msat full)
+        (log! node "offer ~a: payment ~a:~a credited ~a msat of ~a: the ledger has no room for more; ~a msat of it are owed back to its payer on the chain"
+              (subseq (bytes->hex offer-id) 0 16) (subseq (txid-hex txid) 0 16) vout msat full (- (* 1000 sats) msat)))
       (unless (gethash id (lg:ledger-deposits (record-ledger rec)))
         (append-operation node rec (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
                                          :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil)))
