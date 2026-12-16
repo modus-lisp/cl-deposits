@@ -3733,14 +3733,21 @@
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
-                    (confirmed (loop for b in rungs
-                                     thereis (and b (let ((info (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))))
-                                                      (and info (>= (or (getf info :confirmations) 0) 1)))))))
-               (if confirmed
-                   (remhash rung0 (node-inflight-rotations node))
+                    ;; by its new vault while that is unspent, and by the transaction itself: a rung
+                    ;; whose vault was spent on (the next rotation, a confiscation) is settled too
+                    (confs (loop for b in rungs
+                                 for txid = (and b (btx:tx-txid (btx:parse-tx (bw:make-reader b))))
+                                 maximize (max (or (and b (getf (ignore-errors (funcall (node-chain-fn node) txid 0)) :confirmations)) 0)
+                                               (or (and b (node-tx-confs-fn node) (ignore-errors (funcall (node-tx-confs-fn node) txid))) 0)))))
+               ;; The rungs are let go of only once one is settled: one that a reorganisation
+               ;; unconfirms is sent again, and so is the rung the schedule names by then.
+               (cond
+                 ((>= confs (acquisition-min-confs node)) (remhash rung0 (node-inflight-rotations node)))
+                 ((plusp confs))
+                 (t
                    (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
-                     (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
+                     (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
 
 (defvar *require-chain-view* t
   "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
@@ -3761,7 +3768,7 @@
          (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
     (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
       (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
-    (when acquire (check-acquisition-chain rec acquire))
+    (when acquire (check-acquisition-chain node rec acquire))
     (if (null (node-chain-fn node))
         (when *require-chain-view* (fail "not yet: no chain view to see the reserves outpoint in"))
         (let ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))   ; internal-order bytes
@@ -3885,8 +3892,11 @@
                 collect (list (getf offer :deposit-id) (* 1000 (min sats (getf offer :max))) (getf offer :by-owner))))))
 
 (defun accepted-msats (node rec)
+  "What REC must keep room for beside its promises: an outstanding DormancyAccept's total, and the
+   residue of a confiscation we took custody after and have not credited yet (DEP-06 §Residue)."
   (let ((ledger (record-ledger rec)))
-    (if (lg::accept-outstanding-p ledger (height node)) (getf (lg:ledger-dormancy-accept ledger) :total) 0)))
+    (+ (if (lg::accept-outstanding-p ledger (height node)) (getf (lg:ledger-dormancy-accept ledger) :total) 0)
+       (residue-held-msats node rec))))
 
 (defun promised-msats (node rec &key (now (get-universal-time)))
   "What REC's open promises could still add to its obligations, an outstanding DormancyAccept's
@@ -4074,6 +4084,11 @@
       (error 'offer-refused :format-control "funding confirmed after the offer's deadline ~a" :format-arguments (list (getf offer :deadline))))
     (when (< sats (getf offer :min))
       (error 'offer-refused :format-control "funding ~a sats below the minimum ~a" :format-arguments (list sats (getf offer :min))))
+    ;; What was paid before we took custody is the residue's to credit (DRIVE-RESIDUE), whole, where the
+    ;; room below may hold less of it.  Tried again here once the residue is settled.
+    (let ((acquire (record-latest rec :dispute-acquire)))
+      (when (and acquire (<= confirmed-height (up:update-block-height acquire)) (residue-pending-p node rec))
+        (fail "not yet: the payment is older than our custody, whose residue is not credited yet")))
     ;; Decided and committed as one step (2026-12-16: one payment was credited twice when a named
     ;; completion overlapped the watch).  Whether the output is credited already, and the room it
     ;; may take, were read before the append lock and never again under it, so two callers each
@@ -4239,7 +4254,8 @@
    (persisted) and tried again at each new block, without holding the scan back.  Returns how
    many outputs were credited."
   (let ((n 0) (read (node-block-outputs-fn node)))
-    (when read
+    ;; ADVERSARY :withhold-credit — an operator that leaves what its offers were paid uncredited
+    (when (and read (not (getf (node-adversary node) :withhold-credit)))
      (bt:with-lock-held ((node-offer-watch-lock node))
       (let* ((tip (height node))
              (last (- tip (1- (max 1 (or (node-min-confs node) 1)))))
@@ -4308,6 +4324,8 @@
 (defun dormancy-accept (node rec manifest offer-event-id total &key (expiry-blocks 288) premium-deposit source-ledger)
   "DEP-20 §8.3 receiver: accept a manifest.  Cosigners check its hash, our capacity and fee floors.
    Returns the signed update (its bytes go into the source's DormancyNotice)."
+  ;; the accept it took over may still wait for the credit of what the confiscation left (DEP-06 §Residue)
+  (when (residue-pending-p node rec) (fail "the residue of its confiscation is not credited yet"))
   (let ((hash (sha256 (op:encode-manifest manifest))))
     (multiple-value-bind (address spk) (accept-address node rec)
       (declare (ignore address))
@@ -4668,9 +4686,23 @@
                 ((gethash pid (lg:ledger-open-invoice-locks (record-ledger rec)))
                  (respond node event nil :error "payment pending; the lock stays until it settles or fails"))
                 (t (respond node event nil :error "payment failed; lock released"))))))
-    (append-operation node rec o)
+    ;; One payment per hash.  The Lightning node pays a hash once, so a second lock for it is a
+    ;; second debit for the one payment (and the ledger keeps one open lock per payment id: the
+    ;; first would be lost, its amount locked for good).  Refused before anything is locked: a
+    ;; hash with a lock open on any of our ledgers, or one the Lightning node already holds as
+    ;; in flight or paid; and nothing is locked while it cannot be asked.
+    (let ((pid (op:field o :payment-id)))
+      (when (or (gethash pid (node-ln-polling node))
+                (loop for r being the hash-values of (node-ledgers node)
+                        thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r)))))
+        (fail "this invoice is already being paid; its lock stays until it settles or fails"))
+      (case (handler-case (ln:ln-payment-record (node-ln node) pid)
+              (error (e) (fail (format nil "Lightning node unavailable: ~a" e))))
+        (:pending (fail "the operator's Lightning node is already paying this invoice"))
+        (:succeeded (fail "the operator's Lightning node has already paid this invoice"))))
     (let ((pid (op:field o :payment-id)) (outcome :pending) (preimage nil))
       (setf (gethash pid (node-ln-polling node)) t)
+      (append-operation node rec o)
       (unwind-protect
            (progn
              (handler-case
@@ -4683,7 +4715,12 @@
                                      (t (sleep 0.5))))))
                ;; Declined before any HTLC went out: nothing was sent, so the lock
                ;; can be released.
-               (ln:ln-refused (e) (log! node "pay refused: ~a" e) (setf outcome :failed))
+               ;; Unless the Lightning node holds the payment on record all the same (in flight,
+               ;; or paid), or cannot say: then its record decides, later.
+               (ln:ln-refused (e)
+                 (log! node "pay refused: ~a" e)
+                 (when (member (ignore-errors (ln:ln-payment-record (node-ln node) pid)) '(:unknown :failed))
+                   (setf outcome :failed)))
                ;; Anything else (a dropped socket, a status we could not read) says
                ;; nothing about whether the payment is in flight: keep the lock.
                (error (e) (log! node "pay ~a: ~a — the lock stays until it resolves" (subseq (bytes->hex pid) 0 8) e)))
@@ -4740,6 +4777,7 @@
       (setf (gethash hash (node-invoices node))
             (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time) :by-owner by-owner
                   :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
+      (save-invoices node)
       (let* ((operator-hash (tip-content-hash rec))
              (operator-sig (schnorr:schnorr-sign (node-priv node)
                                                  (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount operator-hash)
@@ -4799,18 +4837,67 @@
                                                            "cosigner_ledger_hash" (bytes->hex mlh)))))
         (error (e) (respond node event nil :error (princ-to-string e)))))))
 
+(defun invoices-file (node)
+  (and (node-data-dir node) (merge-pathnames "invoices.sexp" (node-data-dir node))))
+
+(defun save-invoices (node)
+  "Persist the invoices we issued and have not credited (write beside, rename).  They were kept
+   in memory only: a restart forgot every outstanding invoice, and one paid afterwards was never
+   credited.  Paid and uncredited convicts (DEP-06)."
+  (let ((f (invoices-file node)))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f))
+            (invoices (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                            collect (list :payment-hash (bytes->hex hash) :ledger (record-id-hex (getf inv :rec))
+                                          :deposit-id (bytes->hex (getf inv :deposit-id)) :amount (getf inv :amount)
+                                          :bolt11 (getf inv :bolt11) :created (getf inv :created)
+                                          :by-owner (getf inv :by-owner) :expiry (getf inv :expiry)))))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (let ((*print-readably* nil)) (prin1 invoices out))))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun load-invoices (node)
+  "Every invoice we issued and had not credited, back from disk, for the ledgers we still operate."
+  (let ((f (invoices-file node)))
+    (when (and f (probe-file f))
+      (dolist (i (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))
+        (ignore-errors
+         (let ((hash (hex->bytes (getf i :payment-hash))) (rec (find-record node (getf i :ledger))))
+           (when (and rec (record-owned-p rec) (not (record-fork-p rec)) (not (gethash hash (node-invoices node))))
+             (setf (gethash hash (node-invoices node))
+                   (list :rec rec :deposit-id (hex->bytes (getf i :deposit-id)) :amount (getf i :amount)
+                         :bolt11 (getf i :bolt11) :created (getf i :created) :by-owner (getf i :by-owner)
+                         :expiry (getf i :expiry))))))))))
+
 (defun credit-paid-invoices (node)
   "Ask the Lightning node about every outstanding invoice; credit the paid ones.
-   Returns the payment hashes credited."
-  (let ((credited '()))
+   Returns the payment hashes credited.  An invoice stays until it is credited: one the
+   Lightning node cannot be asked about, or will not vouch for, is asked about again."
+  (let ((credited '()) (changed nil))
     (when (node-ln node)
-      (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
-            when (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
-                   ;; Paid means at least the invoiced amount ARRIVED.  A status
-                   ;; without a received amount is not enough to credit on.
-                   (and (eq st :paid) received (>= received (getf inv :amount))))
+      (loop for (hash . inv) in (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                                      collect (cons hash inv))
+            when (gethash hash (lg:ledger-credited-payments (record-ledger (getf inv :rec))))
+              ;; Already on the ledger (credited before a restart that lost the note of it).
+              do (remhash hash (node-invoices node)) (setf changed t)
+            else when (handler-case
+                          (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
+                            ;; The Lightning node answers that nothing was paid to it, and it has
+                            ;; been expired for a while: it can no longer be paid.  Only then is
+                            ;; an invoice dropped; never because we could not ask.
+                            (when (and (member st '(:unpaid :unknown))
+                                       (> (get-universal-time)
+                                          (+ (or (getf inv :created) (get-universal-time)) (or (getf inv :expiry) 3600)
+                                             +invoice-grace-seconds+)))
+                              (remhash hash (node-invoices node)) (setf changed t))
+                            ;; Paid means at least the invoiced amount ARRIVED.  A status
+                            ;; without a received amount is not enough to credit on.
+                            (and (eq st :paid) received (>= received (getf inv :amount))))
+                        (error (e) (log! node "invoice ~a: ~a" (subseq (bytes->hex hash) 0 8) e) nil))
               do (handler-case
                      (let ((rec (getf inv :rec)))
+                       (setf changed t)
                        (append-operation node rec
                                          (list :type :invoice-credit :payment-hash hash :deposit-id (getf inv :deposit-id)
                                                :amount (getf inv :amount)
@@ -4819,6 +4906,7 @@
                        (push hash credited)
                        (remhash hash (node-invoices node)))
                    (error (e) (log! node "credit ~a: ~a" (subseq (bytes->hex hash) 0 8) e)))))
+    (when changed (save-invoices node))
     credited))
 
 (defun fail-expired-transfers (node &key (per-ledger 20))
@@ -5396,7 +5484,7 @@
     (or (null rungs) (null (node-tx-confs-fn node))
         (some (lambda (txid) (rung-confirmed-p node txid)) rungs))))
 
-(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed (a confirmation is final enough here).")
+(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed ACQUISITION-MIN-CONFS deep: not asked of again.")
 (defvar *unconfirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txid -> when last seen unconfirmed: asked again after 60 s.")
 
 (defun rung-confirmed-p (node txid)
@@ -5404,9 +5492,12 @@
       (let ((seen (gethash txid *unconfirmed-rungs*)))
         (unless (and seen (< (- (get-universal-time) seen) 60))
           (let ((c (ignore-errors (funcall (node-tx-confs-fn node) txid))))
-            (if (and c (plusp c))
-                (progn (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
-                (progn (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
+            ;; DEP-05/06 judge "confirmed" in our best chain as it is now: one confirmation answers,
+            ;; and only a settled one is remembered, so a reorganisation takes the answer back.
+            (cond ((and c (>= c (acquisition-min-confs node)))
+                   (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
+                  ((and c (plusp c)) (remhash txid *unconfirmed-rungs*) t)
+                  (t (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
 
 (defun reestablishing-quorum-begin (node rec last-valid-seq &key (on-spend t))
   "The newest QuorumBegin of REC after LAST-VALID-SEQ (a re-establishment of the quorum after
@@ -7996,7 +8087,10 @@
   (apply #'fr:verify-proof proof
          ;; no chain view: trust our own tip for an anchor
          :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
-         :output-in-block (chain-outputs node) args))
+         :output-in-block (chain-outputs node)
+         (if (and (eq (getf proof :type) :unhonoured-obligation) (not (getf args :records)))
+             (list* :records (held-obligation-records node (getf proof :ledger-id)) args)
+             args)))
 
 (defun verify-received-proof (node proof)
   "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check; DEP-03 §Grounded
@@ -8333,10 +8427,22 @@
                    when info
                      ;; rung 0 holds the recorded amounts; a higher rung, what the chain says
                      do (let ((sats (if (zerop i) recorded (getf info :value-sats))))
-                          (when (>= (or (getf info :confirmations) 0) 1)
+                          ;; kept only once no reorganisation is expected to put another rung in
+                          ;; its place: until then the chain is asked each time
+                          (when (>= (or (getf info :confirmations) 0) (acquisition-min-confs node))
                             (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
                           (return (values txid sats)))
-                   finally (return (values (first rungs) recorded)))))))
+                   ;; None is unspent.  The vault was the rung that confirmed, if our chain view
+                   ;; can still say which (a vault spent before it was settled was never remembered).
+                   finally (return
+                             (loop for txid in rungs for i from 0
+                                   do (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) txid)))
+                                        (when (and tx (plusp (or confs 0)) (< vout (length (btx:tx-outputs tx))))
+                                          (let ((sats (if (zerop i) recorded (btx:txout-value (elt (btx:tx-outputs tx) vout)))))
+                                            (when (>= confs (acquisition-min-confs node))
+                                              (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
+                                            (return (values txid sats)))))
+                                   finally (return (values (first rungs) recorded)))))))))
 
 (defun confiscation-tier (reserves h)
   "The reserves tier a confiscation signs at height H: the lowest threshold whose
@@ -9356,94 +9462,9 @@
                                                                    :claim-txid (btx:tx-txid signed) :new-reserves-address target
                                                                    ;; DEP-06: the confiscation whose residue we now owe
                                                                    :confiscation-txid txid))))
-            ;; DEP-06 §Residue: we owe it now, within the ledger's service_response_blocks.
-            ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
-            (unless (getf (node-adversary node) :withhold-residue)
-            (let ((ctx (if (and conf (equalp (btx:tx-txid conf) txid))
-                           conf
-                           (first (ignore-errors (rebuild-confiscation-on-chain node id-hex))))))
-              (if (and ctx (equalp (btx:tx-txid ctx) txid))
-                  (handler-case (credit-residue node fork ctx)
-                    (error (e) (log! node "residue of ~a: ~a" (subseq id-hex 0 8) e)))
-                  (log! node "residue of ~a: the confiscation ~a is not one we can rebuild" (subseq id-hex 0 8) (txid-hex txid)))))
+            ;; DEP-06 §Residue: what the confiscation left unpaid is credited once this ledger has a
+            ;; quorum again (DRIVE-RESIDUE, acquire.lisp), driven from what is recorded.
             (values :won signed)))))))
-
-(defun migration-paid-p (node qb conf)
-  "The migration the source's QuorumBegin QB records reached this ledger's old vault: the confiscation
-   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing."
-  (or (null (op:field qb :migration-manifest)) (fr::migration-dangled-p qb conf)
-      (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid))))
-        (let ((out (and tx confs (plusp confs) (ignore-errors (elt (btx:tx-outputs tx) (op:field qb :migration-vout))))))
-          (and out (>= (btx:txout-value out) (floor (reduce #'+ (op:field qb :migration-manifest) :key (lambda (m) (getf m :amount))) 1000)))))
-      (progn (log! node "a migration is not credited: its output is not confirmed") nil)))
-
-(defparameter *residue-chain-tries* 10 "Reads of our chain, 3 s apart, before a payment it cannot show is left uncredited.")
-
-(defun residue-payment-sats (node fork proof)
-  "What our chain says the payment of the offer proof PROOF is owed; an error when it proves nothing.
-   A record is only a member's claim.  Asked again while the chain does not answer, since what we
-   leave uncredited convicts us."
-  (let ((hist (reverse (record-history fork))))
-    (loop for try from 1
-          do (multiple-value-bind (sats why unknown) (if (offer-proof-p proof) (verify-proof-here node proof :history hist) (values nil "not an offer proof"))
-               (cond (sats (return sats))
-                     ((and unknown (< try *residue-chain-tries*)) (sleep 3))
-                     (t (error "~a" why)))))))
-
-(defun commit-with-balances (node fork op)
-  "Commit OP on FORK declaring the balances it leaves (DEP-02 §Balance Commitments): the fold refuses
-   a credit that declares none."
-  (signing-on-fork (node fork)
-    (let ((u (new-update node fork op)))
-      (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u)))))))
-
-(defun credit-residue (node fork conf)
-  "DEP-06 §Residue, as the new operator after DisputeAcquire on FORK: credit every owed entry
-   the confiscation CONF did not pay.  A migration dangling at the fork point: one MigrationCredit
-   carrying CONF (the fold credits only its unpaid entries, and resolves the accept).  A payment
-   proven uncredited (recorded on a fork, or verified by us): its deposit opened if need be, then
-   an OnchainCredit of its outpoint.  Returns how many credits were appended."
-  (let* ((id (record-id-hex fork)) (base (find-record node id)) (lvs (dispute-last-valid-seq node id))
-         (l (and base lvs (ledger-at base lvs)))
-         (a (and l (lg:ledger-dormancy-accept l)))
-         (n 0))
-    (when (and a (not (getf a :resolved)) (getf a :source))
-      (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
-        (when (and qu (migration-paid-p node (op:update-op qu) conf))
-          (signing-on-fork (node fork)
-            (commit-update node fork (new-update node fork (list :type :migration-credit
-                                                                 :source-notice-update (up:encode-update nu)
-                                                                 :source-qb-update (up:encode-update qu)
-                                                                 :confiscation-tx (btx:serialize-tx conf :witness nil)))))
-          (log! node "residue of ~a: credited the migration's unpaid entries" (subseq id 0 8))
-          (incf n))))
-    (let ((jsons (remove-duplicates
-                  (append (gethash id (node-obligation-proofs node))
-                          (loop for f in (dispute-forks node id)
-                                append (loop for u in (dispute-fork-updates node id f :obligation-record)
-                                             for o = (ignore-errors (op:update-op u))
-                                             when (and o (op:field o :uncredited-proof))
-                                               collect (bytes->ascii (op:field o :uncredited-proof)))))
-                  :test #'string=)))
-      (dolist (json jsons)
-        (handler-case
-            (let* ((proof (fr:json->proof (w:parse-json json)))
-                   (e (fr::payment-entry proof (residue-payment-sats node fork proof)))
-                   (txid (hex->bytes (fr::e proof :txid))) (vout (fr::e proof :vout)))
-              ;; one step under the fork's lock: two passes each found the payment uncredited otherwise
-              (signing-on-fork (node fork)
-                (when (and (string-equal (getf proof :ledger-id) id)
-                           (fr::unpaid-in-tx (list e) conf)
-                           (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
-                  (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
-                    (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
-                  (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
-                                                        :deposit-id (getf e :deposit-id) :amount (getf e :amount)
-                                                        :funding-address (fr::e proof :funding-address)))
-                  (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
-                  (incf n))))
-          (error (err) (log! node "residue of ~a: a payment not credited: ~a" (subseq id 0 8) err)))))
-    n))
 
 (defun subset-attestations (node id-hex lottery idx tx prevouts sighash)
   "The recovery voters' signatures on a revealer-subset claim, parallel to the
@@ -11256,22 +11277,17 @@
           do (handler-case
                  (let* ((history nil)   ; the whole chain, built only when a candidate needs a proof
                         (au (record-latest rec :dispute-acquire))
-                        (conf (find (lg:ledger-confiscation-txid l)
-                                    (loop for f in (forks-of node (record-id-hex rec)) when (record-confiscation f) collect (record-confiscation f))
-                                    :key #'btx:tx-txid :test #'equalp))
+                        (conf (and au (ignore-errors (residue-confiscation node rec au))))
                         (a (lg:ledger-dormancy-accept l))
                         (candidates '()))
                    (when (and au conf)
                      (when (and a (not (getf a :resolved)) (getf a :source))
                        (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
                          (when qu (push (list (format nil "obligation:~a:migration" (record-id-hex rec)) :notice-update nu :qb-update qu) candidates))))
-                     (dolist (u (reverse (record-updates-of rec :obligation-record)))
-                       (let ((o (ignore-errors (op:update-op u))))
-                         (when (and o (op:field o :uncredited-proof)
-                                    (< (up:update-seq u) (up:update-seq au)))
-                           (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (op:field o :uncredited-proof))))
-                                       :uncredited-proof (bytes->ascii (op:field o :uncredited-proof)))
-                                 candidates))))
+                     (dolist (json (obligation-records node rec au))
+                       (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (ascii->bytes json))))
+                                   :uncredited-proof json :records (obligation-records node rec au))
+                             candidates))
                      (dolist (c candidates)
                        (destructuring-bind (key &rest args) c
                          (unless (or (gethash key (node-migrations-watched node))
@@ -12236,6 +12252,7 @@
         (when id (handler-case (load-rearms node id f) (error (e) (funcall log-fn "could not load ~a: ~a" f e))))))
     (handler-case (correct-rearm-heights node :log-fn log-fn) (error (e) (funcall log-fn "could not check re-arm heights: ~a" e)))
     (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
+    (handler-case (load-invoices node) (error (e) (funcall log-fn "could not load invoices: ~a" e)))
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))

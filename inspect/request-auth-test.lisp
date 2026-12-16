@@ -103,8 +103,11 @@
 (with-gate ("request auth: the control socket hangs up on what is not a command")
   ;; A page in a browser on this host can POST to the port; its body is not a command line.
   (let* ((a (nd:make-node :priv (tk 11111111111111111111) :bus (bus:make-mock-bus) :height-fn (lambda () *height*)))
-         (port (+ 20000 (random 20000 (make-random-state t)))))
-    (cl-deposits.daemon:start-control-server a port)
+         ;; a port nobody on this host listens on: one picked blind collided on a host running a devnet
+         (port (loop with rs = (make-random-state t) for p = (+ 20000 (random 20000 rs))
+                     when (handler-case (progn (cl-deposits.daemon:start-control-server a p) t)
+                            (usocket:address-in-use-error () nil))
+                       return p)))
     (flet ((say (&rest lines)
              (let* ((s (usocket:socket-connect "127.0.0.1" port)) (st (usocket:socket-stream s)))
                (unwind-protect
