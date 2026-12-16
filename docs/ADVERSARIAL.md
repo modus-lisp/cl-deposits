@@ -446,7 +446,7 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 | Three recorded `DisputeDereliction` proofs | Found in the 2026-12 rescan, not judged again under the new rules |
 | The lightning invoice digest does not name the operator (both) | A member's cosignature on an invoice binds no operator. Closed by the design above |
 | The type-3 end-to-end test has not run since it was rewritten | `deposits-test` `fraud_proof_stale_cosig` (`#[ignore]`) asserts that a forged stale cosignature arms nobody. It needs the docker cluster of `./bin/setup.sh 3` (bitcoind, electrs, two relays, the node daemons); without it the test prints "skipping" and passes, which is all it did here (no docker on this host) |
-| A member signs rungs before their `QuorumBegin` is final? | DEP-03 §Rotation ordering forbids it, and proof 10's answer rests on it: a signer of a rung holds the `QuorumBegin` that names it. Not audited here against either implementation's `rotation_sign` handler beyond the request-authorization table above |
+| A signer of a rung whose `QuorumBegin` cannot be found | Proof 10's answer rests on DEP-03 §Rotation ordering: a member signs rungs only for a final `QuorumBegin`, and so holds the answer. Both `rotation_sign` handlers refuse one that is not final (read 2026-12). A member that loses its replica, with the relays' copies gone, has no answer left: its rung is safe now only because it must also be in the block the proof names |
 | An offer watch that never ends for a busy operator | Each offer is scanned once a block until 144 past its deadline; `scantxoutset` is slow on mainnet. A descriptor wallet import would be cheaper |
 
 
