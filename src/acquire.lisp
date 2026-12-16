@@ -682,10 +682,15 @@
                   (append-operation node rec (list :type :migration-credit :source-notice-update (getf i :notice) :source-qb-update (getf i :qb)
                                                    :confiscation-tx (btx:serialize-tx conf :witness nil)))
                   (let* ((e (getf i :entry)) (dep (getf e :deposit-id)))
-                    (unless (gethash dep (lg:ledger-deposits (record-ledger rec)))
-                      (append-operation node rec (list :type :deposit-open :deposit-id dep :descriptor (getf e :descriptor))))
-                    (append-operation node rec (list :type :onchain-credit :txid (getf i :txid) :vout (getf i :vout) :deposit-id dep
-                                                     :amount (getf e :amount) :funding-address (getf i :funding-address)))))
+                    ;; each is decided where it is built, under the append lock, on the history it extends:
+                    ;; an offer's credit (CREDIT-OFFER-OUTPUT) may have come in between
+                    (flet ((once (done-p op)
+                             (catch 'there (append-operation node rec nil :op-fn (lambda (tip) (declare (ignore tip)) (if (funcall done-p) (throw 'there nil) op))))))
+                      (once (lambda () (gethash dep (lg:ledger-deposits (record-ledger rec))))
+                            (list :type :deposit-open :deposit-id dep :descriptor (getf e :descriptor)))
+                      (once (lambda () (fr::onchain-credited-p (record-hot rec) most-positive-fixnum (getf i :txid) (getf i :vout)))
+                            (list :type :onchain-credit :txid (getf i :txid) :vout (getf i :vout) :deposit-id dep
+                                  :amount (getf e :amount) :funding-address (getf i :funding-address))))))
               (incf n)
               (log! node "residue of ~a: credited ~a (~a msat)" (subseq (record-id-hex rec) 0 8)
                     (if (eq (getf i :kind) :migration) "the migration's unpaid entries" "an uncredited payment") (getf i :msats)))

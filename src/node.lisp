@@ -167,6 +167,7 @@
   (output-in-block nil)                        ; FR:NO-CHAIN-VIEW's contract: what our chain holds at (txid vout block-hash)
   (block-outputs-fn nil)                       ; height -> (values hash prev-hash ((txid vout sats spk) ...)), NIL above the tip (DRIVE-OFFER-WATCH)
   (offer-watch nil)                            ; (scanned-height . ((height . hash) ...)) newest first, once loaded
+  (offer-watch-lock (bt:make-lock "offer-watch"))  ; one pass of the offer watch at a time: it owns the scan state and its file
   (height-of-block nil)                        ; (lambda (hash32)) -> height or NIL (fraud-proof anchors)
   (block-hash-fn nil)                          ; (lambda (height)) -> hash32 or NIL (TransferFail anchors)
   (reveals (make-hash-table :test #'equal :synchronized t))    ; ledger id hex -> alist (member-pubkey33 . preimage)
@@ -2292,9 +2293,38 @@
                                          (subseq (record-id-hex rec) 0 8) (up:update-seq update) c)
                           nil)))))))))
 
-(defun credit-onchain (node rec deposit-id amount-msats &key txid (vout 0) (funding-address ""))
-  (append-operation node rec (list :type :onchain-credit :txid txid :vout vout :deposit-id deposit-id
-                                   :amount amount-msats :funding-address funding-address)))
+(defun repeat-credit-refusal (rec o)
+  "Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded with
+   hundreds of credits naming one): NIL, or why we do not cosign O.  An OnchainCredit that names a
+   funding address is the credit of a payment to an offer (DEP-10 §Completion), owed once; a second
+   one for the same output and address, in the history we hold, is an operator crediting one
+   payment twice.  A credit that names no address (the operator's own word, a seeded balance) is
+   not looked at."
+  (flet ((same (a b) (and (eq (op:operation-type a) :onchain-credit) (eq (op:operation-type b) :onchain-credit)
+                          (equalp (op:field a :txid) (op:field b :txid)) (eql (op:field a :vout) (op:field b :vout))
+                          (equal (op:field a :funding-address) (op:field b :funding-address)))))
+    (let ((new (remove-if-not (lambda (l) (and (eq (op:operation-type l) :onchain-credit)
+                                               (plusp (length (or (op:field l :funding-address) "")))))
+                              (op:leaves o))))
+      (when new
+        (or (loop for (l . rest) on new when (some (lambda (m) (same l m)) rest)
+                    return "refused: one payment credited twice in one update")
+            (loop for u in (record-hot rec)
+                  when (and (member (ignore-errors (op:update-type u)) '(:onchain-credit :batch))
+                            (let ((p (ignore-errors (op:update-op u))))
+                              (and p (some (lambda (old) (some (lambda (l) (same l old)) new)) (op:leaves p)))))
+                    return (format nil "refused: the payment this credits was credited at sequence ~a" (up:update-seq u))))))))
+
+(defun credit-onchain (node rec deposit-id amount-msats &key txid (vout 0) (funding-address "") direct)
+  "An OnchainCredit on REC.  DIRECT: the operator's own word (the control socket), which must leave
+   what it has promised alone; that room is read under the append lock, where the credit is built."
+  (let ((op (list :type :onchain-credit :txid txid :vout vout :deposit-id deposit-id
+                  :amount amount-msats :funding-address funding-address)))
+    (if direct
+        (append-operation node rec nil :op-fn (lambda (tip) (declare (ignore tip))
+                                                (check-direct-credit-room node rec amount-msats)
+                                                op))
+        (append-operation node rec op))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: dispatch
@@ -3350,7 +3380,8 @@
                    (let ((v (or (cf:violation (record-ledger rec) o block-height)
                                 (cf:descriptor-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
-                                (cf:lock-timeout-refusal (record-ledger rec) o block-height))))
+                                (cf:lock-timeout-refusal (record-ledger rec) o block-height)
+                                (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
                  (multiple-value-bind (required signers tier operator-alone allowed)
@@ -4024,7 +4055,8 @@
 
 (defun credit-offer-output (node rec offer-id txid vout sats confirmed-height)
   "DEP-10 §Completion: credit output VOUT of TXID, SATS to the offer's address, confirmed at
-   CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited."
+   CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited,
+   and T as a second value when another caller had credited it already."
   (let ((offer (or (gethash offer-id (record-offers rec)) (fail "unknown offer"))))
     (let ((done (offer-credit rec offer txid vout))) (when done (return-from credit-offer-output done)))
     (when (> confirmed-height (getf offer :deadline))
@@ -4036,22 +4068,42 @@
     (let ((acquire (record-latest rec :dispute-acquire)))
       (when (and acquire (<= confirmed-height (up:update-block-height acquire)) (residue-pending-p node rec))
         (fail "not yet: the payment is older than our custody, whose residue is not credited yet")))
-    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id))
-           (ledger (record-ledger rec))
-           ;; what the ledger can still take once every other promise is kept: this offer's own
-           ;; maximum is held while it is open, and is this payment's to use
-           (room (if (lg::%reserves-bind-p ledger)
-                     (- (promisable-reserves ledger) (lg:total-obligations ledger)
-                        (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
-                     full))
-           (msat (if (<= full room) full (max 1 room))))
+    ;; Decided and committed as one step (2026-12-16: one payment was credited twice when a named
+    ;; completion overlapped the watch).  Whether the output is credited already, and the room it
+    ;; may take, were read before the append lock and never again under it, so two callers each
+    ;; found it uncredited and each appended a credit, which the members cosigned.  Both are read
+    ;; where the operation is built, under the lock, on the history the credit extends.
+    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil))
+      (catch 'deposit-open
+        (append-operation node rec nil
+                          :op-fn (lambda (tip) (declare (ignore tip))
+                                   (when (gethash id (lg:ledger-deposits (record-ledger rec))) (throw 'deposit-open nil))
+                                   (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
+                                         :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil))))
+      (let ((before (catch 'credited
+                      (append-operation
+                       node rec nil
+                       :op-fn (lambda (tip) (declare (ignore tip))
+                                (let* ((offer (gethash offer-id (record-offers rec)))
+                                       (done (offer-credit rec offer txid vout))
+                                       (ledger (record-ledger rec)))
+                                  (when done (throw 'credited done))
+                                  ;; what the ledger can still take once every other promise is kept: this
+                                  ;; offer's own maximum is held while it is open, and is this payment's to use
+                                  (let ((room (if (lg::%reserves-bind-p ledger)
+                                                  (- (promisable-reserves ledger) (lg:total-obligations ledger)
+                                                     (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
+                                                  full)))
+                                    (setf msat (if (<= full room) full (max 1 room))))
+                                  (list :type :onchain-credit :txid txid :vout vout :deposit-id id
+                                        :amount msat :funding-address (getf offer :address)))))
+                      nil)))
+        (when before (return-from credit-offer-output (values before t))))
       (when (< msat full)
         (log! node "offer ~a: payment ~a:~a credited ~a msat of ~a: the ledger has no room for more; ~a msat of it are owed back to its payer on the chain"
               (subseq (bytes->hex offer-id) 0 16) (subseq (txid-hex txid) 0 16) vout msat full (- (* 1000 sats) msat)))
-      (unless (gethash id (lg:ledger-deposits (record-ledger rec)))
-        (append-operation node rec (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
-                                         :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil)))
-      (credit-onchain node rec id msat :txid txid :vout vout :funding-address (getf offer :address))
+      ;; The offer's own record follows the ledger and is not what says "credited": lost in a crash
+      ;; here, the OnchainCredit on the ledger still answers OFFER-CREDIT.
       (let ((o (gethash offer-id (record-offers rec))))
         (push (list txid vout msat) (getf o :credits))
         (unless (eq (getf o :status) :completed) (setf (getf o :status) :completed (getf o :credited) msat))
@@ -4160,8 +4212,8 @@
    owed a credit), or :owed (it failed for now: no cosigner answered, the ledger is frozen)."
   (handler-case
       (cond ((offer-credit rec (gethash oid (record-offers rec)) txid vout) :settled)
-            (t (credit-offer-output node rec oid txid vout sats h)
-               (log! node "offer ~a: credited its payment ~a:~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout)
+            ((nth-value 1 (credit-offer-output node rec oid txid vout sats h)) :settled)
+            (t (log! node "offer ~a: credited its payment ~a:~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout)
                :credited))
     (offer-refused (e)
       (log! node "offer ~a: payment ~a:~a is not owed a credit: ~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout e)
@@ -4183,6 +4235,7 @@
   (let ((n 0) (read (node-block-outputs-fn node)))
     ;; ADVERSARY :withhold-credit — an operator that leaves what its offers were paid uncredited
     (when (and read (not (getf (node-adversary node) :withhold-credit)))
+     (bt:with-lock-held ((node-offer-watch-lock node))
       (let* ((tip (height node))
              (last (- tip (1- (max 1 (or (node-min-confs node) 1)))))
              (st (offer-watch-state node))
@@ -4233,7 +4286,7 @@
                        (push (cons h hash) (ow-hashes st))
                        (when (> (length (ow-hashes st)) *offer-watch-kept-hashes*)
                          (setf (ow-hashes st) (subseq (ow-hashes st) 0 *offer-watch-kept-hashes*)))))))
-        (when dirty (save-offer-watch node))))
+        (when dirty (save-offer-watch node)))))
     n))
 
 (defun dormancy-offer (node rec)

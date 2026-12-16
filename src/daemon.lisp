@@ -258,9 +258,9 @@
            (ok :deposit (bytes->hex id))))
         (:credit
          (let ((rec (rec! node form)))
-           (nd::check-direct-credit-room node rec (arg form :msat))   ; never into room we have promised
+           ;; never into room we have promised: checked where the credit is built, under the append lock
            (nd:credit-onchain node rec (hex->bytes (arg form :deposit)) (arg form :msat)
-                              :txid (txid-bytes (arg form :txid)) :vout (arg form :vout 0))
+                              :txid (txid-bytes (arg form :txid)) :vout (arg form :vout 0) :direct t)
            (ok :seq (lg:ledger-sequence (nd:record-ledger rec)))))
         (:balance
          (let ((d (lg:find-deposit (nd:record-ledger (rec! node form)) (hex->bytes (arg form :deposit)))))

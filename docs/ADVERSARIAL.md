@@ -528,6 +528,15 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 | An offer made before its height was recorded (cl) | Offers saved before this change have no `:created`; the watch takes them as a difficulty period (2016 blocks) older than their deadline, and only when no scan is on record. One made longer before its deadline than that, already paid and unscanned, is missed |
 
 
+### One payment credited twice (2026-12-16; found by review; fixed)
+
+| Finding | Status | Notes |
+|---|---|---|
+| A wallet names its payment (`complete_offer`) as the operator's watch reads the block: two `OnchainCredit`s for one output, both cosigned (both) | **fixed** | "Credited already?" and the room were read before the append lock (cl) or the ledger's actor (Rust) and never again. Four overlapping callers made four credits of one 3000-sat payment in cl; seven of eight payments were credited twice in Rust. An honest wallet does it by accident. Now decided and committed as one step: cl builds the credit under the append lock (`append-operation`'s `op-fn`), where it reads the history it extends, the room and the offers; Rust takes a lock per ledger (`credit_lock`) before it reads. cl gate "a payment named by its wallet as the watch reads it is credited once" (the wallet's request through the handler, twice, with two watch passes; then a crash between the credit and the offer's record), Rust `a_payment_named_as_the_watch_reads_it_is_credited_once`; both fail without the fix |
+| The other ways a credit is made | checked | The operator's own credit (cl control socket, Rust `deposit_credit` and buffer fill): its promise room is now read under the same lock. A winner's residue credits: the check and the commits under the fork's lock (cl) or `credit_lock` (Rust). A `MigrationCredit` resolves its accept and an `InvoiceCredit` consumes its payment hash, so the fold refuses a second one under the lock already. Two watch passes at once (cl) shared a scan state and its file: one at a time now |
+| A repeated outpoint is **not** made invalid | by design | Recorded ledgers were seeded with hundreds of credits naming one outpoint, and no rule reads a repeat |
+| A member cosigning the second credit | **policy, built** (never judged) | A member cosigns no `OnchainCredit` that names a funding address when the history it holds already credits the same output to the same address (also inside a `Batch`). A credit that names no address, which is how the control socket and the seeding scripts credit, is not looked at, so seeding keeps working. It reads only the history the member holds in memory. cl `repeat-credit-refusal`, Rust `Ledger::repeat_credit_refusal` |
+
 ### Two smaller differences (2026-12-16)
 
 | Finding | Status | Notes |
