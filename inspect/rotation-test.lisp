@@ -522,8 +522,18 @@
                                    (parse-integer (third w))))))))
     (check-equal "terms cases" 6 n)))
 
+(defun output-line (w height-of)
+  "The chain view an \"output txid vout block script sats\" line (split into W) gives a verifier: that one
+   output, and every block HEIGHT-OF knows."
+  (destructuring-bind (txid vout blk spk sats) (rest w)
+    (lambda (tx v b)
+      (let ((h (funcall height-of b)))
+        (cond ((null h) (values :no-block 1000000))
+              ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (equalp b (hx blk))) (values :paid h (hx spk) (parse-integer sats)))
+              (t :absent))))))
+
 (with-gate ("DEP-20 §8.3 UncreditedOnchainPayment migration evidence: the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()) (chain #'fr:no-chain-view))
     (with-open-file (in (vector-path "migration_proof.txt"))
       (flet ((hob (b) (cdr (assoc b blocks :test #'equalp)))
              (source () (list (up:decode-update (u:hex->bytes (gethash "notice" kv))) (up:decode-update (u:hex->bytes (gethash "qb" kv))))))
@@ -532,6 +542,7 @@
                 do (let ((w (uiop:split-string line :separator " ")))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
+                       ((string= (first w) "output") (setf chain (output-line w #'hob)))
                        ((string= (first w) "block") (push (cons (u:hex->bytes (second w)) (parse-integer (third w))) blocks))
                        ((string= (first w) "terms")
                         (check-equal "the receiver's governing service_response_blocks"
@@ -549,7 +560,7 @@
                               (check "the broadcast JSON is migration evidence with no embedding"
                                      (and (fr::e p :proof-update) (null (w:jget (w:parse-json js) "embedding"))))
                               (check-equal "a forged carried service_response_blocks 0 is ignored: rejected"
-                                           (if (fr:verify-proof p :history history :height-of-block #'hob) "1" "0")
+                                           (if (fr:verify-proof p :history history :output-in-block chain) "1" "0")
                                            (car (last w))))))
                        ((string= (first w) "proof")
                         (let* ((pu (find (parse-integer (second w)) history :key #'up:update-seq))
@@ -559,7 +570,7 @@
                                                             :confirmed-at-block-hash (car (rassoc 150 blocks))))))
                           (check-equal (format nil "proof hash at ~a" (second w)) (u:bytes->hex (fr:proof-hash proof)) (nth 5 w))
                           (check-equal (format nil "verdict at ~a" (second w))
-                                       (if (fr:verify-proof proof :history history :height-of-block #'hob) "1" "0") (nth 3 w))))
+                                       (if (fr:verify-proof proof :history history :output-in-block chain) "1" "0") (nth 3 w))))
                        (t (setf (gethash (first w) kv) (second w))))))))))
 
 (with-gate ("DEP-20 §8.3 (L4): the accept must come from a quorum-backed receiver ledger — the shared vector")
@@ -654,7 +665,7 @@
           (write-string text o))))))
 
 (with-gate ("DEP-06 obligations: offer evidence, payment records, UnhonouredObligation (proof 11) — the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil))
     (with-open-file (in (vector-path "unhonoured_obligation.txt"))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
@@ -668,12 +679,13 @@
                                              (list :uncredited-proof (gethash "payment" kv)))))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
+                       ((string= (first w) "output") (setf chain (output-line w #'hob)))
                        ((string= (first w) "payment") (setf (gethash "payment" kv) (subseq line 8)))
                        ((string= (first w) "offer")
                         (let ((p (fr:json->proof (w:parse-json (subseq line (+ 6 (search " json " line)))))))
                           (check-equal (format nil "offer evidence ~a: hash" (second w)) (u:bytes->hex (fr:proof-hash p)) (sixth w))
                           (check-equal (format nil "offer evidence ~a: verdict" (second w))
-                                       (if (fr:verify-proof p :history (remove-if (lambda (u) (> (up:update-seq u) 5)) history) :height-of-block #'hob) "1" "0")
+                                       (if (fr:verify-proof p :history (remove-if (lambda (u) (> (up:update-seq u) 5)) history) :output-in-block chain) "1" "0")
                                        (fourth w))))
                        ((string= (first w) "record")
                         (check-equal (format nil "payment ObligationRecord ~a" (second w))
@@ -698,7 +710,7 @@
                                                             :proof-update (u:bytes->hex (up:encode-update (find (parse-integer (third w)) history :key #'up:update-seq)))))))
                           (check-equal (format nil "proof 11 ~a hash at ~a" (second w) (third w)) (u:bytes->hex (fr:proof-hash proof)) (seventh w))
                           (check-equal (format nil "proof 11 ~a verdict at ~a" (second w) (third w))
-                                       (if (fr:verify-proof proof :history history :height-of-block #'hob) "1" "0") (fifth w))))
+                                       (if (fr:verify-proof proof :history history :output-in-block chain) "1" "0") (fifth w))))
                        ((string= (first w) "json")
                         ;; proof 11 as we broadcast it: our encoding reproduces the line byte for
                         ;; byte (the reference parses it: deposits-core obligations_vector.rs)

@@ -11,38 +11,54 @@
 (defun la-key-hex (k) (u:bytes->hex k))
 
 (defun la-update (operator-k cosigner-ks &key (seq 7) (ledger (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x42)))
-  "An update by OPERATOR-K cosigned by COSIGNER-KS; signatures are placeholders (accused keys are
-   read from a proof that has already verified)."
-  (up:make-signed-update
+  "An update by OPERATOR-K cosigned by COSIGNER-KS.  The operator's signature is a placeholder
+   (accused keys are read from a proof that has already verified); the cosignatures are real, for
+   only one that verifies names a signer."
+  (let ((u (up:make-signed-update
    :operator-id (up:compressed-pubkey (tk operator-k)) :ledger-id ledger :seq seq
    :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element seq)
    :message (u:hex->bytes "0000") :block-height 100
    :block-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x77)
-   :operator-sig (make-array 64 :element-type '(unsigned-byte 8) :initial-element 1)
-   :cosignatures (mapcar (lambda (k) (up:make-cosignature :pubkey (up:compressed-pubkey (tk k))
-                                                           :signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 2)
-                                                           :member-ledger-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 3)))
-                         cosigner-ks)))
+   :operator-sig (make-array 64 :element-type '(unsigned-byte 8) :initial-element 1))))
+    (setf (up:update-cosignatures u)
+          (mapcar (lambda (k) (up:sign-cosignature u (tk k) (up:compressed-pubkey (tk k))
+                                                   (make-array 32 :element-type '(unsigned-byte 8) :initial-element 3)))
+                  cosigner-ks))
+    u))
+
+(defun la-altered (u k f)
+  "U with K's cosignature changed by F, as anyone holding U can: the operator's signature covers the
+   cosignatures' bytes alone."
+  (funcall f (find (up:compressed-pubkey (tk k)) (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp))
+  u)
 
 (defun la-proof-line (proof)
   (w:json (fr:broadcast->json proof)))
 
-(defun la-uvs-tx (keys signed)
-  "A spend whose tapscript witness has a leaf over KEYS (x-only, CHECKSIG/CHECKSIGADD) and a
-   64-byte signature for each key in SIGNED, an empty item for the rest."
-  (let* ((leaf (apply #'u:cat (loop for k in keys for i from 0
+(defparameter +la-prevouts+ (list (cons 50000 (u:hex->bytes "5120aa"))))
+
+(defun la-uvs-tx (ks signed &optional filled)
+  "A spend whose tapscript witness has a leaf over the keys KS (x-only, CHECKSIG/CHECKSIGADD) and
+   the signature of each key in SIGNED, 64 bytes of nothing for each in FILLED (as anyone holding
+   the spend can write there: its txid commits to no witness), an empty item for the rest."
+  (let* ((keys (mapcar (lambda (k) (up:x-only (up:compressed-pubkey (tk k)))) ks))
+         (leaf (apply #'u:cat (loop for k in keys for i from 0
                                     collect (u:cat (u:octets 32) k (u:octets (if (zerop i) #xac #xba))))))
-         (stack (append (reverse (mapcar (lambda (k) (if (member k signed :test #'equalp)
-                                                         (make-array 64 :element-type '(unsigned-byte 8) :initial-element 5)
-                                                         (make-array 0 :element-type '(unsigned-byte 8))))
-                                         keys))
-                        (list leaf (make-array 33 :element-type '(unsigned-byte 8) :initial-element #xc0)))))
-    (btx:make-tx :version 2 :locktime 0 :segwit-p t
+         (stack (list leaf (make-array 33 :element-type '(unsigned-byte 8) :initial-element #xc0)))
+         (tx (btx:make-tx :version 2 :locktime 0 :segwit-p t
                  :inputs (list (btx:make-txin :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x11)
                                               :prev-index 0 :script (u:octets)
                                               :sequence #xfffffffd))
                  :outputs (list (btx:make-txout :value 1000 :script (u:hex->bytes "51200819b81e404befa68fbb532b15f54908f86bdaf83eae73704eed16ccd2ccc1f3")))
-                 :witnesses (list stack))))
+                 :witnesses (list stack)))
+         (msg (rot:tier-sighash tx 0 (coerce +la-prevouts+ 'vector) leaf)))
+    (dolist (k ks)                       ; the first key's signature ends up next to the leaf
+      (push (cond ((member k signed) (secp:schnorr-sign (tk k) msg (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+                  ((member k filled) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 5))
+                  (t (make-array 0 :element-type '(unsigned-byte 8))))
+            stack))
+    (setf (btx:tx-witnesses tx) (list stack))
+    tx))
 
 (let* ((ledger (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x42))
        (target (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x43))
@@ -54,15 +70,23 @@
     ;; Synthetic, one per proof class.
     (accused "non-conforming-update"
              (fr:make-non-conforming-update-proof (up:compressed-pubkey (tk 1)) ledger (la-update 1 '(2 3 4))))
+    ;; A copy of the fault whose cosignature by 4 was relabelled as 5's, an honest armer's: not a signer.
+    (accused "non-conforming-update-renamed-cosigner"
+             (fr:make-non-conforming-update-proof
+              (up:compressed-pubkey (tk 1)) ledger
+              (la-altered (la-update 1 '(2 3 4)) 4 (lambda (c) (setf (up:cosig-pubkey c) (up:compressed-pubkey (tk 5)))))))
+    (accused "equivocation-altered-cosignature"
+             (fr:make-equivocation-proof
+              (up:compressed-pubkey (tk 1)) ledger (la-update 1 '(2 3 4))
+              (la-altered (la-update 1 '(3 4 5)) 3 (lambda (c) (setf (up:cosig-member-ledger-hash c) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 4))))))
     (accused "non-conforming-cosignature"
              (fr:make-non-conforming-cosignature-proof (up:compressed-pubkey (tk 3)) target (la-update 1 '(2 3)) 5))
     (accused "equivocation-common-signers"
              (fr:make-equivocation-proof (up:compressed-pubkey (tk 1)) ledger (la-update 1 '(2 3 4)) (la-update 1 '(3 4 5))))
-    (let* ((keys (mapcar (lambda (k) (up:x-only (up:compressed-pubkey (tk k)))) '(6 7 8)))
-           (tx (la-uvs-tx keys (list (first keys) (third keys)))))
-      (accused "vault-spend-witness-signers"
-               (fr:make-unauthorized-vault-spend-proof (up:compressed-pubkey (tk 6)) target ledger 3 tx
-                                                       (list (cons 50000 (u:hex->bytes "5120aa"))) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9))))
+    (dolist (c '(("vault-spend-witness-signers") ("vault-spend-slot-filled-by-another" 7)))
+      (accused (first c)
+               (fr:make-unauthorized-vault-spend-proof (up:compressed-pubkey (tk 6)) target ledger 3
+                                                       (la-uvs-tx '(6 7 8) '(6 8) (rest c)) +la-prevouts+ (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9))))
     (accused "quorum-expired-accused-only"
              (fr:make-quorum-expired-proof (up:compressed-pubkey (tk 1)) ledger (make-array 32 :element-type '(unsigned-byte 8) :initial-element 8) 1000))
     ;; The soak's real proofs: the 6056fb38 forks (cld26 cosigned the fault and armed).

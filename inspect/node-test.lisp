@@ -201,6 +201,25 @@
              (proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u1 u2)))
         (check "equivocation proof verifies" (fr:verify-equivocation proof (reverse (nd:record-history la))))
         (check "a same-content pair is not an equivocation" (not (fr:verify-equivocation (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u1 u1) (reverse (nd:record-history la)))))
+        ;; The operator's signature covers the cosignatures' bytes, not the member_ledger_hash beside
+        ;; each: anyone can alter one in a copy of an honest update.
+        (let* ((ours (find-if #'up:update-cosignatures (nd:record-history la)))
+               (copy (up:decode-update (up:encode-update ours)))
+               (history (reverse (nd:record-history la)))
+               (accuse (lambda (u v) (fr:verify-equivocation (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u v) history))))
+          (setf (up:cosig-member-ledger-hash (first (up:update-cosignatures copy))) (u:sha256 (hx "a1")))
+          (check "the copy's operator signature verifies and its content hash differs"
+                 (and (up:verify-operator-signature copy) (not (equalp (up:content-hash copy) (up:content-hash ours)))))
+          (check "an altered copy of an honest update is no equivocation"
+                 (not (or (funcall accuse ours copy) (funcall accuse copy ours))))
+          (check "nor a non-conforming update"
+                 (not (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) copy) history)))
+          (check "nor a non-conforming cosignature of its cosigner or its operator"
+                 (notany (lambda (who) (fr:verify-non-conforming-cosignature
+                                        (fr:make-non-conforming-cosignature-proof who (u:sha256 (hx "a2")) copy
+                                                                                  (up:update-seq (find :quorum-begin (nd:record-history la) :key (lambda (u) (op:update-type u)))))
+                                        history))
+                         (list (nd:node-pubkey a) (up:cosig-pubkey (first (up:update-cosignatures copy)))))))
         (check-bytes "proof hash survives the JSON round trip" (fr:proof-hash (fr:json->proof (fr:proof->json proof))) (fr:proof-hash proof))
         (check-equal "proof discriminant" (fr:proof-discriminant :equivocation) 8)
         ;; A non-conforming update: crediting beyond... (a DepositClose on a funded deposit)
@@ -2132,6 +2151,18 @@
                    (fr:verify-non-conforming-cosignature (fr:make-non-conforming-cosignature-proof (nd:node-pubkey b) (u:hex->bytes id2) u qb) prefix))
             (check "the proof against A, its operator, presented on L3, verifies"
                    (fr:verify-non-conforming-cosignature (fr:make-non-conforming-cosignature-proof (nd:node-pubkey a) (u:hex->bytes (nd:record-id-hex *l3*)) u qb) prefix))
+            ;; In a copy whose cosignature by B carries another ledger hash, B signed nothing: D
+            ;; accuses the others, and not B.
+            (let ((copy (up:decode-update (up:encode-update u))) (key (subseq (nd:node-pubkey-hex b) 0 8)))
+              (flet ((accusations (v)
+                       (let ((before (length (nd:node-log d))))
+                         (nd::broadcast-cosigner-contagion d (nd:find-record d id1) v)
+                         (let ((new (subseq (nd:node-log d) 0 (- (length (nd:node-log d)) before))))
+                           (list (count-if (lambda (line) (search (format nil "contagion: ~a" key) (princ-to-string line))) new)
+                                 (plusp (count-if (lambda (line) (search "contagion: " (princ-to-string line))) new)))))))
+                (setf (up:cosig-member-ledger-hash (find (nd:node-pubkey b) (up:update-cosignatures copy) :key #'up:cosig-pubkey :test #'equalp)) (u:sha256 (hx "a3")))
+                (check-equal "contagion names B for its own signature" (accusations u) '(1 t))
+                (check-equal "and not for one altered in a copy" (accusations copy) '(0 t))))
             (check "a proof against D, who did not cosign it, does not"
                    (not (fr:verify-non-conforming-cosignature (fr:make-non-conforming-cosignature-proof (nd:node-pubkey d) (u:hex->bytes id2) u qb) prefix)))
             (check "nor one against a conforming update B cosigned"
