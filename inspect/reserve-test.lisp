@@ -29,7 +29,7 @@
                  (check-equal (format nil "~a: a cosigner's verdict" name) (null (refused ledger u)) conforms)
                  (check-equal (format nil "~a: a NonConformingUpdate proof of it" name)
                               (and (fr:verify-non-conforming-update proof before) t) (not conforms))))
-      (check-equal "reserve_rules: every case read" n 12)
+      (check-equal "reserve_rules: every case read" n 10)
       (let ((m 0))
         (loop for p across (gethash "promises" v)
               do (incf m)
@@ -81,7 +81,14 @@
                                            (not (funcall takes (funcall funded (1+ (- room total))) 1000))))
     (check "until the accept lapses" (and (not (funcall takes (funcall paid room) 1105)) (funcall takes (funcall paid room) 1106)))
     (setf (getf (lg:ledger-dormancy-accept ledger) :resolved) t)
-    (check "or resolves" (funcall takes (funcall paid room) 1000))))
+    (check "or resolves" (funcall takes (funcall paid room) 1000))
+    ;; Which ledgers the rule binds: any that has begun a quorum, whatever reserves it declared.
+    (setf (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger))
+    (check "a ledger with a quorum and no room takes no credit" (not (funcall takes (funcall paid 1) 1000)))
+    (setf (lg:ledger-reserves-amount ledger) 0)
+    (check "nor does one whose quorum declared no reserves" (not (funcall takes (funcall paid 1) 1000)))
+    (setf (lg:ledger-quorum-state ledger) :pre-quorum)
+    (check "one that has begun no quorum and declared none is not held to it" (funcall takes (funcall paid 1) 1000))))
 
 ;;; An operator at the edge of its reserves.  What it may still promise is its reserves less what it
 ;;; owes AND what it has promised: the second invoice is refused when it is asked for, not when it

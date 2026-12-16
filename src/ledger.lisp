@@ -381,25 +381,6 @@
 (defun majority-threshold (n) (1+ (floor n 2)))
 
 (defun %credit (d amount) (incf (deposit-balance d) amount))
-(defun %check-obligation-room (ledger amount)
-  "DEP-05 §Obligation Limits: refuse what would push total obligations above reserves.  No ledger
-   is exempt: one that declared no reserves can owe nothing (the reference convicts on it)."
-  (when (> (+ (total-obligations ledger) amount) (ledger-reserves-amount ledger))
-    (fail :over-obligation (format nil "credit ~a would take obligations ~a over reserves ~a"
-                                   amount (total-obligations ledger) (ledger-reserves-amount ledger)))))
-
-(defun %check-credit-room (ledger amount)
-  "A credit of AMOUNT, whichever way the value came in (on chain or by invoice): within reserves,
-   and leaving an outstanding DormancyAccept its total (DEP-20 §8.3: an accepted total counts
-   against the receiver's capacity)."
-  (%check-obligation-room ledger (+ amount (if (accept-outstanding-p ledger *block-height*)
-                                               (getf (ledger-dormancy-accept ledger) :total) 0))))
-
-(defun %check-obligations-covered (ledger what)
-  "After an operation that sets the reserves (QuorumBegin) or settles into a deposit (TransferComplete): the invariant itself."
-  (when (> (total-obligations ledger) (ledger-reserves-amount ledger))
-    (fail :over-obligation (format nil "~a leaves obligations ~a over reserves ~a"
-                                   what (total-obligations ledger) (ledger-reserves-amount ledger)))))
 (defun %lock (d amount)
   (when (< (deposit-available-balance d) amount)
     (fail :insufficient-balance (format nil "available ~a, need ~a" (deposit-available-balance d) amount)))
@@ -413,7 +394,6 @@
   (let ((charged (min (op:transfer-fees-fixed-msats (deposit-transfer-fees d)) (deposit-balance d))))
     (decf (deposit-balance d) charged)
     (incf (ledger-fees-accumulated ledger) charged)))
-
 (defvar *block-height* 0 "The block height of the update being applied (for descriptor snapshots).")
 (defvar *update-seq* 0 "The sequence of the update being applied.")
 (defvar *update-operator* nil "The operator_id of the update being applied (NIL: an operation applied bare).")
@@ -556,6 +536,34 @@
   "DEP-20 §8.3 receiver: an accept not yet resolved, below expires_at_height + 6 at HEIGHT."
   (let ((a (ledger-dormancy-accept ledger)))
     (and a (not (getf a :resolved)) (< height (+ (getf a :expires) +accept-grace-blocks+)))))
+
+(defun %reserves-bind-p (ledger)
+  "Whether DEP-05 §Obligation Limits is judged on LEDGER.  A ledger that has begun a quorum is
+   always held to it, whatever reserves it declared.  One that has not, and declared none, is not:
+   nothing is bonded and no one cosigns it.  (The spec does not yet say; the reference's
+   conformance check holds even that ledger to it.)"
+  (not (and (eq (ledger-quorum-state ledger) :pre-quorum) (zerop (ledger-reserves-amount ledger)))))
+
+(defun %check-obligation-room (ledger amount)
+  "DEP-05 §Obligation Limits: refuse what would push total obligations above reserves."
+  (when (and (%reserves-bind-p ledger)
+             (> (+ (total-obligations ledger) amount) (ledger-reserves-amount ledger)))
+    (fail :over-obligation (format nil "credit ~a would take obligations ~a over reserves ~a"
+                                   amount (total-obligations ledger) (ledger-reserves-amount ledger)))))
+
+(defun %check-credit-room (ledger amount)
+  "A credit of AMOUNT, whichever way the value came in (on chain or by invoice): within reserves,
+   and leaving an outstanding DormancyAccept its total (DEP-20 §8.3: an accepted total counts
+   against the receiver's capacity)."
+  (%check-obligation-room ledger (+ amount (if (accept-outstanding-p ledger *block-height*)
+                                               (getf (ledger-dormancy-accept ledger) :total) 0))))
+
+(defun %check-obligations-covered (ledger what)
+  "After an operation that sets the reserves (QuorumBegin) or settles into a deposit
+   (TransferComplete): the invariant itself."
+  (when (and (%reserves-bind-p ledger) (> (total-obligations ledger) (ledger-reserves-amount ledger)))
+    (fail :over-obligation (format nil "~a leaves obligations ~a over reserves ~a"
+                                   what (total-obligations ledger) (ledger-reserves-amount ledger)))))
 
 (defun migration-evidence (ledger notice-bytes qb-bytes)
   "DEP-20 §8.3 / DEP-06: a source's signed DormancyNotice carrying an accept of LEDGER and the

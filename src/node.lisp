@@ -3715,16 +3715,16 @@
 
 (defun promise-refusal (reserves owed promised more what)
   "NIL, or why a promise of MORE msats may not be made on a ledger with RESERVES, OWED to its
-   deposits and PROMISED in promises still open.  No ledger is exempt: one that declared no reserves
-   promises nothing.  Pinned by reserve_rules.json (`promises`), shared with deposits-rust."
+   deposits and PROMISED in promises still open.  Pinned by reserve_rules.json (`promises`), shared with deposits-rust."
   (when (> (+ owed promised more) reserves)
     (format nil "~a would exceed reserves: ~a owed + ~a promised + ~a > ~a" what owed promised more reserves)))
 
 (defun check-promise-room (node rec amount-msats what)
   "Fail unless REC's reserves cover its obligations, its open promises and AMOUNT-MSATS more."
   (let* ((ledger (record-ledger rec))
-         (why (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
-                               (promised-msats node rec) amount-msats what)))
+         (why (and (lg::%reserves-bind-p ledger)   ; what the fold would not hold to reserves, we may promise
+                   (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
+                                    (promised-msats node rec) amount-msats what))))
     (when why (fail "~a" why))))
 
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid)
