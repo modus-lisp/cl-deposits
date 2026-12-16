@@ -232,19 +232,22 @@
                                            :tags (list (cons "d" (list (subseq id-hex 0 16)))
                                                        (cons "t" (list (princ-to-string (op:discriminant type))))))))))
 
-(defun fork-from-relays (node base operator)
+(defun fork-from-relays (node base operator &optional before)
   "OPERATOR's fork of BASE's ledger rebuilt from the relays, when we hold none: the fork its newest
-   DisputeEnter that chains to BASE opens, caught up.  A member asked to consent to a custodian's
+   DisputeEnter (below sequence BEFORE) opens, if that chains to BASE, caught up.  Never an older one
+   of its: after two custody changes the second winner's fork of the first dispute, long yielded,
+   chains to a replica that has followed neither.  A member asked to consent to a custodian's
    quorum long after the dispute (or one that never replicated it) has no other way to it.  NIL when
    the relays do not hold it."
   (or (find-fork node (record-id-hex base) operator)
       (unless (relay-blind-p node (record-id-hex base))
         (let* ((id (record-id-hex base))
-               (enters (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator)) (relay-updates-of-type node id :dispute-enter))))
+               (enters (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) operator) (or (null before) (< (up:update-seq u) before))))
+                                       (relay-updates-of-type node id :dispute-enter))))
           (when (and enters (some (lambda (u) (> (op:field (op:update-op u) :last-valid-sequence) (lg:ledger-sequence (record-ledger base)))) enters))
             (catch-up node base))
-          (let ((enter (find-if (lambda (u) (chains-to-base-p base u)) (sort enters #'> :key #'up:update-seq))))
-            (when enter
+          (let ((enter (first (sort enters #'> :key #'up:update-seq))))
+            (when (and enter (chains-to-base-p base enter))
               (let ((fork (make-fork node base (op:field (op:update-op enter) :last-valid-sequence) operator)))
                 (loop while (plusp (catch-up-fork node fork)))
                 (cond ((plusp (length (fork-own-segment fork)))
@@ -259,11 +262,11 @@
    change the relays show and our chain view confirms."
   (loop repeat 16
         while (let ((id (record-id-hex rec)))
-                (dolist (u (relay-updates-of-type node id :dispute-acquire))
+                (dolist (u (sort (relay-updates-of-type node id :dispute-acquire) #'< :key #'up:update-seq))
                   (let ((who (up:update-operator-id u)))
                     (unless (or (equalp who (lg:ledger-operator-key (record-ledger rec))) (find-fork node id who)
                                 (record-seq-of-hash rec (up:chain-hash u)))
-                      (ignore-errors (fork-from-relays node rec who)))))
+                      (ignore-errors (fork-from-relays node rec who (up:update-seq u))))))
                 (promote-acquired node id))
         do (catch-up node rec)))
 
@@ -284,10 +287,11 @@
 ;;; ---------------------------------------------------------------------------
 ;;; The acquisition rotation
 
-(defparameter *acquisition-consent-margin* 1008
+(defparameter *acquisition-consent-margin* 432
   "A consent counts toward an acquisition's quorum while its commitment runs at least this many blocks
    past our tip: the vault is funded before its QuorumBegin can be cosigned, and one funded for a
-   quorum that then lapses is reachable only through its post-expiry tiers.")
+   quorum that then lapses is reachable only through its post-expiry tiers.  Below 1000: that is all
+   a deposits-rust member ever commits to, whatever it is asked for.")
 (defparameter *acquisition-outsiders-per-pass* 8 "Operators outside the old quorum asked for consent in one pass.")
 (defparameter *acquisition-membership-blocks* 4320 "The membership an acquisition asks its members for.")
 (defparameter *acquisition-min-feerate* 2 "sat/vB, the least the spend of a claim output pays.")

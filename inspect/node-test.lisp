@@ -1027,7 +1027,8 @@
                            '(:active t))
               (check "new reserves belong to the winner's voter set" (equalp (rs:reserves-operator reserves) (nd:node-pubkey winner))))
             (check "every node replicates the fork at the winner's tip"
-                   (every (lambda (m) (let ((f (nd:find-fork m id (nd:node-pubkey winner))))
+                   ;; (the fork, or the base it became: PROMOTE-FORK)
+                   (every (lambda (m) (let ((f (or (nd:find-fork m id (nd:node-pubkey winner)) (nd:find-record m id))))
                                         (and f (equalp (lg:ledger-chain-tip (nd:record-ledger f)) (lg:ledger-chain-tip (nd:record-ledger wfork))))))
                           (remove winner (list a b c d))))))))))
 
@@ -3600,7 +3601,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :rotation-rebroadcast))
+                   '(:parked-proofs :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))

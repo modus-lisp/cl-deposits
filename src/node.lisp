@@ -2944,8 +2944,8 @@
                           ((equalp (lg:ledger-operator-key (record-ledger base)) operator) base)
                           ;; The history is a prefix that ends before the fork (the operator
                           ;; sends at most a few dozen updates): the relays hold the fork.
-                          ((fork-from-relays node base operator))
-                          ;; or it took the ledger from a custodian we never followed
+                          ;; First past every custody change that binds: it may have taken the ledger
+                          ;; from a custodian we never followed.
                           ((progn (ignore-errors (adopt-custodian node base))
                                   (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator))))
                           ((not div) (fail "not yet: no replica of ~a's fork of ~a; retry once it reaches us"
@@ -10076,14 +10076,11 @@
    the winner's chain as its fork) the acquired fork.  Returns our new fork, or NIL."
   (let* ((id (record-id-hex chain)) (l (record-ledger chain))
          (accused (hex->bytes (getf proof :accused))) (us (node-pubkey node))
-         ;; DEP-06: judged by the quorum the dispute forked from.  The acquired fork carries
-         ;; none (its DisputeEnter cleared it, the DisputeAcquire cleared quorum-at-fork), so
-         ;; every member found itself outside it and no one disputed (regtest 2026-10-14);
-         ;; the base replica holds the ledger's last QuorumBegin quorum.
+         ;; DEP-06: judged by the quorum the dispute forked from.  A fork folded by an earlier build
+         ;; carries none (its DisputeAcquire cleared quorum-at-fork), so every member found itself
+         ;; outside it and no one disputed (regtest 2026-10-14); the base replica holds it.
          (base (find-record node id))
-         (members (or (lg:ledger-quorum-members l) (lg:ledger-quorum-at-fork l)
-                      (and base (or (lg:ledger-quorum-members (record-ledger base))
-                                    (lg:ledger-quorum-at-fork (record-ledger base)))))))
+         (members (or (lg:ledger-disputing-quorum l) (and base (lg:ledger-disputing-quorum (record-ledger base))))))
     (cond ((equalp accused us) nil)
           ((not (equalp accused (lg:ledger-operator-key l)))
            (log! node "unhonoured-obligation proof on ~a names ~a, not its operator" (subseq id 0 8) (subseq (bytes->hex accused) 0 8)) nil)
