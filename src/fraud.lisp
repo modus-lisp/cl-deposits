@@ -16,7 +16,7 @@
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:latest-migration #:verify-censorship
+           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
@@ -890,6 +890,15 @@
   (let ((c (e proof :source-chain)))
     (and (typep c 'sequence) (not (stringp c)) (<= (length c) *max-source-chain*)
          (map 'list (lambda (h) (up:decode-update (hex->bytes h))) c))))
+
+;; A relay takes events up to 70 kB; a proof it refuses convicts nobody.
+(defparameter *carried-chain-hex* 40000 "The most hex of a source ledger's chain a proof we make carries.")
+(defun with-source-chain (proof chain)
+  "Migration PROOF with CHAIN, its source ledger's updates, beside it, for judges whose relays withhold
+   that ledger; PROOF itself when they are too long."
+  (let ((hexes (map 'vector (lambda (u) (bytes->hex (up:encode-update u))) chain)))
+    (if (> (reduce #'+ hexes :key #'length) *carried-chain-hex*) proof
+        (list* :evidence (append (getf proof :evidence) (list :source-chain hexes)) (loop for (k v) on proof by #'cddr unless (eq k :evidence) append (list k v))))))
 
 (defun on-source-chain (chains updates)
   ":ON when one of CHAINS (each a ledger's verified chain, ascending) holds every one of UPDATES, :OFF when

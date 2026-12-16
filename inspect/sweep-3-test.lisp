@@ -90,6 +90,8 @@
                    (check "withheld: not judged yet" (eq :unknown (third (verdict judge la proof))))
                    (check "the chain brought beside it: convicted" (first (verdict judge la (funcall with chain))))
                    (check "and through its JSON" (first (verdict judge la (fr:json->proof (w:parse-json (w:json (fr:proof->json (funcall with chain))))))))
+                   (check "as the watcher of the source attaches it" (first (verdict judge la (fr:with-source-chain proof (reverse (nd:record-history sl))))))
+                   (check "one too long for an event is left out" (let ((fr::*carried-chain-hex* 100)) (eq proof (fr:with-source-chain proof (reverse (nd:record-history sl))))))
                    (check "it is no part of the proof's hash" (equalp (fr:proof-hash proof) (fr:proof-hash (funcall with chain))))
                    (check "a chain cut short of the migration: not yet" (eq :unknown (third (verdict judge la (funcall with (subseq chain 0 (- (length chain) 1)))))))
                    (check "one without its LedgerOpen: not yet" (eq :unknown (third (verdict judge la (funcall with (subseq chain 1))))))
@@ -173,3 +175,30 @@
         (check-equal "  the deposit is paid, once" (loop for o in (btx:tx-outputs tx) when (equalp (btx:txout-script o) (k-spk e)) collect (btx:txout-value o)) (list (nth-value 1 (lg:owed-spk-sats e))))
         (check-equal "  the migration's output was swept" (length (btx:tx-inputs tx)) 2)
         (check-equal "  nobody else is" (paid-to tx (k-spk (liar-entry 1))) 0)))))
+
+
+(with-gate ("OPEN FAULT: a seated member's offer names a payment between strangers")
+  ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address
+  ;; was paid: not that the operator made the offer, nor that anyone paid the operator.  Expected to
+  ;; fail until offers carry the operator's signature (docs/RULINGS.md 3, branch signed-offers).
+  (multiple-value-bind (w a ms la) (offer-world "s3-offer")
+    (let* ((m (first ms)) (payee (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 777777))))) (txid (w-fund w (hx "ee01") 9000 payee)))
+      (incf *height*) (setf (second (gethash txid (w-txs w))) *height*)
+      (let* ((block (w-block *height*)) (desc (getf (liar-entry 1) :descriptor)) (address (cl-consensus.encoding:segwit-encode "bcrt" 1 (subseq payee 2)))
+             (offer-id (u:sha256 (hx "0ff3"))) (hash (u:sha256 (hx "11"))) (deadline (+ *height* 144))
+             (sig (secp256k1-fast.schnorr:schnorr-sign (nd::node-priv m) (lg:offer-cosign-digest (w-id w) offer-id (op:deposit-id desc) (nd:node-pubkey a) address deadline hash)))
+             (offer (w:json-object "offer_id" (u:bytes->hex offer-id) "deposit_id" (u:bytes->hex (op:deposit-id desc)) "operator_id" (nd:node-pubkey-hex a) "funding_address" address
+                                   "deadline_block" deadline "cosigner_pubkey" (nd:node-pubkey-hex m) "cosigner_ledger_hash" (u:bytes->hex hash) "cosign_signature" (u:bytes->hex sig))))
+        (mine w 80)
+        (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+        (let ((proof (offer-proof w offer desc txid block 9000)) (vault (base-vault la)))
+          (nd::broadcast-fraud m proof)
+          (dolist (x ms) (nd::dispatch-fraud x proof))
+          (check-open-fault "no member disputes the honest operator" (notany (lambda (x) (disputing-p x w)) ms) "signed-offers")
+          (dolist (x ms) (nd:drive-disputes x))
+          (mine w 1)
+          (when (nd:find-fork m (w-id w) (nd:node-pubkey m))
+            (setf *height* (max *height* (1+ (nd:dispute-arm-closes m (nd:find-record m (w-id w))))))
+            (second-winner w ms))
+          (let ((tx (apply #'spender-of w vault)))
+            (check-open-fault "its vault pays the liar nothing" (or (null tx) (zerop (paid-to tx (k-spk (liar-entry 1))))) "signed-offers")))))))

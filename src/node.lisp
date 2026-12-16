@@ -11427,7 +11427,7 @@
                                             (progn (log! node "UNCREDITED MIGRATION: ~a has not credited ~a's migration; proof broadcast"
                                                          (subseq rid 0 8) (subseq (record-id-hex rec) 0 8))
                                                    (setf (gethash key (node-migrations-watched node)) :done)
-                                                   (broadcast-fraud node proof))
+                                                   (broadcast-fraud node (fr:with-source-chain proof (record-chain rec))))
                                             (log! node "uncredited-migration proof against ~a does not verify: ~a" (subseq rid 0 8) why))))
                                      ;; nothing late enough yet, or all credited: done only when all are
                                      ((and rhist (multiple-value-bind (q n qbo) (fr:latest-migration source)
