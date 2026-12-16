@@ -3731,14 +3731,19 @@
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
-                    (confirmed (loop for b in rungs
-                                     thereis (and b (let ((info (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))))
-                                                      (and info (>= (or (getf info :confirmations) 0) 1)))))))
-               (if confirmed
-                   (remhash rung0 (node-inflight-rotations node))
+                    (confs (loop for b in rungs
+                                 maximize (or (and b (getf (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))
+                                                           :confirmations))
+                                              0))))
+               ;; The rungs are let go of only once one is settled: one that a reorganisation
+               ;; unconfirms is sent again, and so is the rung the schedule names by then.
+               (cond
+                 ((>= confs (acquisition-min-confs node)) (remhash rung0 (node-inflight-rotations node)))
+                 ((plusp confs))
+                 (t
                    (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
-                     (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
+                     (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
 
 (defvar *require-chain-view* t
   "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
@@ -5411,7 +5416,7 @@
     (or (null rungs) (null (node-tx-confs-fn node))
         (some (lambda (txid) (rung-confirmed-p node txid)) rungs))))
 
-(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed (a confirmation is final enough here).")
+(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed ACQUISITION-MIN-CONFS deep: not asked of again.")
 (defvar *unconfirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txid -> when last seen unconfirmed: asked again after 60 s.")
 
 (defun rung-confirmed-p (node txid)
@@ -5419,9 +5424,12 @@
       (let ((seen (gethash txid *unconfirmed-rungs*)))
         (unless (and seen (< (- (get-universal-time) seen) 60))
           (let ((c (ignore-errors (funcall (node-tx-confs-fn node) txid))))
-            (if (and c (plusp c))
-                (progn (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
-                (progn (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
+            ;; DEP-05/06 judge "confirmed" in our best chain as it is now: one confirmation answers,
+            ;; and only a settled one is remembered, so a reorganisation takes the answer back.
+            (cond ((and c (>= c (acquisition-min-confs node)))
+                   (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
+                  ((and c (plusp c)) (remhash txid *unconfirmed-rungs*) t)
+                  (t (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
 
 (defun reestablishing-quorum-begin (node rec last-valid-seq &key (on-spend t))
   "The newest QuorumBegin of REC after LAST-VALID-SEQ (a re-establishment of the quorum after
@@ -8330,7 +8338,9 @@
                    when info
                      ;; rung 0 holds the recorded amounts; a higher rung, what the chain says
                      do (let ((sats (if (zerop i) recorded (getf info :value-sats))))
-                          (when (>= (or (getf info :confirmations) 0) 1)
+                          ;; kept only once no reorganisation is expected to put another rung in
+                          ;; its place: until then the chain is asked each time
+                          (when (>= (or (getf info :confirmations) 0) (acquisition-min-confs node))
                             (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
                           (return (values txid sats)))
                    finally (return (values (first rungs) recorded)))))))
