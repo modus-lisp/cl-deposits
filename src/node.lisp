@@ -1741,7 +1741,10 @@
     ;; operation its own validator rejects (red team #1).
     (unless (or (getf (node-adversary node) :sign-invalid) (getf (node-adversary node) :omit-commitments)
                 (getf (node-adversary node) :falsify-commitments))
+      ;; The request was judged before we had the append lock: another one may since have taken its
+      ;; nonce.  An operation that no longer conforms is never signed.
       (let ((why (or (cf:descriptor-refusal (record-ledger rec) op)
+                     (cf:violation (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*))))
         (when why (fail "~a" why)))
@@ -7374,7 +7377,7 @@
    participants sorted by key, EXCLUDED ((entry . reason) ...).  Once the confiscation has
    confirmed in block CONFISCATED-AT, an arm above it does not count (DEP-03 \"When the set
    is final\"): it neither moves E nor joins."
-  (let* ((armers (sort (remove-if (lambda (a) (and confiscated-at (> (fifth a) confiscated-at))) armers)
+  (let* ((armers (sort (remove-if (lambda (a) (and confiscated-at (> (fifth a) confiscated-at))) (copy-list armers))   ; REMOVE may share its tail, and SORT relinks it
                        #'bytes< :key #'first))
          (snapshot (reduce #'max armers :key #'fifth :initial-value 0))
          (in '()) (out '()))
@@ -10505,7 +10508,7 @@
           for a = (car (last (sort (remove-if-not (lambda (a) (and (equalp (up:x-only (first a)) (lot:participant-pubkey p))
                                                                   (equalp (second a) (lot:participant-commitment p))
                                                                   (equal (third a) (lot:participant-target p))))
-                                                  arms)
+                                                  (copy-list arms))
                                    #'< :key #'sixth)))
           unless a do (return nil)
           collect (list (first a) (sixth a)))))
