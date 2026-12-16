@@ -287,7 +287,10 @@
         (multiple-value-bind (txid block) (pay-offer w offer max :seed "e9")
           (loop repeat 80 do (nd::drive-offer-watch a) (mine w 1))
           (check-equal "with no slack left a payment stays owed" (length (nd::ow-owed (nd::offer-watch-state a))) 1)
-          (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w)) id)
+          (let ((other (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w))))
+            (check-signals "which the operator signs nothing to prove" nd:node-error (nd:wallet-open-deposit other id))
+            (setf (getf (nd::node-adversary a) :withhold-credit) t)
+            (nd:wallet-open-deposit other id))
           (check "and still convicts (OPEN: what such a payment is owed needs a ruling)"
                  (nd::verify-proof-here (first ms) (offer-proof w offer desc txid block max) :history (reverse (nd:record-history la)))))))))
 

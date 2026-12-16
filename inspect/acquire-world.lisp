@@ -264,6 +264,8 @@
 
 (defun owe (w sats seed &key (wallet (w-wallet w)))
   "A wallet pays SATS to an offer W's operator never credits: (list offer descriptor txid block sats)."
+  ;; an honest operator credits what is owed before it signs anything that would prove it was left out
+  (setf (getf (nd::node-adversary (first (w-nodes w))) :withhold-credit) t)
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
     (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
 
