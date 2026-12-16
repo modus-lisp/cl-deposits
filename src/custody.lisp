@@ -208,6 +208,13 @@
                 (setf (gethash (up:chain-hash u) gone) t)))
             (remove-if (lambda (u) (and (> (up:update-seq u) acquired) (or (later-p u) (gethash (up:chain-hash u) gone)))) updates))))))
 
+(defun own-chain (updates binds)
+  "Of UPDATES (a relay's, every signer's) those on their ledger's own chain, with custody moved only
+   by the DisputeAcquires BINDS upholds: CHAIN-OF takes every acquire as published, and anyone can
+   publish a complete one (DisputeEnter, DisputeAcquire, a copied QuorumBegin)."
+  (let ((custody (custody-of updates :binds binds)))
+    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
+
 (defun updates-as-of-vault (updates txid vout)
   "UPDATES as they stood before custody left the custodian whose QuorumBegin created TXID:VOUT:
    evidence about an earlier operator is judged against that operator.  All of them when it is the

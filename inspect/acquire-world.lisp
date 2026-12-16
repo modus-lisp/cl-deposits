@@ -77,7 +77,10 @@
 (defun w-output (w)
   "FR:NO-CHAIN-VIEW's contract over W's chain, whose block at each height is W-BLOCK of it."
   (lambda (txid vout block)
-    (let ((h (position block (loop for h to *height* collect (w-block h)) :test #'equalp)) (e (gethash txid (w-txs w))))
+    (let* ((e (gethash txid (w-txs w)))
+           (h (if block
+                  (position block (loop for h to *height* collect (w-block h)) :test #'equalp)
+                  (or (and e (second e) (<= (second e) *height*) (second e)) -1))))   ; of no block: whichever holds it
       (cond ((not *chain-read*) (values :unread "the chain is down"))
             ((null h) (values :no-block *height*))
             ((and e (eql (second e) h) (nth vout (btx:tx-outputs (first e))))

@@ -3412,6 +3412,11 @@
                    (fail "member policy: we do not cosign a rotation past quorum_expiry"))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
+                 (dolist (leaf (op:leaves o))
+                   (when (eq (op:operation-type leaf) :migration-credit)
+                     (check-migration-credit node (record-ledger rec) leaf
+                                             (and (op:field leaf :confiscation-tx) (lg:accept-taken-over (record-ledger rec))
+                                                  (btx:parse-tx (bw:make-reader (op:field leaf :confiscation-tx)))))))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o)))
                (let* ((mlh (member-ledger-hash node))
@@ -4363,13 +4368,65 @@
     (if (and r (not (record-fork-p r))) (reverse (record-history r)) (relay-chain node ledger-id-hex))))
 
 (defun relay-chain (node id-hex)
-  "ID-HEX's own chain as the relays give it, ascending, for a ledger we hold no replica of: the
-   updates its custodians signed, from the LedgerOpen its id derives from (CHAIN-OF).  Never the
-   whole set under its tag: anyone signs a DormancyNotice, a QuorumBegin or a MigrationCredit
+  "ID-HEX's own chain as the relays give it, ascending, for a ledger we hold no replica of.  Never
+   the whole set under its tag: anyone signs a DormancyNotice, a QuorumBegin or a MigrationCredit
    there, and what picked \"the notice carrying our accept\" or \"a credit of this migration\"
    out of the set took a stranger's (a credit committed for a stranger's manifest; an uncredited
    migration never proven)."
-  (chain-of (ledger-updates-from-relays node id-hex)))
+  (chain-proved-by node id-hex (ledger-updates-from-relays node id-hex)))
+
+(defvar *proved-chains* (make-hash-table :test #'equal :synchronized t) "CHAIN-PROVED-BY's last answers.")
+
+(defun chain-proved-by (node id-hex updates)
+  "The chain of ID-HEX that UPDATES (anyone's) prove, ascending; NIL when they prove none (DEP-02 §A
+   reader without a replica).  The custodians' own updates, a custody change counting only as our
+   chain upholds its claim (OWN-CHAIN), then folded from the LedgerOpen the id derives from, every
+   cosignature and rule checked (VERIFIED-LEDGER).  The custodians' signatures alone were not enough:
+   an operator alone signs any QuorumBegin, and a stranger's DisputeEnter, DisputeAcquire and copied
+   QuorumBegin made it the custodian (sweep 3, 2026-12-16; inspect/sweep-3-test.lisp)."
+  (let* ((id (hex->bytes id-hex)) (mine (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) id)) updates))
+         (key (list (node-pubkey-hex node) id-hex (height node)
+                    (bytes->hex (sha256 (apply #'cat (octets 0) (mapcar #'up:content-hash mine)))))))
+    (multiple-value-bind (hit found) (gethash key *proved-chains*)
+      (if found
+          hit
+          (let ((chain (nth-value 1 (verified-ledger (own-chain mine (acquire-judge node)) id-hex :authentic #'authentic-memo-p))))
+            (when (> (hash-table-count *proved-chains*) 256) (clrhash *proved-chains*))
+            (setf (gethash key *proved-chains*) chain))))))
+
+(defun source-chains-fn (node)
+  "SOURCE-CHAINS as a proof's verifier asks for them (FR::NO-SOURCE-CHAIN)."
+  (lambda (id carried) (source-chains node (bytes->hex id) carried)))
+
+(defun source-chains (node id-hex carried)
+  "The verified chains of the source ledger ID-HEX: our replica's, what the relays prove, and what
+   CARRIED, the updates a proof brought of it, proves alone and with the relays'.  A relay that withholds
+   the ledger so hides nothing from whoever is given its chain."
+  (let ((r (find-record node id-hex)) (relay (unless (relay-blind-p node id-hex) (ignore-errors (ledger-updates-from-relays node id-hex)))))
+    (remove nil (append (and r (not (record-fork-p r)) (list (reverse (record-history r))))
+                        (and carried (list (ignore-errors (chain-proved-by node id-hex carried))))
+                        (and relay (list (ignore-errors (chain-proved-by node id-hex (append carried relay)))))))))
+
+(defun check-migration-credit (node ledger o &optional conf)
+  "The MigrationCredit O is one LEDGER's members may stand behind: signals why not.  The fold asks only
+   that its evidence be signed by one key, and anyone has one: a credit of invented deposits, or one that
+   ends the accept with nothing credited while the real migration is on its way, passed (sweep 3).
+   A migration must be borne out by the accept and our chain (FR:MIGRATION-FAULT); and, unless CONF, the
+   confiscation, swept it, its evidence stand on the chain of the ledger the accept names as its source."
+  (let ((a (or (lg:ledger-dormancy-accept ledger) (fail "no accept to resolve"))))
+    (multiple-value-bind (notice qb qu to-us) (lg:migration-evidence ledger (op:field o :source-notice-update) (op:field o :source-qb-update))
+      (let ((fault (and to-us (< (up:update-block-height qu) (getf a :expires)) (recorded-migration-fault node a notice qu qb))))
+        (when fault (fail "~a" fault)))
+      (unless (or (and to-us conf (fr::migration-dangled-p qb conf))
+                  ;; an accept that names no source: its migration rests on the chain alone
+                  (and to-us (null (getf a :source)) (< (up:update-block-height qu) (getf a :expires))))
+        (unless (equalp (getf a :source) (up:update-ledger-id qu)) (fail "the evidence is not of the source ledger the accept names"))
+        (ecase (fr:on-source-chain (source-chains node (bytes->hex (getf a :source)) nil)
+                                   (list (up:decode-update (op:field o :source-notice-update)) qu))
+          (:on t)
+          (:off (fail "the evidence is not on the source ledger's chain"))
+          (:unknown (fail "not yet: the source ledger's chain is not read as far as seq ~a" (up:update-seq qu)))))
+      t)))
 
 (defun receiver-governing-quorum-begin (node accept-update)
   "DEP-20 §8.3: the receiver's latest QuorumBegin before ACCEPT-UPDATE, from its history."
@@ -8093,6 +8150,7 @@
          ;; no chain view: trust our own tip for an anchor
          :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
          :output-in-block (chain-outputs node)
+         :source-chains (source-chains-fn node)
          (if (and (eq (getf proof :type) :unhonoured-obligation) (not (getf args :records)))
              (list* :records (held-obligation-records node (getf proof :ledger-id)) args)
              args)))
@@ -8125,7 +8183,7 @@
                    (:dispute-dereliction
                     (let ((original (getf (getf proof :evidence) :original-proof)))
                       (if original
-                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
+                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node) :source-chains (source-chains-fn node)
                                                          :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
                           (values nil "no original proof"))))
                    (t (verify-proof-here node proof :history (reverse (record-history rec))
@@ -8469,6 +8527,18 @@
          (let ((spend (getf facts :spend))) (or (eq spend :unspent) (and (consp spend) (> (second spend) snapshot))))
          (getf facts :value-sats))))
 
+(defun confirmed-output-spk (node txid vout)
+  "The script of output TXID:VOUT in whichever block of our chain holds it, or NIL with none.  Signals
+   while our chain cannot say: a confiscation built without it would differ from the others'."
+  (multiple-value-bind (answer a spk) (funcall (chain-outputs node) txid vout nil)
+    (ecase answer (:paid spk) ((:absent :no-block) nil) (:unread (fail "not yet: ~a:~a was not read: ~a" (txid-hex txid) vout a)))))
+
+(defun recorded-migration-fault (node accept notice qu qb)
+  "FR:MIGRATION-FAULT on our own view of the chain; signals while it cannot say.  Never a reason to leave
+   the record out: the others' confiscation would differ."
+  (handler-case (values (fr:migration-fault accept (up:update-ledger-id qu) notice qu qb (chain-outputs node)))
+    (fr:no-verdict (c) (fail "not yet: ~a" c))))
+
 (defvar *obligations-memo* (make-hash-table :test #'equalp))
 (defvar *obligations-memo-lock* (bt:make-lock "obligations-memo"))
 
@@ -8506,14 +8576,18 @@
          (lvs (dispute-last-valid-seq node id-hex))
          (l (if lvs (fork-point-ledger base id-hex lvs) (record-ledger base)))
          (a (lg:ledger-dormancy-accept l))
+         (vault (ignore-errors (fr::offer-address-spk (lg:ledger-reserves-key l))))
          (swept '()) (outs '()) (residue 0))
     (when a
-      ;; a credited migration output not yet spliced backs the ledger's own deposits
-      (when (getf a :outpoint)
+      ;; a credited migration output not yet spliced backs the ledger's own deposits.  Only what pays
+      ;; the vault's script can be spent beside it: any other input would leave a confiscation nobody can sign.
+      (when (and (getf a :outpoint) (equalp (confirmed-output-spk node (car (getf a :outpoint)) (cdr (getf a :outpoint))) vault))
         (let ((sats (outpoint-at-snapshot node (car (getf a :outpoint)) (cdr (getf a :outpoint)) snapshot)))
           (when sats (push (list (car (getf a :outpoint)) (cdr (getf a :outpoint)) sats) swept))))
-      ;; dangling: recorded on a participant's fork, unresolved at the fork point
-      (unless (getf a :resolved)
+      ;; dangling: recorded on a participant's fork, unresolved at the fork point.  A record is one
+      ;; member's word, and anyone can sign its evidence: it counts as the accept and our chain bear it
+      ;; out (FR:MIGRATION-FAULT), and one that fails is passed over.
+      (when (and (not (getf a :resolved)) vault (equalp (getf a :spk) vault))
         (let ((seen '()))
           (dolist (p participants)
             (let ((fork (find-fork node id-hex (first p))))
@@ -8523,11 +8597,10 @@
                     (multiple-value-bind (notice qb qu to-us)
                         (ignore-errors (lg:migration-evidence l (op:field o :source-notice-update) (op:field o :source-qb-update)))
                       (when (and qb to-us
-                                 (equalp (op:field notice :manifest-hash) (getf a :hash))
-                                 (< (up:update-block-height qu) (getf a :expires)))
+                                 (not (member (cons (op:field qb :new-outpoint-txid) (op:field qb :migration-vout)) seen :test #'equalp))
+                                 (not (recorded-migration-fault node a notice qu qb)))
                         (let* ((txid (op:field qb :new-outpoint-txid)) (vout (op:field qb :migration-vout))
-                               (sats (and (not (member (cons txid vout) seen :test #'equalp))
-                                          (outpoint-at-snapshot node txid vout snapshot))))
+                               (sats (outpoint-at-snapshot node txid vout snapshot)))
                           (when sats
                             (push (cons txid vout) seen)
                             (push (list txid vout sats) swept)
@@ -10823,7 +10896,7 @@
                     (multiple-value-bind (ok why)
                         (fr:verify-dispute-dereliction d (reverse (record-history mrec))
                                                        (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
-                                                       :output-in-block (chain-outputs node)
+                                                       :output-in-block (chain-outputs node) :source-chains (source-chains-fn node)
                                                        :defrauded-updates (or all (setf all (updates-of-ledger node id))))
                       (if (not ok)
                           (log! node "not reporting ~a on ~a: our own dereliction proof does not verify: ~a"
@@ -11533,10 +11606,10 @@
                 (values (second hit) (third hit))
                 (let* ((srec (find-record node spent-id))
                        ;; The relay's are every signer's and unjudged: the spent vault, its operator and
-                       ;; its quorum are read from the ledger's own chain among them (CHAIN-OF).  Read
+                       ;; its quorum are read from the chain they prove (RELAY-CHAIN).  Read
                        ;; from the set, a stranger's LedgerOpen or DisputeAcquire under the id named
                        ;; another operator's vault (review 2026-12-16).
-                       (relay (chain-of (ledger-updates-from-relays node spent-id)))
+                       (relay (relay-chain node spent-id))
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
@@ -11829,7 +11902,7 @@
             (if (eq (getf proof :type) :dispute-dereliction)
                 (let ((original (getf (getf proof :evidence) :original-proof)))
                   (if original
-                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
+                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node) :source-chains (source-chains-fn node)
                                                      :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
                       (values nil "no original proof")))
                 (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))))
