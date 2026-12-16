@@ -58,5 +58,6 @@ lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
+lisp_gate confiscation-vote inspect/confiscation-vote-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

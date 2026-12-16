@@ -8,6 +8,7 @@ Decisions by the protocol's owner, newest first. The DEP text is the rule; this 
 
 1. **Batch contents.** A `Batch` may carry only `DepositOpen`, `InvoiceCredit`, `InvoiceLock` and `InvoiceFulfill`. (DEP-02)
 2. **Deposit depth.** An on-chain deposit is credited, and its credit cosigned, at six confirmations on mainnet and fewer on test networks. The matching floor on `service_response_blocks` comes with v10.
+3. **Signed offers.** The operator signs each offer, minimum and maximum included, and an offer it didn't sign is no evidence against it. Approved for v10 and brought forward the same day by the maintainers: without it, one seated member can convict an honest operator with a payment between strangers, and be paid from its vault.
 8. **Transfers over the reserves.** `TransferComplete` completes on a ledger that is over its reserves: it raises nothing owed. After a scan of the recorded ledgers; it goes with v10 if any recorded verdict or state would change.
 11. **Entries on different branches.** A confiscation is excused if it rebuilds from any branch a counted entry chains to, provided every update on that branch conforms and carries its cosignatures at the tier threshold.
 12. **What judges a confiscation.** Only the entries its own arms belong to, as its arm manifest names them. Each arm in a manifest carries its operator digest, which identifies one signed arm.
@@ -18,7 +19,7 @@ Decisions by the protocol's owner, newest first. The DEP text is the rule; this 
 
 **Ruleset v10 (its own gate and rollout):**
 
-3. **Signed offers,** minimum and maximum included; operator signatures cover the cosigners' keys and `member_ledger_hash`.
+3. **What an operator signs:** its signatures cover the cosigners' keys and `member_ledger_hash`. (The other half of this decision, signed offers, moved to this release; see above.)
 4. **Two armed entries** (arms behind two `DisputeEnter`s of one dispute) exclude the member.
 5. **The four-arm bound** counts per round, not per dispute.
 6. **A rung confirmed mid-dispute:** the winner records a `RotationConfirm` before its acquire.

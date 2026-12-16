@@ -65,7 +65,7 @@
                (unless (up:verify-cosignatures c :quorum members :threshold 1) (bad "nobody of the new quorum cosigned the residue's credit")))))
     out))
 
-(defun quorum-freeze-problems (updates &key tx-fn utxo-fn owed network deposit msats residue)
+(defun quorum-freeze-problems (updates &key tx-fn utxo-fn owed network deposit msats residue seated)
   "What is wrong with the rotation after the last DisputeAcquire of UPDATES (a ledger's chain from its
    open), as strings, and the vault's txid.  TX-FN: txid -> transaction; UTXO-FN: txid vout -> (:value-sats
    :spk :confirmations) or NIL when spent; OWED: service_response_blocks; DEPOSIT must hold MSATS;
@@ -83,6 +83,9 @@
              (members (op:field o :quorum-members)) (need (1+ (floor (length members) 2))))
         (multiple-value-bind (ok why) (up:verify-cosignatures qb :quorum members :threshold need)
           (unless ok (bad "the QuorumBegin is not cosigned by a majority of the ~a it declares: ~a" (length members) why)))
+        ;; SEATED: a key the new quorum must declare (the modes about seating one member)
+        (when (and seated (not (member seated members :test #'equalp)))
+          (bad "the QuorumBegin does not seat ~a" (subseq (hex seated) 0 16)))
         (let ((due (+ (up:update-block-height acquire) owed)))
           (when (> (up:update-block-height qb) due) (bad "recorded at block ~a, due by ~a" (up:update-block-height qb) due)))
         (dolist (x after)
@@ -121,12 +124,13 @@
               :spk (btx:txout-script (elt (btx:tx-outputs tx) vout)))))))
 
 (defun main ()
-  (let ((dep (uiop:getenv "QFV_DEPOSIT")) (residue (uiop:getenv "QFV_RESIDUE")))
+  (let ((dep (uiop:getenv "QFV_DEPOSIT")) (residue (uiop:getenv "QFV_RESIDUE")) (seated (uiop:getenv "QFV_SEATED")))
     (multiple-value-bind (problems vault members blocks)
         (quorum-freeze-problems (loop for e in (nd::read-ledger-file (uiop:getenv "QFV_LEDGER")) when (aref e 0) collect (aref e 0))
                                 :tx-fn #'bitcoind-tx :utxo-fn #'bitcoind-utxo :owed (parse-integer (or (uiop:getenv "QFV_OWED") "72"))
                                 :network (intern (string-upcase (or (uiop:getenv "QFV_NETWORK") "regtest")) :keyword)
                                 :deposit (and dep (plusp (length dep)) (u:hex->bytes dep))
+                                :seated (and seated (plusp (length seated)) (u:hex->bytes seated))
                                 :msats (parse-integer (or (uiop:getenv "QFV_MSAT") "0"))
                                 :residue (and residue (plusp (length residue))
                                               (destructuring-bind (txid vout sum) (uiop:split-string residue :separator ":")
