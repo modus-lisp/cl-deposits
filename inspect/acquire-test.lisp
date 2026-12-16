@@ -89,9 +89,17 @@
 (defun winner (w) (find-if (lambda (n) (let ((f (nd:find-fork n (w-id w) (nd:node-pubkey n)))) (and f (nd::fork-op f :dispute-acquire)))) (w-nodes w)))
 (defun last-log (n text) (find-if (lambda (l) (search text l)) (nd::node-log n)))
 
-(defun add-outsider (w i &key (advertise t) dir)
-  "A node that operates a ledger of its own and has nothing to do with W's."
-  (let* ((n (w-node w (gen-priv w i) :dir dir)) (l (nd:open-ledger n :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex n)))))
+(defun add-outsider (w i &key (advertise t) dir (stake 23400000) (quorum (subseq (w-nodes w) 1 4)))
+  "A node that operates a ledger of its own and has nothing to do with W's.  STAKE: the collateral, msats,
+   beside as much in reserves, in that ledger's vault, whose quorum is QUORUM; NIL for a ledger with
+   no quorum and no vault."
+  (let* ((n (w-node w (gen-priv w i) :dir dir))
+         (l (nd:open-ledger n :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex n)) :reserves (or stake 0) :collateral (or stake 0))))
+    (when stake
+      (dolist (m quorum)
+        (nd:add-member n l (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+      (let ((txid (w-fund w (u:cat (nd:node-pubkey n) (hx "aa")) (floor (* 2 stake) 1000) (rs:reserves-spk (nd:prepare-quorum n l)))))
+        (nd:begin-quorum n l :funding-txid txid :funding-vout 0 :amount-msats stake :collateral-msats stake)))
     (when advertise
       (bus:bus-publish (w-bus w) (w:advertisement-event (nd::node-keypair n) (w:json-object "ledger_id" (nd:record-id-hex l) "operator_pubkey" (nd:node-pubkey-hex n))
                                                         :network (nd::node-network n))))
@@ -255,14 +263,14 @@
       (check "the leftover fork is dropped at load; the ledger is the base" (and (settled-p w win) (nd:record-owned-p (base win w)) (null (probe-file fork-file)))))))
 
 (with-gate ("acquisition: long ago, its inherited expiry far past, and members whose own ledgers lapsed (signet, 2026-12)")
-  (let* ((w (acquired-world "longago")) (out (add-outsider w 50)) (win (winner w)) (f (winner-fork w win))
+  (let* ((w (acquired-world "longago")) (out (progn (incf *height* 12000) (add-outsider w 50))) (win (winner w)) (f (winner-fork w win))
          ;; a deposits-rust member commits to 1000 blocks, whatever it is asked for
          (nd::*acquisition-membership-blocks* 1000))
     (declare (ignorable out))
     ;; every member's own ledger takes no QuorumJoin any more: a lapsed quorum of its own
-    (setf *height* (+ *height* 12000))
     (check-equal "long past tier 3, DEP-05 asks no cosignature of a QuorumBegin there"
                  (lg:cosign-requirement (nd:record-ledger f) (list :type :quorum-begin) *height*) 0)
+    (nd::drive-acquisition-rotations win)   ; they consent (the outsider's QuorumJoin takes its own quorum's cosignatures)
     ;; every member of the new quorum refuses to cosign: the winner must not record alone
     (dolist (n (cons out (w-nodes w))) (unless (eq n win) (setf (getf (nd:node-adversary n) :refuse-cosign) t)))
     (let ((nd:*cosign-response-seconds* 1)) (drive-all w 4))
@@ -361,11 +369,11 @@
   (let* ((w (acquired-world "checks")) (out (add-outsider w 50)) (win (winner w)))
     (drive-all w 4)
     (check "settled" (settled-p w win))
-    (let* ((o (op:update-op (nd::record-latest (base win w) :quorum-begin))) (m (find-if-not (lambda (n) (or (eq n win) (eq n (first (w-nodes w))))) (w-nodes w))))
+    (let* ((qu (nd::record-latest (base win w) :quorum-begin)) (o (op:update-op qu)) (m (find-if-not (lambda (n) (or (eq n win) (eq n (first (w-nodes w))))) (w-nodes w))))
       (flet ((refusal (&rest changes)
                (let ((o2 (copy-list o)))
                  (loop for (k v) on changes by #'cddr do (setf (getf o2 k) v))
-                 (handler-case (progn (nd::check-reserves-outpoint m o2) nil) (error (e) (princ-to-string e))))))
+                 (handler-case (progn (nd::check-reserves-outpoint m (nd::pre-update-view (base m w) (up:update-seq qu)) o2) nil) (error (e) (princ-to-string e))))))
         (check-equal "the real one passes" (refusal) nil)
         (check "a vault that does not exist is refused" (search "not found" (refusal :new-outpoint-txid (u:sha256 (hx "dead")))))
         (check "one of another value is refused" (search "value" (refusal :amount (+ 1000 (op:field o :amount)))))
@@ -403,7 +411,7 @@
     (dolist (n (w-nodes w)) (w-fund w (u:cat (nd:node-pubkey n) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey n)))))
     (let* ((l (nd:record-ledger (base win w)))
            (ms (remove-if-not (lambda (n) (member (nd:node-pubkey n) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'equalp)) (w-nodes w)))
-           (late (add-outsider w 52)) (second-winner nil))
+           (late (add-outsider w 52 :quorum ms)) (second-winner nil))
       (declare (ignorable late))
       (setf *height* (+ (lg:ledger-quorum-expiry l) 4))
       (dolist (m ms) (nd:dispute-expired-quorums m :grace 3))

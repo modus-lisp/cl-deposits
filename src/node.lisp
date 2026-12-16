@@ -342,7 +342,7 @@
    spent and refused an honest rotation (signet soak, 2026-10-22)."
   (or (= (ev:event-kind event) w:+kind-update+)
       (and (= (ev:event-kind event) w:+kind-request+)
-           (member (w:event-action event) '("cosign_update" "rotation_sign") :test #'equal))))
+           (member (w:event-action event) '("cosign_update" "rotation_sign" "acquisition_sign") :test #'equal))))
 
 (defun fast-event-ledger (event)
   "The ledger an event on the replica lane concerns, by its 16-hex prefix: an update's d
@@ -2287,6 +2287,7 @@
           ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
           ((string= action "theft_sign") (handle-theft-sign node event params))
           ((string= action "rotation_sign") (handle-rotation-sign node event params))
+          ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
           ((string= action "cosign_offer") (handle-cosign-offer node event params))
           ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
           ((string= action "lottery_rearm_sign") (handle-lottery-rearm-sign node event params))
@@ -3124,6 +3125,25 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: consent_request (an operator wants us in their quorum)
 
+(defparameter *consent-catchup-min-interval-ms* 10000
+  "Least time between two relay fetches consent requests about one ledger make us do (*COSIGN-CATCHUP*'s
+   gate, for a whole ledger rather than a few updates): anybody can ask, and each fetch may read it all.")
+
+(defun call-with-consent-fetch (node id-hex fn)
+  "FN of a function that the request calls before it reads the relays for ID-HEX: it returns once per
+   *CONSENT-CATCHUP-MIN-INTERVAL-MS*, one request at a time, and signals \"not yet\" otherwise."
+  (let ((table (node-cosign-catchups node)) (key (concatenate 'string "consent:" id-hex)) (mine nil))
+    (unwind-protect
+         (funcall fn (lambda ()
+                       (unless mine
+                         (let ((now (%now-ms)))
+                           (sb-ext:with-locked-hash-table (table)
+                             (let ((st (gethash key table)))
+                               (when (or (car st) (and (cdr st) (< (- now (cdr st)) *consent-catchup-min-interval-ms*)))
+                                 (fail "not yet: we asked the relays for ~a a moment ago; retry" (subseq id-hex 0 8)))
+                               (setf (gethash key table) (cons t now) mine t)))))))
+      (when mine (sb-ext:with-locked-hash-table (table) (setf (car (gethash key table)) nil))))))
+
 (defun handle-consent (node event params)
   ;; For us if the l tag names a ledger we operate (the reference's addressing),
   ;; or the p tag names our key.
@@ -3140,6 +3160,7 @@
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
     (promote-acquired node their-id)
     (handler-case
+       (call-with-consent-fetch node their-id (lambda (may-fetch)
         (let* ((genesis-operator (if history (up:update-operator-id (first history)) operator))
                (known (find-record node their-id))
                ;; Forked when the requester is not the operator of our replica: a custodian
@@ -3160,7 +3181,7 @@
                                  (accept-update node b u))
                                (setf (gethash their-id (node-ledgers node)) b)
                                b)
-                             (follow-ledger node their-id))))
+                             (progn (funcall may-fetch) (follow-ledger node their-id)))))
                (rec (cond ((not forked) base)
                           ;; A dispute winner re-establishing on its fork: find or build the fork.
                           ((find-fork node their-id operator))
@@ -3170,7 +3191,8 @@
                           ;; sends at most a few dozen updates): the relays hold the fork.
                           ;; First past every custody change that binds: it may have taken the ledger
                           ;; from a custodian we never followed.
-                          ((progn (ignore-errors (adopt-custodian node base))
+                          ((progn (funcall may-fetch)
+                                  (ignore-errors (adopt-custodian node base))
                                   (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator))))
                           ((not div) (fail "not yet: no replica of ~a's fork of ~a; retry once it reaches us"
                                            (subseq (bytes->hex operator) 0 8) (subseq their-id 0 8)))
@@ -3183,7 +3205,7 @@
           ;; the operator from a stale copy refused every consent the custodian asked for.
           (let ((want (w:jget params "ledger_sequence")))
             (when (and (integerp want) (> want (lg:ledger-sequence (record-ledger rec))))
-              (catch-up-to node rec want))
+              (funcall may-fetch) (catch-up-to node rec want))
             (unless (equalp (lg:ledger-operator-key (record-ledger rec)) operator)
               (if (and (integerp want) (< (lg:ledger-sequence (record-ledger rec)) want))
                   (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
@@ -3208,7 +3230,7 @@
             (respond node event t
                      :result (w:json-object "status" "CONSENT_GRANTED" "consent_signature" (bytes->hex consent)
                                             "membership_expires" until "member_ledger_id" (record-id-hex own)
-                                            "member_response" (base64-encode blob) "member_signature" (bytes->hex blob-sig)))))
+                                            "member_response" (base64-encode blob) "member_signature" (bytes->hex blob-sig)))))))
       (error (e) (log! node "refused consent: ~a" e) (respond node event nil :error (princ-to-string e))))))
 
 (defun address-spk (node address)
@@ -3333,7 +3355,7 @@
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
         (check-rotation-rungs node rec o rungs height)
         (check-reference-feerate node o height))
-      (progn (check-reserves-outpoint node o) (check-reference-feerate node o height))))
+      (progn (check-reserves-outpoint node rec o) (check-reference-feerate node o height))))
 
 ;;; DEP-03 §Fee ladder: every rung of a recorded rotation we hold, (re)broadcast until one confirms.
 ;;; Rung i goes out once the QuorumBegin is 6·i blocks old with none confirmed: every holder
@@ -3420,18 +3442,38 @@
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
 
-(defun check-reserves-outpoint (node o)
-  "DEP-03: a cosigner verifies the QuorumBegin outpoint against its own chain
-   view — exists, unspent, value = (reserves + collateral)/1000 sats, confirmed, and paying the
-   reserves address the QuorumBegin names (a chain view that gives no script is taken as it is)."
-  (when (node-chain-fn node)
-    (let* ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout)))   ; internal-order bytes
-           (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
-      (unless info (fail "reserves outpoint not found or spent"))
-      (when (and (getf info :spk) (not (equalp (getf info :spk) (ignore-errors (address-spk node (op:field o :reserves-id))))))
-        (fail "reserves outpoint does not pay reserves_id ~a" (op:field o :reserves-id)))
-      (unless (= (getf info :value-sats) want) (fail "reserves outpoint value ~a != ~a" (getf info :value-sats) want))
-      (unless (>= (getf info :confirmations) (node-min-confs node)) (fail "reserves outpoint has ~a confirmations" (getf info :confirmations))))))
+(defvar *require-chain-view* t
+  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
+   QuorumBegin over a vault it cannot see.  NIL only for the offline gates whose nodes have no chain.")
+
+(defun check-reserves-outpoint (node rec o)
+  "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it
+   declares, under REC's operator (the custodian after a custody change), and its outpoint, in our own
+   chain view, is that script's, confirmed, unspent and worth reserves + collateral.  After a
+   DisputeAcquire also: it is the claim's output moved whole, the reserves cover what the ledger owes,
+   and nothing but the quorum's own operations was recorded since.  What our chain view cannot say
+   refuses for now."
+  (let* ((acquire (and (custody-acquired-p rec) (record-latest rec :dispute-acquire)))
+         (spk (rs:reserves-spk (rs:build-reserves :operator (lg:ledger-operator-key (record-ledger rec)) :members (op:field o :quorum-members)
+                                                  :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
+                                                  :ruleset (or (op:field o :protocol-version) "cltv-offset-v2")
+                                                  :network (intern (string-upcase (node-network node)) :keyword))))
+         (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
+    (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
+      (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
+    (when acquire (check-acquisition-chain rec acquire))
+    (if (null (node-chain-fn node))
+        (when *require-chain-view* (fail "not yet: no chain view to see the reserves outpoint in"))
+        (let ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))   ; internal-order bytes
+          (unless info (fail "reserves outpoint not found or spent"))
+          (if (getf info :spk)
+              (unless (equalp (getf info :spk) spk) (fail "reserves outpoint does not pay reserves_id ~a" (op:field o :reserves-id)))
+              (when *require-chain-view* (fail "not yet: our chain view does not give the reserves outpoint's script")))
+          (unless (= (getf info :value-sats) want) (fail "reserves outpoint value ~a != ~a" (getf info :value-sats) want))
+          (unless (>= (getf info :confirmations) (node-min-confs node)) (fail "reserves outpoint has ~a confirmations" (getf info :confirmations)))
+          (when acquire
+            (unless (eql (op:field o :new-outpoint-vout) 0) (fail "the vault is not output 0 of its funding transaction"))
+            (check-claim-vault node rec acquire (op:field o :new-outpoint-txid) want (op:field o :amount)))))))
 
 (defun random-aux ()
   "32 bytes from the OS.  CL's RANDOM is deterministic in a fresh image — three
