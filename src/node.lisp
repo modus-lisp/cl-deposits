@@ -6050,19 +6050,23 @@
   "A member refuses to extend REC's base chain once its operator is deposed (DEP-05):
    custody moved by a DisputeAcquire, or we, or a majority of the quorum, disputed it
    at or after the latest QuorumBegin other than for expiry (under strict-lottery-v8: whenever,
-   and an acquire only once its claim confirmed; see COSIGN-REFUSAL)."
-  (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
+   and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
+   chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
+   the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
+  (let* ((acquired (let ((u (record-latest rec :dispute-acquire))) (if u (up:update-seq u) 0)))
+         (qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
          (disputes (loop for f in (forks-of node (record-id-hex rec))
                          for (u o) = (multiple-value-list (fork-op f :dispute-enter))
-                         when o collect (list :by (record-fork-operator f)
-                                              :last-valid (or (op:field o :last-valid-sequence) -1)
-                                              ;; by its ground: a legacy generic label on an expiry
-                                              ;; dispute stops freezing co-signing (DEP-05)
-                                              :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
-                                              :acquired (and (fork-op f :dispute-acquire) t)
-                                              :acquire-confirmed (acquire-confirmed-p node f))))
+                         when (and o (>= (record-fork-seq f) acquired))
+                           collect (list :by (record-fork-operator f)
+                                                :last-valid (or (op:field o :last-valid-sequence) -1)
+                                                ;; by its ground: a legacy generic label on an expiry
+                                                ;; dispute stops freezing co-signing (DEP-05)
+                                                :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
+                                                :acquired (and (fork-op f :dispute-acquire) t)
+                                                :acquire-confirmed (acquire-confirmed-p node f))))
          (why (cosign-refusal (node-pubkey node)
                               (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec)))
                               qb-seq disputes :ruleset (lg:ledger-active-ruleset (record-ledger rec)))))
