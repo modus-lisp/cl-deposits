@@ -163,7 +163,7 @@
         (check-bytes "fold of published updates reaches A's tip" (lg:ledger-chain-tip fresh) (lg:ledger-chain-tip (nd:record-ledger la)))
         (check-equal "obligations from the fold" (lg:total-obligations fresh) 125000))
       ;; Persistence round trip in the fixture format.
-      (let* ((dir (format nil "/tmp/cl-deposits-test-~a/" (random 1000000)))
+      (let* ((dir (format nil "/tmp/cl-deposits-test-~a/" (scratch-id)))
              (path (progn (setf (nd::node-data-dir a) dir) (nd:save-record a la)
                           (merge-pathnames (format nil "ledger_~a.json" (subseq id 0 16)) dir)))
              (bus2 (bus:make-mock-bus))
@@ -324,7 +324,7 @@
                    (not (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) u1)
                                                          (reverse (nd:record-history rec)) :prefix-ledger-fn (nd::prefix-ledger-fn rec)))))
           ;; persisted and read back
-          (let ((dir (format nil "/tmp/cl-deposits-ckpt-~a/" (random 1000000))) (dd (nd::node-data-dir a)))
+          (let ((dir (format nil "/tmp/cl-deposits-ckpt-~a/" (scratch-id))) (dd (nd::node-data-dir a)))
             (ensure-directories-exist dir)
             (setf (nd::node-data-dir a) dir)
             (unwind-protect
@@ -2911,7 +2911,7 @@
 (defun ev-kind (e) (cl-nostr.event:event-kind e))
 
 (with-gate ("D3: a theft is owed until its proofs are published; a relay error never silences it")
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-d3-~a" (random 1000000))))
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-d3-~a" (scratch-id))))
          (bus (make-instance 'flaky-bus :failures 1))
          (privs (list 1000000007 2000000011 3000000019 4000000027))
          (pubs (mapcar #'up:compressed-pubkey (mapcar (lambda (p) (w:even-y-privkey (tk p))) privs)))
@@ -3368,7 +3368,7 @@
                             (btx:serialize-tx (btx:make-tx :version 2 :locktime 0
                                                            :inputs (list (btx:make-txin :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7) :prev-index 0 :script (u:octets) :sequence 0))
                                                            :outputs (list (btx:make-txout :value 50000000 :script (lot:lottery-spk l))))))))
-       (dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-restart-test-~a/" (random 1000000000))))
+       (dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-restart-test-~a/" (scratch-id))))
        (id (make-string 64 :initial-element #\b))
        (unspent t)
        (chain (lambda (txid vout) (declare (ignore vout)) (and unspent (equalp txid (btx:tx-txid conf)) (list :confirmations 3))))
@@ -3695,7 +3695,7 @@
   ;; dispute (~20) through the whole rebuild again (~870 gettxouts apiece): one drive took 1161 s
   ;; and live disputes went undriven.  A FINAL miss (REBUILD-CONFISCATION-ON-CHAIN's second value)
   ;; is kept in rebuild-misses.sexp and holds while the stamp's core does.
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-rebuild-miss-~a/" (random 1000000000))))
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-rebuild-miss-~a/" (scratch-id))))
          (priv 88888888888888888888)
          (mk (lambda () (nd:make-node :priv (tk priv) :bus (bus:make-mock-bus) :height-fn (lambda () 100) :data-dir dir
                                       :chain-fn (lambda (txid vout &optional mempool) (declare (ignore txid vout mempool)) nil))))
@@ -3875,7 +3875,7 @@
 (with-gate ("nodes: the re-arm follow state survives a restart, and a stale one falls back to a full scan")
   ;; regtest 1120-063204 (40cb3c4): with the follow state in memory only, cld364's first watch pass
   ;; after a restart was back in DRIVE-REARMS for 462 s and more, rescanning every claimed fork.
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-follow-~a/" (random 1000000000))))
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-follow-~a/" (scratch-id))))
          (tip 150) (hashes (make-hash-table)) (spends '()) (scanned 0)
          (hash-of (lambda (h) (or (gethash h hashes) (setf (gethash h hashes) (u:sha256 (coerce (list (mod h 256) (floor h 256) 2) '(vector (unsigned-byte 8))))))))
          (lot-tx (btx:finalize-tx (btx:make-tx :version 2 :locktime 0 :segwit-p nil
@@ -4223,7 +4223,7 @@
     (format nil "sh ~a -regtest -rpcport=1" (namestring script))))
 
 (with-gate ("collateral wallet: a busy scan slot is waited out, and is never \"no coins\"")
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-scan-test-~a" (random 1000000000))))
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-scan-test-~a" (scratch-id))))
          (one "[{\"txid\":\"aa00000000000000000000000000000000000000000000000000000000000001\",\"vout\":1,\"amount\":0.0001,\"height\":98}]")
          (count (lambda () (with-open-file (in (merge-pathnames "count" dir)) (parse-integer (read-line in))))))
     (ensure-directories-exist dir)
@@ -4243,7 +4243,7 @@
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
 (with-gate ("offer watch: a block is one getblockhash and one getblock, an unread block is never an empty one")
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-block-test-~a" (random 1000000000))))
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-block-test-~a" (scratch-id))))
          (script (merge-pathnames "fake-cli.sh" dir))
          (hash (make-string 64 :initial-element #\b)) (prev (make-string 64 :initial-element #\a))
          (txid "cc00000000000000000000000000000000000000000000000000000000000001"))
@@ -4621,8 +4621,12 @@
     (setf (gethash id (nd:node-ledgers d)) rec)
     (let ((nd::*replaying* t)) (dolist (x (subseq us 0 9)) (nd::accept-update d rec x)))
     (check-equal "it holds the chain before it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
-    (check-signals "the update that breaks a rule is refused" lg:ledger-error
-                   (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+    (let ((before (lg:encode-state (nd:record-ledger rec))))
+      (check-signals "the update that breaks a rule is refused" lg:ledger-error
+                     (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+      ;; its TransferLock is refused for its balance commitment, which is judged once the lock is
+      ;; folded: the pending transfer it made stayed behind (0 before, 1 after)
+      (check "and leaves no trace: the whole state is as before" (string= before (lg:encode-state (nd:record-ledger rec)))))
     (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 10 us))))
     (check-equal "the replica stays where it was, through what is built on it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
     (check-equal "and its history with it" (length (nd::record-history rec)) 9)

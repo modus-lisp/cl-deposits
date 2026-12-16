@@ -39,7 +39,7 @@
   (multiple-value-bind (w a ms la) (offer-world "watched" :dirs t)
     (declare (ignorable ms la))
     (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
-           (offer (nd:wallet-make-offer wallet (w-id w) 7000))   ; within what the ledger may promise (15 600 000 msat of reserves)
+           (offer (nd:wallet-make-offer wallet (w-id w) 4000))
            (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
            (credits (lambda (n) (length (nd::record-updates-of (base n w) :onchain-credit)))))
       (pay-offer w offer 3000 :seed "b1")
@@ -91,7 +91,7 @@
                (dotimes (i blocks) (incf *height*) (nd::drive-offer-watch a))
                (list *block-reads* *utxo-scans*)))
         (check-equal "one offer: five blocks are five reads and no UTXO scan" (reads 5) '(5 0))
-        (dotimes (i 12) (nd:wallet-make-offer wallet (w-id w) 300))
+        (dotimes (i 12) (nd:wallet-make-offer wallet (w-id w) 300))   ; with the first, within the half of the room unbacked promises may hold
         (check-equal "thirteen offers" (hash-table-count (nd::record-offers (base a w))) 13)
         (check-equal "thirteen offers: five blocks are still five reads and no UTXO scan" (reads 5) '(5 0))
         (setf *block-reads* 0)

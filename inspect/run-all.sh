@@ -6,10 +6,11 @@ ROOT="$(pwd -P)"
 SBCL="${SBCL:-sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""   # ahead of ~: see cld_registry in devnet/_common.sh
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
+LOGS="${GATE_LOG_DIR:-/tmp/cl-deposits-gates-$(basename "$ROOT")}"; mkdir -p "$LOGS"   # per checkout: several run at once
 pass=0; fail=0; failed=()
 run_gate () {
   local name="$1"; shift
-  local log="${GATE_LOG_DIR:-/tmp}/cl-deposits-gate-$name.log"; local start=$SECONDS
+  local log="$LOGS/cl-deposits-gate-$name.log"; local start=$SECONDS
   if "$@" >"$log" 2>&1; then printf "  %-22s PASS  (%ds)\n" "$name" "$((SECONDS-start))"; pass=$((pass+1))
   else printf "  %-22s FAIL  (%ds)  -> %s\n" "$name" "$((SECONDS-start))" "$log"; fail=$((fail+1)); failed+=("$name"); fi
 }
@@ -39,6 +40,7 @@ lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
+lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate second-dispute inspect/second-dispute-test.lisp
 lisp_gate acquire-author inspect/acquire-author-test.lisp
 lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp

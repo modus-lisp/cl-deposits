@@ -30,7 +30,7 @@
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
-           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:encode-state #:decode-state #:state-digest
+           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
            #:speculate #:fill-balance-commitments #:commitment-targets))
 (in-package #:cl-deposits.ledger)
 
@@ -1553,3 +1553,22 @@
    was the old way and cost O(sequence) per operation and per cosign: at
    sequence 1400 the operator of a busy ledger spent its whole worker on it."
   (deep-copy ledger))
+
+(defun restore-ledger (ledger from)
+  "Make LEDGER's state FROM's, in place.  FROM is a COPY-LEDGER of it, not used again."
+  (dolist (slot (sb-mop:class-slots (class-of ledger)) ledger)
+    (let ((n (sb-mop:slot-definition-name slot)))
+      (setf (slot-value ledger n) (slot-value from n)))))
+
+(defun apply-update-atomically (ledger update)
+  "APPLY-UPDATE, all or nothing: an update that is refused leaves LEDGER exactly as it was,
+   whatever the operation and however far its fold got (a TransferLock refused for its balance
+   commitment had already moved the funds to a pending transfer).  For a ledger that lives on
+   after a refusal: a replica's, an operator's own.  A replay that discards its ledger on an
+   error needs no copy and calls APPLY-UPDATE."
+  (if (and (= (up:update-seq update) (1+ (ledger-sequence ledger)))
+           (equalp (up:update-prev-hash update) (ledger-chain-tip ledger)))
+      (let ((before (copy-ledger ledger)) (done nil))
+        (unwind-protect (multiple-value-prog1 (apply-update ledger update) (setf done t))
+          (unless done (restore-ledger ledger before))))
+      (apply-update ledger update)))              ; refused for its place in the chain, before anything is folded
