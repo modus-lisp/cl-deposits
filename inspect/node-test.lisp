@@ -489,6 +489,58 @@
           (let ((stranger (nd:make-node :priv (tk 88888888888888888888) :bus bus :height-fn hf)))
             (check "a node that never saw the dispute excuses the real confiscation"
                    (nd::rebuilt-confiscation-p stranger id ctx :spend-height *height*)))
+          ;; DEP-06 proof 10: the spend is read from the judge's own chain, in the block the proof
+          ;; names.  A confiscation is the rebuild as of its block (the eligibility cut), so a judge
+          ;; that took the block's height from the proof and never looked for the spend in it was
+          ;; told by anyone when the spend happened: a copy naming a block from before the arms
+          ;; rebuilt nothing, found no answer, and convicted every honest signer of the real
+          ;; confiscation on a challenge the accuser signed itself (docs/ADVERSARIAL.md, 2026-12).
+          (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+          (let* ((prevouts (nth-value 2 (nd:build-confiscation b id)))
+                 (gseq (nd::latest-quorum-begin-seq (nd:find-record b id)))
+                 (real (u:sha256 (hx "b10c"))) (early (u:sha256 (hx "ea71"))) (late (u:sha256 (hx "1a7e")))
+                 (down nil)
+                 (judge (nd:make-node :priv (tk 88888888888888888886) :bus bus :height-fn hf
+                                      :height-of-block (lambda (h) (cond ((equalp h real) *height*) ((equalp h early) 1)
+                                                                         ((equalp h late) (+ *height* 500))))
+                                      :output-in-block (lambda (txid vout block)
+                                                         (declare (ignore vout))
+                                                         (cond (down (values :unread "down"))
+                                                               ((not (member block (list real early late) :test #'equalp))
+                                                                (values :no-block (+ *height* 500)))
+                                                               ((and (equalp block real) (equalp txid (btx:tx-txid ctx)))
+                                                                (let ((o (first (btx:tx-outputs ctx))))
+                                                                  (values :paid *height* (btx:txout-script o) (btx:txout-value o))))
+                                                               (t :absent)))))
+                 (signer (find-if (lambda (m) (member (up:x-only (nd:node-pubkey m)) (fr::witness-signer-keys ctx prevouts) :test #'equalp))
+                                  (list b c d)))
+                 (accuser (tk 77777777777777777771))
+                 (challenge (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5"))
+                                                            :seq 7 :prev-hash (u:sha256 (hx "7e")) :block-height 1
+                                                            :block-hash (u:sha256 (u:ascii->bytes "block"))
+                                                            :message (op:encode-operation
+                                                                      (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id)
+                                                                            :challenged-txid (btx:tx-txid ctx) :challenged-anchor (rot:anchor-of ctx))))))
+                              (up:sign-operator u accuser) u))
+                 (proof (lambda (block)
+                          (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) gseq ctx prevouts block
+                                                                  :challenge-update challenge :lapse-block-hash late)))
+                 (verdict (lambda (block)
+                            (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                            (multiple-value-list (nd::vault-spend-proof-verdict judge (funcall proof block))))))
+            (check "a signer of the real confiscation is among its witness" (and signer t))
+            (check-equal "a lapsed challenge of the real confiscation convicts no signer: it is answered"
+                         (funcall verdict real) '(nil "the spend is answered"))
+            (check-equal "nor does a copy naming a block from before the arms: the spend is not in it"
+                         (funcall verdict early) '(nil "the spend is not in the block the proof names"))
+            (check-equal "nor one naming a block our chain does not hold"
+                         (funcall verdict (u:sha256 (hx "0b0e"))) '(nil "spend block not in our chain"))
+            (setf down t)
+            (check-equal "a chain that does not answer is no verdict yet"
+                         (third (funcall verdict real)) :unknown)
+            (setf down nil)
+            (check-equal "and the verdict comes once it answers"
+                         (funcall verdict real) '(nil "the spend is answered")))
           ;; DEP-03 §"The dispute": a member's older DisputeEnter, on a vault the ledger rotated away
           ;; before this dispute, is no part of it.  The confiscation the disputants built must still
           ;; be recognised by a watch that sees that stale DisputeEnter (signet soak, 2026-11-02: it

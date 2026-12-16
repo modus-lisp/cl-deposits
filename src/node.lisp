@@ -10545,8 +10545,12 @@
   "Whether the UnauthorizedVaultSpend PROOF verifies as a received proof does: (values ok why),
    third value :UNKNOWN when it cannot be judged yet.  Cached per proof for a while."
   (let* ((ev (getf proof :evidence)) (spent-id (getf ev :spent-ledger-id)))
+    ;; The blocks are part of what is judged: a verdict on one block's claim is none on another's
+    ;; (a copy naming a wrong block must not answer for the proof that names the right one).
     (let* ((key (list (getf proof :accused) spent-id (getf ev :spend-tx-hex) (getf ev :governing-quorumbegin-seq)
-                            (getf ev :challenge-update)))
+                            (getf ev :challenge-update)
+                            (bytes->hex (getf ev :spend-block-hash))
+                            (and (getf ev :lapse-block-hash) (bytes->hex (getf ev :lapse-block-hash)))))
                  (lapsed (getf ev :challenge-update))
                  (hit (gethash key (node-vault-spend-verdicts node))))
             ;; A lapsed form is judged afresh every time: an answer, however late, rebuts it.
@@ -10556,8 +10560,6 @@
                        (relay (ledger-updates-from-relays node spent-id))
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
-                       (spend-height (ignore-errors (and (node-height-of-block node)
-                                                         (funcall (node-height-of-block node) (getf ev :spend-block-hash)))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
                   (when lapsed (refresh-spend-answers node spent-id))
                   (multiple-value-bind (ok why unknown)
@@ -10566,11 +10568,14 @@
                            proof history (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
                            ;; DEP-06: a lapsed challenge is rebutted by any answer we can find, and is
                            ;; no verdict where we cannot read the places answers go
-                           :answered-fn (lambda (txid anchor reserves tier-index)
+                           ;; ... at the height our own chain holds the spend at, never one the
+                           ;; proof names: the cut of a confiscation is as of the spend's block.
+                           :answered-fn (lambda (txid anchor reserves tier-index spend-height)
                                           (declare (ignore txid anchor))
                                           (spend-answered-p node spent-id tx gseq reserves tier-index :spend-height spend-height
                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts)))))
-                           :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq)))
+                           :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq))
+                           :output-in-block (chain-outputs node))
                         (error (e) (return-from vault-spend-proof-verdict
                                      (values nil (format nil "not judged yet: ~a" e) :unknown))))
                     (if unknown
@@ -10592,9 +10597,10 @@
                                   (not (blocking-fork node (record-id-hex rec) t)))
                           collect rec)))
     (when targets
-      (multiple-value-bind (ok why) (vault-spend-proof-verdict node proof)
+      (multiple-value-bind (ok why unknown) (vault-spend-proof-verdict node proof)
+          (unless unknown (settle-parked-proof node proof))
           (if (not ok)
-              (unless (judge-later-p node proof why)
+              (unless (judge-later-p node proof why unknown)
                 (log! node "vault-spend proof against ~a rejected: ~a" (subseq (getf proof :accused) 0 8) why))
               (dolist (rec targets)
                 (log! node "contagion: ~a signed an unauthorised spend of ~a's vault; disputing its ledger ~a"
