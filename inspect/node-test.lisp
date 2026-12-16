@@ -4400,6 +4400,31 @@
             (declare (ignore result))
             (check "a request that moves value is not sent" (and (null ok) (search "UNVERIFIED" error) (= asked 1)))))))))
 
+;;; What this replica does with an update its operator signed, its quorum cosigned, and that breaks a
+;;; rule: pinned so that a change is a decision.  It REFUSES the update, stays at the sequence before
+;;; it, holds what is built on it without applying it, and publishes a NonConformingUpdate proof.
+;;; deposits-rust applies the same update and goes on (rule_break_tests.rs), so the two hold different
+;;; states for one ledger.  DEP-05 §Co-signing and DEP-06 §Verify before publishing read as this does.
+(with-gate ("a cosigned update that breaks a rule: the replica refuses it and what is built on it")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
+         (c (find "a cosigned update that breaks a rule, and one built on it" (gethash "cases" v)
+                  :key (lambda (c) (gethash "name" c)) :test #'string=))
+         (us (sort (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)) #'< :key #'up:update-seq))
+         (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)) (proofs 0)
+         (d (nd:make-node :priv (tk 77777777777777777777) :bus bus :height-fn (lambda () 100)))
+         (rec (nd::make-record :id-hex id :ledger (lg:make-ledger))))
+    (bus:bus-subscribe bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))
+                       (lambda (e) (declare (ignore e)) (incf proofs)))
+    (setf (gethash id (nd:node-ledgers d)) rec)
+    (let ((nd::*replaying* t)) (dolist (x (subseq us 0 9)) (nd::accept-update d rec x)))
+    (check-equal "it holds the chain before it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
+    (check-signals "the update that breaks a rule is refused" lg:ledger-error
+                   (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+    (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 10 us))))
+    (check-equal "the replica stays where it was, through what is built on it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
+    (check-equal "and its history with it" (length (nd::record-history rec)) 9)
+    (check "a NonConformingUpdate proof is published" (plusp proofs))))
+
 (with-gate ("C1: our own cosign requests carry previous_updates, as the reference's do")
   (multiple-value-bind (a d la id) (%gap-setup "c1b")
     (declare (ignore a d id))

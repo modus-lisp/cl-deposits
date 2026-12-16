@@ -5781,7 +5781,35 @@
                                      "min_sats" min-sats "blocks_valid" blocks-valid)
                       :timeout (* 4 *cosign-timeout*))
     (unless ok (fail "make_offer: ~a" err))
-    (if (stringp res) (w:parse-json res) res)))
+    (let ((offer (if (stringp res) (w:parse-json res) res)))
+      (wallet-check-offer wal ledger-id-hex offer)
+      offer)))
+
+(defun wallet-check-offer (wal ledger-id-hex offer)
+  "DEP-10: an offer's funding address is taken only if the offer names the ledger's operator and a
+   seated member's cosignature over exactly this offer verifies.  The answer alone is the word of
+   whoever holds the operator's messaging key.  A ledger with no quorum has nobody to cosign:
+   returns :UNVOUCHED for it, T otherwise, and fails when the address must not be used."
+  (let ((ledger (or (wallet-ledger wal ledger-id-hex) (fail "make_offer: ledger is UNVERIFIED"))))
+    (flet ((bytes (k n) (let ((b (ignore-errors (hex->bytes (w:jget offer k))))) (and b (= (length b) n) b)))
+           (refuse (why) (fail "make_offer: the offer is not vouched for (~a): its funding address is not used" why)))
+      (unless (equalp (bytes "operator_id" 33) (lg:ledger-operator-key ledger)) (refuse "it does not name this ledger's operator"))
+      (if (null (lg:ledger-quorum-members ledger))
+          :unvouched
+          (let ((pk (bytes "cosigner_pubkey" 33)) (sig (bytes "cosign_signature" 64))
+                (hash (bytes "cosigner_ledger_hash" 32)) (offer-id (bytes "offer_id" 32)))
+            (unless (and pk sig hash offer-id) (refuse "it carries no cosignature"))
+            (unless (member pk (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+              (refuse "its cosigner is not in the ledger's quorum"))
+            (unless (ignore-errors
+                     (schnorr:schnorr-verify (up:x-only pk)
+                                             (lg:offer-cosign-digest ledger-id-hex offer-id (op:deposit-id (wallet-descriptor wal))
+                                                                     (lg:ledger-operator-key ledger)
+                                                                     (or (w:jget offer "funding_address") "")
+                                                                     (or (w:jget offer "deadline_block") 0) hash)
+                                             sig))
+              (refuse "its cosignature does not verify"))
+            t)))))
 
 (defun wallet-complete-offer (wal ledger-id-hex offer-id-hex txid-hex vout)
   "DEP-10 §Completion: name the payment (TXID-HEX display order, VOUT) of an offer on LEDGER-ID-HEX."
