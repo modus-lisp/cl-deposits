@@ -156,7 +156,7 @@
   ;; refuses ("expected seq N"), so the updates it chains onto must arrive on the
   ;; same lane ahead of it.  Owned ledgers are never replicas, so the two lanes
   ;; mutate disjoint records.
-  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil)
+  (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil) (fast-busy nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
   (not-ours (make-hash-table :test #'equal :synchronized t))   ; ledger id -> retry-after, for refollow-if-member
@@ -298,7 +298,10 @@
       (setf (node-fast-worker node)
             (bt:make-thread (lambda () (fast-worker-loop node)) :name "cld-cosigner"))
       (when (typep bus 'bus:chaos-bus)
-        (bus:bus-add-idle-hook bus (lambda () (and (null (node-inbox node)) (not (node-busy node)))))))
+        ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
+        ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
+        (bus:bus-add-idle-hook bus (lambda () (and (null (node-fast-inbox node)) (not (node-fast-busy node))
+                                                   (null (node-inbox node)) (not (node-busy node)))))))
     (setf (node-subscription node)
           ;; SINCE a minute ago: the relay would otherwise replay its whole store
           ;; (tens of thousands of events) into this subscription at every start;
@@ -381,8 +384,10 @@
   (loop
     (let ((event (bt:with-lock-held ((node-fast-lock node))
                    (loop until (node-fast-inbox node) do (bt:condition-wait (node-fast-cv node) (node-fast-lock node)))
+                   (setf (node-fast-busy node) t)
                    (pop (node-fast-inbox node)))))
-      (handle-event node event))))
+      (unwind-protect (handle-event node event)
+        (setf (node-fast-busy node) nil)))))
 
 (defun inbox-depths (node)
   "(:inbox N :cosign-inbox N) — how far behind the two lanes are."
