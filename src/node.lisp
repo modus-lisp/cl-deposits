@@ -1292,7 +1292,7 @@
   "Operator-sign, apply, record, persist, publish (WRITE-AHEAD: saved before any relay sees it).
    The update's cosignatures must already be in place."
   (up:sign-operator update (node-priv node))
-  (handler-case (lg:apply-update (record-ledger rec) update)       ; signals ledger-error if invalid
+  (handler-case (lg:apply-update-atomically (record-ledger rec) update)       ; signals ledger-error if invalid
     (lg:ledger-error (e)
       ;; ADVERSARY :sign-invalid — an operator that publishes, with its colluders'
       ;; cosignatures, an update its own validator rejects: the chain advances,
@@ -1328,7 +1328,7 @@
 (defun adopt-update (node rec update)
   "Record UPDATE, already signed and published by us, on REC: apply, record, persist.  No
    signing, no publishing: these are the bytes the relays hold."
-  (lg:apply-update (record-ledger rec) update)
+  (lg:apply-update-atomically (record-ledger rec) update)
   (record-push rec update)
   (save-record node rec)
   (run-hooks node rec update)
@@ -2757,7 +2757,7 @@
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
                     (when v (lg::fail :non-conforming v))
-                    (lg:apply-update ledger update))
+                    (lg:apply-update-atomically ledger update))
       (lg:ledger-error (e)
         ;; Signed by the operator, cosigned by the threshold, the next sequence —
         ;; and the rules reject it.  That is provable fraud, not a glitch to retry.
@@ -11780,11 +11780,11 @@
       (when (> (up:update-seq u) (lg:ledger-sequence (record-ledger rec)))   ; a fork file's inherited prefix: skipped
         (handler-case
             (cond ((and (record-owned-p rec) (not fork-p))
-                   (lg:apply-update (record-ledger rec) u) (record-push rec u))
+                   (lg:apply-update-atomically (record-ledger rec) u) (record-push rec u))
                   (*verify-on-load* (accept-update node rec u))
                   (t (when (and fork-p (not (equalp (up:update-operator-id u) (record-fork-operator rec))))
                        (fail "fork update not signed by the fork's operator"))
-                     (lg:apply-update (record-ledger rec) u) (record-push rec u)))
+                     (lg:apply-update-atomically (record-ledger rec) u) (record-push rec u)))
           (error (e)
             (log! node "~a: entry at seq ~a does not apply (~a); keeping ~a entries"
                   (file-namestring path) (up:update-seq u) e (record-count rec))

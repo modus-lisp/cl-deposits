@@ -467,6 +467,15 @@
 (with-gate ("DEP-06 authorised confiscation: the base ends at the fork point (soak 6056fb38)")
   (authorised-confiscation-vector "confiscation_past_fault.txt"))
 
+;;; inspect/vectors/confiscation_rule_break_{pending,later}.txt (inspect/rule-break-test.lisp): the
+;;; fault is a cosigned TransferLock that breaks a rule, with a transfer pending before it, and in
+;;; the second with two updates the operator built on it.  What is confiscated is the state before
+;;; the fault; deposits-rust, whose replica applies the fault, rebuilds the same bytes.
+(with-gate ("DEP-06 authorised confiscation: a cosigned rule break, a transfer pending before it")
+  (authorised-confiscation-vector "confiscation_rule_break_pending.txt"))
+(with-gate ("DEP-06 authorised confiscation: a cosigned rule break, and updates built on it")
+  (authorised-confiscation-vector "confiscation_rule_break_later.txt"))
+
 ;;; inspect/vectors/confiscation_vault_rung.txt: the vault is a bumped rotation rung, judged after
 ;;; it was spent (signet soak 2026-11-08, ledger G: rung 0's amounts rebuilt it 6076 sats off).
 (with-gate ("DEP-03 fee ladder: a confiscation of a bumped vault, judged from the spend's input")
