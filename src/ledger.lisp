@@ -382,13 +382,25 @@
 
 (defun %credit (d amount) (incf (deposit-balance d) amount))
 (defun %check-obligation-room (ledger amount)
-  "DEP-05: refuse a credit that would push total obligations above reserves.
-   Pre-quorum ledgers (reserves 0, no QuorumBegin yet) are exempt: nothing is
-   bonded and nothing can be cosigned on them anyway."
-  (when (and (plusp (ledger-reserves-amount ledger))
-             (> (+ (total-obligations ledger) amount) (ledger-reserves-amount ledger)))
+  "DEP-05 §Obligation Limits: refuse what would push total obligations above reserves.  No ledger
+   is exempt: one that declared no reserves can owe nothing (the reference convicts on it)."
+  (when (> (+ (total-obligations ledger) amount) (ledger-reserves-amount ledger))
     (fail :over-obligation (format nil "credit ~a would take obligations ~a over reserves ~a"
                                    amount (total-obligations ledger) (ledger-reserves-amount ledger)))))
+
+(defun %check-credit-room (ledger amount)
+  "A credit of AMOUNT, whichever way the value came in (on chain or by invoice): within reserves,
+   and leaving an outstanding DormancyAccept its total (DEP-20 §8.3: an accepted total counts
+   against the receiver's capacity)."
+  (%check-obligation-room ledger (+ amount (if (accept-outstanding-p ledger *block-height*)
+                                               (getf (ledger-dormancy-accept ledger) :total) 0))))
+
+(defun %check-obligations-covered (ledger what)
+  "After an operation that sets the reserves (QuorumBegin) or credits outside the two paths above
+   (MigrationCredit): the invariant itself."
+  (when (> (total-obligations ledger) (ledger-reserves-amount ledger))
+    (fail :over-obligation (format nil "~a leaves obligations ~a over reserves ~a"
+                                   what (total-obligations ledger) (ledger-reserves-amount ledger)))))
 (defun %lock (d amount)
   (when (< (deposit-available-balance d) amount)
     (fail :insufficient-balance (format nil "available ~a, need ~a" (deposit-available-balance d) amount)))
@@ -770,6 +782,9 @@
   (let ((targets (and *check-balance-commitments* (commitment-targets ledger o)))
         (required (ruleset-rule-p (ledger-active-ruleset ledger) :missing-balance-commitment)))
     (prog1 (%apply-operation ledger o)
+      ;; DEP-05 §Co-Signer Obligations 3: the running total of obligations does not exceed reserves.
+      (when (member (op:operation-type o) '(:quorum-begin :migration-credit))
+        (%check-obligations-covered ledger (op:operation-type o)))
       (%touch ledger o)
       (when targets (check-balance-commitments ledger o targets required)))))
 
@@ -944,6 +959,10 @@
        (when (gethash (f :payment-hash) (ledger-credited-payments ledger))
          (fail :duplicate-credit (bytes->hex (f :payment-hash))))
        (let ((d (find-deposit ledger (f :deposit-id))))
+         ;; DEP-05 §Obligation Limits, as for an OnchainCredit.  Until 2026-12 this arm checked
+         ;; nothing: a cl member cosigned, and a cl replica took, an invoice credit the reference
+         ;; refuses and convicts on (InsufficientReserves).
+         (%check-credit-room ledger (f :amount))
          (%credit d (f :amount))
          (setf (gethash (f :payment-hash) (ledger-credited-payments ledger)) t)))
       (:invoice-lock
@@ -982,8 +1001,7 @@
        ;; arm (docs/REDTEAM.md #1): a cl cosigner would sign an operator crediting
        ;; itself any amount.  (The reference additionally caps by collateral.)
        ;; An outstanding DormancyAccept reserves its total (DEP-20 §8.3).
-       (%check-obligation-room ledger (+ (f :amount) (if (accept-outstanding-p ledger *block-height*)
-                                                         (getf (ledger-dormancy-accept ledger) :total) 0)))
+       (%check-credit-room ledger (f :amount))
        (%credit (find-deposit ledger (f :deposit-id)) (f :amount)))
       (:onchain-lock
        (let ((d (find-deposit ledger (f :deposit-id))))

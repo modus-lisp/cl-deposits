@@ -2,7 +2,7 @@
 
 (defpackage #:cl-deposits.lightning.decode
   (:use #:cl #:cl-deposits.util)
-  (:export #:payment-hash #:invoice-amount-msat))
+  (:export #:payment-hash #:invoice-amount-msat #:invoice-expiry-seconds))
 (in-package #:cl-deposits.lightning.decode)
 
 (defparameter +charset+ "qpzry9x8gf2tvdw0s3jn54khce6mua7l")
@@ -39,3 +39,15 @@
              (n (parse-integer hrp :start digits :end num-end))
              (mult (and num-end (char hrp num-end))))
         (* n (case mult (#\m 100000000) (#\u 100000) (#\n 100) (#\p 1/10) (t 100000000000)))))))
+
+(defun invoice-expiry-seconds (bolt11)
+  "The invoice's expiry (tagged field x, type 6), in seconds after its timestamp; 3600 when it names none."
+  (multiple-value-bind (hrp groups) (%data bolt11)
+    (unless (member (subseq hrp 0 (min 4 (length hrp))) '("lnbc" "lntb") :test #'string=)
+      (return-from invoice-expiry-seconds 3600))
+    (loop while (>= (length groups) 3)
+          do (let* ((type (first groups)) (len (+ (* 32 (second groups)) (third groups)))
+                    (field (subseq groups 3 (+ 3 len))))
+               (when (= type 6) (return (reduce (lambda (acc g) (+ (* 32 acc) g)) field :initial-value 0)))
+               (setf groups (subseq groups (+ 3 len))))
+          finally (return 3600))))

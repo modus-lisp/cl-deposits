@@ -1677,7 +1677,8 @@
                 (getf (node-adversary node) :falsify-commitments))
       (let ((why (or (cf:descriptor-refusal (record-ledger rec) op)
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
-                                               *cosign-beyond-expiry-window*))))
+                                               *cosign-beyond-expiry-window*)
+                     (cf:lock-timeout-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))))))
         (when why (fail "~a" why)))
       (lg:speculate (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                     (1+ (lg:ledger-sequence (record-ledger rec)))))
@@ -3273,7 +3274,8 @@
                    ;; Depositor authorization, nonce window, expiry: at the height we sign.
                    (let ((v (or (cf:violation (record-ledger rec) o block-height)
                                 (cf:descriptor-refusal (record-ledger rec) o)
-                                (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*))))
+                                (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
+                                (cf:lock-timeout-refusal (record-ledger rec) o block-height))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
                  (multiple-value-bind (required signers tier operator-alone allowed)
@@ -3689,10 +3691,47 @@
                                                  (subseq spk 2))
             spk)))
 
+;;; DEP-10 §Obligation Limits: "The operator must not create offers or invoices that would push total
+;;; obligations above" the reserves.  An offer or an invoice is a promise to credit: once it is paid
+;;; the operator owes the credit (DEP-06 uncredited payments) and the fold refuses a credit past
+;;; reserves (DEP-05), so the room is checked when the promise is made, against every promise still
+;;; open, and never after the payer has paid.
+
+(defparameter +offer-grace-blocks+ 6 "An offer still counts this many blocks past its deadline (its payment confirms by the deadline; we may see it late).")
+(defparameter +invoice-grace-seconds+ 600 "An invoice still counts this long past its expiry.")
+
+(defun promised-msats (node rec &key (now (get-universal-time)))
+  "What REC's open promises could still add to its obligations: unpaid invoices not yet expired,
+   pending offers at their maximum, and an outstanding DormancyAccept's total."
+  (let ((ledger (record-ledger rec)) (h (height node)))
+    (+ (loop for inv being the hash-values of (node-invoices node)
+             when (and (eq (getf inv :rec) rec)
+                       (<= now (+ (or (getf inv :created) now) (or (getf inv :expiry) 3600) +invoice-grace-seconds+)))
+               sum (getf inv :amount))
+       (loop for offer being the hash-values of (record-offers rec)
+             when (and (eq (getf offer :status) :pending) (<= h (+ (getf offer :deadline) +offer-grace-blocks+)))
+               sum (* 1000 (getf offer :max)))
+       (if (lg::accept-outstanding-p ledger h) (getf (lg:ledger-dormancy-accept ledger) :total) 0))))
+
+(defun promise-refusal (reserves owed promised more what)
+  "NIL, or why a promise of MORE msats may not be made on a ledger with RESERVES, OWED to its
+   deposits and PROMISED in promises still open.  No ledger is exempt: one that declared no reserves
+   promises nothing.  Pinned by reserve_rules.json (`promises`), shared with deposits-rust."
+  (when (> (+ owed promised more) reserves)
+    (format nil "~a would exceed reserves: ~a owed + ~a promised + ~a > ~a" what owed promised more reserves)))
+
+(defun check-promise-room (node rec amount-msats what)
+  "Fail unless REC's reserves cover its obligations, its open promises and AMOUNT-MSATS more."
+  (let* ((ledger (record-ledger rec))
+         (why (promise-refusal (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)
+                               (promised-msats node rec) amount-msats what)))
+    (when why (fail "~a" why))))
+
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
    active.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
+  (check-promise-room node rec (* 1000 max-sats) "offer")
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
     (multiple-value-bind (address spk) (offer-address node offer-id)
       (let ((offer (list :offer-id offer-id :descriptor descriptor :deposit-id (op:deposit-id descriptor)
@@ -4173,10 +4212,11 @@
          (deposit-id (deposit-id-param params))
          (ledger (record-ledger rec)))
     (lg:find-deposit ledger deposit-id)
-    (unless (<= (+ (lg:total-obligations ledger) amount) (lg:ledger-reserves-amount ledger))
-      (fail "invoice would exceed reserves"))
+    (check-promise-room node rec amount "invoice")
     (multiple-value-bind (bolt11 hash) (ln:ln-make-invoice (node-ln node) amount (w:jget params "description"))
-      (setf (gethash hash (node-invoices node)) (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11))
+      (setf (gethash hash (node-invoices node))
+            (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time)
+                  :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
       (let* ((operator-hash (tip-content-hash rec))
              (operator-sig (schnorr:schnorr-sign (node-priv node)
                                                  (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount operator-hash)
