@@ -3733,10 +3733,12 @@
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
+                    ;; by its new vault while that is unspent, and by the transaction itself: a rung
+                    ;; whose vault was spent on (the next rotation, a confiscation) is settled too
                     (confs (loop for b in rungs
-                                 maximize (or (and b (getf (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))
-                                                           :confirmations))
-                                              0))))
+                                 for txid = (and b (btx:tx-txid (btx:parse-tx (bw:make-reader b))))
+                                 maximize (max (or (and b (getf (ignore-errors (funcall (node-chain-fn node) txid 0)) :confirmations)) 0)
+                                               (or (and b (node-tx-confs-fn node) (ignore-errors (funcall (node-tx-confs-fn node) txid))) 0)))))
                ;; The rungs are let go of only once one is settled: one that a reorganisation
                ;; unconfirms is sent again, and so is the rung the schedule names by then.
                (cond
@@ -8430,7 +8432,17 @@
                           (when (>= (or (getf info :confirmations) 0) (acquisition-min-confs node))
                             (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
                           (return (values txid sats)))
-                   finally (return (values (first rungs) recorded)))))))
+                   ;; None is unspent.  The vault was the rung that confirmed, if our chain view
+                   ;; can still say which (a vault spent before it was settled was never remembered).
+                   finally (return
+                             (loop for txid in rungs for i from 0
+                                   do (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) txid)))
+                                        (when (and tx (plusp (or confs 0)) (< vout (length (btx:tx-outputs tx))))
+                                          (let ((sats (if (zerop i) recorded (btx:txout-value (elt (btx:tx-outputs tx) vout)))))
+                                            (when (>= confs (acquisition-min-confs node))
+                                              (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
+                                            (return (values txid sats)))))
+                                   finally (return (values (first rungs) recorded)))))))))
 
 (defun confiscation-tier (reserves h)
   "The reserves tier a confiscation signs at height H: the lowest threshold whose
