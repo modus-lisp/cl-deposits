@@ -749,9 +749,13 @@
 
 (defun size-vault (vault-msats reserves collateral owed hold floor-bps)
   "DIVIDE-VAULT for a vault whose reserves must cover OWED, the ledger's obligations and the residue, and
-   keep HOLD free beside it when they can (ACQUISITION-OWED).  Vector: winner_residue.json, `amounts`."
-  (multiple-value-bind (r c) (divide-vault vault-msats reserves collateral (+ owed hold) floor-bps)
-    (if r (values r c) (divide-vault vault-msats reserves collateral owed floor-bps))))
+   keep the slack of PROMISABLE-RESERVES and HOLD free beside it when they can (ACQUISITION-OWED): the 1 msat
+   credits that slack is for are then never taken from the residue's room.  A vault is built with room for
+   the slack (ACQUISITION-SPEND); one an earlier release built may lack it, and is begun all the same.
+   Vector: winner_residue.json, `amounts`."
+  (dolist (free (list (+ *repeat-credit-slack-msat* hold) *repeat-credit-slack-msat* 0))
+    (multiple-value-bind (r c) (divide-vault vault-msats reserves collateral (+ owed free) floor-bps)
+      (when r (return (values r c))))))
 
 (defun acquisition-amounts (ledger vault-msats owed hold)
   "SIZE-VAULT for LEDGER; signals when the vault is too small."
@@ -868,7 +872,7 @@
          (tier-index (and cur (open-tier cur (height node))))
          (locktime (if cur (rs:tier-locktime (nth tier-index (rs:reserves-tiers cur))) 0))
          (vbytes (if cur (rot:rotation-vsize (length (rs:reserves-voters cur)) (list 34) nil) +acquisition-spend-vbytes+))
-         (least (least-vault-sats (acquisition-owed node rec) (acquisition-floor-bps ledger)))
+         (least (least-vault-sats (+ (acquisition-owed node rec) *repeat-credit-slack-msat*) (acquisition-floor-bps ledger)))
          (spk (rs:reserves-spk (plan-reserves node plan))))
     (multiple-value-bind (fee need) (acquisition-fee sats least feerate vbytes last)
       (let ((coin (and need (acquisition-coin node (record-id-hex rec) need))) (value 0))

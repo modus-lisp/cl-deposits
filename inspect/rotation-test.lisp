@@ -560,7 +560,7 @@
                                                             :confirmed-at-block-hash (car (rassoc 150 blocks))))))
                           (check-equal (format nil "proof hash at ~a" (second w)) (u:bytes->hex (fr:proof-hash proof)) (nth 5 w))
                           (check-equal (format nil "verdict at ~a" (second w))
-                                       (if (fr:verify-proof proof :history history :output-in-block chain :records (getf (args (second w)) :records)) "1" "0") (nth 3 w))))
+                                       (if (fr:verify-proof proof :history history :output-in-block chain) "1" "0") (nth 3 w))))
                        (t (setf (gethash (first w) kv) (second w))))))))))
 
 (with-gate ("DEP-20 §8.3 (L4): the accept must come from a quorum-backed receiver ledger — the shared vector")
@@ -664,9 +664,11 @@
                             (hob (b) (loop for u in history when (equalp b (up:update-block-hash u)) return (up:update-block-height u)))
                             (acquire () (find :dispute-acquire history :key (lambda (u) (op:operation-type (op:decode-operation (up:update-message u))))))
                             (conf () (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (gethash "confiscation" kv)))))
+                            ;; "short": its last update is the `short` line's
+                            (chain-of (kind) (if (string= kind "short") (append (butlast history) (list (dec "short"))) history))
                             (args (kind) (if (string= kind "migration")
                                              (list :notice-update (dec "notice") :qb-update (dec "qb"))
-                                             (list :uncredited-proof (gethash (if (string= kind "payment") "payment" "late") kv)
+                                             (list :uncredited-proof (gethash (if (member kind '("payment" "short") :test #'string=) "payment" "late") kv)
                                                    :records (and (search "-fork" kind)
                                                                  (fr::fork-recorded-payments (gethash (if (string= kind "late-on-a-fork") "3" "5") kv)
                                                                                              4 (up:update-seq (acquire))))))))
@@ -689,7 +691,7 @@
                                      (third w)))
                        ((string= (first w) "produce")
                         (let ((p (apply #'fr:unhonoured-obligation-proof
-                                        (remove-if (lambda (u) (> (up:update-seq u) (parse-integer (third w)))) history) (acquire) (conf)
+                                        (remove-if (lambda (u) (> (up:update-seq u) (parse-integer (third w)))) (chain-of (second w))) (acquire) (conf)
                                         (args (second w)))))
                           (check-equal (format nil "producer ~a up to ~a" (second w) (third w))
                                        (if p (princ-to-string (up:update-seq (up:decode-update (u:hex->bytes (getf (getf p :evidence) :proof-update))))) "none")
@@ -701,10 +703,10 @@
                                                             :uncredited-proof (or (getf (args (second w)) :uncredited-proof) "")
                                                             :acquire-update (u:bytes->hex (up:encode-update (acquire)))
                                                             :confiscation-tx (gethash "confiscation" kv)
-                                                            :proof-update (u:bytes->hex (up:encode-update (find (parse-integer (third w)) history :key #'up:update-seq)))))))
+                                                            :proof-update (u:bytes->hex (up:encode-update (find (parse-integer (third w)) (chain-of (second w)) :key #'up:update-seq)))))))
                           (check-equal (format nil "proof 11 ~a hash at ~a" (second w) (third w)) (u:bytes->hex (fr:proof-hash proof)) (seventh w))
                           (check-equal (format nil "proof 11 ~a verdict at ~a" (second w) (third w))
-                                       (if (fr:verify-proof proof :history history :output-in-block chain :records (getf (args (second w)) :records)) "1" "0") (fifth w))))
+                                       (if (fr:verify-proof proof :history (chain-of (second w)) :output-in-block chain :records (getf (args (second w)) :records)) "1" "0") (fifth w))))
                        ((string= (first w) "json")
                         ;; proof 11 as we broadcast it: our encoding reproduces the line byte for
                         ;; byte (the reference parses it: deposits-core obligations_vector.rs)

@@ -1119,6 +1119,7 @@ Rows with the evidence and the fix options are in docs/ADVERSARIAL.md.
 | `quorum-freeze` | check-quorum-freeze.sh + quorum-freeze-verdict.lisp | not yet run since the rotation was implemented | a lottery winner of an expired quorum rotates its claim, whole, into a fresh quorum's vault within `service_response_blocks`. Judged from a member's replica and bitcoind: the vault's script rebuilt, its value and reserves against obligations, the cosignatures, the signed heights, the claim output spent into it, the old depositor's balance; then the ledger serves. Too few live nodes is INVALID |
 | `quorum-freeze-rust` | check-quorum-freeze.sh rust | not yet run | the same with a Rust winner and cl members |
 | `quorum-freeze-outsider` | check-quorum-freeze.sh outsider | not yet run | the same with two former members left: one outsider with collateral on chain takes the third seat |
+| `quorum-freeze-residue` | check-quorum-freeze.sh residue | not yet run | the operator left a 400-sat payment uncredited before it walked away; the winner is killed as soon as it wins; the payment is credited once, whole, after the QuorumBegin, under the new quorum, by its deadline |
 
 Each script FAILs as "proves nothing" when its precondition did not happen (no split, arm not at the
 boundary height, relay ignores REQ rules, branches not published, spammer sent too little).

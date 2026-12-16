@@ -4027,6 +4027,11 @@
       (error 'offer-refused :format-control "funding confirmed after the offer's deadline ~a" :format-arguments (list (getf offer :deadline))))
     (when (< sats (getf offer :min))
       (error 'offer-refused :format-control "funding ~a sats below the minimum ~a" :format-arguments (list sats (getf offer :min))))
+    ;; What was paid before we took custody is the residue's to credit (DRIVE-RESIDUE), whole, where the
+    ;; room below may hold less of it.  Tried again here once the residue is settled.
+    (let ((acquire (record-latest rec :dispute-acquire)))
+      (when (and acquire (<= confirmed-height (up:update-block-height acquire)) (residue-pending-p node rec))
+        (fail "not yet: the payment is older than our custody, whose residue is not credited yet")))
     (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id))
            (ledger (record-ledger rec))
            ;; what the ledger can still take once every other promise is kept: this offer's own
@@ -4172,7 +4177,8 @@
    (persisted) and tried again at each new block, without holding the scan back.  Returns how
    many outputs were credited."
   (let ((n 0) (read (node-block-outputs-fn node)))
-    (when read
+    ;; ADVERSARY :withhold-credit — an operator that leaves what its offers were paid uncredited
+    (when (and read (not (getf (node-adversary node) :withhold-credit)))
       (let* ((tip (height node))
              (last (- tip (1- (max 1 (or (node-min-confs node) 1)))))
              (st (offer-watch-state node))

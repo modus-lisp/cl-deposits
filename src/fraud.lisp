@@ -976,13 +976,14 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun onchain-credited-p (history upto-seq txid vout &optional (after-seq -1))
-  "An OnchainCredit of TXID:VOUT in HISTORY after AFTER-SEQ, at or before UPTO-SEQ."
+(defun onchain-credited-p (history upto-seq txid vout &optional (after-seq -1) (least 0))
+  "An OnchainCredit of TXID:VOUT, of LEAST msats or more, in HISTORY after AFTER-SEQ, at or before UPTO-SEQ."
   (some (lambda (u)
           (and (< after-seq (up:update-seq u) (1+ upto-seq))
                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                  (labels ((hit (o) (case (op:operation-type o)
-                                     (:onchain-credit (and (credits-txid-p (op:field o :txid) txid) (eql (op:field o :vout) vout)))
+                                     (:onchain-credit (and (credits-txid-p (op:field o :txid) txid) (eql (op:field o :vout) vout)
+                                                          (>= (op:field o :amount) least)))
                                      (:batch (some #'hit (op:batch-operations o))))))
                    (and o (hit o))))))
         history))
@@ -1072,7 +1073,7 @@
 (defun obligation-owed (history acquire-update evidence confiscation-tx output-in-block)
   "The owed obligation EVIDENCE (a plist: :source-notice-update/:source-qb-update hex, or
    :uncredited-proof JSON text) names: (values entries credited-p prefix), CREDITED-P a function
-   (pu-seq) true when the new operator credited it after the acquire, at or before PU-SEQ.  With
+   (pu-seq) true when the new operator credited it, whole, after the acquire, at or before PU-SEQ.  With
    OUTPUT-IN-BLOCK a payment proof is verified against the history before the acquire."
   (let ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
         (aseq (up:update-seq acquire-update)))
@@ -1088,7 +1089,9 @@
                     ((not paid) (error "the payment proof does not verify before the custody change: ~a" why)))
               (setf sats paid)))
           (values (list (payment-entry proof sats))
-                  (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq))
+                  ;; whole: the winner's reserves were held to it, so it has no want of room to plead, as an
+                  ;; operator paid more than it offered has (DEP-10 §Completion)
+                  (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq (* 1000 sats)))
                   prefix))
         (multiple-value-bind (notice qb) (obligation-context history acquire-update (getf evidence :source-notice-update)
                                                              (getf evidence :source-qb-update))

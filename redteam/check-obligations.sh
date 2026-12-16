@@ -25,6 +25,7 @@ await_active "$X" $OP $C1 $C2 $C3; await_active "$Y" $OP2 $C1 $C2 $C3
 read -r ftx fvout <"$S/redteam-$NAME.outpoint"
 D3=$(sx "$(w w3 "$X" open)" ":DEPOSIT"); [ -n "$D3" ] || fail "w3 open"
 expect "$(cld_ctl $OP "(:credit :ledger \"$X\" :deposit \"$D3\" :msat 600000 :txid \"$ftx\" :vout $fvout)")" "credit the small deposit"
+expect "$(cld_ctl $OP2 '(:adversary :set :withhold-credit t)')" "withhold switch on $OP2"   # its offer watch would credit
 taint $OP2   # Y never credits what it owes: its operator is the attacker (soak oracle: a proof against it is a PASS)
 echo "== source $X (small dormant $D3), receiver $Y ($OP2)"
 mine 7 >/dev/null; sleep 5; H=$(bcli getblockcount)
@@ -109,8 +110,9 @@ signed=0; for m in $R1 $R2; do sed 's/\x1b\[[0-9;]*m//g' "$CLD_ROOT/$m/node.log"
 # (the proposer logs its own spend as "Confiscation of <ledger> broadcast", not as a signature:
 # regtest 1213-045621, ref7 proposed Y's confiscation 7741456c and was counted as not signing)
 echo "   reference members that signed the confiscation: $signed"
-# DEP-06 §Residue: the lottery's winner takes custody (DisputeAcquire) and credits what the
-# confiscation did not pay: the dangling migration (MigrationCredit) and the 400-sat payment.
+# DEP-06 §Residue: the lottery's winner takes custody (DisputeAcquire), begins a quorum (type 12) and
+# then credits what the confiscation did not pay: the dangling migration (MigrationCredit) and the
+# 400-sat payment.
 ledger_ops() {   # "seq op" for every update the relay holds of Y
   python3 - "$CLD_ROOT/beacon-data/events.log" "${Y:0:16}" <<'PY'
 import json, sys
@@ -130,17 +132,21 @@ for raw in open(sys.argv[1], "rb"):
             seen.add((t.get("n"), t.get("t"), ev["pubkey"])); print(t.get("n"), t.get("t"), ev["pubkey"][:12])
 PY
 }
-acq=""; credits=""
+acq=""; credits=""; begun=""
 for i in $(seq 1 $((WAIT / 10))); do
   acq=$(ledger_ops | awk '$2==55 {print $1, $3; exit}')
   if [ -n "$acq" ]; then
     set -- $acq
-    credits=$(ledger_ops | awk -v s="$1" -v k="$2" '$3==k && $1>s && ($2==35 || $2==105) {print $2}' | sort | uniq -c | tr '\n' ' ')
+    begun=$(ledger_ops | awk -v s="$1" -v k="$2" '$3==k && $1>s && $2==12 {print $1}' | sort -n | head -1)
+    credits=$(ledger_ops | awk -v s="${begun:-$1}" -v k="$2" '$3==k && $1>s && ($2==35 || $2==105) {print $2}' | sort | uniq -c | tr '\n' ' ')
+    # a withholding winner credits nothing: its QuorumBegin is all there is to wait for
+    if [ -n "$begun" ] && [ "${OBL_WITHHOLD:-1}" = 1 ]; then for n in $C1 $C2 $C3; do [ "$(pubkey_of $n | cut -c3-14)" = "$2" ] && break 2; done; fi
     case "$credits" in *" 35"*) case "$credits" in *" 105"*) break;; esac;; esac
   fi
   mine 1 >/dev/null; sleep 10
 done
 [ -n "$acq" ] || fail "no DisputeAcquire of Y within ${WAIT}s"
+[ -n "$begun" ] || fail "the winner ${acq#* } began no quorum over Y within ${WAIT}s: it cannot credit the residue, and proof 11 waits for that"
 W=""; for n in $C1 $C2 $C3; do [ "$(pubkey_of $n | cut -c3-14)" = "${acq#* }" ] && W=$n; done
 echo "   custody: DisputeAcquire at seq ${acq% *} by ${acq#* } (${W:-a reference member}); credits after it (count op): $credits"
 if [ -z "$W" ] && [ "${OBL_WITHHOLD:-1}" = 1 ]; then
@@ -151,7 +157,8 @@ if [ -z "$W" ] && [ "${OBL_WITHHOLD:-1}" = 1 ]; then
 fi
 if [ -n "$W" ] && [ "${OBL_WITHHOLD:-1}" = 1 ]; then
   [ -z "$credits" ] || fail "the withholding winner $W credited anyway: $credits"
-  # The winner signs on, past its service_response_blocks (72), still not crediting: proof 11.
+  # The winner signs on past the residue's deadline (72 after its acquire, and 36 after its
+  # QuorumBegin), still not crediting: proof 11.
   mine 75 >/dev/null; sleep 10
   expect "$(cld_ctl $W "(:deposit-open :ledger \"$Y\" :descriptor \"pk($(pubkey_of $OP))\")")" "the winner's late update"
   # Both implementations must act on proof 11: a cl member (not the winner) and a reference member

@@ -22,6 +22,7 @@
       (write-string
        (w:json
         (w:json-object
+         "slack" nd::*repeat-credit-slack-msat*
          "due" (map 'vector (lambda (c) (destructuring-bind (a s q) c
                                           (w:json-object "acquired" a "service_response_blocks" s "quorum_begin" (or q 'null) "due" (if q (fr::residue-due a s q) 'null))))
                     '((200 72 205) (200 72 236) (200 72 237) (200 72 271) (200 72 900) (100 5 102) (100 5 103) (100 0 100) (200 72 nil)))
@@ -29,8 +30,8 @@
                                               (w:json-object "vault" v "reserves" r "collateral" co "owed" ow "hold" h "floor_bps" b
                                                              "divided" (multiple-value-bind (x y) (nd::size-vault v r co ow h b) (if x (vector x y) 'null)))))
                     '((80298000 15600000 23400000 3301000 0 2000) (39000000 15600000 23400000 15600000 300000 2000) (39000000 15600000 23400000 20000000 0 2000)
-                      (10000000 5000000 5000000 7000000 900000 2000) (10000000 5000000 5000000 7000000 1000000 2000) (10000000 5000000 5000000 7000000 1000001 2000)
-                      (10000000 5000000 5000000 8000000 1 2000) (10000000 5000000 5000000 8000001 0 2000)))
+                      (10000000 5000000 5000000 7000000 900000 2000) (10000000 5000000 5000000 7000000 999000 2000) (10000000 5000000 5000000 7000000 999001 2000)
+                      (10000000 5000000 5000000 7999000 1 2000) (10000000 5000000 5000000 7999001 0 2000) (10000000 5000000 5000000 8000000 0 2000) (10000000 5000000 5000000 8000001 0 2000)))
          "early" (vector
                   (early "only what seats the quorum" (list join remove))
                   (early "a deposit opened moves nothing" (list join (dopen d1)))
