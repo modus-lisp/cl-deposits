@@ -297,6 +297,27 @@ could not seat a quorum across implementations.
 | Both `verify_quorum_expired` still call a proof on the inherited expiry valid against a winner | **open (read); harmless now** | Nothing acts on it: neither implementation enters that dispute (first row). A reader that shows proofs to people would show a wrong one |
 | A dropped expiry dispute, then a dispute on a proof at the same base: two `DisputeEnter`s of one member at one sequence | **have; by the rule** | What §"What a yield must say" `superseded_by` provides for: a punitive entry at a sequence not below the un-armed one's. cl has done so since 2026-11-24. The dropped fork's file is kept (`.jsonl.void`) |
 
+### A lost rotation completed late, on signet's data (2026-12-16; branch `rung-finality-3`)
+
+Five of signet's twelve soak ledgers (B, D, H, J, L) have a recorded rotation none of whose rungs ever
+confirmed. On isolated copies of signet the release candidate could not complete three of them, and members
+confiscated the vaults of two that did complete, one and two blocks after they confirmed.
+
+| Finding | Status | Notes |
+|---|---|---|
+| A member refuses the rungs of a `QuorumBegin` it holds: "empty replica" (deposits-rust) | **fixed, Rust (node test)** | The rungs were judged on the window of history kept in memory (50 000 updates), which began past the `QuorumBegin`. It is completed from the log. The same for a migration into a deep ledger |
+| ... then: "the QuorumBegin does not extend our replica" | **fixed, Rust (node test)** | Found by the independent review. The `QuorumBegin`'s parent is held as another cosignature variant, allowed when we hold that `QuorumBegin`, but it was looked for in memory only |
+| A winner's acquire binds nowhere on a ledger 50 000 updates past its last rotation (deposits-rust) | **fixed, Rust (node test); found by reading** | The vault it is judged against was looked for in memory. The member would have followed the deposed operator and gone on cosigning for it. cl reads its history from the cold store (read, not tested) |
+| **Members confiscate the vault a late rotation just made, on that rotation's own expiry** | **fixed as member policy, both (node gates, shared vector `expiry_wait.json`)** | DEP-05 §"After a late rotation". They wait `service_response_blocks` after the block that confirmed a recorded rotation, and while none has, as long from when they first found so. The second height is kept in memory: a member that restarts waits that part again, which delays only that member. No verdict changes, so members that do not wait can still take the vault |
+| **Members sign a confiscation of a vault made after their dispute's fork point** (cl) | **fixed, cl (node gate, shared vector `confiscation_later_vault.txt`); Rust was sound** | cl's `confiscate` and `confiscation_sign` took whichever vault now held the reserves. Both judges call that spend no confiscation, so every signer stood to be proven against (`UnauthorizedVaultSpend`). Seen on ledger L, where the proposals failed only for want of a signature that counts |
+| Members propose and sign confiscations of vaults they are no member of | **fixed, both** | Harmless on chain (the script has no such key); a proposal counted the proposer's signature and then failed to verify, every minute |
+| An operator stalls its members with one `QuorumBegin` after another | **have; bounded** | Each takes the quorum's cosignatures at the tier then open, and its expiry is above its own height and at or below every `membership_until` consented to (`quorum_expiry.json`, both validators). So a series ends with the commitments members signed, and two waits. Where no member declared a `membership_until`, or the operator may re-establish alone (Tier 3, 8064 blocks past expiry), one long `QuorumBegin` gives it the same time without any series |
+| An operator's dispute from below a rotation kept in the mempool (cl) | **open, with P1** | The C3 hold (docs/REPLICA-GAPS.md) has no bound: cl neither arms nor signs while no rung confirms. deposits-rust targets the older vault |
+| A rung signature that comes after its round (cl) | **fixed, cl (node gate)** | A round waits 30 s, and the next began again from the operator's signature alone: a slower member was never counted. deposits-rust kept them, but waited out its backoff (up to an hour) before counting; the answer now ends it |
+| A confiscation ladder kept being sent after another's confiscation had settled | **fixed, both** | |
+| Two processes of one deposits-rust node on one data directory | **open** | Nothing stops it. Seen for 25 s in a rig by a faulty stop script; nothing was signed twice. The upgrade plan checks for it |
+| A proof's catch-up thread that ended at once was kept as running (cl) | **fixed, cl (node gate)** | It made a gate fail now and then, put down to load |
+
 ## Depositor and wallet attacks
 
 
