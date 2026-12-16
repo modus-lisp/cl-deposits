@@ -233,4 +233,44 @@
             (check "or one confirmed on its chain" (nd::migration-paid-p a (qb (third owed) 3000) conf))
             (check "not for less than it migrated" (not (nd::migration-paid-p a (qb (third owed) 3001) conf)))))))))
 
+;;; An offer paid again and again (2026-12-16, found by review; docs/ADVERSARIAL.md).  Every output that
+;;; pays an offer's address by its deadline is owed its own credit, and the promise accounting holds the
+;;; offer's maximum once.  Whoever held one offer paid it until the credits filled the reserves, then
+;;; once more: the honest operator could not credit that payment, all three members disputed it on the
+;;; proof, and the confiscation paid the payer back.  An operator now credits what its room holds, and
+;;; 1 msat out of a slack nothing else may take when it holds nothing: DEP-06 judges that a credit names
+;;; the output, not its amount.  What is owed for such a payment is still open, for a ruling.
+(with-gate ("an offer paid past the ledger's room is credited what the room holds, and convicts no one")
+  (multiple-value-bind (w a ms la) (offer-world "repeat")
+    (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+           (id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la)))
+           (max (floor res 2000))
+           (offer (nd:wallet-make-offer payer id max)) (desc (nd::wallet-descriptor payer))
+           (paid (loop for i from 1 to 5 collect (multiple-value-list (pay-offer w offer max :seed (format nil "e~a" i)))))
+           (credits (lambda () (loop for u in (reverse (nd::record-history la))
+                                     when (eq (op:update-type u) :onchain-credit) collect (op:field (op:update-op u) :amount)))))
+      (check-equal "a stranger gets one offer for half the room" max 7800)
+      (check-signals "and no more than that" nd:node-error (nd:wallet-make-offer payer id (1+ max)))
+      (loop repeat 85 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "five payments: one in full, what the room had left, then 1 msat each from the slack"
+                   (funcall credits) (list (* 1000 max) (- (* 1000 max) nd::*repeat-credit-slack-msat*) 1 1 1))
+      (check-equal "none is left owed" (nd::ow-owed (nd::offer-watch-state a)) nil)
+      (check "the operator says what it holds back for the payer" (last-log a "owed back to its payer on the chain"))
+      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) id)   ; any later update of the operator's
+      (let ((proofs (loop for p in paid collect (offer-proof w offer desc (first p) (second p) max))))
+        (check-equal "no payment's proof convicts"
+                     (loop for p in proofs count (nd::verify-proof-here (first ms) p :history (reverse (nd:record-history la)))) 0)
+        (dolist (p proofs) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
+        (check-equal "and no member disputes the operator" (count-if (lambda (m) (fork-of-ours w m)) ms) 0))
+      ;; the limit: the slack is that many payments.  Past it the payment cannot be credited and convicts, as before.
+      (check-equal "the slack left" (- res (lg:total-obligations (nd:record-ledger la))) (- nd::*repeat-credit-slack-msat* 3))
+      (let ((nd::*repeat-credit-slack-msat* 0))
+        (setf (lg:ledger-reserves-amount (nd:record-ledger la)) (lg:total-obligations (nd:record-ledger la)))
+        (multiple-value-bind (txid block) (pay-offer w offer max :seed "e9")
+          (loop repeat 80 do (nd::drive-offer-watch a) (mine w 1))
+          (check-equal "with no slack left a payment stays owed" (length (nd::ow-owed (nd::offer-watch-state a))) 1)
+          (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w)) id)
+          (check "and still convicts (OPEN: what such a payment is owed needs a ruling)"
+                 (nd::verify-proof-here (first ms) (offer-proof w offer desc txid block max) :history (reverse (nd:record-history la)))))))))
+
 (report)

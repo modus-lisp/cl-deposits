@@ -44,6 +44,8 @@
   (let ((start (list (o-open) (o-add *a* *m1* 55) (o-quorum *a* 60 *m1*))))
     (list (list "plain" (chain-of (append start (list (o-any *a* 100) (o-any *a* 200) (o-any *a* 300)))))                       ; proof at 200: seq 4
           (list "short terms" (chain-of (list (o-open) (o-add *a* *m1* 55 10) (o-quorum *a* 60 *m1*) (o-any *a* 119) (o-any *a* 120))))
+          ;; a member that declared terms of no blocks at all: the proof update at 100 is seq 3
+          (list "terms of none" (chain-of (list (o-open) (o-add *a* *m1* 55 0) (o-quorum *a* 60 *m1*) (o-any *a* 100) (o-any *a* 200))))
           (list "from 2 on" (chain-of (list* '(:from 2) (list (o-quorum *a* 60 *m1*) (o-any *a* 100) (o-any *a* 200)))))
           (list "seats a second member at 150" (chain-of (append start (list (o-quorum *a* 150 *m1* *m2*) (o-any *a* 300)))))
           (list "replaced its member at 90" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200)))))
@@ -117,6 +119,10 @@
    (list "and a block less" "plain" (offer-case :block (oblock 129)) (paid :height 129) :invalid)
    (list "the ledger's own shorter terms" "short terms" (offer-case) (paid) 9000)
    (list "and a block less than those" "short terms" (offer-case :seq 3) (paid) :invalid)
+   ;; terms of 0: nothing to wait, but an update still cannot have left out a payment that confirmed
+   ;; after it was signed (an unsigned subtraction that stops at 0 read "0 blocks later" there)
+   (list "terms of none: confirmed in the block the proof update was signed at" "terms of none" (offer-case :seq 3 :block (oblock 100)) (paid :height 100) 9000)
+   (list "terms of none: confirmed after the proof update was signed" "terms of none" (offer-case :seq 3) (paid) :invalid)
    (list "the chain does not answer" "plain" (offer-case) (w:json-object "answer" "unread") :unknown)
    (list "the block is unknown, below the last height it could have" "plain" (offer-case) (no-block 127) :unknown)
    (list "the block is unknown, at that height" "plain" (offer-case) (no-block 128) :invalid)

@@ -28,7 +28,7 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 60)))
+    (check-equal "every case" n 62)))
 ;;; offer_confiscation.json (gen-offer-confiscation.lisp): the bytes that pay those debts, rebuilt by a
 ;;; stranger to the ledger from what the relays and its own chain hold.
 (defvar *oc* (w:parse-json (uiop:read-file-string (vector-path "offer_confiscation.json"))))

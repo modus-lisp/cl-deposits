@@ -410,6 +410,61 @@ show the offer's minimum or maximum, which the member never signed (DEP-10 diges
 under a ruleset. A verifier then rejects a proof of a payment below the minimum, judges a credit's amount, and the
 confiscation pays the capped value. It is the same change the operator's signature (below) needs, and they should be one.
 
+### An offer paid again and again (2026-12-16; found by review; limited by policy, the rule open for a ruling)
+
+Every output that pays an offer's address by its deadline is owed its own credit, up to the offer's maximum each
+(DEP-10 §Completion), and uncredited it convicts (DEP-06). A promise holds the maximum once. So whoever holds one
+offer pays it until the credits fill the reserves, then once more. The operator cannot credit that payment (DEP-05),
+and it is honest.
+
+*Run on whole nodes* (cl, mock chain; reserves 15,600 sats, collateral 23,400, three members; the reviewer's
+`offer-repeat.lisp`, then through the confiscation and the lottery). A stranger took one offer for 7,800 sats, half
+the room, and paid it four times. The operator credited two; the proofs of the other two verify; 3 of 3 members
+entered a punitive dispute; the confiscation paid 30,720 sats to the lottery and 7,714 to the payer's own script
+(one of the two payments: a proof that arrives after a member has entered draws no second record); a member won
+and holds the ledger, the payer's 15,600 sats of balance on it. The same with the payer one of the three members:
+the same outputs, and it is one of three in the lottery.
+
+| | A stranger | A member |
+|---|---|---|
+| Lays out | the room R in payments it keeps as balance (it can exit it), and one more payment E it gets back from the confiscation less 86 sats and fees | the same |
+| Gains | nothing: it costs fees to take an honest operator's ledger and collateral from it | a place in the lottery for the collateral less E: about (C - E) / n for n armers, and the ledger with it. E need only reach the offer's minimum. Two colluding members of three win two times in three |
+| The operator | keeps the coins it was paid (R + E), loses the vault (R + C) and its ledger: C - E, and its business | the same |
+
+*What is built* (both implementations, `offer-repeat`; no judgment changes). DEP-06 judges that an `OnchainCredit`
+names the output, not its amount (the row "The amount of a credit" above). So a payment the room cannot hold in
+full is credited what the room holds, and one it cannot hold at all 1 msat, out of a slack of 1000 msat that no
+promise and no credit of the operator's own may take. The room a payment may use is what every other open promise
+leaves. cl gate "an offer paid past the ledger's room is credited what the room holds, and convicts no one" (five
+payments: 7,800,000, 7,799,000, 1, 1, 1 msat; no proof verifies; no member disputes), Rust
+`an_offer_paid_past_the_room_is_credited_what_the_room_holds`.
+What it leaves: (1) the slack is 1000 such payments, each a transaction of at least the offer's minimum that the
+payer does not get back unless the operator returns it; past them the payment convicts as before (the gate's last
+check); (2) the uncredited part stays with the operator, owed back by hand: logged, not refunded, not judged, so
+an honest payer who pays twice by mistake depends on the operator, and a dishonest operator may keep it; (3) it
+stands on the amount of a credit not being judged, which the signed range would change.
+
+*Options for the rule.* The eleven recorded uncredited-payment proofs are eleven offers paid once each, on ledgers
+whose first ten updates hold no `OnchainCredit` at all (five regtest ledgers read; the signet one's base file was
+not found, same scenario and sequence): none changes verdict under any option.
+
+| | (a) an offer is owed its maximum in total; the excess is no fault | (b) what cannot be credited must be refunded on chain; only failing that is a fault | (c) one payment per offer |
+|---|---|---|---|
+| A payer's honest mistake (pays twice) | loses what passes the maximum to the operator, as a single payment above the maximum does today | loses fees only | as (a) or (b), whichever the later payments get |
+| What a dishonest operator gets away with | keeping the excess. It cannot make an excess: a payment of its own to the address is credited to the payer's deposit, so filling an offer costs it the maximum | at most a fee it may deduct, if the rule bounds it | **with (a): theft.** It sees the payer's transaction, confirms a minimum payment of its own first, credits that, and keeps the payer's. So (c) needs (b) |
+| Judged from the chain and the ledger alone | yes: the credits on the ledger that name the offer's `funding_address`, at or before the proof update, total the maximum, or the proof's payment is owed min(value, what is left). Needs the maximum in the evidence, which no member signs today | needs a record: a ledger operation naming the refund (payment, refund outpoint, block), read from the verifier's chain as a payment is. A new operation | "first" needs an order: height, then position in the block; one block read per proof |
+| A ruleset | yes, with the offer format | yes, and a new operation | yes |
+| With the signed minimum and maximum | **is the same change**: the digest gains the range, a credit must be min(value, what is left of the maximum), and the confiscation pays that | independent of it; the amount to refund is the uncredited part | needs it for the amount |
+| The operator's room | exactly what a promise already holds: one maximum per offer, so an honest operator always has room | none needed, but a refund that does not confirm in `service_response_blocks` convicts: fees and a wallet path become part of staying honest | as (a) |
+
+*Not an option:* "no room is a defence" (a payment that would not fit at the proof update convicts no one). It needs
+no format, but an operator fills its own room with a credit to itself before each payment (members cosign a credit
+that names no payment) and keeps every deposit.
+
+*Recommended:* **(a), in the ruleset that signs the offer's range**, so one change settles the minimum, the amount of
+a credit and the total; the excess SHOULD be returned and (b) can be added later as the judged form of that. Until
+then the policy above stands in for it.
+
 **The operator's signature in the evidence (design; nothing of it is built).** One seated member can still frame its
 operator: it signs an offer the operator never made, pays the address itself, and the proof is true by every rule
 above. The money is real, but the operator is convicted, loses the ledger, and the vault pays the member back.
@@ -468,6 +523,13 @@ above. The money is real, but the operator is convicted, loses the ledger, and t
 | A credit a reorganisation took back | The watch rescans from the fork and credits what the new chain pays, but an `OnchainCredit` already on the ledger for a payment the reorganisation removed stays (as it did before). `CLD_MIN_CONFS` (cl) delays the watch; Rust credits at one confirmation |
 | An offer made before its height was recorded (cl) | Offers saved before this change have no `:created`; the watch takes them as a difficulty period (2016 blocks) older than their deadline, and only when no scan is on record. One made longer before its deadline than that, already paid and unscanned, is missed |
 
+
+### Two smaller differences (2026-12-16)
+
+| Finding | Status | Notes |
+|---|---|---|
+| Terms of 0: deposits-rust convicted on a payment that confirmed after the proof update | **fixed** | A seated member may declare `service_response_blocks` 0. Rust's `saturating_sub` read a payment confirmed above the proof update's signed height as "0 blocks later", and 0 is not less than 0; cl's difference is signed and refused it. `offer_evidence.json` "terms of none" (two cases; Rust failed one before the fix). The migration and custody-change comparisons had the same subtraction; fixed by reading, no vector. Neither implementation nor the spec has a floor on the terms: with 0, a payment in the proof update's own block convicts in both |
+| A ledger over its reserves completes no transfer | **open** (both, as the rule is written) | A `TransferComplete` is judged against reserves though it raises nothing. On a ledger already over (a `MigrationCredit` is not held to the rule; a history from before cl held an `InvoiceCredit` to it) the recipient's completion is refused, its preimage is out, and the lock times out back to the payer. cl `inspect/reserve-test.lisp` (whole nodes, the reserves set under what is owed by hand), Rust `a_ledger_over_its_reserves_completes_no_transfer` (conformance). Dropping the check for `TransferComplete` changes a rule: needs a ruling and a scan |
 
 ## What a reader takes off a relay (wallet reads, 2026-12)
 

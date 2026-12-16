@@ -93,6 +93,9 @@
 ;;; An operator at the edge of its reserves.  What it may still promise is its reserves less what it
 ;;; owes AND what it has promised: the second invoice is refused when it is asked for, not when it
 ;;; has been paid and cannot be credited.
+;; This gate stands at the exact edge of the reserves: without the slack an operator keeps for
+;; payments nobody was promised (offer-evidence-test has that).
+(setf nd::*repeat-credit-slack-msat* 0)
 (with-gate ("DEP-05 Obligation Limits: an operator at the edge refuses the invoice before payment")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () 1000)) (mock-ln (ln:make-mock-ln))
          (a (nd:make-node :priv (tk 11111111111111111911) :bus bus :height-fn hf :ln mock-ln))
@@ -153,6 +156,8 @@
 
 ;;; The cap on whole nodes: the operator does not build the lock, and a member asked to cosign one
 ;;; refuses.
+(setf nd::*repeat-credit-slack-msat* 1000)
+
 (with-gate ("DEP-09 Transfer Timeout Limits: neither built nor cosigned past the cap")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () 1000))
          (a (nd:make-node :priv (tk 11111111111111111921) :bus bus :height-fn hf))
@@ -183,5 +188,36 @@
         (setf (getf (nd::node-adversary a) :sign-invalid) nil)
         (check "a lock at the cap is built and cosigned" (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks cap))
         (check "on every replica" (every (lambda (n) (= (funcall locked n) 1000)) (list a b c d)))))))
+
+;;; OPEN (2026-12-16), as the reference: a TransferComplete on a ledger already over its reserves is
+;;; refused though it raises nothing (it moves a locked amount from one deposit to another).  The
+;;; recipient has shown its preimage and the lock then times out back to the payer.  A ledger is over
+;;; its reserves only by a path the rule does not judge (a MigrationCredit, or a history recorded before
+;;; cl held an InvoiceCredit to it); here the fold's reserves are set under what is owed by hand.
+(with-gate ("DEP-05 Obligation Limits: a ledger over its reserves completes no transfer, and the lock times out (OPEN)")
+  (let* ((bus (bus:make-mock-bus)) (h 1000) (hf (lambda () h))
+         (a (nd:make-node :priv (tk 11111111111111111931) :bus bus :height-fn hf))
+         (ms (loop for i from 2 to 4 collect (nd:make-node :priv (tk (+ 11111111111111111931 (* i 1000))) :bus bus :height-fn hf)))
+         (la (nd:open-ledger a :reserves-id "genesis:over" :reserves 15600000 :collateral 23400000))
+         (id (nd:record-id-hex la)))
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "0e50")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (let* ((w1 (nd:make-wallet :priv (tk 55555555555555555935) :bus bus)) (w2 (nd:make-wallet :priv (tk 66666666666666666936) :bus bus))
+           (d1 (nd:wallet-open-deposit w1 id)) (d2 (nd:wallet-open-deposit w2 id))
+           (preimage (u:sha256 (hx "5ec2e7")))
+           (bal (lambda (d) (let ((x (lg:find-deposit (nd:record-ledger la) d))) (list (lg:deposit-balance x) (lg:deposit-locked-balance x))))))
+      (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "0e5001")))
+      (let ((tid (nd:wallet-lock-to w1 id d1 d2 40000 (u:sha256 preimage) :height h :timeout-blocks 20)))
+        (check-equal "the payer's 40000 are locked for the recipient" (funcall bal d1) '(100000 40000))
+        ;; the ledger is over its reserves, on every replica
+        (dolist (n (cons a ms)) (setf (lg:ledger-reserves-amount (nd:record-ledger (nd:find-record n id))) 50000))
+        (check "the recipient's completion, preimage and all, is refused"
+               (not (ignore-errors (nd:wallet-complete-transfer w2 id tid preimage))))
+        (check-equal "nothing moved" (list (funcall bal d1) (funcall bal d2)) '((100000 40000) (0 0)))
+        (setf h 1021)
+        (check-equal "the lock times out" (nd::fail-expired-transfers a) 1)
+        (check-equal "and the payer has its money back less the fail fee, the recipient nothing, the preimage public"
+                     (list (funcall bal d1) (funcall bal d2)) '((99998 0) (0 0)))))))
 
 (report)
