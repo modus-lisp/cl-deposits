@@ -79,8 +79,10 @@
                           :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
                           :tx-confs-fn (lambda (txid) (confs w txid)) :output-in-block (w-output w)
                           :broadcast-fn (lambda (b) (w-broadcast w b))
-                          :utxos-fn (lambda (addr) (declare (ignore addr))
-                                      (loop for k being the hash-keys of (w-utxos w) using (hash-value u)
+                          ;; the coins at ADDR; our own when it is no address this world can read
+                          :utxos-fn (lambda (addr)
+                                      (loop with spk = (or (ignore-errors (nd:address->spk addr)) spk)
+                                            for k being the hash-keys of (w-utxos w) using (hash-value u)
                                             when (and (equalp (third u) spk) (not (gethash k (w-spent w))))
                                               collect (list :txid (first u) :vout (cdr k) :sats (second u) :confirmations (confs w (first u))))))))
     (when dir (nd:load-data-dir n))

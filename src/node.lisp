@@ -3714,6 +3714,7 @@
                   (fail "offer cosignature does not verify"))
                 (setf cosign res)))))
         (setf (gethash offer-id (record-offers rec)) offer)
+        (save-offers node rec)
         (apply #'w:json-object "offer_id" (bytes->hex offer-id) "operator_id" (node-pubkey-hex node)
                "deposit_id" (bytes->hex (op:deposit-id descriptor))
                "funding_address" address "deadline_block" deadline "max_sats" max-sats "min_sats" min-sats
@@ -3722,11 +3723,64 @@
                                   "cosigner_ledger_hash" (w:jget cosign "member_ledger_hash_hex")
                                   "cosign_signature" (w:jget cosign "signature_hex"))))))))
 
+;;; An offer is a debt for as long as its evidence can convict us (DEP-06 §The payment): the member's
+;;; cosignature and any output paying its address by its deadline, whether or not a completion was
+;;; ever sent and whatever we remember of the offer.  So offers are kept on disk (they were in
+;;; memory only: after a restart a completion met "unknown offer", the payment stayed uncredited
+;;; and its proof was true), every payment to one is credited (not only the first), and the
+;;; addresses are watched (DRIVE-OFFER-WATCH) instead of waiting to be told.
+
+(defun offers-file (node rec)
+  (and (node-data-dir node)
+       (merge-pathnames (format nil "offers_~a.sexp" (subseq (record-id-hex rec) 0 16)) (node-data-dir node))))
+
+(defun save-offers (node rec)
+  "Persist REC's offers (write beside, rename): what we owe must survive us."
+  (let ((f (and (record-owned-p rec) (not (record-fork-p rec)) (offers-file node rec))))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f))
+            (offers (loop for o being the hash-values of (record-offers rec)
+                          collect (list :offer-id (bytes->hex (getf o :offer-id)) :descriptor (getf o :descriptor)
+                                        :deposit-id (bytes->hex (getf o :deposit-id)) :address (getf o :address)
+                                        :spk (bytes->hex (getf o :spk)) :deadline (getf o :deadline)
+                                        :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
+                                        :credits (loop for (txid vout msat) in (getf o :credits)
+                                                       collect (list (bytes->hex txid) vout msat))))))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (let ((*print-readably* nil)) (prin1 offers out))))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun load-offers (node)
+  "Every offer we made on a ledger we operate, back from disk."
+  (loop for rec being the hash-values of (node-ledgers node)
+        when (and (record-owned-p rec) (not (record-fork-p rec)))
+          do (let ((f (offers-file node rec)))
+               (when (and f (probe-file f))
+                 (dolist (o (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))
+                   (ignore-errors
+                    (let ((id (hex->bytes (getf o :offer-id))))
+                      (unless (gethash id (record-offers rec))
+                        (setf (gethash id (record-offers rec))
+                              (list :offer-id id :descriptor (getf o :descriptor) :deposit-id (hex->bytes (getf o :deposit-id))
+                                    :address (getf o :address) :spk (hex->bytes (getf o :spk)) :deadline (getf o :deadline)
+                                    :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
+                                    :credits (loop for (txid vout msat) in (getf o :credits)
+                                                   collect (list (hex->bytes txid) vout msat))))))))))))
+
+(defun offer-credit (rec offer txid vout)
+  "What we credited output VOUT of TXID for under OFFER (msat), or NIL: by the offer's own record,
+   or by an OnchainCredit naming it in the history we hold in memory."
+  (let ((c (find-if (lambda (c) (and (equalp (first c) txid) (eql (second c) vout))) (getf offer :credits))))
+    (cond (c (third c))
+          ((fr::onchain-credited-p (record-hot rec) most-positive-fixnum txid vout) (or (getf offer :credited) 0)))))
+
 (defun complete-offer (node rec offer-id txid vout)
   "DEP-10 §Completion: credit output VOUT of TXID if it pays the offer's address and confirmed at
-   a height <= its deadline; the credit is the output's value (capped at the maximum)."
+   a height <= its deadline; the credit is the output's value (capped at the maximum).  Every such
+   output is owed its own credit, once: a completed offer still credits a second payment."
   (let ((offer (or (gethash offer-id (record-offers rec)) (fail "unknown offer"))))
-    (when (eq (getf offer :status) :completed) (return-from complete-offer (getf offer :credited)))
+    (let ((done (offer-credit rec offer txid vout))) (when done (return-from complete-offer done)))
     (let ((info (or (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout)) (fail "no such unspent output"))))
       (unless (equalp (getf info :spk) (getf offer :spk)) (fail "the output does not pay the offer's address"))
       (let ((confs (or (getf info :confirmations) 0)))
@@ -3740,9 +3794,49 @@
             (append-operation node rec (list :type :deposit-open :deposit-id id :descriptor (getf offer :descriptor)
                                              :fees (op:make-fees :frequency-blocks 2016) :receive-requires-sig nil)))
           (credit-onchain node rec id msat :txid txid :vout vout :funding-address (getf offer :address))
-          (setf (getf (gethash offer-id (record-offers rec)) :status) :completed
-                (getf (gethash offer-id (record-offers rec)) :credited) msat)
+          (let ((o (gethash offer-id (record-offers rec))))
+            (push (list txid vout msat) (getf o :credits))
+            (unless (eq (getf o :status) :completed) (setf (getf o :status) :completed (getf o :credited) msat))
+            (setf (gethash offer-id (record-offers rec)) o))
+          (save-offers node rec)
           msat)))))
+
+(defparameter *offer-watch-past-deadline* 144
+  "Blocks past its deadline an offer's address is still watched: only a payment confirmed by the
+   deadline is owed, and this is the room a node that was behind is given to see one.")
+
+(defun drive-offer-watch (node)
+  "DEP-10 §Completion: credit what our offers' addresses were paid, without waiting to be told
+   (the evidence against us needs no completion).  Each offer is scanned once a block, in every
+   state, until *OFFER-WATCH-PAST-DEADLINE* past its deadline; an output we refused once (below
+   the minimum, after the deadline) is not tried again.  Returns how many outputs were credited."
+  (let ((n 0) (h (height node)))
+    (when (node-utxos-fn node)
+      (loop for rec in (loop for r being the hash-values of (node-ledgers node)
+                             when (and (record-owned-p r) (not (record-fork-p r))) collect r)
+            do (dolist (oid (loop for k being the hash-keys of (record-offers rec) collect k))
+                 (let ((offer (gethash oid (record-offers rec))))
+                   (when (and (<= h (+ (getf offer :deadline) *offer-watch-past-deadline*))
+                              (not (eql (getf offer :scanned) h)))
+                     (handler-case
+                         (let ((utxos (funcall (node-utxos-fn node) (getf offer :address))))
+                           (setf (getf (gethash oid (record-offers rec)) :scanned) h)
+                           (dolist (u utxos)
+                             (let ((txid (getf u :txid)) (vout (getf u :vout)))
+                               (when (and (plusp (or (getf u :confirmations) 0))
+                                          (not (offer-credit rec (gethash oid (record-offers rec)) txid vout))
+                                          (not (member (cons txid vout) (getf (gethash oid (record-offers rec)) :refused) :test #'equalp)))
+                                 (handler-case
+                                     (progn (complete-offer node rec oid txid vout)
+                                            (incf n)
+                                            (log! node "offer ~a: credited its payment ~a:~a" (subseq (bytes->hex oid) 0 16)
+                                                  (subseq (txid-hex txid) 0 16) vout))
+                                   (error (e)
+                                     (push (cons txid vout) (getf (gethash oid (record-offers rec)) :refused))
+                                     (log! node "offer ~a: payment ~a:~a not credited: ~a" (subseq (bytes->hex oid) 0 16)
+                                           (subseq (txid-hex txid) 0 16) vout e)))))))
+                       (error (e) (log! node "offer ~a: its address was not read: ~a" (subseq (bytes->hex oid) 0 16) e))))))))
+    n))
 
 (defun dormancy-offer (node rec)
   "DEP-20 §8.3: what a DormancyOffer (Kind 9110) offers now: (values manifest-entries hash total)."
@@ -5412,6 +5506,7 @@
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
       (wstep :obligation-watch (lambda () (drive-obligation-watch node)))
+      (wstep :offer-watch (lambda () (drive-offer-watch node)))
       (wstep :acquisition (lambda () (drive-acquisition-rotations node)))
       (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
     (let* ((ms (ms-since t0)) (steps (nreverse steps))
@@ -11280,6 +11375,7 @@
              (id (loop for k being the hash-keys of (node-ledgers node) when (and (>= (length k) 16) (string= prefix (subseq k 0 16))) return k)))
         (when id (handler-case (load-rearms node id f) (error (e) (funcall log-fn "could not load ~a: ~a" f e))))))
     (handler-case (correct-rearm-heights node :log-fn log-fn) (error (e) (funcall log-fn "could not check re-arm heights: ~a" e)))
+    (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))

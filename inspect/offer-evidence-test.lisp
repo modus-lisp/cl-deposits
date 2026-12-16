@@ -30,6 +30,41 @@
           (refused "a payment that never was" by-member (u:sha256 (hx "dead")) 9000)
           (refused "more than was paid" by-member txid 90000))))))
 
+;; DEP-10 §Completion.  The evidence against an operator is its cosigned offer and any output that pays
+;; the offer's address by its deadline: no completion need ever have been sent, and what the operator
+;; remembers of the offer is nothing to a verifier.  This operator kept its offers in memory, credited
+;; only when told, and only the first payment: restarted, or paid twice, it left a real payment
+;; uncredited and the proof of it was true.
+(with-gate ("an operator credits every payment its offers are owed, told or not, and across a restart")
+  (multiple-value-bind (w a ms la) (offer-world "watched" :dirs t)
+    (declare (ignorable ms la))
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (offer (nd:wallet-make-offer wallet (w-id w) 50000))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (credits (lambda (n) (length (nd::record-updates-of (base n w) :onchain-credit)))))
+      (pay-offer w offer 3000 :seed "b1")
+      (check-equal "a payment nobody named is credited by the watch" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 3000000))
+      (pay-offer w offer 2000 :seed "b2")
+      (check-equal "and so is a second payment to the same offer" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 5000000))
+      (incf *height*)
+      (check-equal "neither of them twice" (list (nd::drive-offer-watch a) (funcall credits a)) '(0 2))
+      (let ((a (w-restart w a (gen-priv w 0))))
+        (check "the restarted operator still holds the offer"
+               (gethash (u:hex->bytes (w:jget offer "offer_id")) (nd::record-offers (base a w))))
+        (let ((txid (pay-offer w offer 1500 :seed "b3")))
+          (check "and honours a completion of a third payment"
+                 (ignore-errors (nd:wallet-complete-offer wallet (w-id w) (w:jget offer "offer_id") (u:bytes->hex (reverse txid)) 0)))
+          (check-equal "crediting it" (funcall balance a) 6500000)
+          (incf *height*)
+          (check-equal "once: its watch finds nothing left to credit" (list (nd::drive-offer-watch a) (funcall credits a)) '(0 3))
+          ;; what the payments it had credited before the restart are known by
+          (nd::complete-offer a (base a w) (u:hex->bytes (w:jget offer "offer_id")) txid 0)
+          (check-equal "a completion repeated credits nothing more" (funcall credits a) 3))
+        ;; past the deadline nothing is owed
+        (setf *height* (+ (w:jget offer "deadline_block") 1))
+        (pay-offer w offer 4000 :seed "b4")
+        (check-equal "a payment confirmed after the deadline is not credited" (list (nd::drive-offer-watch a) (funcall balance a)) '(0 6500000))))))
+
 (with-gate ("payments the operator never credited convict it, and the confiscation pays each")
   (multiple-value-bind (w ms proofs) (owed-world "owed")
     (let* ((id (w-id w)) (m (first ms)) (ids (mapcar (lambda (p) (u:bytes->hex (fr::offer-deposit-id p))) proofs)))
