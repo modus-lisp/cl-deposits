@@ -20,7 +20,7 @@
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
   (:export #:violation #:authorized-p #:ledger-form #:form-under #:witness-refusal #:resign-ruleset #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
-           #:descriptor-refusal))
+           #:descriptor-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
@@ -151,6 +151,35 @@
     (when (and expiry (not cosign-beyond))
       (format nil "ExpiryBeyondWindow: expiry ~a is past height ~a + max_op_expiry_blocks ~a (DEP-05: we may refuse)"
               expiry height window))))
+
+;;; DEP-09 §Transfer Timeout Limits: cosign policy like the window above, never conformance.  A lock's
+;;; timeout_height is at most the carrying update's block_height plus the least
+;;; max_transfer_timeout_blocks a seated member declared (1008 when none did).  Pinned by
+;;; inspect/vectors/lock_timeout_cap.json, shared with deposits-rust (lock_timeout_refusal).
+
+(defparameter +default-max-transfer-timeout-blocks+ 1008)
+
+(defun lock-timeout-cap (declared)
+  "The cap from the members' declarations (integers or NIL)."
+  (let ((caps (remove nil declared)))
+    (if caps (reduce #'min caps) +default-max-transfer-timeout-blocks+)))
+
+(defun lock-timeout-over (o cap height)
+  "NIL, or why O in an update at HEIGHT is past CAP: a lock it carries (a TransferLock, an InvoiceLock
+   naming a timeout; in a Batch, any of them) would hold funds past HEIGHT + CAP.  A HEIGHT of 0 (no
+   chain view) objects to nothing."
+  (let ((latest (loop for leaf in (op:leaves o)
+                      for th = (and (member (op:operation-type leaf) '(:transfer-lock :invoice-lock))
+                                    (field leaf :timeout-height))
+                      when (integerp th) maximize th)))
+    (when (and latest (plusp height) (> latest (+ height cap)))
+      (format nil "LockTimeoutBeyondCap: timeout_height ~a is past block_height ~a + max_transfer_timeout_blocks ~a"
+              latest height cap))))
+
+(defun lock-timeout-refusal (ledger o height)
+  "NIL, or why we do not cosign (or, as operator, build) O in an update at HEIGHT on LEDGER."
+  (lock-timeout-over o (lock-timeout-cap (mapcar #'lg::member-max-transfer-timeout-blocks (lg:ledger-quorum-members ledger)))
+                     height))
 
 ;;; DEP-16 §Descriptor validity.  Grounds for a member to refuse a cosignature and for an operator
 ;;; not to propose, never to convict: the descriptor is the depositor's own, and cl admitted

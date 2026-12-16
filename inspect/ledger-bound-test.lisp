@@ -118,9 +118,20 @@
           (check-equal "one lock still" (lb-locks la) locks)))
       (check-equal "v10, and the wallet knows: signed once" (pay) 1)
       (check-equal "version 0x02" (nd::wallet-form alice ia) id)
-      ;; back again: the ledger may return to v9 (a member that does not declare v10)
-      (move-ruleset a la +v9+)
-      (check-equal "back on v9: signed twice" (pay) 2)
+      ;; a stranger's advertisement, however new, is not the ledger's: the verified chain says v10
+      (nd::wallet-note-ruleset alice ia +v9+ (- (get-universal-time) 2208988800))
+      (check-equal "told v9 by someone else: still signed once" (pay) 1)
+      (check-equal "and in version 0x02" (nd::wallet-form alice ia) id)
+      ;; back again: the ledger may return to v9 (a member that does not declare v10), while the wallet's
+      ;; relays still show it the chain from before
+      (let ((read (fdefinition 'nd::wallet-ledger)) (before (lg:copy-ledger (nd:record-ledger la))))
+        (move-ruleset a la +v9+)
+        (unwind-protect
+             (progn (setf (fdefinition 'nd::wallet-ledger)
+                          (lambda (&rest args) (multiple-value-bind (ledger chain responders) (apply read args)
+                                                 (declare (ignore ledger)) (values before chain responders))))
+                    (check-equal "back on v9: signed twice" (pay) 2))
+          (setf (fdefinition 'nd::wallet-ledger) read)))
       (check "version 0x01 again" (null (nd::wallet-form alice ia)))
       ;; told by the advertisement, the first signature is the right one
       (move-ruleset a la +v10+)

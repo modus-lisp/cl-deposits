@@ -36,6 +36,7 @@
 ;; only when told, and only the first payment: restarted, or paid twice, it left a real payment
 ;; uncredited and the proof of it was true.
 (with-gate ("an operator credits every payment its offers are owed, told or not, and across a restart")
+  (let ((*res* 1000000000) (*col* 1500000000))             ; room for every offer it makes
   (multiple-value-bind (w a ms la) (offer-world "watched" :dirs t)
     (declare (ignorable ms la))
     (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
@@ -65,13 +66,14 @@
         (pay-offer w offer 4000 :seed "b4")
         (check-equal "a payment confirmed after the deadline is not credited, however far the watch reads"
                      (list (loop repeat 12 sum (nd::drive-offer-watch a)) (funcall balance a) (nd::ow-scanned (nd::offer-watch-state a)))
-                     (list 0 6500000 *height*))))))
+                     (list 0 6500000 *height*)))))))
 
 ;; The watch reads each block once and matches its outputs against every watched address.  It used to
 ;; ask bitcoind for the coins at each offer's address, a scantxoutset per offer per block: that flushes
 ;; the chainstate under cs_main (regtest, 2026-12: getblockcount waited 13 s behind back-to-back scans)
 ;; and cannot see a payment that was spent before it looked.
 (with-gate ("the offer watch reads blocks: a spent payment, a reorganisation, a restart, and no call per offer")
+  (let ((*res* 1000000000) (*col* 1500000000))             ; room for every offer it makes
   (multiple-value-bind (w a ms la) (offer-world "blocks" :dirs t)
     (declare (ignorable ms la))
     (clrhash *forks*)
@@ -137,7 +139,7 @@
           (let ((credits (length (nd::record-updates-of (base a w) :onchain-credit))))
             (check-equal "a scan started over credits nothing twice"
                          (list (funcall drain a) (length (nd::record-updates-of (base a w) :onchain-credit)) (nd::ow-scanned (nd::offer-watch-state a)))
-                         (list 0 credits *height*))))))))
+                         (list 0 credits *height*)))))))))
 
 (with-gate ("payments the operator never credited convict it, and the confiscation pays each")
   (multiple-value-bind (w ms proofs) (owed-world "owed")

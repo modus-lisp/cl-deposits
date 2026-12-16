@@ -317,6 +317,9 @@
                     (w-broadcast w (btx:serialize-tx tx)) (mine w 1) (btx:tx-txid tx)))))
          (msats (* 1000 sats)))
     (when (member kind '(:own-claim :tiny)) (setf (rs::reserves-address res) (nd::our-target-address win)))
+    ;; :tiny and :kept declare reserves under what the ledger owes (DEP-05 §Obligation Limits), which
+    ;; the winner's own fold refuses: it proposes them as an adversary that skips its own checks.
+    (setf (getf (nd::node-adversary win) :sign-invalid) t)
     (handler-case (let ((nd:*cosign-timeout* 2))
                     (nd:begin-quorum win f :funding-txid txid :funding-vout 0 :collateral-msats (if (eq kind :kept) (- msats 2000000) (* 2 (floor msats 5)))
                                            :amount-msats (if (eq kind :kept) 2000000 (- msats (* 2 (floor msats 5))))))
@@ -332,12 +335,12 @@
         (push (list kind (settled-p w win) (loop for n in (w-nodes w) thereis (find-if (lambda (l) (search "refused cosign" l)) (nd::node-log n)))) tries)))
     (flet ((why (kind text) (destructuring-bind (k done log) (assoc kind tries) (declare (ignore k))
                               (check (format nil "~(~a~) is not recorded" kind) (not done))
-                              (check (format nil "~(~a~): ~a" kind text) (and log (search text log)) log))))
+                              (check (format nil "~(~a~): ~a" kind text) (and log (search text log)) (or log "no member logged a refusal")))))
       (why :own-claim "is not the vault of the quorum")
-      (why :tiny "is not the vault of the quorum")
+      (why :tiny "OVER-OBLIGATION")   ; the general rule first: 600000 msat of reserves under what is owed
       (why :not-the-claim "not funded by output 0 of the claim")
       (why :short "less than the claim output")
-      (why :kept "below the"))))
+      (why :kept "OVER-OBLIGATION"))))
 
 ;;; What redteam/check-quorum-freeze.sh says of the same chains, had the members signed them.
 
@@ -363,10 +366,16 @@
                                (:short "msats of a claim of") (:kept "against obligations of"))
           do (let* ((w (acquired-world (format nil "judged~a" kind))) (out (add-outsider w 50)) (win (winner w)))
                (declare (ignorable out))
+               ;; blind to the vault, and to reserves under what is owed (the fold's rule, which :tiny and
+               ;; :kept break before the check judged here would)
                (sb-int:encapsulate 'nd::check-reserves-outpoint 'blind (lambda (f &rest r) (declare (ignore f r)) nil))
-               (unwind-protect (fake-vault w win kind (winner-fork w win) (claim-of w win) (lot:key-path-spk (up:x-only (nd:node-pubkey win))))
-                 (sb-int:unencapsulate 'nd::check-reserves-outpoint 'blind))
-               (says text (judge w win :updates (chain-updates (or (winner-fork w win) (base win w)))))))))
+               (sb-int:encapsulate 'lg::%check-obligations-covered 'blind (lambda (f &rest r) (declare (ignore f r)) nil))
+               (unwind-protect
+                    (progn
+                      (unwind-protect (fake-vault w win kind (winner-fork w win) (claim-of w win) (lot:key-path-spk (up:x-only (nd:node-pubkey win))))
+                        (sb-int:unencapsulate 'nd::check-reserves-outpoint 'blind))
+                      (says text (judge w win :updates (chain-updates (or (winner-fork w win) (base win w))))))
+                 (sb-int:unencapsulate 'lg::%check-obligations-covered 'blind))))))
 
 (with-gate ("acquisition: what a member's chain view cannot say refuses for now")
   (let* ((w (acquired-world "blind")) (out (add-outsider w 50)) (win (winner w)))

@@ -348,3 +348,22 @@
                      do (setf (first got) (sort (copy-list (first got)) #'string<))
                         (check-equal (format nil "the file's ~a, ~a" (w:jget c "name") label) got want)))
       (check-equal "every case is in the file" n (length cases)))))
+
+;;; DEP-05 §Obligation Limits meets a pending rotation.  On the vector's "confirm" case: 700M owed, the
+;;; rotation at seq 13 pays 50M and sets 660M.
+(with-gate ("a rotation recorded as pending is held to its own reserves, not to those in effect")
+  (let* ((steps (coerce (w:jget (find "confirm" (coerce (w:jget (w:parse-json (uiop:read-file-string (vector-path "rotation_effect.json"))) "cases") 'list)
+                                      :key (lambda (c) (w:jget c "name")) :test #'string=)
+                                "steps")
+                        'list))
+         (updates (mapcar (lambda (s) (up:decode-update (u:hex->bytes (w:jget s "update")))) (subseq steps 0 14)))
+         (before (lg:replay (butlast updates))) (qb (car (last updates))))
+    (check-equal "the limit with none pending is the reserves in effect" (lg::obligation-limit before) 1000000000)
+    (let ((l (lg:copy-ledger before)))
+      (lg:apply-update l qb)
+      (check-equal "with one, the least: its reserves and what it pays" (lg::obligation-limit l) 710000000))
+    (let ((l (lg:copy-ledger before)))
+      (setf (lg:ledger-reserves-amount l) 640000000)
+      (check "a ledger already over its reserves may still record the rotation that cures it"
+             (progn (lg:apply-update l qb) (= (length (lg:ledger-pending-rotations l)) 1)))
+      (check-equal "and may promise nothing meanwhile" (lg::obligation-limit l) 640000000))))
