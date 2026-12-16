@@ -111,6 +111,11 @@
     (46 :quorum-join (:operator-id 56 :pubkey) (:ledger-id 58 :string) (:membership-expires 82 :u32))
     (47 :quorum-challenge
      (:challenged-ledger-id 360 :bytes32) (:challenged-txid 362 :bytes32) (:challenged-anchor 364 :bytes32))
+    ;; DEP-05 §When a rotation takes effect (confirmed-vault-v10): the rung of a pending rotating
+    ;; QuorumBegin that confirmed, and the block holding it.
+    (48 :rotation-confirm
+     (:confirmed-quorum-begin 376 :bytes32) (:confirmed-rung-txid 378 :bytes32)
+     (:confirmed-block-height 380 :u32) (:confirmed-block-hash 382 :bytes32))
     (50 :fee-collect
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:block-height 36 :u32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))

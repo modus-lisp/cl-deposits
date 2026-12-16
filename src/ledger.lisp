@@ -15,6 +15,7 @@
   (:export #:ledger #:make-ledger #:ledger-error
            #:ledger-id #:ledger-genesis-block #:ledger-operator-key #:ledger-reserves-key
            #:ledger-reserves-amount #:ledger-collateral-amount #:ledger-quorum-state
+           #:ledger-pending-rotations #:ledger-effective-qb-seq #:deposit-held #:rotation-pending-p #:quorum-begin-rung-txids #:settling-exit-ids #:*update-content-hash* #:rotation-confirm-verdict #:pending-rotation-rungs
            #:ledger-quorum-members #:ledger-next-quorum-members #:ledger-quorum-expiry #:ledger-max-op-expiry-blocks
            #:ledger-deposits #:ledger-pending-transfers #:ledger-open-invoice-locks
            #:ledger-pending-withdrawals #:ledger-credited-payments #:ledger-fees-accumulated
@@ -348,9 +349,14 @@
   (opened-at-block 0) pending-fee-change (last-fee-assessment 0)
   (last-activity-block 0) (last-received-block 0)
   (last-signed-activity 0)                     ; DEP-20 §8: latest depositor-signed op's height
-  (seen-nonces +empty-nonce-set+))
+  (seen-nonces +empty-nonce-set+)
+  ;; DEP-05 §When a rotation takes effect (confirmed-vault-v10): what pending rotations pay this
+  ;; deposit as a dormancy spin-out or migration, held out of its available balance (the largest
+  ;; any one pays).  Not part of a balance commitment.
+  (held 0))
 
-(defun deposit-available-balance (d) (max 0 (- (deposit-balance d) (deposit-locked-balance d))))
+(defun deposit-available-balance (d)
+  (max 0 (- (deposit-balance d) (deposit-locked-balance d) (or (deposit-held d) 0))))
 
 (defstruct (quorum-member (:conc-name member-))
   pubkey (ledger-id "") min-fee-bps min-fee-fixed max-fee-period membership-until min-collateral-bps
@@ -386,7 +392,12 @@
   (confiscation-txid nil)           ; DEP-06: the confiscation a custody change followed (DisputeAcquire)
   (quorum-at-fork '())              ; the quorum at the fork point (DisputeEnter), which a fork's records are judged by
   (arm-commitment nil)              ; the commitment_hash of this fork's DisputeArmed, which a re-arm must repeat (DEP-03)
-  (disputant nil))                  ; the author of the fork's DisputeEnter (*UPDATE-OPERATOR*), NIL when unknown
+  (disputant nil)                   ; the author of the fork's DisputeEnter (*UPDATE-OPERATOR*), NIL when unknown
+  ;; DEP-05 §When a rotation takes effect (confirmed-vault-v10): rotating QuorumBegins recorded and
+  ;; not yet in effect, newest first, each a plist (:hash :seq :op :promoted :exit-ids :holds :paid
+  ;; :reserves), and the sequence of the QuorumBegin in effect (NIL: none yet)
+  (pending-rotations '())
+  (effective-qb-seq nil))
 
 (defun make-ledger () (%make-ledger))
 
@@ -424,6 +435,7 @@
 (defvar *block-height* 0 "The block height of the update being applied (for descriptor snapshots).")
 (defvar *update-seq* 0 "The sequence of the update being applied.")
 (defvar *update-operator* nil "The operator_id of the update being applied (NIL: an operation applied bare).")
+(defvar *update-content-hash* nil "The content hash of the update being applied (NIL: an operation applied bare).")
 
 (defparameter +exit-cutoff-margin+ 144 "DEP-20 §3 exit_cutoff_margin_blocks (DEP-11 default).")
 (defparameter exit-dust-msats 330000 "DEP-20 §3: requests below 330 sats are carried, not settled.")
@@ -661,8 +673,10 @@
     (sort due #'< :key (lambda (c) (getf (cdr c) :seq)))))
 
 (defun %release-expired-exits (ledger height)
-  (let ((gone '()))
-    (maphash (lambda (id e) (when (and (getf e :expires-at) (<= (getf e :expires-at) height)) (push (cons id e) gone)))
+  (let ((gone '()) (settling (settling-exit-ids ledger)))
+    (maphash (lambda (id e) (when (and (getf e :expires-at) (<= (getf e :expires-at) height)
+                                       (not (member id settling :test #'equalp)))
+                              (push (cons id e) gone)))
              (ledger-pending-exits ledger))
     (loop for (id . e) in gone
           do (let ((d (gethash (getf e :deposit-id) (ledger-deposits ledger))))
@@ -788,6 +802,7 @@
   (let ((targets (and *check-balance-commitments* (commitment-targets ledger o)))
         (required (ruleset-rule-p (ledger-active-ruleset ledger) :missing-balance-commitment)))
     (prog1 (%apply-operation ledger o)
+      (check-pending-obligations ledger)
       (%touch ledger o)
       (when targets (check-balance-commitments ledger o targets required)))))
 
@@ -822,21 +837,12 @@
                          (setf o (op-with (op-with o bk b) lk l)))
                     finally (return o)))))))
 
-(defun %apply-operation (ledger o)
+(defun %apply-quorum-begin (ledger o)
+  "A QuorumBegin taking effect as it is appended (every QuorumBegin under a ruleset without
+   :confirmed-rotation, and one that rotates no vault under any): validate, settle and seat.
+   Returns the members it seats.  Under :confirmed-rotation a rotating one is recorded instead
+   (%RECORD-ROTATION), which runs this on a copy to validate it."
   (flet ((f (name) (op:field o name)))
-    (ecase (op:operation-type o)
-      (:ledger-open
-       ;; DEP-18: a LedgerOpen may name the ruleset in force before its first QuorumBegin.
-       (when (and (f :protocol-version) (not (member (f :protocol-version) +rulesets+ :test #'equal)))
-         (fail :unknown-ruleset (format nil "LedgerOpen protocol_version ~s is not a known ruleset" (f :protocol-version))))
-       (setf (ledger-active-ruleset ledger) (f :protocol-version))
-       (setf (ledger-operator-key ledger) (f :operator-id)
-             (ledger-reserves-key ledger) (f :reserves-id)
-             (ledger-genesis-block ledger) (f :genesis-block)
-             (ledger-id ledger) (op:compute-ledger-id (f :operator-id) (f :reserves-id) (f :genesis-block))
-             (ledger-reserves-amount ledger) (f :reserves-amount)
-             (ledger-collateral-amount ledger) (f :collateral-amount)))
-      (:quorum-begin
        (let* ((declared (f :quorum-members))
               (promoted (remove-if-not (lambda (m) (member (member-pubkey m) declared :test #'equalp))
                                        (ledger-next-quorum-members ledger))))
@@ -905,22 +911,163 @@
                         (>= cutoff (getf (ledger-dormancy-notice ledger) :rotation-height)))
                (setf (ledger-dormancy-notice ledger) nil))))
          (%release-expired-exits ledger *block-height*)   ; after settlement (DEP-20 §3 Expiry)
-         (setf (ledger-reference-feerate ledger) (f :reference-feerate)
-               ;; DEP-20 §8: the largest declared value applies; the default only when none is declared.
-               (ledger-dormancy-blocks ledger) (let ((v (remove nil (mapcar #'member-dormancy-blocks promoted))))
-                                                 (if v (reduce #'max v) 26280))
-               (ledger-dormancy-notice-blocks ledger) (let ((v (remove nil (mapcar #'member-dormancy-notice-blocks promoted))))
-                                                        (if v (reduce #'max v) 2016)))
-         (setf (ledger-next-quorum-members ledger) '()
-               (ledger-vault-current-p ledger) t
-               (ledger-reserves-key ledger) (f :reserves-id)
-               (ledger-reserves-amount ledger) (f :amount)
-               (ledger-collateral-amount ledger) (f :collateral-amount)
-               (ledger-quorum-expiry ledger) (f :quorum-expiry)
-               (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
-               (ledger-active-ruleset ledger) (f :protocol-version)
-               (ledger-quorum-members ledger) promoted
-               (ledger-quorum-state ledger) :active (ledger-quorum-at-fork ledger) '())))
+         (%seat-quorum ledger o promoted *update-seq*)
+         promoted)))
+
+(defun %seat-quorum (ledger o promoted seq)
+  "The effect of QuorumBegin O (at SEQ) on who governs: its quorum PROMOTED, its expiry, amounts,
+   ruleset, feerate and dormancy terms; the staged set emptied."
+  (flet ((f (name) (op:field o name)))
+    (setf (ledger-reference-feerate ledger) (f :reference-feerate)
+          ;; DEP-20 §8: the largest declared value applies; the default only when none is declared.
+          (ledger-dormancy-blocks ledger) (let ((v (remove nil (mapcar #'member-dormancy-blocks promoted))))
+                                            (if v (reduce #'max v) 26280))
+          (ledger-dormancy-notice-blocks ledger) (let ((v (remove nil (mapcar #'member-dormancy-notice-blocks promoted))))
+                                                   (if v (reduce #'max v) 2016)))
+    (setf (ledger-next-quorum-members ledger) '()
+          (ledger-vault-current-p ledger) t
+          (ledger-reserves-key ledger) (f :reserves-id)
+          (ledger-reserves-amount ledger) (f :amount)
+          (ledger-collateral-amount ledger) (f :collateral-amount)
+          (ledger-quorum-expiry ledger) (f :quorum-expiry)
+          (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
+          (ledger-active-ruleset ledger) (f :protocol-version)
+          (ledger-quorum-members ledger) promoted
+          (ledger-quorum-state ledger) :active (ledger-quorum-at-fork ledger) '()
+          (ledger-effective-qb-seq ledger) seq)))
+
+;;; DEP-05 §When a rotation takes effect (confirmed-vault-v10, ruled 2026-12-16).
+
+(defun rotation-pending-p (ledger)
+  "Is a QuorumBegin appended to LEDGER now recorded (pending) rather than in effect?  Under a
+   ruleset with :confirmed-rotation (the ledger's, before the QuorumBegin), when it rotates a vault."
+  (and (ruleset-rule-p (ledger-active-ruleset ledger) :confirmed-rotation) (ledger-vault-current-p ledger)))
+
+(defun quorum-begin-rung-txids (o)
+  "The txids of QuorumBegin O's rungs (DEP-03 §Fee ladder); one with no rotation_rungs names one,
+   its new_outpoint_txid."
+  (let ((r (op:field o :rotation-rungs)))
+    (if (and r (plusp (length r)) (zerop (mod (length r) 32)))
+        (loop for i from 0 below (length r) by 32 collect (subseq r i (+ i 32)))
+        (list (op:field o :new-outpoint-txid)))))
+
+(defun settling-exit-ids (ledger)
+  "The exit requests a pending rotation settles: no cancel, no expiry release, while pending."
+  (remove-duplicates (loop for p in (ledger-pending-rotations ledger) append (getf p :exit-ids)) :test #'equalp))
+
+(defun %recompute-holds (ledger)
+  "Each deposit's HELD: the largest amount any pending rotation pays it from its dormancy outputs
+   and migration manifest."
+  (loop for d being the hash-values of (ledger-deposits ledger) do (setf (deposit-held d) 0))
+  (dolist (p (ledger-pending-rotations ledger))
+    (loop for (id . amount) in (getf p :holds)
+          do (let ((d (gethash id (ledger-deposits ledger))))
+               (when d (setf (deposit-held d) (max (or (deposit-held d) 0) amount)))))))
+
+(defun check-pending-obligations (ledger)
+  "The obligation limit while a rotation is pending (a validity rule): for every pending rotation
+   P, obligations - paid(P) <= reserves_amount(P)."
+  (when (ledger-pending-rotations ledger)
+    (let ((total (total-obligations ledger)))
+      (dolist (p (ledger-pending-rotations ledger))
+        (when (> (- total (getf p :paid)) (getf p :reserves))
+          (fail :over-obligation
+                (format nil "obligations ~a less the ~a pending rotation seq ~a pays exceed its reserves ~a"
+                        total (getf p :paid) (getf p :seq) (getf p :reserves))))))))
+
+(defun rotation-confirm-verdict (ruleset pending o observed tip depth)
+  "DEP-05 §When a rotation takes effect: whether a member cosigns RotationConfirm O.  RULESET is the
+   ledger's active one; PENDING its pending rotations as ((content-hash . rung-txids) ...);
+   OBSERVED what the member's chain shows for O's rung, (height . block-hash), or NIL when it has
+   not seen it confirmed; TIP its chain tip; DEPTH the confirmations it requires of a vault.
+   (values verdict reason), verdict :sign, :refuse or :retry (refused for now, retryable).
+   Shared with deposits-rust; vector rotation_confirm_cosign.json."
+  (flet ((f (name) (op:field o name)))
+    (let ((p (find (f :confirmed-quorum-begin) pending :key #'car :test #'equalp)))
+      (cond ((not (ruleset-rule-p ruleset :confirmed-rotation))
+             (values :refuse "RotationConfirm exists only under a ruleset with confirmed rotations"))
+            ((null p) (values :refuse "it names no pending rotation"))
+            ((not (member (f :confirmed-rung-txid) (cdr p) :test #'equalp))
+             (values :refuse "the rung is not one of the rotation's"))
+            ((null observed) (values :retry "our chain has not seen the rung confirmed"))
+            ((or (/= (car observed) (f :confirmed-block-height)) (not (equalp (cdr observed) (f :confirmed-block-hash))))
+             (values :refuse "our chain holds the rung in another block"))
+            ((< (1+ (- tip (car observed))) depth)
+             (values :retry (format nil "~a of ~a confirmations" (max 0 (1+ (- tip (car observed)))) depth)))
+            (t (values :sign nil))))))
+
+(defun pending-rotation-rungs (ledger)
+  "LEDGER's pending rotations as ROTATION-CONFIRM-VERDICT takes them: ((content-hash . rung-txids) ...)."
+  (mapcar (lambda (p) (cons (getf p :hash) (quorum-begin-rung-txids (getf p :op)))) (ledger-pending-rotations ledger)))
+
+(defun %record-rotation (ledger o)
+  "Record rotating QuorumBegin O as pending: validated as it would apply (on a copy), its seated
+   members and their records taken in, the staged set consumed, what it pays held."
+  (let* ((trial (copy-ledger ledger))
+         (promoted (%apply-quorum-begin trial o))
+         (h *block-height*)
+         (cutoff (or (op:field o :exit-cutoff-height) (- h +exit-cutoff-margin+)))
+         (exits (due-exits ledger h cutoff))
+         (holds (append (loop for (id amount) in (op:field o :dormancy-outputs) collect (cons id amount))
+                        (loop for m in (op:field o :migration-manifest)
+                              collect (cons (getf m :deposit-id) (getf m :amount)))))
+         (paid (+ (loop for (nil . e) in exits sum (getf e :amount)) (loop for (nil . a) in holds sum a))))
+    (when (> (total-obligations trial) (op:field o :amount))
+      (fail :over-obligation (format nil "obligations after the rotation ~a exceed its reserves ~a"
+                                     (total-obligations trial) (op:field o :amount))))
+    (push (list :hash *update-content-hash* :seq *update-seq* :op o :promoted promoted
+                :exit-ids (mapcar #'car exits) :holds holds :paid paid :reserves (op:field o :amount))
+          (ledger-pending-rotations ledger))
+    (setf (ledger-next-quorum-members ledger) '())
+    (%recompute-holds ledger)))
+
+(defun %confirm-rotation (ledger o)
+  "RotationConfirm O: the pending rotation it names takes effect here; every other is void."
+  (flet ((f (name) (op:field o name)))
+    (unless (ruleset-rule-p (ledger-active-ruleset ledger) :confirmed-rotation)
+      (fail :unknown-operation "RotationConfirm exists only under confirmed-vault-v10"))
+    (let ((p (find (f :confirmed-quorum-begin) (ledger-pending-rotations ledger)
+                   :key (lambda (p) (getf p :hash)) :test #'equalp)))
+      (unless p (fail :rotation-confirm "names no pending rotation"))
+      (let ((qo (getf p :op)))
+        (unless (member (f :confirmed-rung-txid) (quorum-begin-rung-txids qo) :test #'equalp)
+          (fail :rotation-confirm "the rung is not one of the rotation's"))
+        (dolist (id (getf p :exit-ids))
+          (let* ((e (gethash id (ledger-pending-exits ledger)))
+                 (d (and e (find-deposit ledger (getf e :deposit-id)))))
+            (unless e (fail :rotation-confirm (format nil "settling request ~a is gone" (bytes->hex id))))
+            (%unlock d (getf e :amount))
+            (setf (deposit-balance d) (max 0 (- (deposit-balance d) (getf e :amount))))
+            (remhash id (ledger-pending-exits ledger))))
+        (loop for (id . amount) in (getf p :holds)
+              do (let ((d (find-deposit ledger id)))
+                   (setf (deposit-balance d) (max 0 (- (deposit-balance d) amount)))))
+        (when (op:field qo :consumed-notice) (setf (ledger-dormancy-notice ledger) nil))
+        (let ((a (ledger-dormancy-accept ledger)))
+          (when (and a (getf a :outpoint) (op:field qo :splice-in-outpoint))
+            (setf (ledger-dormancy-accept ledger) nil)))
+        (setf (ledger-pending-rotations ledger) '())
+        (%recompute-holds ledger)
+        (%seat-quorum ledger qo (getf p :promoted) (getf p :seq))
+        (%release-expired-exits ledger *block-height*)))))
+
+(defun %apply-operation (ledger o)
+  (flet ((f (name) (op:field o name)))
+    (ecase (op:operation-type o)
+      (:ledger-open
+       ;; DEP-18: a LedgerOpen may name the ruleset in force before its first QuorumBegin.
+       (when (and (f :protocol-version) (not (member (f :protocol-version) +rulesets+ :test #'equal)))
+         (fail :unknown-ruleset (format nil "LedgerOpen protocol_version ~s is not a known ruleset" (f :protocol-version))))
+       (setf (ledger-active-ruleset ledger) (f :protocol-version))
+       (setf (ledger-operator-key ledger) (f :operator-id)
+             (ledger-reserves-key ledger) (f :reserves-id)
+             (ledger-genesis-block ledger) (f :genesis-block)
+             (ledger-id ledger) (op:compute-ledger-id (f :operator-id) (f :reserves-id) (f :genesis-block))
+             (ledger-reserves-amount ledger) (f :reserves-amount)
+             (ledger-collateral-amount ledger) (f :collateral-amount)))
+      (:quorum-begin
+       (if (rotation-pending-p ledger) (%record-rotation ledger o) (%apply-quorum-begin ledger o)))
+      (:rotation-confirm (%confirm-rotation ledger o))
       (:deposit-open
        (let ((id (f :deposit-id)))
          (when (gethash id (ledger-deposits ledger)) (fail :deposit-exists))
@@ -1117,6 +1264,10 @@
            (fail :dispute-armed-no-upgrade "a re-arm must declare replacement collateral")))
        (setf (ledger-dispute-state ledger) :armed (ledger-arm-commitment ledger) (f :commitment-hash)))
       (:dispute-acquire
+       ;; confirmed-vault-v10: custody moved, so the vault every pending rotation spent is gone.
+       (when (ledger-pending-rotations ledger)
+         (setf (ledger-pending-rotations ledger) '())
+         (%recompute-holds ledger))
        ;; An acquire ends an armed round (as deposits-rust's DisputeState::Armed takes 55).  DEP-06 "A
        ;; claim after the claimant's own yield" (ruled 2026-11-23, the advantage rule): a yielded fork
        ;; that armed takes its OWN disputant's acquire too, structurally; whether it moves custody is
@@ -1248,6 +1399,8 @@
               (e (gethash (f :exit-request-id) (ledger-pending-exits ledger))))
          (unless (and e (equalp (getf e :deposit-id) (f :deposit-id)))
            (fail :exit-cancel "names no pending exit request of this deposit"))
+         (when (member (f :exit-request-id) (settling-exit-ids ledger) :test #'equalp)
+           (fail :exit-settling "the request is settling in a pending rotation (DEP-05 §When a rotation takes effect)"))
          (note-nonce d (f :nonce) (f :expiry))
          (%unlock d (getf e :amount))
          (remhash (f :exit-request-id) (ledger-pending-exits ledger))))
@@ -1316,7 +1469,8 @@
       (fail :chain-break (format nil "at sequence ~a" (up:update-seq update)))))
   (let ((*block-height* (up:update-block-height update))
         (*update-seq* (up:update-seq update))
-        (*update-operator* (up:update-operator-id update)))
+        (*update-operator* (up:update-operator-id update))
+        (*update-content-hash* (up:content-hash update)))
     (let ((o (op:decode-operation (up:update-message update))))
       (unless (eq (op:operation-type o) :quorum-begin) (%release-expired-exits ledger *block-height*))
       (apply-operation ledger o)))
@@ -1332,7 +1486,7 @@
 (defparameter +tier-3-offset+ 8064)
 
 (defun establishment-p (op)
-  (member (cl-deposits.operation:operation-type op) '(:quorum-add-member :quorum-remove-member :quorum-begin)))
+  (member (cl-deposits.operation:operation-type op) '(:quorum-add-member :quorum-remove-member :quorum-begin :rotation-confirm)))
 
 (defconstant +min-collateral-bps-floor+ 2000 "DEP-05: no quorum lets collateral fall below 20% of the vault.")
 
@@ -1501,7 +1655,11 @@
                    (:s (let* ((class (find-class (sym (second f) (third f))))
                               ;; a ledger from its constructor: a checkpoint written before a slot
                               ;; existed (DISPUTANT, 2026-11-23) reads that slot's default
-                              (o (if (eq (class-name class) 'ledger) (%make-ledger) (allocate-instance class))))
+                              (o (case (class-name class)
+                                   (ledger (%make-ledger))
+                                   ;; HELD (2026-12-16) defaults to 0 in a checkpoint written before it
+                                   (deposit (make-deposit))
+                                   (t (allocate-instance class)))))
                          (loop for (n v) on (cdddr f) by #'cddr
                                do (setf (slot-value o (sym (second f) n)) (dec v)))
                          ;; a checkpoint written before 2026-12-08 holds a deposit's nonces as a list

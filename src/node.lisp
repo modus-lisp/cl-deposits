@@ -2097,6 +2097,13 @@
           (dotimes (i (length (btx:tx-inputs s)))
             (unless (rot:verify-spend s i prevouts) (fail "assembled rotation input ~a does not verify" i))))
         (let ((bytes (mapcar #'btx:serialize-tx signed)))
+          ;; ADVERSARY :withhold-rotation — an operator that records a rotation and keeps its rungs to
+          ;; itself (redteam/attack-withheld-rotation.sh): neither broadcast nor published.
+          (when (getf (node-adversary node) :withhold-rotation)
+            (log! node "ADVERSARY withhold-rotation: rungs of ~a's QuorumBegin seq ~a kept back"
+                  (subseq (record-id-hex rec) 0 8) (up:update-seq qb-update))
+            (clear-rotation node rec)
+            (return-from sign-rotation-rungs (btx:tx-txid (first signed))))
           (note-rotation-rungs node (btx:tx-txid (first signed)) bytes (up:update-block-height qb-update))
           (when (node-broadcast-fn node)
             (handler-case (funcall (node-broadcast-fn node) (first bytes))
@@ -3107,6 +3114,7 @@
                                                        (lg::establishment-p o) *cosign-post-expiry-establishment*)
                    (fail "member policy: we do not cosign a rotation past quorum_expiry"))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
+                 (when (eq (op:operation-type o) :rotation-confirm) (check-rotation-confirm node rec o))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o)))
@@ -3351,6 +3359,10 @@
         (if (eq (nth-value 7 (ignore-errors (disputed-reserves node rec))) :never-confirmed)
             (fail "the vault the ledger names is not on chain (the rotation recorded to create it never executed): no rotation of it can be spent")
             (fail "the vault was spent on chain (a confiscation confirmed): no rotation of it can be spent")))))
+  ;; DEP-05 §When a rotation takes effect: supersede a pending rotation only once its ladder had
+  ;; its window, and never once a rung of it confirmed (member cosign policy).
+  (when (and (lg:ledger-pending-rotations (record-ledger rec)) (not (pending-rotation-window-open-p node rec)))
+    (fail "not yet: a pending rotation of this vault has not had its ladder's window, or a rung of it confirmed"))
   (if (and (has-quorum-begin-p rec) (not (record-fork-p rec)))
       (let ((rungs (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
@@ -3442,6 +3454,81 @@
                    (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
+
+;;; DEP-05 §When a rotation takes effect (confirmed-vault-v10): a rotating QuorumBegin is pending
+;;; until a RotationConfirm records the rung that confirmed.  The operator appends it once its chain
+;;; shows a rung at the depth it asks of a vault; a member cosigns it only on its own chain's word.
+
+(defun rung-observation (node txid)
+  "(height . block-hash) of the block our chain holds TXID in, or NIL when it has not seen it
+   confirmed or cannot name the block."
+  (let ((h (tx-block-height node txid)))
+    (and h (node-block-hash-fn node)
+         (let ((hash (ignore-errors (funcall (node-block-hash-fn node) h)))) (and hash (cons h hash))))))
+
+(defun rotation-confirm-op (hash txid observation)
+  (list :type :rotation-confirm :confirmed-quorum-begin hash :confirmed-rung-txid txid
+        :confirmed-block-height (car observation) :confirmed-block-hash (cdr observation)))
+
+(defun check-rotation-confirm (node rec o)
+  "Cosign a RotationConfirm only as LG:ROTATION-CONFIRM-VERDICT says, on our chain's word."
+  (let ((ledger (record-ledger rec)))
+    (multiple-value-bind (v why)
+        (lg:rotation-confirm-verdict (lg:ledger-active-ruleset ledger) (lg:pending-rotation-rungs ledger) o
+                                     (rung-observation node (op:field o :confirmed-rung-txid)) (height node) (node-min-confs node))
+      (ecase v
+        (:sign nil)
+        (:retry (fail "not yet: ~a" why))
+        (:refuse (fail "~a" why))))))
+
+(defun confirmable-rotation (node rec)
+  "The RotationConfirm REC's ledger is owed: a rung of a pending rotation our chain holds at our
+   depth, as an operation, or NIL."
+  (let ((ledger (record-ledger rec)) (h (height node)))
+    (loop for (hash . rungs) in (lg:pending-rotation-rungs ledger)
+          do (dolist (txid rungs)
+               (let ((obs (rung-observation node txid)))
+                 (when obs
+                   (let ((o (rotation-confirm-op hash txid obs)))
+                     (when (eq (lg:rotation-confirm-verdict (lg:ledger-active-ruleset ledger) (lg:pending-rotation-rungs ledger)
+                                                            o obs h (node-min-confs node))
+                               :sign)
+                       (return-from confirmable-rotation o)))))))
+    nil))
+
+(defun drive-rotation-confirms (node)
+  "Operator: append the RotationConfirm each ledger of ours is owed (DEP-05: within
+   service_response_blocks of the rung reaching our depth)."
+  (loop for rec being the hash-values of (node-ledgers node)
+        when (and (record-owned-p rec) (not (record-fork-p rec)) (lg:ledger-pending-rotations (record-ledger rec)))
+          do (let ((o (ignore-errors (confirmable-rotation node rec))))
+               (when o
+                 (handler-case
+                     (progn (append-operation node rec o)
+                            (log! node "rotation of ~a took effect: rung ~a confirmed at ~a"
+                                  (subseq (record-id-hex rec) 0 8) (subseq (txid-hex (op:field o :confirmed-rung-txid)) 0 16)
+                                  (op:field o :confirmed-block-height)))
+                   (error (e) (log! node "RotationConfirm of ~a not appended: ~a" (subseq (record-id-hex rec) 0 8) e)))))))
+
+(defun effective-quorum-begin (rec &optional seq)
+  "The QuorumBegin in effect on REC after SEQ (default: its tip): under confirmed-vault-v10 the
+   latest one that took effect (a pending rotation is not it), otherwise the latest."
+  (let* ((tip (lg:ledger-sequence (record-ledger rec)))
+         (l (if (or (null seq) (>= seq tip)) (record-ledger rec) (ignore-errors (ledger-at rec seq))))
+         (s (and l (lg:ledger-effective-qb-seq l))))
+    (if s (record-update-at rec s) (record-latest rec :quorum-begin :below (1+ (or seq tip))))))
+
+(defun pending-rotation-window-open-p (node rec)
+  "DEP-05 supersession, member cosign policy: may a new rotating QuorumBegin supersede REC's
+   pending ones?  Only once each has had its ladder's window (tip >= h + 6 x rungs), and never once
+   our chain shows a rung of one confirmed (the new one would spend a spent vault)."
+  (let ((h (height node)))
+    (loop for p in (lg:ledger-pending-rotations (record-ledger rec))
+          for o = (getf p :op)
+          for rungs = (lg:quorum-begin-rung-txids o)
+          always (and (>= h (+ (or (ignore-errors (up:update-block-height (record-update-at rec (getf p :seq)))) 0)
+                               (* *rung-bump-blocks* (length rungs))))
+                      (notany (lambda (txid) (rung-observation node txid)) rungs)))))
 
 (defvar *require-chain-view* t
   "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
@@ -5230,7 +5317,8 @@
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
       (wstep :obligation-watch (lambda () (drive-obligation-watch node)))
       (wstep :acquisition (lambda () (drive-acquisition-rotations node)))
-      (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
+      (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node)))
+      (wstep :rotation-confirms (lambda () (drive-rotation-confirms node))))
     (let* ((ms (ms-since t0)) (steps (nreverse steps))
            (st (alexandria:remove-from-plist (gethash pk *watch-stats*) :current))
            (totals (copy-alist (getf st :totals))))
@@ -5712,7 +5800,7 @@
   "Pubkeys of REC's current quorum members that have disputed it since the quorum
    began: a fork whose DisputeEnter (other than for a lapsed quorum) is at or after
    the latest QuorumBegin, whether still open, armed, yielded or acquired."
-  (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
+  (let* ((qb-seq (or (let ((u (effective-quorum-begin rec))) (and u (up:update-seq u)))
                      0))
          (members (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec)))))
     (loop with expiry = (lg:ledger-quorum-expiry (record-ledger rec))
@@ -6063,7 +6151,7 @@
    and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
    chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
    the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
-  (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
+  (let* ((qb-seq (or (let ((u (effective-quorum-begin rec))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
          (disputes (loop for f in (forks-of node (record-id-hex rec))
@@ -6239,10 +6327,14 @@
   (let* ((below (if fork-point (1+ fork-point) most-positive-fixnum))
          (acq (record-latest rec :dispute-acquire :below below))
          (operator (chain-operator-at rec below))
+         (eff (and fork-point (effective-quorum-begin rec fork-point)))
          (qb (and operator
                   (record-latest rec :quorum-begin :below below
                                  :test (lambda (u) (and (equalp (up:update-operator-id u) operator)
-                                                        (or (null acq) (> (up:update-seq u) (up:update-seq acq))))))))
+                                                        (or (null acq) (> (up:update-seq u) (up:update-seq acq)))
+                                                        ;; confirmed-vault-v10: a rotation pending at the
+                                                        ;; fork point governs nothing (DEP-05)
+                                                        (or (null eff) (<= (up:update-seq u) (up:update-seq eff))))))))
          (members (and qb (op:field (op:update-op qb) :quorum-members))))
     (remove-duplicates (mapcar #'up:x-only (remove operator members :test #'equalp)) :test #'equalp)))
 
@@ -7157,8 +7249,17 @@
           (t (loop for qbu in qbs for i from 0 below *vault-walk-max*
                    for o = (op:update-op qbu)
                    when (vault-unspent-p node (vault-rung node o) (op:field o :new-outpoint-vout))
-                     return (values qbu (if (zerop i) :named :never-confirmed) (subseq qbs 0 i))
+                     return (values qbu (if (or (zerop i) (pending-only-skipped-p rec qbu)) :named :never-confirmed)
+                                    (subseq qbs 0 i))
                    finally (return (values (first qbs) :spent nil)))))))
+
+(defun pending-only-skipped-p (rec qbu)
+  "confirmed-vault-v10 (DEP-05 §When a rotation takes effect): QBU's vault is the one in effect, or a
+   pending rotation's rung that confirmed; every newer QuorumBegin is a rotation still pending, so
+   nothing names a vault that does not exist and no confiscation is held."
+  (let ((eff (effective-quorum-begin rec)))
+    (and eff (lg:ledger-pending-rotations (record-ledger rec))
+         (>= (up:update-seq qbu) (up:update-seq eff)))))
 
 (defun hold-reason (skipped txid vout)
   (format nil "holding: the rungs of QuorumBegin~p ~{~a~^, ~} never confirmed (vault ~a:~a still unspent); waiting for the recorded rotation to complete, P1 open"
@@ -7180,7 +7281,7 @@
         (and (eq status :never-confirmed) (hold-reason skipped txid vout))))))
 
 (defun %disputed-reserves (node rec &key (resolve t))
-  (let* ((latest (record-latest rec :quorum-begin)))
+  (let* ((latest (effective-quorum-begin rec)))
     (unless latest (fail "no QuorumBegin"))
     (multiple-value-bind (qbu status skipped) (if resolve (live-vault-quorum-begin node rec) (values latest :named nil))
      (let ((qb (op:update-op qbu)) (operator (chain-operator-at rec (up:update-seq qbu))))
@@ -9477,7 +9578,7 @@
     (values ids ok)))
 
 (defun governing-quorum-begin-seq (rec seq)
-  (let ((qb (record-latest rec :quorum-begin :below (1+ seq))))   ; the latest at or before SEQ
+  (let ((qb (effective-quorum-begin rec seq)))   ; the one in effect after SEQ (confirmed-vault-v10)
     (and qb (up:update-seq qb))))
 
 (defun contagion-target-p (node target)
@@ -9560,8 +9661,9 @@
       (setf (gethash id-hex (node-derelict-watch node)) (list :proof proof :disclosure enter)))))
 
 (defun governing-quorum-begin (rec seq)
-  "REC's latest QuorumBegin at or before SEQ."
-  (record-latest rec :quorum-begin :below (1+ seq)))
+  "REC's QuorumBegin in effect after SEQ: the latest at or before it, except that under
+   confirmed-vault-v10 a pending rotation is not in effect (EFFECTIVE-QUORUM-BEGIN)."
+  (effective-quorum-begin rec seq))
 
 (defun report-derelict-members (node rec watch)
   "DEP-19 §6 / DEP-11.  We disputed REC on (getf WATCH :proof) with the DisputeEnter (getf WATCH
