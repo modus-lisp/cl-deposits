@@ -1491,6 +1491,9 @@
     (loop for x across (gethash "txs" c)
           do (setf (gethash (u:txid-bytes (gethash "txid" x)) txs)
                    (list (btx:make-tx :version 2 :locktime 0
+                                      ;; the claim_witness cases give each input's stack
+                                      :witnesses (loop for i across (gethash "inputs" x)
+                                                       collect (map 'list #'u:hex->bytes (gethash "witness" i)))
                                       :inputs (loop for i across (gethash "inputs" x)
                                                     collect (btx:make-txin :prev-hash (u:txid-bytes (gethash "txid" i))
                                                                            :prev-index (gethash "vout" i)
@@ -1515,7 +1518,7 @@
           do (check-equal (format nil "wire: ~a" (gethash "name" w)) (u:bytes->hex (op:encode-operation op)) (gethash "hex" w))
              (check-equal (format nil "wire round trip: ~a" (gethash "name" w))
                           (op:decode-operation (u:hex->bytes (gethash "hex" w))) op))
-    (loop for c across (gethash "cases" v)
+    (loop for c across (concatenate 'vector (gethash "cases" v) (gethash "claim_witness" v))
           for name = (gethash "name" c)
           for reasons = (ye-reasons (gethash "reasons" c))
           for y = (gethash "yielder" c)
@@ -1552,7 +1555,7 @@
                                                (gethash "enters" c)))
                (check-equal (format nil "verdict: ~a" name) (string-downcase (symbol-name verdict)) (gethash "verdict" c))
                (check-equal (format nil "why: ~a" name) (string-downcase (symbol-name why)) (gethash "why" c))))
-    (check "every yield_evidence case ran" (>= n 35))))
+    (check "every yield_evidence case ran" (>= n 69))))
 
 ;;; inspect/vectors/rearm_round_agree.json: DEP-03 §"The dispute" and DEP-06 Phase 4 step 2 over
 ;;; real regtest ledgers (2026-11-19/21), shared with deposits-rust (armers.rs) and the spec.  A
