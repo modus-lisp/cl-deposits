@@ -5034,6 +5034,47 @@
         (unwind-protect (check "a dispute of the new quorum may confiscate it" (null (nd::confiscation-off-ground b id)))
           (sb-int:unencapsulate 'nd::dispute-last-valid-seq 'later))))))
 
+;;; DEP-03 Rotation ordering.  Members that answer after the 30 s round (signet: 60-90 s) are counted.
+(with-gate ("a rung signature that answers after its round counts in the next")
+  (let* ((lg:+current-ruleset+ "yield-evidence-v9") (bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111161) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (ms (loop for k in '(22222222222222222262 33333333333333333363 44444444444444444464)
+                   collect (nd:make-node :priv (tk k) :bus bus :height-fn hf)))
+         (la (nd:open-ledger a :reserves-id "genesis:latesig" :reserves 15600000 :collateral 23400000))
+         (asked 0) (slow t) (late '()))
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (flet ((seat () (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))))
+      (seat)
+      (nd:begin-quorum a la :funding-txid (u:sha256 (hx "1a7e51")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+      (seat))
+    (nd:rotate-vault a la :timeout 20)
+    ;; every answer to a rotation_sign is held back past its round
+    (sb-int:encapsulate 'nd::handle-response 'slow
+                        (lambda (f n e)
+                          (if (and slow (eq n a) (gethash (w:event-request-id e) (nd::node-rung-requests a)))
+                              (push e late)
+                              (funcall f n e))))
+    (sb-int:encapsulate 'nd::send-request 'count
+                        (lambda (f n l act p &rest r)
+                          (when (string= act "rotation_sign") (incf asked) (setf (getf r :timeout) 3))
+                          (apply f n l act p r)))
+    (unwind-protect
+         (progn
+           (check "the round falls short" (null (nth-value 2 (nd:begin-quorum a la))))
+           (check "the rotation waits, recorded" (getf (nd::pending-rotation a la) :qb-seq))
+           (check "the members had signed" late)
+           (setf slow nil)
+           (dolist (e late) (nd::handle-response a e))
+           (let ((n asked)) 
+             (nd::drive-rotation-rebroadcast a)
+             (check "the next pass broadcasts it" (null (nd::pending-rotation a la)))
+             (check-equal "without asking again" asked n))
+           (check "and nothing of it is kept" (and (zerop (hash-table-count (nd::node-rung-answers a)))
+                                                   (zerop (hash-table-count (nd::node-rung-requests a))))))
+      (sb-int:unencapsulate 'nd::handle-response 'slow)
+      (sb-int:unencapsulate 'nd::send-request 'count))
+    ))
+
 ;;; DEP-05 §"After a late rotation".  Signet B, H and J (2026-12): the operator's lost rotation completes
 ;;; long past the expiry it records, and the members that had entered confiscated the new vault within
 ;;; two blocks, before the next rotation could be landed.

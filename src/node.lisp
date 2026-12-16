@@ -220,6 +220,10 @@
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
+  ;; DEP-03 Rotation ordering: our rotation_sign requests (event id -> the rotation's rung 0), and the
+  ;; answers to them (rung 0 -> results, newest first), kept until that rotation is broadcast.
+  (rung-requests (make-hash-table :test 'equal :synchronized t))
+  (rung-answers (make-hash-table :test 'equal :synchronized t))
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
   ;; ledger id hex -> txids of confiscations we saw confirmed.  Kept apart from the forks: a fork
@@ -2143,6 +2147,23 @@
         (vector (cons (getf plan :vault-sats) (rs:reserves-spk cur)) (cons (third sp) (hex->bytes (fourth sp))))
         (vector (cons (getf plan :vault-sats) (rs:reserves-spk cur))))))
 
+;;; A round waits 30 s, and members answered 60-90 s after one (signet: deposits-rust's operators, for
+;;; days).  Each round used to begin again from our own signature alone, so a member slower than the
+;;; round was never counted.
+(defun keep-rung-answer (node rung0 resp)
+  "RESP answers a rotation_sign of ours, in its round or after it: the next count has it."
+  (when (and (w:jget resp "success") (w:jget resp "result"))
+    (sb-ext:with-locked-hash-table ((node-rung-answers node))
+      (let ((l (gethash rung0 (node-rung-answers node))))
+        (when (< (length l) 256) (setf (gethash rung0 (node-rung-answers node)) (cons (w:jget resp "result") l)))))))
+
+(defun forget-rung-answers (node rung0)
+  (remhash rung0 (node-rung-answers node))
+  (sb-ext:with-locked-hash-table ((node-rung-requests node))
+    (loop for id being the hash-keys of (node-rung-requests node) using (hash-value r)
+          when (equal r rung0) collect id into ids
+          finally (dolist (id ids) (remhash id (node-rung-requests node))))))
+
 (defun sign-rotation-rungs (node rec qb-update &key (timeout 90))
   "DEP-03 Rotation ordering, steps 3-4: QB-UPDATE (final, published) names the rungs of the
    pending rotation.  Gather the spent vault's tier signatures on every rung from its members
@@ -2168,28 +2189,33 @@
          ;; (xonly sigs-per-rung splice-sigs-per-rung)
          (sigs (list (list me (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes)
                            (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes1))))
-         (need (rs:tier-threshold tier)))
-    (when (< (count-if (lambda (s) (member (first s) keys :test #'equalp)) sigs) need)
-      (let ((responses (send-request node (record-id-hex rec) "rotation_sign"
-                                     (w:json-object "quorum_begin" (base64-encode (up:encode-update qb-update))
-                                                    "unsigned_rungs" (coerce (getf r :rungs) 'vector)
-                                                    "tier_index" tier-index
-                                                    "splice_in_outpoint" (let ((sp (getf plan :splice-in)))
-                                                                           (and sp (format nil "~a:~a" (first sp) (second sp)))))
-                                     :want (max 0 (- need (count-if (lambda (s) (member (first s) keys :test #'equalp)) sigs)))
-                                     :timeout timeout :successes-only t)))
-        (dolist (resp responses)
-          (let ((res (w:jget resp "result")))
-            (when (and (w:jget resp "success") res)
-              (let* ((res (if (stringp res) (w:parse-json res) res))
-                     (pk (up:x-only (hex->bytes (w:jget res "signer"))))
-                     (ss (mapcar #'hex->bytes (coerce (or (w:jget res "signatures") #()) 'list)))
-                     (ss1 (mapcar #'hex->bytes (coerce (or (w:jget res "splice_signatures") #()) 'list))))
-                (when (and (member pk keys :test #'equalp) (not (assoc pk sigs :test #'equalp))
-                           (= (length ss) (length hashes)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes ss)
-                           (or (not vault-splice)
-                               (and (= (length ss1) (length hashes1)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes1 ss1))))
-                  (push (list pk ss ss1) sigs))))))))
+         (need (rs:tier-threshold tier))
+         (rung0 (bytes->hex (btx:tx-txid (first rungs)))))
+    (flet ((short () (max 0 (- need (count-if (lambda (s) (member (first s) keys :test #'equalp)) sigs))))
+           (count-answers ()
+             (dolist (res (reverse (gethash rung0 (node-rung-answers node))))
+               (ignore-errors
+                (let* ((res (if (stringp res) (w:parse-json res) res))
+                       (pk (up:x-only (hex->bytes (w:jget res "signer"))))
+                       (ss (mapcar #'hex->bytes (coerce (or (w:jget res "signatures") #()) 'list)))
+                       (ss1 (mapcar #'hex->bytes (coerce (or (w:jget res "splice_signatures") #()) 'list))))
+                  (when (and (member pk keys :test #'equalp) (not (assoc pk sigs :test #'equalp))
+                             (= (length ss) (length hashes)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes ss)
+                             (or (not vault-splice)
+                                 (and (= (length ss1) (length hashes1)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes1 ss1))))
+                    (push (list pk ss ss1) sigs)))))))
+      (count-answers)
+      (when (plusp (short))
+        (dolist (resp (send-request node (record-id-hex rec) "rotation_sign"
+                                    (w:json-object "quorum_begin" (base64-encode (up:encode-update qb-update))
+                                                   "unsigned_rungs" (coerce (getf r :rungs) 'vector)
+                                                   "tier_index" tier-index
+                                                   "splice_in_outpoint" (let ((sp (getf plan :splice-in)))
+                                                                          (and sp (format nil "~a:~a" (first sp) (second sp)))))
+                                    :want (short) :timeout timeout :successes-only t
+                                    :on-publish (lambda (id) (setf (gethash id (node-rung-requests node)) rung0))))
+          (keep-rung-answer node rung0 resp))
+        (count-answers)))
     (let ((have (remove-if-not (lambda (s) (member (first s) keys :test #'equalp)) sigs)))
       (when (< (length have) need)
         (fail "rotation: only ~a of ~a signatures on its rungs" (length have) need))
@@ -2216,6 +2242,7 @@
           (log! node "rotation of ~a broadcast after its QuorumBegin (seq ~a): ~a rungs signed by ~a"
                 (subseq (record-id-hex rec) 0 8) (up:update-seq qb-update) (length signed) (length have))
           (clear-rotation node rec)
+          (forget-rung-answers node rung0)
           (btx:tx-txid (first signed)))))))
 
 (defun begin-quorum (node rec &key funding-txid funding-vout amount-msats collateral-msats splice-collateral-msats
@@ -2395,6 +2422,8 @@
       ;; An answer to a cosign request after its round's deadline: kept for the retry.
       (let ((data (gethash (w:event-request-id event) (node-late-cosign-requests node))))
         (when data (keep-late-cosignature node data (w:parse-json (ev:event-content event)))))
+      (let ((rung0 (gethash (w:event-request-id event) (node-rung-requests node))))
+        (when rung0 (keep-rung-answer node rung0 (w:parse-json (ev:event-content event)))))
       (let ((sh (gethash (w:event-request-id event) (node-rearm-late-requests node))))
         (when sh (keep-rearm-signature node sh (w:parse-json (ev:event-content event)) :late t)))
       (return-from handle-response nil))
