@@ -2270,6 +2270,90 @@
         (setf (gethash "responder" (car (waiter-responses wt))) (ev:event-pubkey event))
         (bt:condition-notify (waiter-cv wt))))))
 
+;;; Who may ask us for what (DEP-04 §Who may ask; docs/ADVERSARIAL.md §Who may ask says why).
+;;; HANDLE-REQUEST reads this table before anything answers, an action that is not in it is refused,
+;;; and a gate (inspect/request-auth-test.lisp) compares it with the dispatch below, so a new action
+;;; has to say here who may call it.  Nothing here acts on the operator's own word: credit, quorum and
+;;; vault commands are the control socket's (src/daemon.lisp), on the loopback interface.
+
+(defparameter +request-rules+
+  ;; caller:
+  ;;   :ledger-operator  the operator of the ledger named: its key, or one its key attests (v/va)
+  ;;   :depositor        anyone; the operation inside carries the deposit's authorisation
+  ;;   :evidence         anyone; we sign only what we rebuild, or act only on what proves itself
+  ;;   :anyone           anyone, by design
+  ;;   :adversary        nobody: answered only under a red-team switch
+  ;; about:
+  ;;   :operated  a ledger we operate      :any  the handler judges from what it holds
+  ;;   :addressed only when the p tag is ours
+  '(("cosign_update"         :evidence        :any)
+    ("cosign_offer"          :ledger-operator :any)
+    ("cosign_invoice"        :ledger-operator :any)
+    ("consent_request"       :evidence        :any)
+    ("rotation_sign"         :evidence        :any)
+    ("acquisition_sign"      :evidence        :any)
+    ("confiscation_sign"     :evidence        :any)
+    ("lottery_subset_attest" :evidence        :any)
+    ("lottery_rearm_sign"    :evidence        :any)
+    ("lottery_reveal"        :evidence        :any)
+    ("theft_sign"            :adversary       :any)
+    ("ledger_history"        :anyone          :any)
+    ("transfer_lock"         :depositor       :operated)
+    ("transfer_complete"     :depositor       :operated)
+    ("exit_request"          :depositor       :operated)
+    ("exit_cancel"           :depositor       :operated)
+    ("pay_invoice"           :depositor       :operated)
+    ("deposit_open"          :anyone          :operated)
+    ("make_offer"            :anyone          :operated)
+    ("complete_offer"        :anyone          :operated)
+    ("make_invoice"          :anyone          :operated)
+    ("balance_query"         :anyone          :operated)
+    ("delivery_embed"        :anyone          :operated)
+    ("request_route"         :anyone          :addressed)))
+
+(defun request-rule (action) (rest (assoc action +request-rules+ :test #'equal)))
+
+(defun register-action (node action fn)
+  "Let a role layered on the node (a courier) answer ACTION, which the table must already allow."
+  (unless (eq (second (request-rule action)) :addressed)
+    (error "~a is not an addressed action of +REQUEST-RULES+: say there who may ask for it" action))
+  (setf (gethash action (extra-actions node)) fn))
+
+(defun speaks-for-p (operator33 sender-hex &optional account sig)
+  "Whether a request SENDER-HEX sent, carrying ACCOUNT and SIG (its v and va tags), is OPERATOR33's:
+   sent by its key, or by one its key attests (DEP-04 §Subkeys: BIP-340 over
+   SHA256(\"nostr301:\" || sender))."
+  (let ((x (bytes->hex (up:x-only operator33))))
+    (or (equal sender-hex x)
+        (and (equal account x) (stringp sig) (= (length sig) 128)
+             (ignore-errors (schnorr:schnorr-verify (up:x-only operator33)
+                                                    (sha256 (ascii->bytes (concatenate 'string "nostr301:" sender-hex)))
+                                                    (hex->bytes sig)))
+             t))))
+
+(defun request-refusal (node event action params)
+  "Why EVENT may not ask for ACTION, or NIL.  Second value: T when we do not answer at all."
+  (destructuring-bind (&optional caller about) (request-rule action)
+    (let ((rec (find-record node (w:event-ledger-id event))))
+      (case about
+        (:operated (unless (and rec (record-owned-p rec)) (return-from request-refusal (values "not our ledger" t))))
+        (:addressed (unless (and (ev:first-tag-value event "p") (gethash action (extra-actions node)))
+                      (return-from request-refusal (values "not addressed to us" t)))))
+      (ecase caller
+        ((nil) (values (format nil "unknown action ~a" action) (not (and rec (record-owned-p rec)))))
+        (:adversary (unless (getf (node-adversary node) :theft-sign) (values "refused" t)))
+        ;; DEP-10: our signature on an offer or an invoice is evidence of the operator's debt.  Given
+        ;; to anyone, it lets them make the operator owe, or a wallet pay, an address of their own.
+        (:ledger-operator
+         (cond ((or (null rec) (record-owned-p rec)) (values "not a ledger we cosign" t))
+               ((not (speaks-for-p (lg:ledger-operator-key (record-ledger rec)) (ev:event-pubkey event)
+                                   (ev:first-tag-value event "v") (ev:first-tag-value event "va")))
+                (format nil "~a is for this ledger's operator, not ~a" action (subseq (ev:event-pubkey event) 0 8)))
+               ((let ((named (w:jget params "operator_id")))
+                  (and named (not (equalp named (bytes->hex (lg:ledger-operator-key (record-ledger rec)))))))
+                "not this ledger's operator")))
+        ((:depositor :evidence :anyone) nil)))))
+
 (defun handle-request (node event)
   ;; Addressed requests (a "p" tag) for someone else are not ours: the reference
   ;; CLI talks to its own daemon this way, encrypted, over the same relay.
@@ -2280,27 +2364,36 @@
   ;; a watcher that only replicates.
   (when (getf (node-adversary node) :mute) (return-from handle-request nil))
   (let ((action (w:event-action event)) (params (w:parse-json (ev:event-content event))))
-    (cond ((and (ev:first-tag-value event "p") (string= (ev:first-tag-value event "p") (k:public-hex (node-keypair node)))
-                (gethash action (extra-actions node)))
-           (funcall (gethash action (extra-actions node)) event params))
-          ((string= action "cosign_update") (handle-cosign node event params))
-          ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
-          ((string= action "theft_sign") (handle-theft-sign node event params))
-          ((string= action "rotation_sign") (handle-rotation-sign node event params))
-          ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
-          ((string= action "cosign_offer") (handle-cosign-offer node event params))
-          ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
-          ((string= action "lottery_rearm_sign") (handle-lottery-rearm-sign node event params))
-          ((string= action "lottery_reveal") (handle-lottery-reveal-request node event params))
-          ((string= action "consent_request") (handle-consent node event params))
-          ((string= action "cosign_invoice") (handle-cosign-invoice node event params))
-          ((string= action "ledger_history") (handle-ledger-history node event params))
-          (t (let ((rec (find-record node (w:event-ledger-id event))))
-               (cond ((and rec (record-owned-p rec))
-                      (handle-wallet-request node rec event action params))
-                     ((and rec (let ((f (find-fork node (record-id-hex rec) (node-pubkey node))))
-                                 (and f (custody-acquired-p f) (acquire-binds-p node f))))
-                      (respond node event nil :error "we took custody of this ledger and are establishing its new quorum; retry"))))))))
+    (multiple-value-bind (why silent) (request-refusal node event action params)
+      (when why
+        (cond ((and silent (eq (second (request-rule action)) :operated)
+                    ;; Not ours to operate yet: say so, or a wallet times out on every request.
+                    (let* ((rec (find-record node (w:event-ledger-id event)))
+                           (f (and rec (find-fork node (record-id-hex rec) (node-pubkey node)))))
+                      (and f (custody-acquired-p f) (acquire-binds-p node f))))
+               (respond node event nil :error "we took custody of this ledger and are establishing its new quorum; retry"))
+              ((not silent)
+               (log! node "refused ~a from ~a: ~a" action (subseq (ev:event-pubkey event) 0 8) why)
+               (respond node event nil :error why)))
+        (return-from handle-request nil)))
+    (dispatch-request node event action params)))
+
+(defun dispatch-request (node event action params)
+  "Answer ACTION, which REQUEST-REFUSAL let through."
+  (cond ((string= action "cosign_update") (handle-cosign node event params))
+        ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
+        ((string= action "theft_sign") (handle-theft-sign node event params))
+        ((string= action "rotation_sign") (handle-rotation-sign node event params))
+        ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
+        ((string= action "cosign_offer") (handle-cosign-offer node event params))
+        ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
+        ((string= action "lottery_rearm_sign") (handle-lottery-rearm-sign node event params))
+        ((string= action "lottery_reveal") (handle-lottery-reveal-request node event params))
+        ((string= action "consent_request") (handle-consent node event params))
+        ((string= action "cosign_invoice") (handle-cosign-invoice node event params))
+        ((string= action "ledger_history") (handle-ledger-history node event params))
+        ((string= action "request_route") (funcall (gethash action (extra-actions node)) event params))
+        (t (handle-wallet-request node (find-record node (w:event-ledger-id event)) event action params))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: another operator's published update (we replicate ledgers we cosign)
@@ -4036,7 +4129,13 @@
   (let ((rec (find-record node (w:event-ledger-id event))))
     (when (and rec (not (record-owned-p rec)))
       (handler-case
-          (let* ((hash (hex->bytes (w:jget params "payment_hash")))
+          (let* ((hash (progn
+                         ;; as for an offer: a member of an operator in good standing
+                         (check-not-deposed node rec)
+                         (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
+                                         :key #'lg:member-pubkey :test #'equalp)
+                           (fail "not a quorum member"))
+                         (hex->bytes (w:jget params "payment_hash"))))
                  (deposit-id (hex->bytes (w:jget params "deposit_id")))
                  (amount (w:jget params "amount_msat"))
                  (ledger (record-ledger rec)))

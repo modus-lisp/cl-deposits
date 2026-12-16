@@ -374,7 +374,10 @@
                     (loop for line = (read-line stream nil nil) while line
                           do (let* ((form (handler-case (let ((*read-eval* nil)) (read-from-string line)) (error () nil)))
                                     (reply (if (consp form) (handle-command node form) "(:status :error :message \"unreadable\")")))
-                               (write-line reply stream) (finish-output stream))))
+                               (write-line reply stream) (finish-output stream)
+                               ;; Not one of our clients.  A web page can make a browser here POST to
+                               ;; this port, and its body must not be read as commands after the headers.
+                               (unless (consp form) (return)))))
                 (error () nil))
               (ignore-errors (usocket:socket-close client)))
             :name "cld-control-client"))))
