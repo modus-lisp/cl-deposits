@@ -55,6 +55,34 @@
                           (and (cl-deposits.conformance:lock-timeout-over o cap (gethash "block_height" c)) t) (and (gethash "refused" c) t)))
     (check-equal "lock_timeout_cap: every case read" n 14)))
 
+;;; DEP-20 §8.3: an accepted total counts against the receiver's capacity until it resolves or
+;;; lapses (expires_at_height + 6), whichever way a credit arrives.
+(with-gate ("DEP-20 accept reservation: no credit eats it, by invoice or on chain")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "reserve_rules.json"))))
+         (ledger (lg:replay (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "funded" (gethash "chains" v)))))
+         (dep (loop for id being the hash-keys of (lg:ledger-deposits ledger) return id))
+         (room (- (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)))
+         (total 6000000)
+         (paid (lambda (amount) (list :type :invoice-credit :payment-hash (u:sha256 (hx "a1")) :deposit-id dep :amount amount
+                                      :invoice-id "bolt11:paid" :sequence-number 0)))
+         (funded (lambda (amount) (list :type :onchain-credit :txid (u:sha256 (hx "a2")) :vout 0 :deposit-id dep :amount amount
+                                        :funding-address "bcrt1qother")))
+         (takes (lambda (o height) (let ((lg::*block-height* height))
+                                     (handler-case
+                                         (let ((o (lg:fill-balance-commitments ledger o height (1+ (lg:ledger-sequence ledger)))))
+                                           (lg:apply-operation (lg:copy-ledger ledger) o)
+                                           t)
+                                       (lg:ledger-error () nil))))))
+    (setf (lg:ledger-dormancy-accept ledger) (list :total total :expires 1100 :resolved nil))
+    (check "the room is past the accept's total" (> room total))
+    (check "an invoice credit that leaves the reservation whole is taken" (funcall takes (funcall paid (- room total)) 1000))
+    (check "one msat into it is refused" (not (funcall takes (funcall paid (1+ (- room total))) 1000)))
+    (check "as an on-chain credit is" (and (funcall takes (funcall funded (- room total)) 1000)
+                                           (not (funcall takes (funcall funded (1+ (- room total))) 1000))))
+    (check "until the accept lapses" (and (not (funcall takes (funcall paid room) 1105)) (funcall takes (funcall paid room) 1106)))
+    (setf (getf (lg:ledger-dormancy-accept ledger) :resolved) t)
+    (check "or resolves" (funcall takes (funcall paid room) 1000))))
+
 ;;; An operator at the edge of its reserves.  What it may still promise is its reserves less what it
 ;;; owes AND what it has promised: the second invoice is refused when it is asked for, not when it
 ;;; has been paid and cannot be credited.
