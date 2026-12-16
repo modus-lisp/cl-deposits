@@ -830,13 +830,23 @@
         unless (before-quorum-op-p (%op-type u))
           do (fail "seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it" s (%op-type u))))
 
+(defun check-own-claim (acquire claim-tx)
+  "CLAIM-TX, the claim ACQUIRE names, is its author's own (LOT:CLAIM-CLAIMANT).  A vault that descends
+   from another's claim proves nothing: a winner may pay its claim to a loser's address."
+  (let ((witness (first (btx:tx-witnesses claim-tx))) (author (up:update-operator-id acquire)))
+    (unless witness (fail "not yet: our chain view gives the claim without its witness"))
+    (unless (and (equalp (lot:claim-claimant witness) (up:x-only author))
+                 (equalp author (op:field (op:update-op acquire) :new-custodian)))
+      (fail "the claim ~a is not the custodian's own" (txid-hex (btx:tx-txid claim-tx))))))
+
 (defun check-claim-vault (node rec acquire funding vault-sats reserves)
-  "FUNDING:0, VAULT-SATS, is the output ACQUIRE's claim paid, moved whole."
+  "FUNDING:0, VAULT-SATS, is the output ACQUIRE's claim, its author's own, paid, moved whole."
   (let* ((claim (op:field (op:update-op acquire) :claim-txid))
          (txs (or (node-tx-fn node) (fail "not yet: no chain view to follow the claim with")))
          (tx-fn (lambda (txid) (values (ignore-errors (funcall txs txid)))))
          (claim-tx (or (funcall tx-fn claim) (fail "not yet: the claim ~a is unknown to our chain view" (txid-hex claim))))
          (hops (claim-descent tx-fn claim funding)))
+    (check-own-claim acquire claim-tx)
     (case hops
       (:unknown (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
       ((nil) (fail "the vault is not funded by output 0 of the claim ~a" (txid-hex claim))))
@@ -886,7 +896,10 @@
               (fail "the next vault's members are not the ones staged"))
             (unless (lg:quorum-expiry-ok-p (lg:ledger-next-quorum-members ledger) (rs:reserves-quorum-expiry next) h)
               (fail "the next vault's quorum_expiry ~a is past, or past its members' commitments" (rs:reserves-quorum-expiry next)))
-            (let ((hops (claim-descent (lambda (txid) (values (funcall (node-tx-fn node) txid))) (op:field (op:update-op acq) :claim-txid) (btx:txin-prev-hash in0))))
+            (let* ((txs (lambda (txid) (values (ignore-errors (funcall (node-tx-fn node) txid))))) (claim (op:field (op:update-op acq) :claim-txid))
+                   (hops (claim-descent txs claim (btx:txin-prev-hash in0))))
+              (check-own-claim acq (or (funcall txs claim) (fail "not yet: the claim ~a is unknown to our chain view" (txid-hex claim))))
+              (when (eq hops :unknown) (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
               (unless (integerp hops) (fail "the vault does not descend from the claim")))
             (unless (>= (btx:txout-value out0) (max (- (car (aref prevouts 0)) (acquisition-fee-allowance (car (aref prevouts 0))))
                                                     (least-vault-sats (lg:total-obligations ledger) (acquisition-floor-bps ledger))))
