@@ -4353,7 +4353,16 @@
 (defun receiver-history (node ledger-id-hex)
   "A receiver ledger's history, ascending: our replica if we hold one, else the relays'."
   (let ((r (find-record node ledger-id-hex)))
-    (if (and r (not (record-fork-p r))) (reverse (record-history r)) (ledger-updates-from-relays node ledger-id-hex))))
+    (if (and r (not (record-fork-p r))) (reverse (record-history r)) (relay-chain node ledger-id-hex))))
+
+(defun relay-chain (node id-hex)
+  "ID-HEX's own chain as the relays give it, ascending, for a ledger we hold no replica of: the
+   updates its custodians signed, from the LedgerOpen its id derives from (CHAIN-OF).  Never the
+   whole set under its tag: anyone signs a DormancyNotice, a QuorumBegin or a MigrationCredit
+   there, and what picked \"the notice carrying our accept\" or \"a credit of this migration\"
+   out of the set took a stranger's (a credit committed for a stranger's manifest; an uncredited
+   migration never proven)."
+  (chain-of (ledger-updates-from-relays node id-hex)))
 
 (defun receiver-governing-quorum-begin (node accept-update)
   "DEP-20 §8.3: the receiver's latest QuorumBegin before ACCEPT-UPDATE, from its history."
@@ -4948,7 +4957,11 @@
                                                :tags (list (cons "d" (list (subseq id-hex 0 16))))))
                best)
       (let ((u (ignore-errors (w:event->update e))))
-        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (equalp (up:update-operator-id u) operator33))
+        ;; the operator's own, by its signature: a junk-signed update naming it at a huge sequence
+        ;; read as "our replica is behind", and no expired quorum was disputed while it stayed
+        ;; among the newest
+        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (equalp (up:update-operator-id u) operator33)
+                   (authentic-memo-p u))
           (setf best (max (or best 0) (up:update-seq u))))))))
 
 (defparameter *currency-probe-window* 8
@@ -7973,9 +7986,21 @@
 (defun dispute-last-valid-seq (node id-hex)
   "The dispute's fork point: the lowest last_valid_sequence any fork of the current dispute
    (DISPUTE-FORKS) names in its DisputeEnter."
-  (loop for f in (dispute-forks node id-hex)
-        for (u o) = (multiple-value-list (dispute-enter-of node id-hex f))
-        when u minimize (op:field o :last-valid-sequence)))
+  ;; A seated member's entry names it (a member of the QuorumBegin governing the sequence its
+  ;; entry names).  Anyone can sign a DisputeEnter, and a judge's view holds a fork for each: a
+  ;; stranger's naming a lower sequence moved the fork point, and an honest confiscation no
+  ;; longer rebuilt.  Others' entries name it only when no member has entered.
+  (let ((base (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))) (seated '()) (all '()))
+    (dolist (f (dispute-forks node id-hex))
+      (multiple-value-bind (u o) (dispute-enter-of node id-hex f)
+        (when u
+          (let* ((lvs (op:field o :last-valid-sequence))
+                 (qb (and base (record-latest base :quorum-begin :below (1+ lvs))))
+                 (qo (and qb (ignore-errors (op:update-op qb)))))
+            (push lvs all)
+            (when (and qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'equalp))
+              (push lvs seated))))))
+    (cond (seated (reduce #'min seated)) (all (reduce #'min all)))))
 
 (defun fork-point-anchor (update)
   "DEP-03 §On-Chain State Anchor: a confiscation's anchor from the update at the dispute's fork
@@ -11300,7 +11325,7 @@
                                     (tips (and held (list (tip rec) (tip rrec) (getf conf :height))))
                                     (memo (and tips (equal (gethash key (node-watch-memo node)) tips))))
                                (unless memo
-                               (let* ((rhist (if held (record-chain rrec) (ledger-updates-from-relays node rid)))
+                               (let* ((rhist (if held (record-chain rrec) (relay-chain node rid)))
                                       (proof (fr:uncredited-migration-proof (record-chain rec) rhist (getf conf :hash) (getf conf :height))))
                                (cond (proof
                                       (multiple-value-bind (ok why)
@@ -11379,7 +11404,7 @@
         (let* ((rec (find-record node (getf e :id)))
                (w (fr:spend-window (if rec
                                        (append (record-updates-of rec :quorum-add-member) (record-updates-of rec :quorum-begin))
-                                       (ledger-updates-from-relays node (getf e :id)))
+                                       (relay-chain node (getf e :id)))
                                    (getf e :qb)))
                (end (+ (max (up:update-block-height cu) (or (getf e :height) 0)) w))
                (hash (and (>= (height node) end) (node-block-hash-fn node) (funcall (node-block-hash-fn node) end))))
