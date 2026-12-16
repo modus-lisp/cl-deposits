@@ -93,7 +93,22 @@
    a string naming the broken rule.  Depositor-signed operations: expiry, nonce and witness;
    FeeCollect: DEP-07's window and cap.  The fold judges everything else, including an unknown
    deposit and the operator-only transfer and invoice settlements."
-  (or (operator-violation ledger o) (depositor-violation ledger o height)))
+  (if (eq (op:operation-type o) :batch)
+      (batch-violation ledger o height)
+      (or (operator-violation ledger o) (depositor-violation ledger o height))))
+
+(defun batch-violation (ledger o height)
+  "DEP-02 §Batch: every inner operation judged exactly as if it stood alone, in order, against the
+   state the ones before it left.  An inner operation the fold refuses ends the walk: the fold
+   reports that one itself."
+  (unless (op:batch-refusal (field o :ops))
+    (let ((l (lg:copy-ledger ledger)) (lg:*block-height* height))
+      (lg::%release-expired-exits l height)
+      (dolist (inner (field o :ops))
+        (let ((v (violation l inner height)))
+          (when v (return v)))
+        (handler-case (lg:apply-operation l inner)
+          (lg:ledger-error () (return nil)))))))
 
 (defun depositor-violation (ledger o height)
   (when (d17:operation->dep16 o)
@@ -127,10 +142,13 @@
 (defun expiry-window-refusal (ledger o height cosign-beyond)
   "NIL, or why we do not cosign (or, as operator, build) depositor-signed O at HEIGHT on LEDGER: its
    expiry is past the active quorum's window and COSIGN-BEYOND (our policy) is false."
-  (let ((expiry (and (d17:operation->dep16 o) (field o :expiry)))
-        (window (lg:ledger-max-op-expiry-blocks ledger)))
-    (when (and (integerp expiry) (not cosign-beyond)
-               (eq (cosign-expiry-verdict window expiry height) :may-refuse))
+  (let* ((window (lg:ledger-max-op-expiry-blocks ledger))
+         ;; a Batch is refused when any operation it carries would be
+         (expiry (loop for leaf in (op:leaves o)
+                       for e = (and (d17:operation->dep16 leaf) (field leaf :expiry))
+                       when (and (integerp e) (eq (cosign-expiry-verdict window e height) :may-refuse))
+                         return e)))
+    (when (and expiry (not cosign-beyond))
       (format nil "ExpiryBeyondWindow: expiry ~a is past height ~a + max_op_expiry_blocks ~a (DEP-05: we may refuse)"
               expiry height window))))
 
@@ -143,6 +161,8 @@
 (defun descriptor-refusal (ledger o)
   "NIL, or why a DepositOpen or DepositKeyRotate O may not be cosigned on LEDGER: its descriptor
    is invalid, or longer than the smallest max_descriptor_bytes a quorum member declared."
+  (when (eq (op:operation-type o) :batch)
+    (return-from descriptor-refusal (some (lambda (leaf) (descriptor-refusal ledger leaf)) (field o :ops))))
   (let ((text (case (op:operation-type o)
                 (:deposit-open (field o :descriptor))
                 (:deposit-key-rotate (field o :new-descriptor)))))

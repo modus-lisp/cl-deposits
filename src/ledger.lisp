@@ -826,6 +826,18 @@
    of each deposit it touches declared.  Correct under every ruleset, so always emitted.  An O
    that would not apply is returned as it is; the caller's own check reports why."
   (let ((targets (commitment-targets ledger o)))
+    (when (eq (op:operation-type o) :batch)
+      ;; DEP-02: inside a Batch each inner operation declares the state right after it.
+      (return-from fill-balance-commitments
+        (handler-case
+            (let ((l (copy-ledger ledger)) (*block-height* height) (*update-seq* seq) (filled '()))
+              (%release-expired-exits l height)
+              (dolist (inner (op:field o :ops))
+                (let ((inner (fill-balance-commitments l inner height seq)))
+                  (push inner filled)
+                  (apply-operation l inner)))
+              (op-with o :ops (nreverse filled)))
+          (ledger-error () o))))
     (if (null targets)
         o
         (let ((next (handler-case (let ((*check-balance-commitments* nil)) (speculate ledger o height seq))
@@ -1457,7 +1469,16 @@
       (:delivery-embed nil)
       ;; DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
       (:quorum-challenge nil)
-      (:batch (fail :unsupported "batch")))
+      ;; DEP-02 §Batch: transactional.  Each inner operation is folded as if it stood alone (its
+      ;; own balance commitments included) on a copy, which becomes the ledger only when all applied.
+      (:batch
+       (let ((why (op:batch-refusal (f :ops))))
+         (when why (fail :batch-shape why)))
+       (let ((scratch (copy-ledger ledger)))
+         (dolist (inner (f :ops)) (apply-operation scratch inner))
+         (dolist (slot (sb-mop:class-slots (find-class 'ledger)))
+           (let ((name (sb-mop:slot-definition-name slot)))
+             (setf (slot-value ledger name) (slot-value scratch name)))))))
     ledger))
 
 (defun apply-update (ledger update &key (check-chain t))

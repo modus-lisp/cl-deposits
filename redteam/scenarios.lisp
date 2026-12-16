@@ -219,7 +219,8 @@
                   when c collect (cons (subseq e 0 (position #\: e)) (parse-integer e :start (1+ c) :junk-allowed t))))))
 
 (defun control (port form &key (timeout 30))
-  "One request/response on a cl node's control port; NIL if it does not answer."
+  "One request/response on a cl node's control port; NIL if it does not answer, and then :DOWN as a
+   second value when nothing listens there (the node is stopped)."
   (handler-case
       (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
         (unwind-protect
@@ -229,13 +230,18 @@
                  (write-line form io) (finish-output io)
                  (read-line io nil nil)))
           (sb-bsd-sockets:socket-close s)))
+    (sb-bsd-sockets:connection-refused-error () (values nil :down))
     (error () nil)))
 
 (defun disarm-all (nodes)
-  "Every adversary switch off (a scenario killed by its timeout never runs its own restore)."
+  "Every adversary switch off (a scenario killed by its timeout never runs its own restore).  Returns
+   the nodes that are up and did not confirm it.  A stopped node is not one: the switches live in the
+   process.  Listing those too put 1,869 names on the line after every regtest scenario, and a running
+   node left armed would have been one more among them (gate 1216-smoke2)."
   (let ((form (format nil "(:adversary :set~{ ~s nil~})" *switches*)))
     (loop for (name . port) in nodes
-          unless (search ":STATUS :OK" (or (control port form) ""))
+          unless (multiple-value-bind (answer why) (control port form)
+                   (or (eq why :down) (search ":STATUS :OK" (or answer ""))))
             collect name)))
 
 ;;; --- running ------------------------------------------------------------------------------
@@ -321,7 +327,7 @@
     (unwind-protect
          (setf exit (sb-ext:process-exit-code (sb-ext:run-program "/bin/bash" (list "-c" cmd) :directory *src* :output nil :error nil)))
       (let ((stuck (disarm-all nodes)))
-        (when stuck (format t "~&   (could not disarm: ~{~a~^ ~})~%" stuck)))
+        (when stuck (format t "~&   (could not disarm, and up: ~{~a~^ ~})~%" stuck)))
       (when (probe-file minted)
         (sb-ext:run-program "/bin/bash"
                             (list "-c" (format nil "source devnet/_common.sh >/dev/null 2>&1; for n in $(sort -u ~a); do stop_cld \"$n\" >/dev/null 2>&1 & done; wait" minted))
@@ -376,8 +382,14 @@
       (let* ((run-id (multiple-value-bind (s m h d mo) (decode-universal-time (now) 0)
                        (format nil "~2,'0d~2,'0d-~2,'0d~2,'0d~2,'0d" mo d h m s)))
              (dir (format nil "~a/soak/scenarios/~a" root run-id))
-             (down (loop for (name . port) in nodes unless (control port "(:info)" :timeout 10) collect name)))
-        (format t "scenario run ~a: ~d scenario~:p~@[; cl nodes not answering: ~{~a~^ ~}~]~%" run-id (length chosen) down)
+             (stopped 0)
+             (down (loop for (name . port) in nodes
+                         unless (multiple-value-bind (answer why) (control port "(:info)" :timeout 10)
+                                  (when (eq why :down) (incf stopped))
+                                  (or answer (eq why :down)))
+                           collect name)))
+        (format t "scenario run ~a: ~d scenario~:p; ~d cl node~:p up, ~d stopped~@[; up and not answering: ~{~a~^ ~}~]~%"
+                run-id (length chosen) (- (length nodes) stopped (length down)) stopped down)
         (when (member "--dry-run" args :test #'string=)
           (dolist (sc chosen) (format t "  would run ~a~%" (sc-name sc)))
           (return-from main 0))

@@ -37,7 +37,7 @@
 (defun o-credit-op (txid vout)
   (list :type :onchain-credit :txid txid :vout vout :deposit-id (op:deposit-id *desc*) :amount 9000000 :funding-address *address*))
 (defun o-credit (txid vout) (list *a* 150 (o-credit-op txid vout)))
-(defun o-batch (txid vout) (list *a* 150 (let ((op (op:encode-operation (o-credit-op txid vout)))) (list :type :batch :ops (u:cat (u:int->be 1 2) (u:int->be (length op) 4) op)))))
+(defun o-batch (txid vout) (list *a* 150 (list :type :batch :ops (list (o-credit-op txid vout)))))
 (defun o-acquire (height) (list *b* height (list :type :dispute-acquire :new-custodian (opub *b*) :claim-txid (oblock 1) :new-reserves-address "")))
 
 (defun histories ()

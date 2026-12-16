@@ -697,25 +697,30 @@
             (when (>= (length signers) (rs:tier-threshold tier))
               (values signers idx tier-index))))))))
 
-(defun verify-unauthorized-vault-spend (proof spent-history height-of-block &key answered-fn (answers-readable t))
+(defun verify-unauthorized-vault-spend (proof spent-history height-of-block &key answered-fn (answers-readable t)
+                                                                               (output-in-block #'no-chain-view))
   "DEP-06 UnauthorizedVaultSpend.  SPENT-HISTORY is what we hold of the spent ledger (any order).
    The accused must have signed (to threshold) a spend of the vault (output 0 of a rung of the
-   governing QuorumBegin) confirmed in a block we know.  Unanchored form: the spend carries no
-   anchor.  Lapsed form: its anchor H was challenged by CHALLENGE-UPDATE, and LAPSE-BLOCK-HASH is a
-   block at least the spent ledger's service window past the later of the challenge and the
-   spend.  ANSWERED-FN (txid anchor reserves tier-index) -> true when the verifier knows an answer
-   (a rotation or an authorised confiscation); a known answer rebuts the lapsed form.
+   governing QuorumBegin) confirmed in the block the proof names.  Unanchored form: the spend
+   carries no anchor.  Lapsed form: its anchor H was challenged by CHALLENGE-UPDATE, and
+   LAPSE-BLOCK-HASH is a block (HEIGHT-OF-BLOCK) at least the spent ledger's service window past
+   the later of the challenge and the spend.  ANSWERED-FN (txid anchor reserves tier-index
+   spend-height) -> true when the verifier knows an answer (a rotation or an authorised
+   confiscation); a known answer rebuts the lapsed form.
    ANSWERS-READABLE is false when the verifier could not read every place DEP-06 says answers go
    (the relays and its own store): a lapsed form with no answer found is then no verdict, third
    value :UNKNOWN, never a conviction (DEP-06 §Spend challenge: a lapse is judged where answers
-   are read)."
+   are read).
+   The spend is read from our own chain (OUTPUT-IN-BLOCK, NO-CHAIN-VIEW's contract) in the block
+   the proof names.  That block's height is where the spend is judged (the eligibility cut of a
+   confiscation, the start of a challenge's window), so a block the prover chose is never taken
+   for the spend's.  A chain that did not answer is no verdict, :UNKNOWN, as for a payment."
   (handler-case
       (let* ((ev (getf proof :evidence))
              (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
              (txid (btx:tx-txid tx))
              (anchor (rot:anchor-of tx))
-             (prevouts (parse-prevouts (getf ev :prevouts)))
-             (spend-height (funcall height-of-block (getf ev :spend-block-hash))))
+             (prevouts (parse-prevouts (getf ev :prevouts))))
         (multiple-value-bind (reserves rungs vvout operator ruleset) (spent-vault spent-history (getf ev :governing-quorumbegin-seq))
           (declare (ignore operator))
           (cond ((null reserves) (values nil "no such QuorumBegin on the spent ledger"))
@@ -723,37 +728,46 @@
                 ((not (lg:ruleset-rule-p ruleset :vault-spend-proofs))
                  (values nil (format nil "the vault's ruleset (~a) has no UnauthorizedVaultSpend" (or ruleset "none"))))
                 ((/= (length prevouts) (length (btx:tx-inputs tx))) (values nil "prevouts do not match the inputs"))
-                ((null spend-height) (values nil "spend block not in our chain"))
                 (t
                  (multiple-value-bind (signers idx tier-index) (vault-spend-signers tx prevouts reserves rungs vvout)
                    (declare (ignore idx))
                    (cond ((null signers) (values nil "no tier witness on the vault input verifies"))
                          ((not (member (up:x-only (hex->bytes (getf proof :accused))) signers :test #'equalp))
                           (values nil "the accused is not among the verified signers"))
-                         ((null anchor)
-                          (if (getf ev :challenge-update)
-                              (values nil "an unanchored spend needs no challenge")
-                              (values t nil)))
-                         ((null (getf ev :challenge-update))
-                          (values nil "an anchored spend is proven only by a lapsed challenge"))
                          (t
-                          (let* ((cu (up:decode-update (hex->bytes (getf ev :challenge-update))))
-                                 (co (challenge-op cu))
-                                 (lapse (and (getf ev :lapse-block-hash) (funcall height-of-block (getf ev :lapse-block-hash))))
-                                 (w (spend-window spent-history (getf ev :governing-quorumbegin-seq))))
-                            (cond ((null co) (values nil "the challenge is not a signed QuorumChallenge"))
-                                  ((not (and (equalp (op:field co :challenged-ledger-id) (hex->bytes (getf ev :spent-ledger-id)))
-                                             (equalp (op:field co :challenged-txid) txid)
-                                             (equalp (op:field co :challenged-anchor) anchor)))
-                                   (values nil "the challenge names another spend"))
-                                  ((null lapse) (values nil "the lapse block is not in our chain"))
-                                  ((< lapse (+ (max (up:update-block-height cu) spend-height) w))
-                                   (values nil (format nil "the challenge's window (~a blocks) has not lapsed" w)))
-                                  ((and answered-fn (funcall answered-fn txid anchor reserves tier-index))
-                                   (values nil "the spend is answered"))
-                                  ((not answers-readable)
-                                   (values nil "no verdict: the places answers go could not be read" :unknown))
-                                  (t (values t nil)))))))))))
+                          ;; What the accused signed is settled; now the chain: the spend is in the
+                          ;; block the proof names (every transaction has an output 0).
+                          (multiple-value-bind (answer spend-height) (funcall output-in-block txid 0 (getf ev :spend-block-hash))
+                            (ecase answer
+                              (:unread (values nil (format nil "no verdict: the spend's block was not read~@[ (~a)~]" spend-height) :unknown))
+                              (:no-block (values nil "spend block not in our chain"))
+                              (:absent (values nil "the spend is not in the block the proof names"))
+                              (:paid
+                               (cond
+                                 ((null anchor)
+                                  (if (getf ev :challenge-update)
+                                      (values nil "an unanchored spend needs no challenge")
+                                      (values t nil)))
+                                 ((null (getf ev :challenge-update))
+                                  (values nil "an anchored spend is proven only by a lapsed challenge"))
+                                 (t
+                                  (let* ((cu (up:decode-update (hex->bytes (getf ev :challenge-update))))
+                                         (co (challenge-op cu))
+                                         (lapse (and (getf ev :lapse-block-hash) (funcall height-of-block (getf ev :lapse-block-hash))))
+                                         (w (spend-window spent-history (getf ev :governing-quorumbegin-seq))))
+                                    (cond ((null co) (values nil "the challenge is not a signed QuorumChallenge"))
+                                          ((not (and (equalp (op:field co :challenged-ledger-id) (hex->bytes (getf ev :spent-ledger-id)))
+                                                     (equalp (op:field co :challenged-txid) txid)
+                                                     (equalp (op:field co :challenged-anchor) anchor)))
+                                           (values nil "the challenge names another spend"))
+                                          ((null lapse) (values nil "the lapse block is not in our chain"))
+                                          ((< lapse (+ (max (up:update-block-height cu) spend-height) w))
+                                           (values nil (format nil "the challenge's window (~a blocks) has not lapsed" w)))
+                                          ((and answered-fn (funcall answered-fn txid anchor reserves tier-index spend-height))
+                                           (values nil "the spend is answered"))
+                                          ((not answers-readable)
+                                           (values nil "no verdict: the places answers go could not be read" :unknown))
+                                          (t (values t nil))))))))))))))))
     (error (c) (values nil (princ-to-string c)))))
 
 (defun latest-migration (source-history)

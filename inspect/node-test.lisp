@@ -124,7 +124,19 @@
             (multiple-value-bind (ok3 r3 err3)
                 (nd:wallet-request w1 id "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o2))))
               (declare (ignore r3))
-              (check "a different operation reusing the nonce is refused" (and (not ok3) (search "nonce replayed" err3)) err3)))))
+              (check "a different operation reusing the nonce is refused" (and (not ok3) (search "nonce replayed" err3)) err3)))
+          ;; The same, judged before the first took the nonce and waiting for the append lock since:
+          ;; the operator never signs it.
+          (let* ((o3 (copy-list o)) (tn3 (u:sha256 (hx "d0d1"))) (seq (lg:ledger-sequence (nd:record-ledger la))))
+            (setf (getf o3 :transfer-nonce) tn3 (getf o3 :transfer-id) (u:sha256 (u:cat tn3 d1 d2)) (getf o3 :witness) '())
+            (setf (getf o3 :witness) (d17:sign-operation nil o3 (tk (cl-deposits.node::wallet-priv w1))))
+            (check "an operation whose nonce was taken while it waited is not appended"
+                   (handler-case (progn (nd::append-operation a la o3) nil) (error (e) (search "NonceReplay" (princ-to-string e)))))
+            (check-equal "and nothing was signed for it" (lg:ledger-sequence (nd:record-ledger la)) seq))))
+      ;; The cut leaves the list it was given as it was (SORT over REMOVE-IF relinked a shared tail).
+      (let* ((arms (loop for i in '(3 1 2) collect (list (u:hex->bytes (format nil "0~a" i)) nil nil nil i))) (was (copy-list arms)))
+        (nd:split-armers arms 0 (constantly nil) :confiscated-at 10)
+        (check-equal "split-armers leaves its caller's list alone" arms was))
       ;; Replicas agree, and everything published re-verifies from scratch.
       (check "all replicas at A's tip"
              (every (lambda (n) (equalp (lg:ledger-chain-tip (nd:record-ledger (nd:find-record n id)))
@@ -489,6 +501,58 @@
           (let ((stranger (nd:make-node :priv (tk 88888888888888888888) :bus bus :height-fn hf)))
             (check "a node that never saw the dispute excuses the real confiscation"
                    (nd::rebuilt-confiscation-p stranger id ctx :spend-height *height*)))
+          ;; DEP-06 proof 10: the spend is read from the judge's own chain, in the block the proof
+          ;; names.  A confiscation is the rebuild as of its block (the eligibility cut), so a judge
+          ;; that took the block's height from the proof and never looked for the spend in it was
+          ;; told by anyone when the spend happened: a copy naming a block from before the arms
+          ;; rebuilt nothing, found no answer, and convicted every honest signer of the real
+          ;; confiscation on a challenge the accuser signed itself (docs/ADVERSARIAL.md, 2026-12).
+          (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+          (let* ((prevouts (nth-value 2 (nd:build-confiscation b id)))
+                 (gseq (nd::latest-quorum-begin-seq (nd:find-record b id)))
+                 (real (u:sha256 (hx "b10c"))) (early (u:sha256 (hx "ea71"))) (late (u:sha256 (hx "1a7e")))
+                 (down nil)
+                 (judge (nd:make-node :priv (tk 88888888888888888886) :bus bus :height-fn hf
+                                      :height-of-block (lambda (h) (cond ((equalp h real) *height*) ((equalp h early) 1)
+                                                                         ((equalp h late) (+ *height* 500))))
+                                      :output-in-block (lambda (txid vout block)
+                                                         (declare (ignore vout))
+                                                         (cond (down (values :unread "down"))
+                                                               ((not (member block (list real early late) :test #'equalp))
+                                                                (values :no-block (+ *height* 500)))
+                                                               ((and (equalp block real) (equalp txid (btx:tx-txid ctx)))
+                                                                (let ((o (first (btx:tx-outputs ctx))))
+                                                                  (values :paid *height* (btx:txout-script o) (btx:txout-value o))))
+                                                               (t :absent)))))
+                 (signer (find-if (lambda (m) (member (up:x-only (nd:node-pubkey m)) (fr::witness-signer-keys ctx prevouts) :test #'equalp))
+                                  (list b c d)))
+                 (accuser (tk 77777777777777777771))
+                 (challenge (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5"))
+                                                            :seq 7 :prev-hash (u:sha256 (hx "7e")) :block-height 1
+                                                            :block-hash (u:sha256 (u:ascii->bytes "block"))
+                                                            :message (op:encode-operation
+                                                                      (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id)
+                                                                            :challenged-txid (btx:tx-txid ctx) :challenged-anchor (rot:anchor-of ctx))))))
+                              (up:sign-operator u accuser) u))
+                 (proof (lambda (block)
+                          (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) gseq ctx prevouts block
+                                                                  :challenge-update challenge :lapse-block-hash late)))
+                 (verdict (lambda (block)
+                            (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                            (multiple-value-list (nd::vault-spend-proof-verdict judge (funcall proof block))))))
+            (check "a signer of the real confiscation is among its witness" (and signer t))
+            (check-equal "a lapsed challenge of the real confiscation convicts no signer: it is answered"
+                         (funcall verdict real) '(nil "the spend is answered"))
+            (check-equal "nor does a copy naming a block from before the arms: the spend is not in it"
+                         (funcall verdict early) '(nil "the spend is not in the block the proof names"))
+            (check-equal "nor one naming a block our chain does not hold"
+                         (funcall verdict (u:sha256 (hx "0b0e"))) '(nil "spend block not in our chain"))
+            (setf down t)
+            (check-equal "a chain that does not answer is no verdict yet"
+                         (third (funcall verdict real)) :unknown)
+            (setf down nil)
+            (check-equal "and the verdict comes once it answers"
+                         (funcall verdict real) '(nil "the spend is answered")))
           ;; DEP-03 §"The dispute": a member's older DisputeEnter, on a vault the ledger rotated away
           ;; before this dispute, is no part of it.  The confiscation the disputants built must still
           ;; be recognised by a watch that sees that stale DisputeEnter (signet soak, 2026-11-02: it
@@ -3716,7 +3780,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :acquisition :rotation-rebroadcast :rotation-confirms))
+                   '(:parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast :rotation-confirms))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
@@ -4176,6 +4240,36 @@
                           cl-deposits.daemon::utxo-scan-unavailable
                           (funcall (cl-deposits.daemon:bitcoin-cli-utxos-fn (%fake-cli dir 1000 one) :wait-seconds 1) "bcrt1qtest"))
            (check "it waited before giving up" (>= (funcall count) 2)))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
+(with-gate ("offer watch: a block is one getblockhash and one getblock, an unread block is never an empty one")
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-block-test-~a" (random 1000000000))))
+         (script (merge-pathnames "fake-cli.sh" dir))
+         (hash (make-string 64 :initial-element #\b)) (prev (make-string 64 :initial-element #\a))
+         (txid "cc00000000000000000000000000000000000000000000000000000000000001"))
+    (ensure-directories-exist dir)
+    (with-open-file (o script :direction :output :if-exists :supersede)
+      (format o "#!/bin/sh~%echo \"$3\" >> '~acalls'~%case \"$3 $4\" in~%" (namestring dir))
+      (format o "'getblockhash 7') echo ~a;;~%" hash)
+      (format o "'getblockhash 9') echo ~a;;~%" prev)
+      (format o "'getblockhash 8') printf 'error code: -8~~nerror message:~~nBlock height out of range~~n' >&2; exit 1;;~%")
+      (format o "'getblock ~a') printf '%s\\n' '{\"hash\":\"~a\",\"previousblockhash\":\"~a\",\"tx\":[{\"txid\":\"~a\",\"vout\":[{\"value\":0.00012345,\"n\":0,\"scriptPubKey\":{\"hex\":\"0014aabb\"}},{\"value\":1.5,\"n\":1,\"scriptPubKey\":{\"hex\":\"51\"}}]}]}';;~%"
+              hash hash prev txid)
+      (format o "*) echo 'error: timeout' >&2; exit 1;;~%esac~%"))
+    (unwind-protect
+         (let ((read (cl-deposits.daemon:bitcoin-cli-block-outputs-fn (format nil "sh ~a -regtest -rpcport=1" (namestring script)))))
+           (multiple-value-bind (h p outs) (funcall read 7)
+             (check-equal "the block's hash and its parent's, internal byte order"
+                          (list (u:txid-hex h) (u:txid-hex p)) (list hash prev))
+             (check-equal "every output: txid, index, sats, script"
+                          (loop for (txid vout sats spk) in outs collect (list (u:txid-hex txid) vout sats (u:bytes->hex spk)))
+                          (list (list txid 0 12345 "0014aabb") (list txid 1 150000000 "51"))))
+           (check-equal "two calls for the block"
+                        (with-open-file (in (merge-pathnames "calls" dir)) (loop for l = (read-line in nil) while l collect l))
+                        '("getblockhash" "getblock"))
+           (check-equal "above the tip there is no block" (funcall read 8) nil)
+           (check-signals "a block that was not read signals" error (funcall read 9))
+           (check-signals "and so does a bitcoind that does not answer" error (funcall read 10)))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
 (with-gate ("collateral wallet: an unknown coin set keeps the dispute's reservation")

@@ -852,8 +852,18 @@
           (format o "# judge: a proof above judged with the places answers go readable or not; 1 proven, 0 rejected, u no verdict.~%")
           (loop for (name r v) in '(("lapsed" "readable" "1") ("lapsed" "unreadable" "u") ("lapsed_but_answered" "unreadable" "0")
                                     ("unanchored" "unreadable" "1") ("lapse_too_early" "unreadable" "0"))
-                do (format o "judge ~a ~a ~a~%" name r v))))))
-  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '())
+                do (format o "judge ~a ~a ~a~%" name r v))
+          ;; DEP-06: the spend is read from the judge's own chain, in the block the proof names.
+          (format o "# chain: a proof above judged by what the judge's chain holds of the spend in the block the proof~%")
+          (format o "# names: held (the spend is in it; the reading every line above assumes), absent (the block is on the~%")
+          (format o "# chain and holds no such transaction), unread (the chain did not answer); 1 proven, 0 rejected, u no verdict.~%")
+          (loop for (name r v) in '(("unanchored" "held" "1") ("unanchored" "absent" "0") ("unanchored" "unread" "u")
+                                    ("lapsed" "held" "1") ("lapsed" "absent" "0") ("lapsed" "unread" "u")
+                                    ("lapsed_but_answered" "absent" "0") ("lapsed_but_answered" "unread" "u")
+                                    ;; what the accused did not sign needs no chain to refuse
+                                    ("not_a_signer" "unread" "0") ("unanchored_under_cltv_offset_v2" "unread" "0"))
+                do (format o "chain ~a ~a ~a~%" name r v))))))
+  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '()) (chains '())
         (governing nil) (prevout nil))
     (with-open-file (in (vector-path "vault_spend_anchor.txt"))
       (loop for line = (read-line in nil) while line
@@ -866,13 +876,17 @@
                          ((string= (first w) "spend") (setf (gethash (second w) spends) (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third w))))))
                          ((string= (first w) "answer") (push (rest w) answers))
                          ((string= (first w) "judge") (push (rest w) judges))
+                         ((string= (first w) "chain") (push (rest w) chains))
                          ((string= (first w) "proof")
                           (push (list (second w) (third w) (fourth w)
                                       (subseq line (+ (search (fourth w) line) (length (fourth w)) 1)))
                                 proofs))))))
     (check-equal "the vector names its answers and proofs" (list (length answers) (length proofs)) '(5 10))
-    (let ((reserves (fr:spent-vault updates governing))
-          (hob (lambda (b) (gethash b blocks))))
+    (let* ((reserves (fr:spent-vault updates governing))
+           (hob (lambda (b) (gethash b blocks)))
+           ;; the judge's chain: every spend is in the block its proof names, when that block is known
+           (held (lambda (txid vout block) (declare (ignore txid vout))
+                   (let ((h (gethash block blocks))) (if h (values :paid h (u:octets) 0) (values :no-block 2000))))))
       (check "the spent vault is rebuilt from the governing QuorumBegin" reserves)
       (check-equal "the prevout is the vault's" prevout (format nil "50000:~a" (u:bytes->hex (rs:reserves-spk reserves))))
       (dolist (a (reverse answers))
@@ -891,8 +905,9 @@
             (check-equal (format nil "~a: proof hash" name) (u:bytes->hex (fr:proof-hash proof)) hash)
             (check-equal (format nil "~a: the JSON re-encodes" name) (w:json (fr:proof->json proof)) json)
             (check-equal (format nil "~a: ~:[rejected~;proven~]" name (string= verdict "1"))
-                         (and (fr:verify-unauthorized-vault-spend proof updates hob
-                                                                  :answered-fn (lambda (txid anchor reserves tier)
+                         (and (fr:verify-unauthorized-vault-spend proof updates hob :output-in-block held
+                                                                  :answered-fn (lambda (txid anchor reserves tier height)
+                                                                                 (declare (ignore height))
                                                                                  (fr:rotation-answer updates anchor txid reserves tier)))
                               t)
                          (string= verdict "1")))))
@@ -902,13 +917,37 @@
         (destructuring-bind (name readable want) j
           (let ((proof (fr:json->proof (w:parse-json (fourth (find name proofs :key #'first :test #'string=))))))
             (multiple-value-bind (ok why unknown)
-                (fr:verify-unauthorized-vault-spend proof updates hob
-                                                    :answered-fn (lambda (txid anchor reserves tier)
+                (fr:verify-unauthorized-vault-spend proof updates hob :output-in-block held
+                                                    :answered-fn (lambda (txid anchor reserves tier height)
+                                                                   (declare (ignore height))
                                                                    (fr:rotation-answer updates anchor txid reserves tier))
                                                     :answers-readable (string= readable "readable"))
               (declare (ignore why))
               (check-equal (format nil "~a judged with answers ~a" name readable)
-                           (cond (ok "1") (unknown "u") (t "0")) want))))))))
+                           (cond (ok "1") (unknown "u") (t "0")) want)))))
+      ;; DEP-06: the spend is in the block the proof names, on the judge's own chain
+      (check-equal "the vector judges ten proofs by what the chain holds" (length chains) 10)
+      (dolist (c (reverse chains))
+        (destructuring-bind (name reading want) c
+          (let ((proof (fr:json->proof (w:parse-json (fourth (find name proofs :key #'first :test #'string=))))))
+            (multiple-value-bind (ok why unknown)
+                (fr:verify-unauthorized-vault-spend
+                 proof updates hob
+                 :output-in-block (cond ((string= reading "held") held)
+                                        ((string= reading "absent") (lambda (txid vout block) (declare (ignore txid vout block)) :absent))
+                                        (t (lambda (txid vout block) (declare (ignore txid vout block)) (values :unread "down"))))
+                 :answered-fn (lambda (txid anchor reserves tier height)
+                                (declare (ignore height))
+                                (fr:rotation-answer updates anchor txid reserves tier)))
+              (declare (ignore why))
+              (check-equal (format nil "~a judged with the spend ~a" name reading)
+                           (cond (ok "1") (unknown "u") (t "0")) want)))))
+      ;; a verifier that reads no transactions convicts no one of a spend
+      (let ((proof (fr:json->proof (w:parse-json (fourth (find "unanchored" proofs :key #'first :test #'string=))))))
+        (check-equal "a judge with no chain view reaches no verdict on a spend"
+                     (multiple-value-bind (ok why unknown) (fr:verify-unauthorized-vault-spend proof updates hob)
+                       (declare (ignore why)) (list ok unknown))
+                     '(nil :unknown))))))
 
 ;;; inspect/vectors/ruleset_naming.txt: DEP-18, shared with deposits-rust.  Rulesets are named,
 ;;; not ordered.  seat and upgrade verdicts are consensus; plan is the reference operator policy.
