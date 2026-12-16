@@ -337,8 +337,33 @@ the signed event, so a request for one ledger is none for another.
 
 | Attack | Status | Notes |
 |---|---|---|
-| An uncredited-payment proof made of nothing (both) | **open, shown** | DEP-06 type 1 checks the offer's cosignature but not that its signer is a member, and never looks the payment up: not that the transaction exists, pays the address, or carries `amount_sats`. A stranger with a key of its own and a made-up txid has every member enter a punitive dispute against an honest operator. Asking only for a member's signature is not enough, since anyone gets a real cosigned offer from `make_offer`. A recorded one is also paid `amount_sats` from the vault. Type 2 has the same gap in its cosigner, behind its embedding |
 | A depositor's signature on one ledger, sent to another (both) | **open, shown** | The DEP-17 preimage names no ledger, and a deposit id is the hash of its descriptor, so one key has one deposit on every ledger. A payee sends the payer's `transfer_lock` to a second ledger and is paid twice. The wallets here use a new key for each deposit; nothing makes others |
+
+**What a depositor signature that names its ledger would touch** (nothing of it is done).
+A ledger id in the DEP-17 operation preimage, under a new ruleset (an argument, or preimage version 2):
+
+| Where | Count |
+|---|---|
+| Encoders of the preimage | 3: cl `dep17.lisp`, `third_party/rust-miniscript` `calculus/encode.rs`, the web wallet's `vendor/dep17.js` |
+| Builders of an operation to encode | cl 2 (`operation->dep16`, the receive operation in `dep16.lisp`), Rust 2 (`to_dep16`, `receive_op`), web wallet 4 |
+| Production signers | cl 5 calls in `node.lisp`; Rust 5 (`ledger.rs` 2, `signing.rs` 2, `admin.rs` 1); web wallet 3 (`signOp`, `signOpAsWitness`, `signReceiveWitness`) |
+| Production checks | cl 1 file (`conformance.lisp`, 5 calls: the ledger is at hand); Rust `Dep16Authorizer` (2 entry points, reached from 6 calls in `ledger_state.rs`, 2 request handlers and 1 tool) |
+| Vectors that pin a sighash or a depositor signature | 16 `calculus/*.json`, `exit_settlement.txt`, `nonce_delivery.json`, the web wallet's 2 `sighash-pinned` tests. Under a ruleset gate none changes; each needs a new-form twin |
+
+A wallet must know the ledger's ruleset before it signs, and a receive authorization, which is no ledger
+operation, must name the ledger too. The check itself is one comparison; the gate and the three encoders are the work.
+
+## Evidence made by others (2026-12)
+
+| Attack | Status | Notes |
+|---|---|---|
+| An uncredited-payment proof made of nothing (both) | **fixed** | A stranger with a key of its own and a made-up txid had every member enter a punitive dispute against an honest operator, and was paid `amount_sats` from the vault. Now the offer's or invoice's cosigner must have been seated by the accused, and the payment is read from the verifier's own chain: in the named block, to the offer's address, before its deadline, at least `required_confirmations` deep at the proof's update. The amount owed is the chain's. A chain that cannot be read is no verdict: the proof is parked and judged again. DEP-06 §The cosigner, §The payment; `offer-evidence-test.lisp`, `offer_evidence.json`, `offer_confiscation.json` |
+| The same by one seated member (both) | **open, needs a ruling** | It signs an offer its operator never made and pays it itself: real money, but the operator is convicted and the vault owes it back. The same with an invoice and a preimage of its own. A former member can do it at a past height. Closing it needs the operator's own signature in the evidence (Rust offers carry one, cl's do not, and the cosigned digest has no room for it) |
+| An altered copy of an honest update as an `Equivocation` (both) | **fixed** | The operator's signature covers the cosignatures' bytes, not the `member_ledger_hash` beside each, which `content_hash` covers. Anyone could alter one and convict the operator of signing twice. The operator digests are compared now. DEP-06 §What a signature covers; `equivocation_detect.json` |
+| An honest armer written into a fault (both) | **fixed** | The keys a dispute's grounds convict (DEP-03: out of the lottery) were read from the faulty update's cosigner pubkeys, and from any 64 bytes in a vault spend's witness. A disputant could rename a cosigner, or fill a rival's empty slot, in the copy its `DisputeEnter` carries. Only signatures that verify count. `lottery_accused.txt` |
+| A stale cosignature nobody made (Rust; cl refuses the type) | **fixed for a forged hash; the type is open, needs a ruling** | The verifier never checked the cosignature, so an old hash written into a copy of any update convicted. Still: the accused it convicts is the **operator** of the ledger, for what one member declared, and a member that cosigns and then advances its own ledger in one block looks stale though it is not |
+| A vault spend that never confirmed (both) | **open** | Proof 10 requires the block it names on the chain, not the spend in that block. Members that signed a rotation the operator then dropped could be shown as having spent the vault, if the operator also leaves the challenge unanswered. The chain read added for uncredited payments answers this; not wired |
+
 
 ## Infrastructure attacks
 
