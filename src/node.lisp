@@ -2526,10 +2526,30 @@
             (or (getf info :spk) (lot:p2tr-spk (up:x-only (node-pubkey node)) (octets))))))
 
 (defun rotation-collateral (ledger vault-sats fee-sats)
-  "DEP-20 §3 Amounts: collateral bears only its share of FEE-SATS, the vault's part of the
-   rotation fee (the fee less what the exits paid themselves)."
-  (let ((old (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger))))
-    (if (plusp old) (floor (* (lg:ledger-collateral-amount ledger) (- vault-sats fee-sats) 1000) old) 0)))
+  "DEP-20 §3 Amounts: collateral bears all of FEE-SATS, the vault's part of the rotation fee (the fee
+   less what the exits paid themselves), and whatever a higher rung of the last rotation took
+   (DEP-03 §Fee ladder): it is what the vault holds past the reserves.  Reserves fall only by the
+   exits paid out of them (DEP-05).  Negative when the vault no longer covers the reserves."
+  (if (plusp (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)))
+      (- (* 1000 (- vault-sats fee-sats)) (lg:ledger-reserves-amount ledger))
+      0))
+
+(defun rotation-collateral-bounds (ledger members c0 added-msats total-msats paid-msats)
+  "The collateral a rotation into a vault of TOTAL-MSATS may declare: (values least most need).  C0 is
+   ROTATION-COLLATERAL less what dormancy takes, ADDED-MSATS a splice-in (DEP-20 §4), PAID-MSATS the
+   balances the rotation pays out.  NEED is the floor MEMBERS ask for (DEP-05); where the fee leaves
+   collateral under it, reserves nobody is owed may make it up, so that an operator at its floor can
+   still rotate."
+  (let ((need (ceiling (* (lg::collateral-floor-bps members) total-msats) 10000))
+        (spare (- total-msats (- (lg:total-obligations ledger) paid-msats))))
+    (values c0 (max (+ c0 added-msats) (min need spare)) need)))
+
+(defun settled-msats (ledger height cutoff)
+  "The balances a rotation at CUTOFF pays out: its exits, its spin-outs and its migration."
+  (multiple-value-bind (extras ee de ec dc mig) (settlement ledger height cutoff)
+    (declare (ignore extras ec dc))
+    (+ (reduce #'+ ee :key #'second) (reduce #'+ de :key #'second)
+       (reduce #'+ (getf mig :entries) :key (lambda (e) (getf e :amount))))))
 
 (defun rotate-vault (node rec &key ruleset (expiry-blocks 4320) (timeout 90) splice)
   "DEP-03 rotation, first step: plan the spend of the current vault into the reserves of the
@@ -2733,13 +2753,19 @@
     (when rotation
       (let* ((new-msats (* 1000 (getf rotation :sats)))
              (ledger (record-ledger rec))
-             (coll (+ (rotation-collateral ledger (getf rotation :vault-sats) (getf rotation :fee))
-                      (- (* 1000 (+ (or (getf rotation :dormancy-cost) 0) (or (getf rotation :premium) 0))))
-                      ;; DEP-20 §4: a splice's value goes to collateral unless told otherwise.
-                      (if (getf rotation :splice)
-                          (min (* 1000 (third (getf rotation :splice)))
-                               (or splice-collateral-msats (* 1000 (third (getf rotation :splice)))))
-                          0))))
+             (added (if (getf rotation :splice) (* 1000 (third (getf rotation :splice))) 0))
+             (c0 (- (rotation-collateral ledger (getf rotation :vault-sats) (getf rotation :fee))
+                    (* 1000 (+ (or (getf rotation :dormancy-cost) 0) (or (getf rotation :premium) 0)))))
+             (coll (multiple-value-bind (least most need)
+                       (rotation-collateral-bounds ledger (lg:ledger-next-quorum-members ledger) c0 added new-msats
+                                                   (settled-msats ledger (height node) (getf rotation :cutoff)))
+                     (declare (ignore least))
+                     ;; DEP-20 §4: a splice's value goes to collateral unless told otherwise.
+                     (let ((c (max (+ c0 (min added (or splice-collateral-msats added))) (min need most))))
+                       (when (< c need)
+                         (fail "collateral pays the rotation's fee, and ~a msat of it is below the members' floor of ~a: splice funds in"
+                               c need))
+                       c))))
         (setf funding-vout 0 amount-msats (- new-msats coll) collateral-msats coll)
         (unless (record-pinned rec)
           (setf (record-pinned rec)
@@ -4494,10 +4520,14 @@
           (unless (= new (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000))
             (fail "QuorumBegin amounts do not sum to the rotation's new vault"))
           (let* ((added (if splice (third splice) 0))
+                 (seated (remove-if-not (lambda (m) (member (lg:member-pubkey m) (op:field o :quorum-members) :test #'equalp))
+                                        (lg:ledger-next-quorum-members ledger)))
                  (c0 (- (rotation-collateral ledger vault-sats (- (+ vault-sats added) (reduce #'+ extras :key #'cdr) new exits-cost dorm-cost))
                         (* 1000 (+ dorm-cost (nth-value 6 (settlement ledger height cutoff)))))))
-            (unless (<= c0 (op:field o :collateral-amount) (+ c0 (* 1000 added)))
-              (fail "QuorumBegin collateral is not the DEP-20 §3-4 share"))))))))
+            (multiple-value-bind (least most)
+                (rotation-collateral-bounds ledger seated c0 (* 1000 added) (* 1000 new) (settled-msats ledger height cutoff))
+              (unless (<= least (op:field o :collateral-amount) most)
+                (fail "QuorumBegin collateral ~a is outside DEP-20 §3-4's [~a, ~a]" (op:field o :collateral-amount) least most)))))))))
 
 (defun check-reference-feerate (node o height)
   "DEP-03: a recorded reference feerate must lie within the bounds the last 6 blocks give."

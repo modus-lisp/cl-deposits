@@ -934,6 +934,11 @@
          (when (eq (seat-verdict (f :protocol-version) (mapcar #'member-supported-rulesets promoted)) :unsupported)
            (fail :ruleset-unsupported-by-member
                  (format nil "QuorumBegin names ~a, which a seated member did not declare" (f :protocol-version))))
+         ;; DEP-05 §Obligation Limits: a first quorum takes on nothing the vault does not cover (credits
+         ;; before it are held only to what the LedgerOpen declared).  A rotation's reserves fall only by
+         ;; its exits (DEP-20 §3); after a custody change the vault is what the dispute left.
+         (when (and (eq (ledger-quorum-state ledger) :pre-quorum) (> (total-obligations ledger) (f :amount)))
+           (fail :reserves-below-obligations (format nil "reserves ~a, owed ~a" (f :amount) (total-obligations ledger))))
          ;; DEP-05 "Collateral floor": collateral is at least the strictest member's share of
          ;; the vault, never below 20%.  Collateral is a floor, not a cap on credits.
          ;; DEP-05 "Quorum expiry": the operator may shorten a member's commitment, never extend it.

@@ -3086,8 +3086,8 @@
             (check-bytes "the QuorumBegin names the rotation" (op:field o :new-outpoint-txid) txid)
             (check-equal "and records its exit outputs" (op:field o :exit-outputs) (list (list dep 1000000 1)))
             (check "with its cutoff" (integerp (op:field o :exit-cutoff-height)))
-            (check-equal "collateral bears only its share of the fee (DEP-20 §3)"
-                         (op:field o :collateral-amount) (floor (* 23400000 (- 39000 fee) 1000) 39000000))
+            (check-equal "collateral bears the fee (DEP-20 §3)" (op:field o :collateral-amount) (- 23400000 (* 1000 fee)))
+            (check-equal "and reserves fall only by the exit" (op:field o :amount) (- 15600000 1000000))
             (check-equal "the settled exit is debited; the dust stays locked and pending" (funcall bal) '(2000000 200000))
             (check-equal "one request still pending (the dust)" (hash-table-count (lg:ledger-pending-exits (funcall ledger))) 1)
             (check "cosigned by members who rebuilt the same exits" (>= (length (up:update-cosignatures u)) 2))
@@ -3127,7 +3127,7 @@
           (check-equal "and its amount" (op:field o :splice-in-amount) 70000000)
           (check-equal "the splice goes to collateral by default (DEP-20 §4)"
                        (op:field o :collateral-amount)
-                       (+ (floor (* 23400000 (- 39000 fee) 1000) 39000000) 70000000))
+                       (+ (- 23400000 (* 1000 fee)) 70000000))
           (check "cosigned by members who verified both inputs" (>= (length (up:update-cosignatures u)) 2))
           (check-equal "every replica records the new totals"
                        (remove-duplicates (mapcar (lambda (m) (lg:ledger-collateral-amount (nd:record-ledger (nd:find-record m id)))) (list b c d)))
@@ -3245,7 +3245,7 @@
               (check "the notice is consumed" (null (lg:ledger-dormancy-notice (funcall ledger))))
               (let* ((fee (- 39000 3000 sats)) (fv (- fee 86)))
                 (check-equal "collateral pays the spin-out's own cost (DEP-20 §8.4)"
-                             (op:field o :collateral-amount) (- (floor (* 23400000 (- 39000 fv) 1000) 39000000) 86000)))
+                             (op:field o :collateral-amount) (- 23400000 (* 1000 fv) 86000)))
               (check "members cosigned it" (>= (length (up:update-cosignatures u)) 2)))))))))
 
 (with-gate ("DEP-20 §8.3 dormancy migration: offer, accept, notice, migration output, credit, splice")
