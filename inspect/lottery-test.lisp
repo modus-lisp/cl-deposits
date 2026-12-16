@@ -378,6 +378,12 @@
                       on-spend (eq (gethash "rotation_spend_confirmed" c) t))
           do (check-equal (gethash "name" c)
                           (and (cl-deposits.node::fork-reuse-p live (not armed) (eq (gethash "new_punitive" c) t)) t)
+                          (eq (gethash "reuse" c) t)))
+    (check "and its punitive_fork_reuse cases" (>= (length (gethash "punitive_fork_reuse" v)) 4))
+    (loop for c across (gethash "punitive_fork_reuse" v)
+          do (check-equal (gethash "name" c)
+                          (cl-deposits.node::punitive-fork-carries-p (gethash "fork_last_valid_sequence" c) (gethash "latest_quorum_begin_sequence" c)
+                                                                     (gethash "new_last_valid_sequence" c))
                           (eq (gethash "reuse" c) t)))))
 
 ;;; inspect/vectors/dispute_ground.json, shared with deposits-rust

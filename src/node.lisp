@@ -6394,6 +6394,12 @@
    expiry_dispute_ends.json, its fork_reuse cases."
   (and live (not (and punitive unarmed-expiry))))
 
+(defun punitive-fork-carries-p (fork-lvs latest-quorum-begin-seq new-lvs)
+  "Whether our punitive fork entered at FORK-LVS carries a new punitive dispute from NEW-LVS (DEP-06
+   §Enter): always at its own fork point, which is entered once, and elsewhere while no QuorumBegin in
+   effect is later than it.  Vector: expiry_dispute_ends.json, its fork_reuse cases with fork_punitive."
+  (or (= new-lvs fork-lvs) (>= fork-lvs latest-quorum-begin-seq)))
+
 (defun live-fork (node id-hex operator33)
   "OPERATOR33's fork of ID-HEX when it is live (fork-live-p), else NIL."
   (let ((f (find-fork node id-hex operator33))) (and f (fork-live-p node f) f)))
@@ -6989,6 +6995,15 @@
                     reason why)
       (return-from %enter-dispute nil)))
   (let ((stale (find-fork node (record-id-hex rec) (node-pubkey node))))
+    ;; The same proof again (anyone can send one), after a later QuorumBegin made our fork history: it
+    ;; signed another DisputeEnter and another arm at the same sequence for every copy (signet
+    ;; 5effb9e8, 2026-11-20: 7 to 9 entries by each of four members).  One entry a fork point.
+    (when (and stale (null anchor-block-height) (not (expiry-reason-p reason)) (not (fork-op stale :dispute-acquire)))
+      (let ((eo (nth-value 1 (fork-op stale :dispute-enter))))
+        (when (and eo (not (expiry-reason-p (op:field eo :reason)))
+                   (punitive-fork-carries-p (op:field eo :last-valid-sequence) most-positive-fixnum last-valid-seq))
+          (note-dispute node (record-id-hex rec) "not entering again at ~a (~a): our fork there carries it" last-valid-seq reason)
+          (return-from %enter-dispute stale))))
     ;; re-entry: our later DisputeEnter supersedes it, which ends none of its pledges
     (when (and stale (not (fork-live-p node stale))) (retire-fork node stale :superseded t)))
   ;; A punitive dispute is never absorbed by an un-armed expiry fork (BLOCKING-FORK), and one key

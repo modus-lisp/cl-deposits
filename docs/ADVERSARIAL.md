@@ -281,10 +281,24 @@ before), and at one sequence the lowest hash counts. So A signs several entries,
 arm behind it, and releases them one per attempt. No two of those arms conflict: each is on an entry
 of its own, and re-entering is allowed (a member whose first proof did not verify must be able to).
 
-*Recommended:* an armer known to have signed more than four arms on all its entries of one dispute
-together is out of that dispute's lottery, as if two of them conflicted. That keeps the four-arm bound
-what it was meant to be, a bound on how often an armer can move the cut, and allows honest
-re-entries. In DEP-18 as an open choice; not implemented.
+*What honest keys did*, from the recorded signet and regtest disputes (read 2026-12-16; about 5600
+pairs of a key and a dispute). 60 pairs hold more than four arms. None looks like an attack (for the signet rows before 11-12 only relay logs remain, so their causes are read from the pattern and the commits):
+
+| Pairs | Arms | When, build | Why |
+|---|---|---|---|
+| 4 (ref6, ref7) | 7-81 | signet 09-30..10-02, Rust, `cltv-offset-v2` | entered and armed again at one sequence, again and again; not seen after the 2 October reset |
+| 4 (cld1-cld3) | 12-14 | signet 10-23..10-28, cl before 425271f | the same lapsed quorum disputed again on every pass |
+| 12 + 30 | 5-23 | signet and regtest 11-05..11-10, some to 11-19, cl, mostly before 69c3225 | a restart retired the yielded fork and disputed the confiscated vault again; round 2 armed in every recurring window |
+| 4 (cld1, cld4-cld6) | 6-8 | signet 5effb9e8, 11-19..11-20, cl | a proof of a fault older than the latest `QuorumBegin`, entered and armed again for every copy received. **Still so until 2026-12-16**, fixed with the gate "a proof that arrives again" |
+| 6 (cld364) | 7-21 | regtest 11-20..11-21, cl before 0360326 | round 2 armed on every pass, on a fork outside the dispute |
+
+Since 2026-11-22: 2373 pairs, none over four arms, none armed behind two entries. 105 reached exactly
+four; all were accused colluders whose round-2 windows kept closing with an empty cut. Honest members
+needed at most three in two rounds.
+
+*Recommended:* an armer with arms behind two entries of one dispute is out of its lottery, as if two arms
+conflicted. A cap of four arms is the wrong rule: the fourth row shows that anyone could push an honest
+member over it by sending a proof again. DEP-18 compares the alternatives. Not implemented.
 
 ### A pending rung that confirms during a dispute: built; the winner's books need a ruling (2026-12-16)
 
