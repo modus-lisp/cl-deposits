@@ -77,7 +77,7 @@ down() {
   local n p; p=$(ticker_pid) && { kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; }; rm -f "$CLD_ROOT/ticker.pid"
   for n in $(ref_names); do stop_ref "$n"; done
   for n in $(cld_names); do stop_cld "$n"; done
-  stop_relay; p=$(cat "$CLD_ROOT/esplora.pid" 2>/dev/null) && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/esplora.pid"
+  stop_relay; stop_esplora
   stop_bitcoind; true
 }
 status() {

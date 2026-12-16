@@ -203,6 +203,7 @@
 ;;; Whom the winner seats.
 
 (defun seated (w win) (let ((u (nd::record-latest (base win w) :quorum-begin))) (op:field (op:update-op u) :quorum-members)))
+(defun strangers-in (members keys) (count-if (lambda (m) (member m keys :test #'equalp)) members))
 (defun strangers (w members outs) (declare (ignore w)) (count-if (lambda (m) (member m outs :key #'nd:node-pubkey :test #'equalp)) members))
 
 (with-gate ("acquisition: advertised strangers fill only the seats the former quorum leaves short of three")
@@ -240,6 +241,38 @@
     (check "and it says why" (last-log win "strangers alone would control the vault"))
     (drive-all w 5)
     (check "once one answers it is" (and (settled-p w win) (<= (strangers w (seated w win) outs) 1)))))
+
+;;; regtest 1216-smoke2, quorum-freeze-outsider: 568 operators advertised, nearly all stopped; the winner
+;;; drew eight a pass from one shuffle of them all, waited three minutes on each stopped one that had
+;;; collateral, and was overdue before it asked the live operator whose ledger it cosigned itself.
+(with-gate ("acquisition: among many advertised strangers the winner reaches every one, and first those whose ledger it holds")
+  (let* ((w (acquired-world "crowd")) (win (winner w)) (f (winner-fork w win)) (checked '())
+         (broke (loop for i from 100 below 140 collect (nd:node-pubkey (add-outsider w i :stake nil)))))
+    (sb-int:encapsulate 'nd::operator-collateral 'seen (lambda (fn n k &rest r) (when (eq n win) (pushnew k checked :test #'equalp)) (apply fn n k r)))
+    (unwind-protect (drive-all w 7) (sb-int:unencapsulate 'nd::operator-collateral 'seen))
+    (check "none of them has collateral: nobody is seated" (not (settled-p w win)))
+    (check-equal "seven passes of eight looked at all forty, none twice in a round"
+                 (count-if (lambda (k) (member k checked :test #'equalp)) broke) 40)
+    (let* ((good (add-outsider w 50 :advertise nil))
+           (held (nd::follow-ledger win (nd:record-id-hex (nd::own-ledger good))))
+           (others (nth-value 1 (nd::acquisition-candidates win f)))
+           (at (position (nd:node-pubkey good) others :test #'equalp)))
+      (check "the winner holds that operator's ledger" (and held (nd:find-record win (nd:record-id-hex (nd::own-ledger good)))))
+      (check "it comes before every operator known from an advertisement alone"
+             (and at (every (lambda (k) (< at (position k others :test #'equalp))) broke)))
+      (drive-all w 4)
+      (check "and is seated, its collateral on chain, though forty strangers advertise"
+             (and (settled-p w win) (member (nd:node-pubkey good) (seated w win) :test #'equalp)))
+      (check-equal "one stranger, beside two of the former quorum" (strangers w (seated w win) (list good)) 1)))
+  ;; asked one after another, each that never answers costs the pass its whole wait
+  (let* ((w (acquired-world "together")) (win (winner w)) (asked '())
+         (outs (loop for i from 50 below 54 collect (nd:node-pubkey (add-outsider w i)))))
+    (sb-int:encapsulate 'nd:add-member 'seen (lambda (fn n rec k &rest r) (when (eq n win) (push k asked)) (apply fn n rec k r)))
+    (unwind-protect (nd::drive-acquisition-rotations win) (sb-int:unencapsulate 'nd:add-member 'seen))
+    (check-equal "one seat is short, and the four strangers with collateral are asked in the same pass"
+                 (count-if (lambda (k) (member k asked :test #'equalp)) outs) 4)
+    (drive-all w 5)
+    (check-equal "one of them is seated" (and (settled-p w win) (strangers-in (seated w win) outs)) 1)))
 
 (with-gate ("acquisition: a claim that cannot spare the fee is completed by a coin of the winner's own")
   (let ((*res* 15600000000) (*col* 3900000000) (*credit* 15600000000) (*pledge* 3905000))

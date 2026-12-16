@@ -6,13 +6,43 @@ which chain backend it is given; our private signet has none.  This serves
 the endpoints esplora-client 0.11 calls, from an in-memory index built by
 walking the (small) chain with getblock verbosity 3, refreshed on demand.
 Requires txindex=1 (for /tx/:txid on arbitrary transactions)."""
-import json, os, sys, hashlib, subprocess, threading, time
+import base64, hashlib, http.client, json, os, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CLI = os.environ.get("ESPLORA_BITCOIN_CLI", "bitcoin-cli").split()
 PORT = int(os.environ.get("ESPLORA_PORT", "3002"))
 
+def endpoint():
+    """(port, cookie file) from bitcoin-cli's own flags, or None (then every call forks bitcoin-cli)."""
+    f = dict(a.lstrip("-").split("=", 1) for a in CLI[1:] if "=" in a)
+    chain = next((a.lstrip("-") for a in CLI[1:] if a.lstrip("-") in ("regtest", "signet")), None)
+    if not chain or "datadir" not in f: return None
+    return int(f.get("rpcport", {"regtest": 18443, "signet": 38332}[chain])), os.path.join(f["datadir"], chain, ".cookie")
+
+ENDPOINT = endpoint()
+local = threading.local()
+
+def http_rpc(args):
+    """The call over this thread's keep-alive connection: indexing 92,000 blocks by forking
+    bitcoin-cli twice a block took 15 minutes of every regtest start."""
+    params = [json.loads(a) if a in ("true", "false") or a.isdigit() and len(a) < 16 else a for a in args[1:]]
+    body = json.dumps({"id": 0, "method": args[0], "params": params})
+    for attempt in (0, 1):
+        try:
+            if attempt or getattr(local, "conn", None) is None:
+                local.conn = http.client.HTTPConnection("127.0.0.1", ENDPOINT[0], timeout=600)
+                local.auth = "Basic " + base64.b64encode(open(ENDPOINT[1], "rb").read().strip()).decode()
+            local.conn.request("POST", "/", body, {"Authorization": local.auth})
+            r = json.loads(local.conn.getresponse().read())
+            break
+        except (OSError, ValueError, http.client.HTTPException):   # an idle connection bitcoind closed, or its restart
+            local.conn = None
+            if attempt: raise
+    if r["error"]: raise RuntimeError(r["error"]["message"])
+    return r["result"]
+
 def rpc(*args):
+    if ENDPOINT: return http_rpc(args)
     out = subprocess.run(CLI + list(args), capture_output=True, text=True)
     if out.returncode != 0:
         raise RuntimeError(out.stderr.strip() or out.stdout.strip())
@@ -57,7 +87,8 @@ def to_esplora(tx, height=None, bhash=None, btime=None):
 
 def index_tx(e):
     txid = e["txid"]
-    spks = {o["scriptpubkey"] for o in e["vout"]} | {v["prevout"]["scriptpubkey"] for v in e["vin"] if v["prevout"]}
+    # not OP_RETURN (6a...): nobody looks one up, and every regtest coinbase pays the same one
+    spks = {o["scriptpubkey"] for o in e["vout"] if not o["scriptpubkey"].startswith("6a")} | {v["prevout"]["scriptpubkey"] for v in e["vin"] if v["prevout"]}
     txs[txid] = {"tx": e, "spks": spks}
     for s in spks:
         if s not in by_spk:
