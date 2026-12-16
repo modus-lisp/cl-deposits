@@ -219,3 +219,66 @@
                    (check (format nil "~a~a" (gethash "name" c) (if (eq order set) "" " (reversed)"))
                           (and (equal hexes (coerce (gethash "chain" c) 'list)) (equal operator (gethash "operator" c))
                                (eql tip (gethash "tip" c)) (equal custody (gethash "custody_operator" c))))))))))
+
+(with-gate ("a junk-signed update on the relay changes no confiscation verdict")
+  ;; the confiscation is honest and confirmed; a lapsed challenge of it names a signer
+  (let* ((w (acquired-world "rp-verdict")) (id (w-id w)) (win (winner w))
+         (claim (op:field (op:update-op (nd::record-latest (winner-fork w win) :dispute-acquire)) :claim-txid))
+         (conf (first (gethash (btx:txin-prev-hash (elt (btx:tx-inputs (first (gethash claim (w-txs w)))) 0)) (w-txs w))))
+         (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (real (w-block h)) (late (u:sha256 (hx "1a7e")))
+         (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u))))
+                        (btx:tx-inputs conf)))
+         (judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
+                              :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
+                              :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                              :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout))
+                              :output-in-block (w-output w)))
+         (signer (find-if (lambda (m) (member (up:x-only (nd:node-pubkey m)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
+         (accuser (w:even-y-privkey (tk 77777777777777777771)))
+         (challenge (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5")) :seq 7 :prev-hash (u:sha256 (hx "7e"))
+                                                    :block-height 1 :block-hash (u:sha256 (hx "02"))
+                                                    :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id)
+                                                                                        :challenged-txid (btx:tx-txid conf) :challenged-anchor (rot:anchor-of conf))))))
+                      (up:sign-operator u accuser) u))
+         (proof (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) 4 conf prevouts real
+                                                        :challenge-update challenge :lapse-block-hash late)))
+    (flet ((verdict () (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*) (clrhash (nd::node-vault-spend-verdicts judge))
+             (multiple-value-list (nd::vault-spend-proof-verdict judge proof))))
+
+      (let* ((bus (w-bus w)) (saved (copy-list (bus:mock-bus-events bus)))
+             (op (first (w-nodes w))) (rec (nd:find-record op id))
+             (k (w:even-y-privkey (tk 424242424242424247))) (me (up:compressed-pubkey k))
+             (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+             (honest (find-if (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) (rest (w-nodes w))))
+             (enter (nth-value 0 (nd::fork-op (nd:find-fork honest id (nd:node-pubkey honest)) :dispute-enter)))
+             (lvs (op:field (op:update-op enter) :last-valid-sequence))
+             (mk (lambda (by priv seq prev op &key junk (height 1))
+                   (let ((u (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq seq :prev-hash prev
+                                                   :block-height height :block-hash (u:sha256 (hx "01")) :message (op:encode-operation op))))
+                     (if junk (setf (up::update-operator-sig u) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7))
+                         (up:sign-operator u priv))
+                     u)))
+             (pub (lambda (u) (bus:bus-publish bus (w:update-event (w:nostr-keypair (tk 4242)) u :created-at 900)))))
+        (declare (ignorable zero me k))
+        (flet ((try (name &rest us)
+                 (setf (bus:mock-bus-events bus) (copy-list saved))
+                 (dolist (u us) (funcall pub u))
+                 (check-equal name (handler-case (verdict) (error (e) (list :error (princ-to-string e))))
+                              (list nil "the spend is answered"))))
+          (try "with nothing added, the lapsed challenge of the honest confiscation is answered")
+          ;; each of these has a signature that verifies under no key; the relay read drops them
+          (try "a junk-signed later DisputeEnter naming an honest member convicts nobody"
+               (funcall mk (nd:node-pubkey honest) nil (+ lvs 50) (u:sha256 (hx "bb")) (list :type :dispute-enter :last-valid-sequence lvs :reason "quorum_expired") :junk t))
+          (try "a junk-signed sibling at the fork point naming the operator does not cut the judge's chain"
+               (funcall mk (nd:node-pubkey op) nil lvs (up:update-prev-hash (nd::record-update-at rec lvs)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")) :junk t))
+          (try "nor one at sequence 2"
+               (funcall mk (nd:node-pubkey op) nil 2 (up:update-prev-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")) :junk t))
+          (try "a junk-signed copy of the LedgerOpen changes nothing"
+               (let ((c (up:decode-update (up:encode-update (nd::record-update-at rec 0)))))
+                 (setf (up::update-operator-sig c) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) c))
+          (try "a stranger's own DisputeEnter at the fork point changes nothing"
+               (funcall mk me k (1+ lvs) (up:chain-hash (nd::record-update-at rec lvs)) (list :type :dispute-enter :last-valid-sequence lvs :reason "quorum_expired")))
+          (setf (bus:mock-bus-events bus) saved)
+          (check "the whole-ledger relay read returns no update whose signature does not verify"
+                 (progn (funcall pub (funcall mk (nd:node-pubkey op) nil 2 (up:update-prev-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")) :junk t))
+                        (every #'up:authentic-p (nd::ledger-updates-from-relays judge id)))))))))

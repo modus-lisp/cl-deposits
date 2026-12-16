@@ -2811,8 +2811,10 @@
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
    it took 3 s a time and put the replica lane into a spiral.
-   A window's are only the authentic ones: anyone can publish under the tag.  Who reads the
-   whole history judges each as it applies it."
+   Only the authentic ones (remembered, AUTHENTIC-MEMO-P): anyone can publish under the tag, and
+   an update with a junk signature naming an honest key as its signer changed a confiscation
+   judge's verdict (reader-poison gate, \"a junk-signed update on the relay\").  As deposits-rust's
+   fetchers (decode_authentic)."
   (let ((events (bus:bus-fetch (node-bus node)
                                (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
@@ -2832,7 +2834,7 @@
         (let* ((u (w:event->update e)) (k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
-                     (or (null from) (up:authentic-p u)))
+                     (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))
 
@@ -8841,6 +8843,12 @@
 ;;; lottery over a set the cut yields for some subset of the arms.  Never "one we know of": a
 ;;; member that missed the dispute rebuilds it from the relay like anyone else.
 
+(defun judged-updates (updates)
+  "UPDATES without those whose signatures do not verify.  A judge reads nothing else, whoever
+   handed it the set (a relay read, a peer's challenge answers, a caller yet to be written): an
+   update naming an honest key as its signer under a junk signature convicted that key's owner."
+  (if (every #'authentic-memo-p updates) updates (remove-if-not #'authentic-memo-p updates)))
+
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
    operator's) give them: its own chain (every custodian's part of it, CUSTODY-OF), and for each
@@ -8849,8 +8857,9 @@
    Linear in UPDATES: the chain is walked by a sequence table (a search of every operator update
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
    chain its state is taken from a checkpoint instead of replayed."
-  (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
-         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)) (up:authentic-p u))) sorted)
+  (let* ((updates (judged-updates updates))
+         (sorted (sort (copy-list updates) #'< :key #'up:update-seq))
+         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
          (custody (custody-of updates))
          (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
@@ -8986,7 +8995,7 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p nil)))
-    (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
+    (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
            (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
