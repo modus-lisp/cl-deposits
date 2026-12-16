@@ -281,6 +281,65 @@ Unit evidence:
 | An operator committing a wrong snapshot root when moving to v7 | idea | The last replay-judged conviction under DEP-22 |
 | An operator pointing an item at an update on another branch | idea | Should surface as Equivocation |
 
+## Who may ask (request authorization, 2026-12)
+
+Every action a node answers over the relay, who may ask for it, and what enforces that. The code's copies
+are `+request-rules+` (cl `src/node.lisp`) and `REQUESTS` (deposits-rust `node/request_auth.rs`); each is
+read before anything is dispatched, an action missing from it is refused, and a test compares it with the
+dispatcher (`inspect/request-auth-test.lisp`; `request_auth_tests.rs`). DEP-04 §Who may ask is the rule.
+A sender is the key that signed the event, or the seal of a gift-wrapped one.
+
+| Action | Who may ask | What enforces it | Was it enough? |
+|---|---|---|---|
+| `deposit_credit` (Rust) | the operator or its registered admin | sender; taken once, within 600 s of signing | **No: anyone.** Credited any amount up to reserves minus obligations to any deposit; members of both implementations cosign a credit that names no payment; the balance is spendable and exits like any other. Fixed |
+| `quorum_add`, `_remove`, `_join`, `_begin`, `_upgrade` (Rust) | the same | the same | Sender yes (since the acquire-rotation branch); an old request could be sent again after a restart. Fixed |
+| `bump`, `health_ping` (Rust) | the same | the same | **No: anyone.** A wallet sync, and a cosigned `FeeCollect(0)` on the ledger, per request. Fixed |
+| `dormancy_offer`, `_accept`, `_notice`, `_credit` (Rust) | the operator's key | the same | Sender yes; replay as above. Fixed |
+| `ledger_open`, `ledger_drop`, `admin_*`, `advertise_*`, `liquidity_*` (Rust) | the operator or admin, gift-wrapped | sealed sender; taken once, within 600 s | Sender yes; replay as above (`admin_buffer_drain` moves money). Fixed. `admin_resync_owned` never reached its handler: fixed |
+| `custody_transfer_sign` (Rust) | nobody | removed | **No: anyone.** It signed any 32 bytes the requester sent with the operator key: ledger updates, cosignatures, vault spends, Nostr events (so every row above). Its "violation" check compared the wrong hash, so any ledger of two updates passed, and nothing called it |
+| `cosign_offer`, `cosign_invoice` (both) | the ledger's current operator: its key, or one it attests (`v`/`va`) | sender or attestation; the offer names that operator; the member is seated and does not dispute it | **No: anyone.** The signature is DEP-06 evidence of the operator's debt, on an address or payment hash of the requester's choosing. Fixed. Rust also cosigned invoices for an operator it disputed, and offers for another ledger of an operator it knew; cl cosigned invoices without a seat. Fixed |
+| `cosign_update` (both) | anyone | the update carries the operator's signature and is checked as any update; `catchup_gate.json` bounds the work | Yes |
+| `consent_request` (both) | anyone | the ledger's history proves its operator; the seat binds nothing until its `QuorumBegin` | Yes. Open: each writes a `QuorumJoin` on the member's ledger |
+| `rotation_sign`, `acquisition_sign`, `confiscation_sign`, `lottery_subset_attest`, `lottery_rearm_sign` (both), `forfeit_sweep_sign` (Rust) | anyone | the member rebuilds the transaction from the ledger's history and signs only its own rebuild | Yes |
+| `cooperative_refund_sign` (Rust) | anyone | the same, and the reserves are seen never funded | **No**: a failed lookup counted as "never funded". Fixed |
+| `lottery_reveal` (both) | anyone | a preimage counts only if it opens a commitment | **No (Rust)**: any request made the member publish its own preimage, before any confiscation confirmed, so whoever arms or proposes next picks the winner (DEP-06 Phase 3 forbids it). Fixed; what is kept is bounded |
+| `theft_sign` (cl) | nobody | answered only under a red-team switch | Yes |
+| `transfer_lock`, `exit_request`, `exit_cancel`, `pay_invoice` (both), `withdraw` (Rust) | the depositor | the operation's witness, one use (DEP-17), checked by every cosigner | **Not across ledgers: open, below** |
+| `transfer_complete` (both) | who holds the preimage or scalar | the lock's completion script | Yes |
+| `deposit_open`, `make_offer`, `make_invoice` (both), `quote_invoice` (Rust) | anyone | Rust: deny and allow lists, attestation; a receive witness where the deposit asks for one | Yes. Open: unpriced, so a stranger grows the ledger and the offer list |
+| `complete_offer` (both) | anyone | the amount and address are read from the chain | Yes |
+| `balance_query` (both), `offer_status`, `custodian_query` (Rust) | anyone | public data | Yes |
+| `health_status` (Rust) | anyone, for "up"; the operator or admin for the rest | sender | **No**: relays, ledgers and pending invoices for anyone. Fixed (a bootstrapping operator times its candidates with it, so it still answers) |
+| `resync` (Rust), `ledger_history` (cl) | anyone | a budget per ledger (64 ranges per 30 s) or per requester | Rust's was per range, of the requester's choosing, and grew without bound. Fixed |
+| `delivery_embed` (both) | anyone | by design (DEP-12) | Open: each is one cosigned update on the member's ledger, unpriced |
+| `request_route` (cl courier) | anyone | addressed; its leg is paid first | **No**: a second request for a hash replaced the first one's destination, so the payment failed. Fixed |
+
+**Other events.** A Kind 9103 dispute notice (Rust; cl reads none) from anyone forked the ledger on every member that read it, at the
+sequence it named, and before `grounded-arms-v7` the member went on to dispute. It now counts only signed by a seated member, and with
+a proof to cite where arms need grounds. Kind 9101 proofs and 9100 updates prove themselves, except as below.
+
+**Replay.** cl remembers the last 5000 event ids and takes nothing on the operator's word from the relay. Rust's memory of events is
+rotated and did not outlive a restart; requests on the operator's word are now kept on disk for as long as they are fresh. An `l` tag is inside
+the signed event, so a request for one ledger is none for another.
+
+**Ports.**
+
+| Port | Bound to | Who | Enough? |
+|---|---|---|---|
+| cl control socket (`src/daemon.lisp`): credit, quorum, vault, red-team switches | 127.0.0.1 | any process of any user on the host; no token | Only on a host of one's own. A web page could make a local browser POST commands to it: it now hangs up at the first line that is not one. Open: a token |
+| Rust admin API (`admin_api.rs`) | 127.0.0.1:8765 (`--admin-bind`) | bearer token, file mode 0600 | Yes; `/` alone is open, and static |
+| Rust metrics (`--metrics-port`, off by default) | 0.0.0.0 | anyone | Read-only, but public when enabled: should default to loopback |
+| deposits-signer | Unix socket | an allowlist of node keys | Yes |
+| bridge and htlc-agent status | 127.0.0.1 | anyone local, and any web page (`Access-Control-Allow-Origin: *`) | Read-only; `/deposits` and `/routes` tell a web page the agent's deposits and routes |
+| deposits-lnurl | 0.0.0.0:3000 | anyone | Public by purpose; it holds no operator key |
+
+**Open, for a ruling.**
+
+| Attack | Status | Notes |
+|---|---|---|
+| An uncredited-payment proof made of nothing (both) | **open, shown** | DEP-06 type 1 checks the offer's cosignature but not that its signer is a member, and never looks the payment up: not that the transaction exists, pays the address, or carries `amount_sats`. A stranger with a key of its own and a made-up txid has every member enter a punitive dispute against an honest operator. Asking only for a member's signature is not enough, since anyone gets a real cosigned offer from `make_offer`. A recorded one is also paid `amount_sats` from the vault. Type 2 has the same gap in its cosigner, behind its embedding |
+| A depositor's signature on one ledger, sent to another (both) | **open, shown** | The DEP-17 preimage names no ledger, and a deposit id is the hash of its descriptor, so one key has one deposit on every ledger. A payee sends the payer's `transfer_lock` to a second ledger and is paid twice. The wallets here use a new key for each deposit; nothing makes others |
+
 ## Infrastructure attacks
 
 | Attack | Status | Notes |
