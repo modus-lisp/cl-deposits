@@ -1340,10 +1340,21 @@
                                        (list :superseded-by (up:content-hash superseding)))
                           :also (list superseding)))
 
+(defun fork-yield-claim-witness-p (fork)
+  "Whose claim a lost_to on FORK names is read from the claim's witness (confirmed-vault-v10, the
+   fork point's ruleset: YIELD-CLAIM-VERDICT)."
+  (lg:ruleset-rule-p (lg:ledger-active-ruleset (record-ledger fork)) :yield-claim-witness))
+
+(defun node-yield-claim-verdict (node txid)
+  "YIELD-CLAIM-VERDICT on the claim TXID for a yield of ours, as our chain shows it."
+  (yield-claim-verdict (and (node-tx-fn node) (values (ignore-errors (funcall (node-tx-fn node) txid))))
+                       (up:x-only (node-pubkey node))))
+
 (defun yield-self-check (node fork reason &key also (height (known-height node)))
   "DEP-06 \"What a yield must say\": our own judge's verdict on the yield REASON (a plist,
    YIELD-ONCE's) we would sign on FORK at HEIGHT: REENTRY-YIELD-VERDICT over the ledger's replica, FORK and ALSO (updates signed and not yet
-   committed, as STAND-DOWN-FOR-PUNITIVE's DisputeEnter), on our chain view.  A builder signs only
+   committed, as STAND-DOWN-FOR-PUNITIVE's DisputeEnter), on our chain view; under
+   confirmed-vault-v10 a lost_to must also name another's claim (YIELD-CLAIM-VERDICT).  A builder signs only
    on :VALID: :INVALID is never signed or broadcast, :PENDING waits."
   (let* ((base (find-record node (record-fork-of fork)))
          (enter (fork-op fork :dispute-enter))
@@ -1357,8 +1368,11 @@
                                 (append (list :type :dispute-yield)
                                         (loop for k in '(:lost-to :reestablished :excluded-by :superseded-by)
                                               when (getf reason k) append (list k (getf reason k))))))))
-          (reentry-yield-verdict (append (and base (reverse (record-history base))) (reverse (record-history fork)) also)
-                                 enter draft :chain (node-chain-view node))))))
+          (let ((v (reentry-yield-verdict (append (and base (reverse (record-history base))) (reverse (record-history fork)) also)
+                                          enter draft :chain (node-chain-view node))))
+            (if (and (eq v :valid) (getf reason :lost-to) (node-chain-view node) (fork-yield-claim-witness-p fork))
+                (values (node-yield-claim-verdict node (getf reason :lost-to)))
+                v))))))
 
 (defun yield-once (node fork &key reason also)
   "Yield our FORK: adopt the DisputeYield of ours the relays already hold at its next sequence,
@@ -4827,14 +4841,17 @@
 
 (defun lost-to-acquire (node fork our-round)
   "Another participant's binding acquire (OTHERS-BINDING-ACQUIRES: (acquirer round claim-txid))
-   of round OUR-ROUND or later whose claim is not ours (its output 0 does not pay our key): what a
-   loser's yield names as lost_to (DEP-06 \"What a yield must say\", reason 1), or NIL."
-  (let ((mine (lot:key-path-spk (up:x-only (node-pubkey node)))))
+   of round OUR-ROUND or later whose claim is not ours: what a loser's yield names as lost_to
+   (DEP-06 \"What a yield must say\", reason 1), or NIL.  Not ours: under confirmed-vault-v10 its
+   witness names another (a winner may pay our address); before it, its output 0 does not pay our key."
+  (let ((mine (lot:key-path-spk (up:x-only (node-pubkey node)))) (witness (fork-yield-claim-witness-p fork)))
     (find-if (lambda (a)
                (and (>= (second a) our-round)
-                    (let ((tx (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (third a))))))
-                      (and tx (plusp (length (btx:tx-outputs tx)))
-                           (not (equalp (btx:txout-script (elt (btx:tx-outputs tx) 0)) mine))))))
+                    (if witness
+                        (eq :valid (node-yield-claim-verdict node (third a)))
+                        (let ((tx (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (third a))))))
+                          (and tx (plusp (length (btx:tx-outputs tx)))
+                               (not (equalp (btx:txout-script (elt (btx:tx-outputs tx) 0)) mine)))))))
              (others-binding-acquires node fork))))
 
 (defun %drive-dispute (node fork)
@@ -5632,16 +5649,18 @@
 ;;; ledger here, so the superseded fork itself is gone; what judges its pledges is kept, and saved.
 ;;; Vector inspect/vectors/enter_after_yield.txt (its pledge cases).
 
-(defun superseded-entry (id-hex events &key enter-seq vault yield-txid)
+(defun superseded-entry (id-hex events &key enter-seq vault yield-txid yield-claim)
   "What a superseded fork of ID-HEX still holds, from its EVENTS (FORK-PLEDGE-EVENTS): a plist
-   (:id :pledges ((key . round) ...) :enter-seq :vault :yield-txid), or NIL when it holds nothing.
-   YIELD-TXID: the transaction its void yield names (its pledges end once that confirms)."
+   (:id :pledges ((key . round) ...) :enter-seq :vault :yield-txid :yield-claim), or NIL when it
+   holds nothing.  YIELD-TXID: the transaction its void yield names (its pledges end once that
+   confirms, and, with YIELD-CLAIM, is another's claim by its witness: confirmed-vault-v10)."
   (let ((pledges (nth-value 3 (fork-pledges-held events)))
         (void (position :void-yield events :key #'first :from-end t)))
     (and pledges (list :id id-hex :pledges pledges :enter-seq enter-seq :vault vault
                        ;; a void yield after its last arm: once its evidence confirms, it ends them
                        :yield-txid (and void (> void (or (position :arm events :key #'first :from-end t) -1))
-                                        yield-txid)))))
+                                        yield-txid)
+                       :yield-claim yield-claim))))
 
 (defun superseded-pledges-held (entry &key others yield-seen)
   "ENTRY's pledges still held: none once its void yield's evidence is seen (YIELD-SEEN), and
@@ -5658,7 +5677,8 @@
          (e (superseded-entry (record-fork-of fork) (fork-pledge-events node fork)
                               :enter-seq (and enter (up:update-seq enter))
                               :vault (and q (first (fr:rotation-rungs (op:update-op q))))
-                              :yield-txid (and y (or (op:field y :lost-to) (op:field y :excluded-by))))))
+                              :yield-txid (and y (or (op:field y :lost-to) (op:field y :excluded-by)))
+                              :yield-claim (and y (op:field y :lost-to) (fork-yield-claim-witness-p fork)))))
     (when e
       (push e (node-superseded node))
       (save-superseded node))
@@ -5671,7 +5691,8 @@
     (dolist (e (node-superseded node))
       (let ((h (superseded-pledges-held
                 e :others (mapcar #'second (%others-binding-acquires node (getf e :id) (getf e :enter-seq) (getf e :vault) nil))
-                  :yield-seen (and (getf e :yield-txid) (yield-evidence-seen-p node (list :type :dispute-yield :lost-to (getf e :yield-txid)))))))
+                  :yield-seen (and (getf e :yield-txid) (yield-evidence-seen-p node (list :type :dispute-yield :lost-to (getf e :yield-txid))
+                                                                                      :claim-witness (getf e :yield-claim))))))
         (when h (push e keep) (unless (equal (getf e :id) except) (setf held (append held h))))))
     (unless (= (length keep) (length (node-superseded node)))
       (setf (node-superseded node) (nreverse keep))
@@ -5685,7 +5706,8 @@
       (with-standard-io-syntax
         (prin1 (mapcar (lambda (e) (list (getf e :id) (getf e :pledges) (getf e :enter-seq)
                                          (and (getf e :vault) (bytes->hex (getf e :vault)))
-                                         (and (getf e :yield-txid) (bytes->hex (getf e :yield-txid)))))
+                                         (and (getf e :yield-txid) (bytes->hex (getf e :yield-txid)))
+                                         (and (getf e :yield-claim) t)))
                        (node-superseded node))
                out)))))
 
@@ -5694,9 +5716,9 @@
     (when f
       (with-open-file (in f)
         (setf (node-superseded node)
-              (loop for (id pledges seq vault ytx) in (with-standard-io-syntax (let ((*read-eval* nil)) (read in nil '())))
+              (loop for (id pledges seq vault ytx yclaim) in (with-standard-io-syntax (let ((*read-eval* nil)) (read in nil '())))
                     collect (list :id id :pledges pledges :enter-seq seq :vault (and vault (hex->bytes vault))
-                                  :yield-txid (and ytx (hex->bytes ytx)))))))))
+                                  :yield-txid (and ytx (hex->bytes ytx)) :yield-claim yclaim)))))))
 
 (defun fork-summaries (node)
   "Every dispute fork we hold: ledger, its operator (the disputant), state, and whether it is
@@ -5867,6 +5889,19 @@
                (setf cur (btx:txin-prev-hash i))))
         finally (return :not-this-lottery)))
 
+(defun yield-claim-verdict (tx yielder)
+  "DEP-06 \"What a yield must say\", reason 1 under confirmed-vault-v10 (:YIELD-CLAIM-WITNESS): whether
+   the binding claim TX a lost_to names is another participant's than YIELDER (x-only), read from
+   the claim's witness (LOT:CLAIM-CLAIMANT) as an acquire's author is (JUDGE-OWN-ACQUIRE), never
+   from a declared address: (values VERDICT WHY) as JUDGE-YIELD's.  TX NIL or without its witness:
+   no verdict yet."
+  (let* ((witness (and tx (first (coerce (btx:tx-witnesses tx) 'list))))
+         (claimant (and witness (lot:claim-claimant witness))))
+    (cond ((null witness) (values :pending :unconfirmed))
+          ((null claimant) (values :invalid :not-a-claim))
+          ((equalp claimant yielder) (values :invalid :own-claim))
+          (t (values :valid :valid)))))
+
 (defun judge-yield (&key ruleset reasons yield-height (arm-round 1) yielder targets pledges vaults tx-fn
                       dispute-reason last-valid-sequence quorum-begins participants ledger-id fork-enter-seq enters)
   "The verdict on a DisputeYield: (values VERDICT WHY), VERDICT :valid, :invalid or :pending (no
@@ -5874,7 +5909,7 @@
    yield's :lost-to / :reestablished / :excluded-by.  YIELD-HEIGHT: its signed block_height.
    ARM-ROUND: the yielder's latest arm's round before it.  YIELDER: its x-only key; TARGETS: the
    scriptPubKeys of the target_reserves it declared; PLEDGES: the collateral outpoints (txid vout) it
-   declared.  VAULTS: the dispute's vault outpoints (JUDGE-ACQUIRE).  TX-FN: txid -> (values tx
+   declared (neither is read under confirmed-vault-v10: YIELD-CLAIM-VERDICT).  VAULTS: the dispute's vault outpoints (JUDGE-ACQUIRE).  TX-FN: txid -> (values tx
    height-or-NIL), NIL when unknown.  DISPUTE-REASON / LAST-VALID-SEQUENCE: the fork's DisputeEnter.
    QUORUM-BEGINS: the operator chain's QuorumBegins as (content-hash seq spend-confirmed-p).
    PARTICIPANTS: the x-only keys of the lottery an :excluded-by names, as the judge rebuilt it.
@@ -5901,6 +5936,7 @@
                  (:unconfirmed (values :pending :unconfirmed))
                  ((:not-a-claim :not-this-lottery) (values :invalid v))
                  (t (cond ((< round arm-round) (values :invalid :earlier-round))
+                          ((lg:ruleset-rule-p ruleset :yield-claim-witness) (yield-claim-verdict tx yielder))
                           ((or (and (plusp (length (btx:tx-outputs tx)))
                                     (member (btx:txout-script (elt (btx:tx-outputs tx) 0)) targets :test #'equalp))
                                (and (> (length (btx:tx-inputs tx)) 1)
@@ -9174,13 +9210,18 @@
                       (acquire-confirmed-p node f))
               collect (list (up:update-operator-id u) (or (acquire-round f) 1) (op:field o :claim-txid))))))
 
-(defun yield-evidence-seen-p (node yield-op)
+(defun yield-evidence-seen-p (node yield-op &key claim-witness)
   "DEP-06 \"What a yield must say\": whether the transaction a DisputeYield names (:LOST-TO or
    :EXCLUDED-BY) is confirmed, so the yield counts.  A yield naming none (an earlier ruleset's, or
    :REESTABLISHED, checked when it was signed) counts as before; with no chain view, as
-   published.  Only the confirmation is asked here: the full judgment is JUDGE-YIELD."
+   published.  Only the confirmation is asked here: the full judgment is JUDGE-YIELD.
+   CLAIM-WITNESS (the fork's FORK-YIELD-CLAIM-WITNESS-P): a :LOST-TO must also be another's claim by
+   its witness, so a winner naming its own frees nothing."
   (let ((txid (or (op:field yield-op :lost-to) (op:field yield-op :excluded-by))))
     (cond ((null txid) t)
+          ((and claim-witness (op:field yield-op :lost-to) (or (node-tx-fn node) (node-tx-confs-fn node))
+                (not (eq :valid (node-yield-claim-verdict node txid))))
+           nil)
           ((node-tx-fn node)
            (let ((c (nth-value 1 (ignore-errors (funcall (node-tx-fn node) txid)))))
              (and c (plusp c))))
@@ -9206,7 +9247,7 @@
                                           (or (op:field o :rearm-round) 1)))
                     ;; DEP-06 "An invalid yield is void": one naming a transaction not confirmed
                     ;; (YIELD-EVIDENCE-SEEN-P) frees no pledge; read as absent until it is.
-                    (:dispute-yield (if (yield-evidence-seen-p node o) (list :yield) (list :void-yield)))
+                    (:dispute-yield (if (yield-evidence-seen-p node o :claim-witness (fork-yield-claim-witness-p fork)) (list :yield) (list :void-yield)))
                     (:dispute-acquire (list :acquire (and (op:field o :claim-txid) (outpoint-key (op:field o :claim-txid) 0))
                                             (and (eq u last-acquire) (acquire-confirmed-p node fork) t)))))))
 

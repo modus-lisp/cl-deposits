@@ -100,4 +100,47 @@
     (drive-all w 6)
     (check "the winner's quorum begins and the ledger is its" (kept-p w win))))
 
+;;; DEP-06 "What a yield must say", reason 1 under confirmed-vault-v10: whose claim a lost_to names is
+;;; read from its witness.  Every member here declares one loser's address, so the winner's claim pays
+;;; it: the two abuses of declared addresses, on nodes (the judge's cases: yield_evidence.json).
+(defun one-address-world (ruleset)
+  "(values world winner loser): LOSER's own address is what every arm declared and the claim pays."
+  (loop for i from 0
+        do (let* ((lg:+current-ruleset+ ruleset) (addr nil)
+                  (w (unwind-protect
+                          (progn (sb-int:encapsulate 'nd::our-target-address 'one-address
+                                                     (lambda (f n) (or addr (setf addr (funcall f n)))))
+                                 (acquired-world (format nil "one-address-~a-~a" ruleset i)))
+                       (sb-int:unencapsulate 'nd::our-target-address 'one-address)))
+                  (loser (find addr (w-nodes w) :key #'nd::our-target-address :test #'equal)))
+             (unless (eq loser (winner w)) (return (values w (winner w) loser))))))
+
+(dolist (ruleset '("yield-evidence-v9" "confirmed-vault-v10"))
+  (with-gate ((format nil "a claim that pays a loser's address, under ~a" ruleset))
+    (multiple-value-bind (w win loser) (one-address-world ruleset)
+      (let* ((v10 (string= ruleset "confirmed-vault-v10")) (id (w-id w))
+             (wf (nd:find-fork win id (nd:node-pubkey win))) (lf (nd:find-fork loser id (nd:node-pubkey loser)))
+             (claim (op:field (nth-value 1 (nd::fork-op wf :dispute-acquire)) :claim-txid))
+             (own (list :lost-to claim)))
+        (check-equal "the fork is judged under it" (lg:ledger-active-ruleset (nd:record-ledger lf)) ruleset)
+        (check-equal "the claim pays the loser" (btx:txout-script (elt (btx:tx-outputs (first (gethash claim (w-txs w)))) 0))
+                     (lot:key-path-spk (up:x-only (nd:node-pubkey loser))))
+        (nd:drive-disputes loser)
+        (let ((y (nth-value 1 (nd::fork-op lf :dispute-yield))))
+          (check-equal "the loser yields, naming it" (and y (equalp (op:field y :lost-to) claim)) v10)
+          (check-equal "and its pledge is free" (null (nd::fork-pledges-held (nd::fork-pledge-events loser lf))) v10))
+        ;; the winner, naming its own claim
+        (check-equal "the winner's own judge on a yield naming its own claim" (nd::yield-self-check win wf own) (if v10 :invalid :valid))
+        (check-equal "such a yield frees the winner's pledge"
+                     (and (nd::yield-evidence-seen-p win (list* :type :dispute-yield own) :claim-witness (nd::fork-yield-claim-witness-p wf)) t) (not v10))
+        ;; what a superseded fork remembers of a void yield, through the disk
+        (check-equal "kept on disk: whether its claim is read by its witness"
+                     (let ((e (nd::superseded-entry id '((:enter) (:arm "d7:1" 1) (:void-yield)) :yield-txid claim
+                                                    :yield-claim (nd::fork-yield-claim-witness-p wf))))
+                       (setf (nd::node-data-dir win) (format nil "/tmp/cl-deposits-acquire-~a/superseded-~a/" *acq-run* ruleset)
+                             (nd::node-superseded win) (list e))
+                       (nd::save-superseded win) (setf (nd::node-superseded win) nil) (nd::load-superseded win)
+                       (length (nd::superseded-holds win)))
+                     (if v10 1 0))))))
+
 (report)
