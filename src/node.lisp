@@ -3823,6 +3823,17 @@
          (some (lambda (txid) (ignore-errors (funcall (node-chain-fn node) txid 0))) (fr:rotation-rungs o))
          t)))
 
+(defun drop-superseded-rotations (node)
+  "DEP-03 §Rotation ordering, confirmed-vault-v10: of several pending rotations of a vault a holder
+   pushes the latest alone; the two would only outbid each other."
+  (loop for rec being the hash-values of (node-ledgers node)
+        for pending = (and (not (record-fork-p rec)) (lg:ledger-pending-rotations (record-ledger rec)))
+        when (rest pending)
+          do (let ((latest (reduce #'max pending :key (lambda (p) (getf p :seq)))))
+               (dolist (p pending)
+                 (when (< (getf p :seq) latest)
+                   (remhash (first (fr:rotation-rungs (getf p :op))) (node-inflight-rotations node)))))))
+
 (defun drive-rotation-rebroadcast (node)
   "DEP-03: rebroadcast every recorded rotation we hold until a rung confirms, moving to rung i
    once its QuorumBegin is 6·i blocks old.  Also resumes the signing of a rotation of ours that
@@ -3838,7 +3849,9 @@
                      ;; broadcast, and asking the members again only collects refusals.
                      ((let ((plan (getf r :plan)))
                         (and plan (getf plan :vault-txid)
-                             (vault-spent-p node (hex->bytes (getf plan :vault-txid)) (getf plan :vault-vout))
+                             ;; superseding a pending rotation, whose rung may spend it in the mempool
+                             (funcall (if (rest (lg:ledger-pending-rotations (record-ledger rec))) #'vault-spent-confirmed-p #'vault-spent-p)
+                                      node (hex->bytes (getf plan :vault-txid)) (getf plan :vault-vout))
                              (not (rotation-rung-confirmed-p node qu))))
                       (log! node "rotation of ~a: its vault ~a:~a was spent by another transaction; abandoned"
                             (subseq (record-id-hex rec) 0 8) (subseq (getf (getf r :plan) :vault-txid) 0 16)
@@ -3847,6 +3860,7 @@
                      (t
                        (handler-case (sign-rotation-rungs node rec qu :timeout 30)
                          (error (c) (log! node "rotation of ~a still awaits its rung signatures: ~a" (subseq (record-id-hex rec) 0 8) c)))))))))
+  (drop-superseded-rotations node)
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))

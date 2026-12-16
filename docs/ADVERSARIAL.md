@@ -284,6 +284,21 @@ together is out of that dispute's lottery, as if two of them conflicted. That ke
 what it was meant to be, a bound on how often an armer can move the cut, and allows honest
 re-entries. In DEP-18 as an open choice; not implemented.
 
+### A pending rung that confirms during a dispute: open, not built (2026-12-16)
+
+DEP-05 §When a rotation takes effect, "Disputes": when a rung of a rotation pending at the fork point
+spent the effective vault, the confiscation spends that rung's output 0 and is built as if the
+rotation had taken effect at the fork point, with its quorum the voters, its expiry the tiers and its
+settlement applied to the obligations. Neither implementation builds that confiscation yet.
+deposits-rust looks only for the effective vault, which is spent. cl finds the rung's vault
+(`live-vault-quorum-begin`) but still takes its voters from the old quorum and applies no settlement
+(read from the code, not run as a scenario). Both accept an acquire that descends from either vault.
+
+*What it lets an operator do* under `confirmed-vault-v10`: record a rotation, commit fraud before its
+`RotationConfirm`, and let a rung confirm. No confiscation exists that both implementations build, and
+the new vault stands.
+Until it is built, v10 must not be declared.
+
 ## Quorum freeze, 2026-12 (scenario quorum-freeze)
 
 | Attack | Status | Notes |

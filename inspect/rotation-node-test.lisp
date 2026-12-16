@@ -81,3 +81,17 @@
     (check "never once a rung of it confirmed"
            (not (nd::pending-rotation-window-open-p
                  (rn-node :tx-heights (list (cons r1 1310)) :blocks (list (cons 1310 bh)) :height 1400) rec)))))
+
+(with-gate ("DEP-03 §Rotation ordering: a holder pushes the latest pending rotation alone")
+  (flet ((rung (n) (let ((tx (btx:make-tx :version 2 :locktime n :segwit-p nil
+                                          :inputs (list (btx:make-txin :prev-hash (rn-fund) :prev-index 0 :script (u:octets) :sequence 0))
+                                          :outputs (list (btx:make-txout :value 1000 :script (u:octets 81))))))
+                     (btx:serialize-tx tx))))
+    (let* ((rec (rn-record "supersede" 18)) (node (rn-node)) (sent '()) (old (rung 1)) (new (rung 2)))
+      (check-equal "two rotations are pending" (length (lg:ledger-pending-rotations (nd::record-ledger rec))) 2)
+      (setf (gethash (nd:record-id-hex rec) (nd::node-ledgers node)) rec
+            (nd::node-broadcast-fn node) (lambda (b) (push b sent)))
+      (nd::note-rotation-rungs node (first (re-rungs "qb2")) (list old) 1300)
+      (nd::note-rotation-rungs node (first (re-rungs "qb3")) (list new) 1330)
+      (nd::drive-rotation-rebroadcast node)
+      (check-equal "only the later one's rung is broadcast" (mapcar #'u:bytes->hex sent) (list (u:bytes->hex new))))))
