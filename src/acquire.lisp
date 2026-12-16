@@ -486,28 +486,52 @@
     (let ((ids (nreverse ids)))
       (subseq ids 0 (min (length ids) *member-ledgers-asked*)))))
 
-(defun ask-consents (node rec keys)
+(defparameter *consent-poll-seconds* 0.25 "How often ASK-CONSENTS looks whether the seats are filled.")
+
+(defun ask-consents (node rec keys &optional filled-p)
   "Ask KEYS into REC's next quorum, all at once; each that consents is staged.  A member's silence
-   costs its own wait only."
+   costs its own wait only, and nothing once FILLED-P (a function of no arguments) says the seats are
+   filled: we return then, without the consents still out (regtest 1216-smoke4: three seats were
+   filled and the pass still waited +CONSENT-TIMEOUT+ for the silent, 29 of the winner's 72 blocks).
+   A consent that arrives after that is dropped whole: its QuorumAddMember is recorded under the lock
+   the return takes to close the round, so it is either on the ledger before the caller reads the
+   staged set, and counted or unstaged with the rest, or never recorded.  A consent is never half
+   recorded: the member's own QuorumJoin stands either way, as for any member we then do not seat."
   (let* ((l (record-ledger rec))
          ;; The depositors' dormancy terms are the members' declarations; a quorum that declares none
          ;; resets them to the defaults.
          (terms (append (let ((b (lg::ledger-dormancy-blocks l))) (and b (/= b 26280) (list :dormancy-blocks b)))
                         (let ((b (lg::ledger-dormancy-notice-blocks l))) (and b (/= b 2016) (list :dormancy-notice-blocks b)))))
          (advertised (advertised-ledgers node))
-         (ask (lambda (k)
+         (lock (bt:make-lock "acquisition-consents")) (closed nil)
+         (within (lambda (record) (bt:with-lock-held (lock) (unless closed (funcall record)))))
+         (ask (lambda (k &aux (ats (or (member-ledgers node rec k advertised) (list nil)))
+                              ;; a member that is down is waited for once over, not once for each
+                              ;; ledger it has: three times +CONSENT-TIMEOUT+ is most of the winner's time
+                              (+consent-timeout+ (/ +consent-timeout+ (length ats))) (refused nil))
                 ;; at each ledger of the member's we know, until it consents; with none known, at ours
                 ;; with the member's key in the p tag (a cl member answers that)
-                (loop for at in (or (member-ledgers node rec k advertised) (list nil))
-                        thereis (handler-case (apply #'add-member node rec k :membership-blocks *acquisition-membership-blocks*
-                                                     (if at (list* :member-ledger-id at terms) terms))
-                                  (error (e)
-                                    (log! node "~a: no consent from ~a~@[ at its ledger ~a~]: ~a" (subseq (record-id-hex rec) 0 8)
-                                          (subseq (bytes->hex k) 0 8) (and at (subseq at 0 8)) e)
-                                    nil))))))
+                (loop for at in ats
+                      until (or closed refused)
+                        thereis (flet ((no (e) (log! node "~a: no consent from ~a~@[ at its ledger ~a~]: ~a" (subseq (record-id-hex rec) 0 8)
+                                                    (subseq (bytes->hex k) 0 8) (and at (subseq at 0 8)) e)
+                                         nil))
+                                  (handler-case (apply #'add-member node rec k :membership-blocks *acquisition-membership-blocks*
+                                                       :within within (if at (list* :member-ledger-id at terms) terms))
+                                    ;; it answered, and the answer is no: its other ledgers are the same member
+                                    (consent-refused (e) (setf refused t) (no e))
+                                    (error (e) (no e)))))))
+         (filled (lambda () (and filled-p (funcall filled-p)))))
     (if *acquisition-async*
-        (mapc #'bt:join-thread (mapcar (lambda (k) (bt:make-thread (lambda () (funcall ask k)) :name "acquisition-consent")) keys))
-        (mapc ask keys))))
+        (let ((threads (mapcar (lambda (k) (bt:make-thread (lambda () (funcall ask k)) :name "acquisition-consent")) keys)))
+          (unwind-protect (loop while (some #'bt:thread-alive-p threads)
+                                until (funcall filled)
+                                do (sleep *consent-poll-seconds*))
+            (bt:with-lock-held (lock) (setf closed t)))
+          (let ((out (count-if #'bt:thread-alive-p threads)))
+            (when (plusp out)
+              (log! node "~a: the seats are filled; not waiting for ~a consent~:p still out" (subseq (record-id-hex rec) 0 8) out))))
+        (loop for k in keys until (funcall filled) do (funcall ask k)))))
 
 (defun unstage-except (node rec keep)
   (dolist (m (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger rec))))
@@ -526,15 +550,21 @@
                (missing (keys) (remove-if (lambda (m) (member m (live) :test #'equalp)) keys))
                (unasked (keys) (remove-if (lambda (m) (member m (gethash k *acquisition-asked*) :test #'equalp)) keys))
                (done (keys) (setf (gethash k *acquisition-asked*) (union keys (gethash k *acquisition-asked*) :test #'equalp)))
-               (ask (keys) (when keys (ask-consents node rec keys) (done keys)))
+               (ask (keys filled-p) (when keys (ask-consents node rec keys filled-p) (done keys)))
                (worth (m) (let ((v (or (assoc m verified :test #'equalp)
                                        (first (push (cons m (>= (operator-collateral node m (record-id-hex rec)) floor-msats)) verified)))))
                             (cdr v)))
                (former-live () (let ((live (live))) (remove-if-not (lambda (m) (member m live :test #'equalp)) former)))
                (outsiders-live () (remove-if-not #'worth (set-difference (live) former :test #'equalp)))
                (seats () (seat-acquisition (former-live) (outsiders-live))))
-        (let ((new (unasked (missing former))))
-          (ask (if (< (length (former-live)) 3) (missing former) new)))
+        ;; The former members first, and alone: no outsider is asked while one of them is still out,
+        ;; so a quick outsider never takes a seat a former member would have had.  We stop waiting for
+        ;; them only when those that consented already fill the largest quorum the former members can
+        ;; seat, where one more consent would change nothing.
+        (let ((new (unasked (missing former)))
+              (most (find (length former) lg:+valid-quorum-sizes+ :test #'>= :from-end t)))
+          (ask (if (< (length (former-live)) 3) (missing former) new)
+               (lambda () (and most (>= (length (former-live)) most)))))
         (unless (unasked (missing others))     ; all asked: round again
           (setf (gethash k *acquisition-asked*) (set-difference (gethash k *acquisition-asked*) others :test #'equalp)))
         ;; One found short of the floor is done for this round like one that was asked: left in the
@@ -545,7 +575,8 @@
         (let ((pool (let ((p (unasked (missing others)))) (subseq p 0 (min (length p) *acquisition-outsiders-per-pass*)))))
           (when (plusp (nth-value 1 (seats)))
             (done (remove-if #'worth pool))
-            (ask (remove-if-not #'worth pool))))
+            ;; outsiders fill only what the former members left short: enough of them is enough
+            (ask (remove-if-not #'worth pool) (lambda () (seats)))))
         (let ((seats (seats)))
           (unless seats
             (if (null (former-live))

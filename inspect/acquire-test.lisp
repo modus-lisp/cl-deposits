@@ -269,8 +269,14 @@
          (outs (loop for i from 50 below 54 collect (nd:node-pubkey (add-outsider w i)))))
     (sb-int:encapsulate 'nd:add-member 'seen (lambda (fn n rec k &rest r) (when (eq n win) (push k asked)) (apply fn n rec k r)))
     (unwind-protect (nd::drive-acquisition-rotations win) (sb-int:unencapsulate 'nd:add-member 'seen))
-    (check-equal "one seat is short, and the four strangers with collateral are asked in the same pass"
-                 (count-if (lambda (k) (member k asked :test #'equalp)) outs) 4)
+    ;; (inline, as a test drives it, they are asked in turn and the asking stops at the one that fills
+    ;; the seat; the daemon asks them on threads of their own and stops waiting then: the gate
+    ;; "a pass returns when the seats are filled")
+    (check-equal "one seat is short: strangers with collateral are asked in this pass, until one fills it"
+                 (and (plusp (count-if (lambda (k) (member k asked :test #'equalp)) outs))
+                      (= 1 (count-if (lambda (m) (member (lg:member-pubkey m) outs :test #'equalp))
+                                     (lg:ledger-next-quorum-members (nd:record-ledger (winner-fork w win))))))
+                 t)
     (drive-all w 5)
     (check-equal "one of them is seated" (and (settled-p w win) (strangers-in (seated w win) outs)) 1)))
 
@@ -704,9 +710,102 @@
     (dolist (m formers)
       (let ((before (length (nd::forks-of m (w-id w)))))
         (check-equal "no dispute is entered" (nd:dispute-expired-quorums m :grace 3) nil)
-        (check-equal "and no fork made" (length (nd::forks-of m (w-id w))) before)))
+        (check-equal "and no fork made" (length (nd::forks-of m (w-id w))) before)
+        ;; nor on being told: by a QuorumExpired proof, which anyone can broadcast
+        (let* ((chain (nd::find-fork m (w-id w) (nd:node-pubkey win))) (seq (lg:ledger-sequence (nd:record-ledger chain))))
+          (check "told to, it refuses" (null (nd:enter-dispute m chain seq :reason "quorum_expired" :anchor-block-height *height*)))
+          (check-equal "and still no fork made" (length (nd::forks-of m (w-id w))) before)
+          ;; what the winner is proven to have done is disputed as before
+          (let ((f (nd:enter-dispute m chain seq :reason "unhonoured_obligation" :fraud-proof-hash (u:sha256 (hx "07")))))
+            (check "a proven fault of the winner still is disputed"
+                   (and f (equal (op:field (nth-value 1 (nd::fork-op f :dispute-enter)) :reason) "unhonoured_obligation")))
+            ;; there is no vault to take: it is entered, and that is all (no arm, no reveal, no pledge)
+            (incf *height* 10)
+            (dotimes (i 4) (ignore-errors (nd:drive-disputes m)))
+            (when f (check-equal "and nothing is signed after it" (lg:ledger-sequence (nd:record-ledger f)) (1+ seq)))))))
     (let ((l (nd:record-ledger (winner-fork w win))))
       (check "the winner's chain has no quorum of its own, and still names the ended one's expiry"
              (and (null (lg:ledger-quorum-members l)) (lg:ledger-quorum-at-fork l) (< (lg:ledger-quorum-expiry l) *height*))))))
+
+;; What a member answered, when it is no, and who may say so for it (DEP-05 §Consent).
+(with-gate ("consent: a member's own no is taken at once, anyone else's not at all, and silence costs one wait")
+  (let* ((w (acquired-world "says-no")) (win (winner w)) (f (winner-fork w win)) (m (first (remove win (rest (w-nodes w)))))
+         (mk (nd:node-pubkey m)) (at (nd::node-member-ledger-hex m)) (tried 0)
+         (stranger (w:nostr-keypair (tk 6666666666666666))) (asks '()))
+    (labels ((answer (who event error &optional delegation)
+               (let ((e (w:response-event who (cl-nostr.event:event-id event) (w:event-ledger-id event) nil :error error)))
+                 (nd::handle-response win (if delegation
+                                              (cl-nostr.event:build-event who (cl-nostr.event:event-kind e) (w:json (let ((o (w:parse-json (cl-nostr.event:event-content e)))) (setf (gethash "delegation" o) delegation) o))
+                                                              :tags (cl-nostr.event:event-tags e))
+                                              e))))
+             (word (signer delegate ledger)       ; kind 9115: SIGNER says DELEGATE answers for LEDGER
+               (let ((now (- (get-universal-time) 2208988800)))
+                 (w:parse-json (cl-nostr.event:event->json (cl-nostr.event:build-event signer nd::+kind-responder-delegation+ "" :created-at now
+                                                                      :tags (list (list "d" ledger) (list "p" (cl-nostr.keys:public-hex delegate))
+                                                                                        (list "expiration" (princ-to-string (+ now 3600)))))))))
+             (ask (handler &key (timeout 4) (ledgers (list at (u:bytes->hex (u:sha256 (hx "beef"))))))
+               (setf tried 0 asks '())
+               (sb-int:encapsulate 'nd::member-ledgers 'two (lambda (fn n rec k &rest r) (declare (ignore fn n rec k r)) ledgers))
+               (sb-int:encapsulate 'nd:add-member 'seen (lambda (fn &rest r) (incf tried) (apply fn r)))
+               (sb-int:encapsulate 'nd::handle-consent 'no
+                                   (lambda (fn node event params) (if (eq node m) (progn (push event asks) (funcall handler fn node event params)) (funcall fn node event params))))
+               (let ((t0 (get-internal-real-time)))
+                 (unwind-protect (let ((nd::+consent-timeout+ timeout)) (nd::ask-consents win f (list mk)))
+                   (dolist (x '((nd::member-ledgers two) (nd:add-member seen) (nd::handle-consent no))) (sb-int:unencapsulate (first x) (second x))))
+                 (/ (- (get-internal-real-time) t0) internal-time-units-per-second)))
+             (staged () (and (member mk (lg:ledger-next-quorum-members (nd:record-ledger f)) :key #'lg:member-pubkey :test #'equalp) t)))
+      (let ((took (ask (lambda (fn node event params) (declare (ignore fn node params)) (answer (nd::node-keypair m) event "member policy: no")))))
+        (check "its own no ends the ask at once" (< took 1.5))
+        (check-equal "and is not asked again at its other ledger" (list tried (staged)) '(1 nil)))
+      (let ((took (ask (lambda (fn node event params) (declare (ignore fn node params)) (answer (nd::node-keypair m) event "we do not operate ledger x")))))
+        (check "told that it does not operate the ledger, we go to the next at once" (< took 1.5))
+        (check-equal "the next was tried" (list tried (staged)) '(2 nil)))
+      (let ((took (ask (lambda (fn node event params) (declare (ignore fn node params))
+                         (answer stranger event "no" (word (nd::node-keypair m) stranger (w:event-ledger-id event)))))))
+        (check "a no signed by the member's delegate is the member's" (and (< took 1.5) (= tried 1))))
+      (let ((took (ask (lambda (fn node event params) (declare (ignore fn node params))
+                         (answer stranger event "no") (answer stranger event "no" (word stranger stranger (w:event-ledger-id event))))
+                       :timeout 2)))
+        (check "a stranger's no, or one it vouches for itself, ends no wait" (and (>= took 1.9) (= tried 2)))
+        (check "a member that says nothing is waited for once over, however many its ledgers" (< took 3.5)))
+      (ask (lambda (fn node event params)
+             (answer stranger event "no")
+             (bt:make-thread (lambda () (sleep 1) (funcall fn node event params)))))
+      (check "and the consent that follows a stranger's no is taken" (staged)))))
+
+(with-gate ("consent: a pass returns when the seats are filled, and a consent that comes late changes nothing")
+  ;; regtest 1216-smoke4: three seats were filled and the pass still waited the whole consent timeout
+  ;; for candidates that never answered, 29 of the 72 blocks the winner of 1108010e had.
+  (flet ((slowly (seconds who) (lambda (fn node event params) (when (member node who) (sleep seconds)) (funcall fn node event params)))
+         (staged-p (f n) (member (nd:node-pubkey n) (lg:ledger-next-quorum-members (nd:record-ledger f)) :key #'lg:member-pubkey :test #'equalp)))
+    (let* ((w (acquired-world "filled")) (fast (add-outsider w 50)) (slow (add-outsider w 51)) (win (winner w)) (f (winner-fork w win))
+           (t0 (get-internal-real-time)))
+      (sb-int:encapsulate 'nd::handle-consent 'slow (slowly 3 (list slow)))
+      (unwind-protect
+           (let ((nd::*acquisition-async* t))
+             (nd::ask-consents win f (list (nd:node-pubkey fast) (nd:node-pubkey slow)) (lambda () (staged-p f fast)))
+             (check "it returns once the seat is filled, not when the slow one answers"
+                    (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 2.5))
+             (check "the quick one is staged and the slow one is not" (and (staged-p f fast) (not (staged-p f slow))))
+             (let ((seq (lg:ledger-sequence (nd:record-ledger f))))
+               (sleep 4)
+               (check "the late consent records nothing: no member, no update"
+                      (and (not (staged-p f slow)) (= seq (lg:ledger-sequence (nd:record-ledger f)))))))
+        (sb-int:unencapsulate 'nd::handle-consent 'slow)))
+    ;; with nothing to say the seats are filled, everyone asked is waited for, as before
+    (let* ((w (acquired-world "unfilled")) (fast (add-outsider w 50)) (slow (add-outsider w 51)) (win (winner w)) (f (winner-fork w win)))
+      (sb-int:encapsulate 'nd::handle-consent 'slow (slowly 2 (list slow)))
+      (unwind-protect (let ((nd::*acquisition-async* t)) (nd::ask-consents win f (list (nd:node-pubkey fast) (nd:node-pubkey slow))))
+        (sb-int:unencapsulate 'nd::handle-consent 'slow))
+      (check "both are staged" (and (staged-p f fast) (staged-p f slow))))
+    ;; former members keep their priority: outsiders are asked only once the former members' round is over
+    (let* ((w (acquired-world "former-first")) (outs (list (add-outsider w 50) (add-outsider w 51))) (win (winner w)) (f (winner-fork w win))
+           (formers (remove win (rest (w-nodes w)))) (seats nil))
+      (sb-int:encapsulate 'nd::handle-consent 'slow (slowly 2 (list (first formers))))
+      (unwind-protect (let ((nd::*acquisition-async* t)) (setf seats (nd::stage-quorum win f nd::*acquisition-consent-margin* 60000)))
+        (sb-int:unencapsulate 'nd::handle-consent 'slow))
+      (check-equal "a slow former member is seated before any quick outsider: both of them, and one outsider"
+                   (list (strangers-in seats (mapcar #'nd:node-pubkey formers)) (strangers-in seats (mapcar #'nd:node-pubkey outs)))
+                   '(2 1)))))
 
 (report)
