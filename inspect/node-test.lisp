@@ -3669,6 +3669,42 @@
                    (some (lambda (m) (some (lambda (l) (search "no judge can answer" l)) (nd:node-log m))) (list b c d)))))))))
 
 
+;;; Our ladder and another disputant's confiscation spend the same vault.  Once theirs is in a block
+;;; none of our rungs can be, so "until a rung of ours confirms" never ends: every pass sent one for
+;;; the chain to refuse.  Theirs is final only with the confirmations asked of a vault (6 / 3 / 1).
+(with-gate ("confiscation ladder: not sent while another's confiscation is in a block, let go once that is settled")
+  (let* ((seen (make-hash-table :test #'equalp)) (sent '())
+         (n (nd:make-node :priv (tk 77777777777777777779) :bus (bus:make-mock-bus) :height-fn (lambda () 100)
+                          :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (and (eql vout 0) (gethash txid seen)))
+                          :broadcast-fn (lambda (b) (push b sent) t)))
+         (deep (nd::acquisition-min-confs n)) (id (make-string 64 :initial-element #\a)) (key (cons (nd:node-pubkey n) id))
+         (txs (loop for fee in '(0 300 900) collect (nd::unsigned-spend (list (list (u:sha256 (hx "a1")) 0)) (list (cons (- 40000 fee) (hx "5120aa"))) 0)))
+         (ours (subseq txs 0 2)) (theirs (third txs)))
+    (flet ((confs (tx c) (if c (setf (gethash (btx:tx-txid tx) seen) (list :value-sats 39100 :confirmations c)) (remhash (btx:tx-txid tx) seen)))
+           (bump (landed) (setf sent '()) (let ((i (nd::bump-confiscation n id landed))) (list i (length sent))))
+           (held () (and (gethash key nd::*confiscation-ladders*) t)))
+      (unwind-protect
+           (progn
+             (setf (gethash key nd::*confiscation-ladders*) (list ours 100))
+             (check "the network asks more than one confirmation of a vault here" (> deep 1))
+             (check-equal "nothing on chain: our rung is sent" (bump nil) '(0 1))
+             (confs theirs 0)
+             (check-equal "theirs only in the mempool: ours is still sent" (bump theirs) '(0 1))
+             (confs theirs 1)
+             (check-equal "theirs in a block: nothing is sent" (bump theirs) '(nil 0))
+             (check "and ours is kept" (held))
+             (confs theirs nil)
+             (check-equal "theirs reorganised out: ours is sent again" (bump nil) '(0 1))
+             (confs (first ours) 1)
+             (check-equal "our own rung in a block: nothing is sent" (bump (first ours)) '(nil 0))
+             (check "and the ladder is kept" (held))
+             (confs (first ours) nil) (confs theirs (1- deep)) (bump theirs)
+             (check "theirs one short of settled: ours is kept" (held))
+             (confs theirs deep)
+             (check-equal "theirs settled: nothing is sent" (bump theirs) '(nil 0))
+             (check "and ours is let go" (not (held))))
+        (remhash key nd::*confiscation-ladders*)))))
+
 (with-gate ("nodes: a confiscation rebuild that finds nothing is not repeated until the arms change")
   ;; regtest 1119-185830: cld364's spent-vault forks each spent 4-13 s rebuilding (every shape x
   ;; tier x armer subset) on a node's first passes.  A miss on a spent vault is final for the arms

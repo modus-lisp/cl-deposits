@@ -55,6 +55,10 @@
   ((detail :initarg :detail :reader detail))
   (:report (lambda (c s) (format s "node: ~a" (detail c)))))
 (defun fail (fmt &rest args) (error 'node-error :detail (apply #'format nil fmt args)))
+(define-condition consent-refused (node-error) ()
+  (:documentation "A member answered a consent request, and the answer was no.  Not signalled for a
+   member that said nothing, or that it does not operate the ledger it was asked at: those are asked
+   at another of their ledgers (ASK-CONSENTS)."))
 
 (defparameter *cosign-timeout* 10 "Seconds to wait for a cosignature quorum.")
 (defparameter *cosign-response-seconds* 30
@@ -1843,10 +1847,12 @@
   "How much of the history a consent request carries: the reference's nostr client drops any
    event over 70 KB (~70 updates), and it needs LedgerOpen; the rest is gap-filled from the relay.")
 
-(defun add-member (node rec member-pubkey &key member-ledger-id (membership-blocks 4320) ruleset (min-fee-bps 0) (min-fee-fixed 0) (max-fee-period 2016) dispute-response-blocks dormancy-blocks dormancy-notice-blocks)
+(defun add-member (node rec member-pubkey &key member-ledger-id (membership-blocks 4320) ruleset (min-fee-bps 0) (min-fee-fixed 0) (max-fee-period 2016) dispute-response-blocks dormancy-blocks dormancy-notice-blocks within)
   "Ask MEMBER-PUBKEY to join REC's quorum; on consent, stage them with QuorumAddMember.
    The request is addressed (tag l) to MEMBER-LEDGER-ID — the member's own ledger —
-   as the reference does; its nodes only answer requests for ledgers they operate."
+   as the reference does; its nodes only answer requests for ledgers they operate.
+   WITHIN, when given, is called with the thunk that records the QuorumAddMember and decides whether
+   it runs: a caller that stopped waiting for this consent drops it whole (ASK-CONSENTS)."
   (let* ((until (+ (known-height node) membership-blocks))
          (ruleset (or ruleset (let ((l (record-ledger rec)))   ; DEP-18 §operator policy, LG:PROPOSED-RULESET
                                 (lg:proposed-ruleset (or (lg:ledger-active-ruleset l)
@@ -1864,35 +1870,53 @@
                                 "ledger_sequence" (lg:ledger-sequence (record-ledger rec))
                                 "chosen_ruleset" ruleset "min_fee_bps" min-fee-bps "min_fee_fixed" min-fee-fixed
                                 "max_fee_period" max-fee-period "membership_until" until))
-         ;; A member validates (the reference imports and gap-fills) before it
-         ;; answers: allow it well beyond a cosign round.
-         (responses (send-request node (or member-ledger-id (record-id-hex rec)) "consent_request" params
-                                  :timeout +consent-timeout+
-                                  :extra-tags (list (list "p" (x-hex member-pubkey)))))
+         (at (or member-ledger-id (record-id-hex rec)))
          (consent-ok (lambda (r)
                        ;; The reference signs Nostr events with a per-host delegate key, so
                        ;; the event pubkey says nothing; the consent signature does.
                        (let ((res (w:jget r "result")))
                          (and (w:jget r "success") res (w:jget res "consent_signature")
-                              (schnorr:schnorr-verify (up:x-only member-pubkey)
-                                                      (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") (node-pubkey node)
-                                                                   (ascii->bytes (record-id-hex rec))))
-                                                      (hex->bytes (w:jget res "consent_signature")))))))
+                              (ignore-errors
+                               (schnorr:schnorr-verify (up:x-only member-pubkey)
+                                                       (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") (node-pubkey node)
+                                                                    (ascii->bytes (record-id-hex rec))))
+                                                       (hex->bytes (w:jget res "consent_signature"))))))))
+         ;; What the member SAID, when that is no: an error signed by its key, or by one whose answer
+         ;; carries its delegation (DEP-04 §Delegated responders).  Anyone can answer a request, whose
+         ;; id is public; what nobody vouches for neither ends the wait nor speaks for the member.
+         (said (lambda (r)
+                 (let ((e (w:jget r "error")) (by (w:jget r "responder")))
+                   (and (stringp e) (plusp (length e)) (stringp by)
+                        (or (string-equal by (x-hex member-pubkey))
+                            (delegation-names-p (w:jget r "delegation") (x-hex member-pubkey) at by))
+                        e))))
+         ;; A member validates (the reference imports and gap-fills) before it
+         ;; answers: allow it well beyond a cosign round.
+         (responses (send-request node at "consent_request" params :timeout +consent-timeout+
+                                  :counts (lambda (r) (or (funcall consent-ok r) (funcall said r)))
+                                  :extra-tags (list (list "p" (x-hex member-pubkey)))))
          (r (find-if consent-ok responses)))
-    (unless r (fail "member ~a did not consent" (subseq (bytes->hex member-pubkey) 0 8)))
+    (unless r
+      (let* ((said (some said responses))
+             (who (subseq (bytes->hex member-pubkey) 0 8)))
+        (cond ((null said) (fail "member ~a did not answer" who))
+              ((search "do not operate" said) (fail "member ~a: ~a" who said))
+              (t (error 'consent-refused :detail (format nil "member ~a refused: ~a" who said))))))
     (let* ((res (w:jget r "result"))
            (consent (hex->bytes (w:jget res "consent_signature"))))
-      (append-operation node rec
-                        (%strip-nil-fields
-                                (list :type :quorum-add-member :quorum-member member-pubkey
-                                      :dormancy-blocks dormancy-blocks :dormancy-notice-blocks dormancy-notice-blocks
-                                      :quorum-member-signature consent
-                                      :member-ledger-id (or (w:jget res "member_ledger_id") member-ledger-id "")
-                                      :min-fee-bps min-fee-bps :min-fee-fixed min-fee-fixed :max-fee-period max-fee-period
-                                      :membership-until (w:jget res "membership_expires")
-                                      :dispute-response-blocks dispute-response-blocks
-                                      :member-response (let ((b (w:jget res "member_response"))) (and b (base64-decode b)))
-                                      :member-signature (let ((h (w:jget res "member_signature"))) (and h (hex->bytes h)))))))))
+      (flet ((record ()
+               (append-operation node rec
+                                 (%strip-nil-fields
+                                  (list :type :quorum-add-member :quorum-member member-pubkey
+                                        :dormancy-blocks dormancy-blocks :dormancy-notice-blocks dormancy-notice-blocks
+                                        :quorum-member-signature consent
+                                        :member-ledger-id (or (w:jget res "member_ledger_id") member-ledger-id "")
+                                        :min-fee-bps min-fee-bps :min-fee-fixed min-fee-fixed :max-fee-period max-fee-period
+                                        :membership-until (w:jget res "membership_expires")
+                                        :dispute-response-blocks dispute-response-blocks
+                                        :member-response (let ((b (w:jget res "member_response"))) (and b (base64-decode b)))
+                                        :member-signature (let ((h (w:jget res "member_signature"))) (and h (hex->bytes h))))))))
+        (if within (funcall within #'record) (record))))))
 
 (defun trim-staged (node rec)
   "DEP-11 §Rotating without a silent member: cut REC's staged (consenting) set to the quorum the
@@ -5827,7 +5851,7 @@
                      (note-dispute node id "our pledge no longer counts; waiting for collateral to re-arm"))))
               ((eq lstate :pending)
                ;; DEP-03 §Confiscation ladder: until a rung confirms, push the one the schedule names.
-               (let ((i (dstep :bump (bump-confiscation node id))))
+               (let ((i (dstep :bump (bump-confiscation node id conf))))
                  (when (and i (plusp i)) (note-dispute node id "confiscation unconfirmed; broadcast rung ~a" i)))
                (cond ((< (dstep :conf-depth (confiscation-depth node conf)) +reveal-depth+)
                       ;; DEP-06 Phase 3: reveal once a rung confirms, and deep enough that a reorg
@@ -7303,14 +7327,29 @@
              (or (= lvs new-lvs) (and (< lvs qb) (punitive-fork-carries-p lvs qb new-lvs)))
              fork)))))
 
+(defun unseated-custodian-p (rec seq)
+  "At SEQ the ledger of REC's chain was held by a custodian that had begun no quorum: its latest
+   DisputeAcquire up to there has no QuorumBegin after it (deposits-rust forks_past_custody_change)."
+  (let ((acquired (record-latest rec :dispute-acquire :below (1+ seq))))
+    (and acquired
+         (let ((begun (record-latest rec :quorum-begin :below (1+ seq))))
+           (or (null begun) (< (up:update-seq begun) (up:update-seq acquired)))))))
+
 (defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "ENTER-DISPUTE, under its lock."
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
   ;; end (its lottery, and any re-arm round, are what remain).  A restart forgot this: its forks
   ;; had yielded, so the ledger looked undisputed and expired, and the node opened a second
   ;; dispute on the dead vault (signet soak 2026-11-07, 751e6951).
-  (when (reserves-confiscated-p node rec)
+  ;; Not so of a custodian yet to begin a quorum: the vault confiscated was its predecessor's, and what
+  ;; the custodian is proven to have done is disputed all the same (DEP-06 proof 11, §Phase 4).
+  (when (and (reserves-confiscated-p node rec) (not (unseated-custodian-p rec last-valid-seq)))
     (note-dispute node (record-id-hex rec) "not disputing (~a): its vault was confiscated" reason)
+    (return-from %enter-dispute nil))
+  ;; Whoever asks (our sweep, a QuorumExpired proof anyone can broadcast): an expiry dispute needs a
+  ;; quorum of the operator's own that lapsed, and a custodian yet to begin one has none (DEP-06 §Phase 4).
+  (when (and (expiry-reason-p reason) (not (lg:ledger-expiry-ground-p (record-ledger rec))))
+    (note-dispute node (record-id-hex rec) "not disputing (~a): its custodian has begun no quorum to lapse" reason)
     (return-from %enter-dispute nil))
   ;; DEP-06 §Enter, whatever the caller: never a fork of a ledger we operate (its current operator
   ;; key is ours) or on a proof against us.  Every caller already asks (not record-owned-p) and
@@ -8734,17 +8773,25 @@
   "DEP-03: the rung a holder broadcasts while none has confirmed, min(n - 1, (tip - h_c) / 6)."
   (max 0 (min (1- n) (floor (- height h-c) 6))))
 
-(defun bump-confiscation (node id-hex)
+(defun bump-confiscation (node id-hex &optional landed)
   "Broadcast the rung of our assembled confiscation of ID-HEX that the schedule names (a BIP-125
-   replacement of the one below), while no rung has confirmed.  Returns the rung index, or NIL."
-  (destructuring-bind (&optional rungs h-c) (gethash (cons (node-pubkey node) id-hex) *confiscation-ladders*)
-    (when (and rungs (node-chain-fn node) (not (confiscation-held-p node id-hex))
-               (notany (lambda (r) (let ((info (funcall (node-chain-fn node) (btx:tx-txid r) 0)))
-                                     (and info (plusp (or (getf info :confirmations) 0)))))
-                       rungs))
-      (let ((i (ladder-rung-due (length rungs) h-c (height node))))
-        (broadcast node (nth i rungs))
-        i))))
+   replacement of the one below), while no rung has confirmed.  Returns the rung index, or NIL.
+   LANDED is the confiscation on chain (FORK-LOTTERY's), ours or another disputant's.  In a block,
+   it has spent the vault and nothing is sent; with the confirmations a QuorumBegin's spend is asked
+   for, our ladder is let go; a reorganisation that takes it out before that lets ours in again."
+  (let ((key (cons (node-pubkey node) id-hex)))
+    (destructuring-bind (&optional rungs h-c) (gethash key *confiscation-ladders*)
+      (let ((deep (if (and rungs landed) (confiscation-depth node landed) 0)))
+        (cond ((plusp deep)
+               (when (>= deep (acquisition-min-confs node)) (remhash key *confiscation-ladders*))
+               nil)
+              ((and rungs (node-chain-fn node) (not (confiscation-held-p node id-hex))
+                    (notany (lambda (r) (let ((info (funcall (node-chain-fn node) (btx:tx-txid r) 0)))
+                                          (and info (plusp (or (getf info :confirmations) 0)))))
+                            rungs))
+               (let ((i (ladder-rung-due (length rungs) h-c (height node))))
+                 (broadcast node (nth i rungs))
+                 i)))))))
 
 (defun confiscate (node id-hex &key respectful fee)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
@@ -10320,6 +10367,8 @@
   (let ((ledger (record-ledger rec)))
     (and (not (record-owned-p rec)) (not (record-fork-p rec))
          (lg:ledger-quorum-expiry ledger) (> h (+ (lg:ledger-quorum-expiry ledger) grace))
+         ;; never the expiry a custodian inherited and has not replaced (DEP-06 §Phase 4)
+         (lg:ledger-expiry-ground-p ledger)
          (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
          (not (live-fork node (record-id-hex rec) (node-pubkey node))))))
 
