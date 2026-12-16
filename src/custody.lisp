@@ -87,12 +87,22 @@
                                          (equalp (up:chain-hash p) (up:update-prev-hash u))))
                         updates))))))
 
+(defun ledger-open-in (updates)
+  "The update of UPDATES that opens their ledger: a LedgerOpen at sequence 0, signed by the
+   operator it names, whose fields derive the ledger id it carries.  Nobody else can make one
+   under that id.  NIL when UPDATES holds none."
+  (find-if (lambda (u) (and (zerop (up:update-seq u)) (up:authentic-p u) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates))
+
 (defun custody-of (updates &key (binds (constantly t)))
   "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
-   its sequence 0.  A custody change counts once it is complete (%COMPLETES-P); before that the
+   its LedgerOpen.  A custody change counts once it is complete (%COMPLETES-P); before that the
    dispute the acquire ends is still the current one.  BINDS, of (acquire vaults claim-txid), judges
-   each acquire that would move custody."
-  (let ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates)))
+   each acquire that would move custody.
+   The first operator is the signer of the LedgerOpen the ledger id derives from, and of nothing
+   else: anyone can sign an update at sequence 0 under any ledger's id and publish it, and taking
+   the first operator from that one judged honest confiscation signers by a stranger's chain
+   (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
+  (let ((open (ledger-open-in updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
             (acquires (sort (copy-list (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash))

@@ -2874,12 +2874,23 @@
   (note-cosigned node rec (1- (up:update-seq update)))
   :held)
 
+(defun parity-copy-p (ledger update)
+  "UPDATE names a key that is one LEDGER seats (its operator, a member of its quorum or of the next)
+   but for the parity byte: a copy someone altered (PARITY-COPIES), never an update of its own."
+  (let ((seated (cons (lg:ledger-operator-key ledger)
+                      (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger))))))
+    (flet ((altered (k) (some (lambda (s) (and s (not (equalp s k)) (equalp (subseq s 1) (subseq k 1)))) seated)))
+      (or (altered (up:update-operator-id update))
+          (some (lambda (c) (altered (up:cosig-pubkey c))) (up:update-cosignatures update))))))
+
 (defun hold-update (node rec update)
   (let ((key (record-id-hex rec)) (table (node-early node)))
-    (unless (record-fork-p rec)
+    ;; Not a parity copy, and the same update only once, by its whole encoding: held by chain
+    ;; hash, a copy that came first was all that was replayed when the gap closed.
+    (unless (or (record-fork-p rec) (parity-copy-p (record-ledger rec) update))
       (sb-ext:with-locked-hash-table (table)
         (let ((held (gethash key table)))
-          (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
+          (unless (find (up:encode-update update) held :key #'up:encode-update :test #'equalp)
             (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
               (setf (gethash key table) (subseq l 0 (min *early-max* (length l)))))))))))
 
@@ -6006,6 +6017,19 @@
 
 (defparameter +chain-max-exclusions+ 64)
 
+(defun parity-copies (updates)
+  "chain hash -> the updates of UPDATES that share it, where more than one distinct update does.
+   The parity byte of an update's operator key and of its cosigners' keys is in no hash and under
+   no signature: a copy with one flipped has the update's content hash and chain hash and
+   verifies, but names a key nobody seated.  Whoever keeps, bans or deduplicates by hash lets the
+   copy stand in for the update (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
+  (let ((groups (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)))
+    (dolist (u updates)
+      (let ((k (up:encode-update u)))
+        (unless (gethash k seen) (setf (gethash k seen) t) (push u (gethash (up:chain-hash u) groups)))))
+    (maphash (lambda (h us) (if (rest us) (setf (gethash h groups) (reverse us)) (remhash h groups))) groups)
+    groups))
+
 (defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p))
   "The ledger ID-HEX as UPDATES prove it: (values ledger chain), the fold and the updates of the
    best valid chain from the LedgerOpen that derives the id; or (values NIL NIL why).  AUTHENTIC
@@ -6013,15 +6037,24 @@
   (let* ((id (hex->bytes id-hex))
          (mine (remove-if-not (lambda (u) (and (equalp (up:update-ledger-id u) id) (funcall authentic u))) updates))
          (open (find-if (lambda (u) (fr:update-opens-ledger-p u id)) mine))
-         (banned (make-hash-table :test #'equalp)))
+         (banned (make-hash-table :test #'equalp))
+         (copies (parity-copies mine)))
     (unless open
       (return-from verified-ledger
         (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" (length mine)))))
     (loop for excluded from 0
           do (let ((ledger (lg:make-ledger)) (taken '()) (bad nil))
                (dolist (u (best-chain mine banned (up:update-operator-id open)))
-                 (let ((why (handler-case
-                                (or (chain-may-follow ledger (and taken (up:update-operator-id (first taken))) u)
+                 ;; Where the state refuses U's signers, a copy of U with other parity bytes is
+                 ;; asked in its place (PARITY-COPIES): the refusal that stands is of them all.
+                 (let* ((after (and taken (up:update-operator-id (first taken))))
+                        (u (if (ignore-errors (null (chain-may-follow ledger after u)))
+                               u
+                               (or (find-if (lambda (c) (ignore-errors (null (chain-may-follow ledger after c))))
+                                            (gethash (up:chain-hash u) copies))
+                                   u)))
+                        (why (handler-case
+                                (or (chain-may-follow ledger after u)
                                     (up:header-violation (first taken) u (lg:signed-header-applies-p ledger u))
                                     (cf:violation ledger (op:decode-operation (up:update-message u)) (up:update-block-height u))
                                     (progn (lg:apply-update ledger u) nil))
@@ -6077,17 +6110,20 @@
                                                      :tags (list (cons "d" (list (subseq ledger-id-hex 0 16))))
                                                      :since (and had (max 0 (- (car had) 60))))))
              (seen (let ((h (make-hash-table :test #'equalp)))
-                     (dolist (u (cdr had) h) (setf (gethash (up:chain-hash u) h) t))))
+                     (dolist (u (cdr had) h) (setf (gethash (up:encode-update u) h) t))))
+             ;; by the whole encoding, never by a hash (PARITY-COPIES): kept by chain hash, a copy
+             ;; that came first kept the update out, and the wallet stopped short of the tip
              (updates (append (cdr had)
                               (loop for e in events for u = (ignore-errors (w:event->update e))
-                                    when (and u (not (gethash (up:chain-hash u) seen)))
-                                      do (setf (gethash (up:chain-hash u) seen) t) and collect u)))
+                                    for k = (and u (up:encode-update u))
+                                    when (and u (not (gethash k seen)))
+                                      do (setf (gethash k seen) t) and collect u)))
              (checked (wallet-checked wal)))
         (setf (gethash ledger-id-hex (wallet-read wal))
               (cons (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0)) updates))
         (multiple-value-bind (ledger chain why)
             (verified-ledger updates ledger-id-hex
-                             :authentic (lambda (u) (let ((h (up:chain-hash u)))
+                             :authentic (lambda (u) (let ((h (up:encode-update u)))
                                                       (or (gethash h checked)
                                                           (and (up:authentic-p u) (setf (gethash h checked) t))))))
           (setf known
@@ -8683,7 +8719,7 @@
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
    chain its state is taken from a checkpoint instead of replayed."
   (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
-         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
+         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)) (up:authentic-p u))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
          (custody (custody-of updates))
          (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))

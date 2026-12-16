@@ -1,0 +1,211 @@
+;;; What is read from a set of updates anyone can add to (review of 2026-12-16).
+;;;
+;;; 1. A stranger's update at sequence 0.  Anyone can sign an update at sequence 0 under any
+;;;    ledger's id and publish it.  CUSTODY-OF took the ledger's first operator from whichever
+;;;    sequence-0 update came first, so with that one event on the relay an honest confiscation
+;;;    no longer rebuilt, its challenge was never answered, and its signers were convicted.
+;;; 2. A parity copy.  The parity byte of an update's operator key and of its cosigners' keys is
+;;;    in no hash and under no signature: a copy with one flipped has the update's content hash
+;;;    and chain hash and verifies, but names a key nobody seated.  Kept, banned or deduplicated
+;;;    by hash, the copy stood in for the update: a reader's chain and a wallet stopped short.
+;;;
+;;; Vector inspect/vectors/reader_poison.json, shared with deposits-rust
+;;; (deposits-node/tests/reader_poison.rs).  CL_DEPOSITS_WRITE_READER_POISON_VECTORS=1 rewrites it.
+(in-package #:cl-deposits.test)
+(load "inspect/acquire-world.lisp")
+
+(defun strangers-seq0 (id-hex)
+  "An authentic update at sequence 0 under ID-HEX, by a key nobody knows."
+  (let* ((k (w:even-y-privkey (tk 424242424242424242)))
+         (u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id (u:hex->bytes id-hex) :seq 0
+                                   :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)
+                                   :block-height 1 :block-hash (u:sha256 (hx "01"))
+                                   :message (op:encode-operation (list :type :deposit-close :deposit-id (op:deposit-id "pk(x)"))))))
+    (up:sign-operator u k)
+    (assert (up:authentic-p u))
+    u))
+
+(defun publish-as-stranger (w u &optional (at 1000))
+  (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair (tk 424242424242424242)) u :created-at at)))
+
+(defun flip33 (k) (let ((c (copy-seq k))) (setf (aref c 0) (logxor 1 (aref c 0))) c))
+(defun copy-up (u) (up:decode-update (up:encode-update u)))
+(defun parity-copies-of (u)
+  "Every copy of U that differs from it only in parity bytes and still verifies, as off the wire."
+  (let ((n (length (up:update-cosignatures u))) (out '()))
+    (loop for mask from 1 below (ash 1 (1+ n))
+          do (let ((c (copy-up u)))
+               (when (logbitp 0 mask) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c))))
+               (loop for x in (up:update-cosignatures c) for i from 1
+                     when (logbitp i mask) do (setf (up:cosig-pubkey x) (flip33 (up:cosig-pubkey x))))
+               (let ((c (ignore-errors (copy-up c))))
+                 (when (and c (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash u))
+                            (not (equalp (up:encode-update c) (up:encode-update u))))
+                   (push c out)))))
+    (nreverse out)))
+
+(defun chain-case (name)
+  "(values id-hex updates) of verified_chain.json's case NAME."
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
+         (c (find name (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=)))
+    (values (gethash "ledger_id" c) (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)))))
+
+(defun chain= (a b) (equalp (mapcar #'up:encode-update a) (mapcar #'up:encode-update b)))
+
+;;; 1. The stranger's sequence 0.
+
+(with-gate ("a stranger's sequence 0 on the relay: the dispute runs, and an honest confiscation signer is not convicted")
+  ;; a live dispute, the event on the relay before the confiscation
+  (let ((w (acquired-world "rp-live" :before-confiscation (lambda (w ms) (declare (ignore ms)) (publish-as-stranger w (strangers-seq0 (w-id w)))))))
+    (check "the vault is confiscated and a member wins it" (winner w)))
+  ;; the confiscation is honest and confirmed; a lapsed challenge of it names a signer
+  (let* ((w (acquired-world "rp-verdict")) (id (w-id w)) (win (winner w))
+         (claim (op:field (op:update-op (nd::record-latest (winner-fork w win) :dispute-acquire)) :claim-txid))
+         (conf (first (gethash (btx:txin-prev-hash (elt (btx:tx-inputs (first (gethash claim (w-txs w)))) 0)) (w-txs w))))
+         (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (real (w-block h)) (late (u:sha256 (hx "1a7e")))
+         (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u))))
+                        (btx:tx-inputs conf)))
+         (judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
+                              :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
+                              :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                              :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout))
+                              :output-in-block (w-output w)))
+         (signer (find-if (lambda (m) (member (up:x-only (nd:node-pubkey m)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
+         (accuser (w:even-y-privkey (tk 77777777777777777771)))
+         (challenge (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5")) :seq 7 :prev-hash (u:sha256 (hx "7e"))
+                                                    :block-height 1 :block-hash (u:sha256 (hx "02"))
+                                                    :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id)
+                                                                                        :challenged-txid (btx:tx-txid conf) :challenged-anchor (rot:anchor-of conf))))))
+                      (up:sign-operator u accuser) u))
+         (proof (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) 4 conf prevouts real
+                                                        :challenge-update challenge :lapse-block-hash late)))
+    (flet ((verdict () (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*) (clrhash (nd::node-vault-spend-verdicts judge))
+             (multiple-value-list (nd::vault-spend-proof-verdict judge proof))))
+      (check "an honest signer was picked" signer)
+      (check-equal "the relay clean: the proof against the signer fails, the spend is answered" (verdict) '(nil "the spend is answered"))
+      (publish-as-stranger w (strangers-seq0 id) 500)
+      (check-equal "the stranger's event on the relay, older than everything: the same verdict" (verdict) '(nil "the spend is answered"))
+      (let* ((ups (nd::ledger-updates-from-relays judge id)) (z (strangers-seq0 id)))
+        (check "the relay now returns the stranger's update" (find (up:encode-update z) ups :key #'up:encode-update :test #'equalp))
+        (dolist (order (list (cons z (remove (up:encode-update z) ups :key #'up:encode-update :test #'equalp)) (append ups (list z))))
+          (check "custody is the same wherever the stranger's update stands"
+                 (equalp (nd::custody-operator (nd::custody-of order))
+                         (nd::custody-operator (nd::custody-of (remove (up:encode-update z) ups :key #'up:encode-update :test #'equalp))))))
+        (check "alone it is nobody's ledger" (null (nd::custody-of (list z))))))))
+
+;;; 2. Parity copies.
+
+(with-gate ("a copy with a parity byte flipped hides no update: a reader's chain, a wallet, a replica")
+  (let ((cosigner-copies 0))
+    (dolist (name '("the lock a majority cosigned, among the forged ones" "a ledger a member disputed and acquired"))
+      (multiple-value-bind (id us) (chain-case name)
+        (multiple-value-bind (l chain) (nd:verified-ledger us id)
+          (check (format nil "~a: the chain is read" name) l)
+          (let ((tip (lg:ledger-sequence l)) (operator (lg:ledger-operator-key l)) (every '()) (bad '()))
+            (dolist (u chain)
+              (dolist (f (parity-copies-of u))
+                (push f every)
+                (when (equalp (up:update-operator-id f) (up:update-operator-id u)) (incf cosigner-copies))
+                (dolist (order (list (cons f us) (append us (list f))))
+                  (multiple-value-bind (l2 c2) (nd:verified-ledger order id)
+                    (unless (and l2 (chain= c2 chain) (equalp (lg:ledger-operator-key l2) operator))
+                      (push (list :reader (up:update-seq u) (and l2 (lg:ledger-sequence l2))) bad))))
+                ;; off a relay, as a wallet reads: the copy older than the update, and newer
+                (dolist (at '(500 2000))
+                  (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242))))
+                    (dolist (x us) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
+                    (bus:bus-publish bus (w:update-event pub f :created-at at))
+                    (multiple-value-bind (l3 c3) (nd:wallet-ledger (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id)
+                      (unless (and l3 (= (lg:ledger-sequence l3) tip) (chain= c3 chain) (equalp (lg:ledger-operator-key l3) operator))
+                        (push (list :wallet at (up:update-seq u) (and l3 (lg:ledger-sequence l3))) bad)))))))
+            (check (format nil "~a: every update has a copy" name) (>= (length every) (length chain)))
+            (check-equal (format nil "~a: no copy, first or last, changes what a reader or a wallet holds" name) bad '())
+            (multiple-value-bind (l4 c4) (nd:verified-ledger (append every us) id)
+              (check (format nil "~a: nor do all ~a copies at once, before the updates" name (length every))
+                     (and l4 (chain= c4 chain))))
+            ;; a wallet that read the copy first and the update on a later read
+            (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242)))
+                  (wal nil) (last (car (last chain))))
+              (setf wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus))
+              (dolist (x (butlast chain)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
+              (dolist (f (parity-copies-of last)) (bus:bus-publish bus (w:update-event pub f :created-at 1000)))
+              (let ((l5 (nd:wallet-ledger wal id)))
+                (check (format nil "~a: a wallet that has only copies of the tip is one short" name) (and l5 (= (lg:ledger-sequence l5) (1- tip)))))
+              (bus:bus-publish bus (w:update-event pub last :created-at (+ 10 (get-universal-time))))
+              (let ((l6 (nd:wallet-ledger wal id :refresh t)))
+                (check (format nil "~a: and takes the tip when it comes" name) (and l6 (= (lg:ledger-sequence l6) tip)))))))))
+    (check "a cosigner's copy was among them" (plusp cosigner-copies)))
+  ;; a replica: handed the copies and then the update; and behind, the relay holding both
+  (multiple-value-bind (id us) (chain-case "the lock a majority cosigned, among the forged ones")
+    (let ((chain (nth-value 1 (nd:verified-ledger us id))))
+      (loop for k from 1 below (length chain)
+            do (dolist (how (if (> k 1) '(:live :catch-up :held) '(:live :catch-up)))   ; held: past a replica that holds something
+                 (let* ((bus (bus:make-mock-bus))
+                        (d (nd:make-node :priv (tk 77777777777777777771) :bus bus :height-fn (lambda () 40)))
+                        (rec (nd::make-record :id-hex id :ledger (lg:make-ledger)))
+                        (pub (w:nostr-keypair (tk 4242424242424242)))
+                        (u (nth k chain)) (copies (parity-copies-of u)))
+                   (setf (gethash id (nd:node-ledgers d)) rec)
+                   (let ((nd::*replaying* t)) (dolist (x (subseq chain 0 (if (eq how :held) (1- k) k))) (nd::accept-update d rec x)))
+                   (ecase how
+                     (:live (dolist (x (append copies (list u))) (ignore-errors (nd::handle-update d (w:update-event pub x)))))
+                     (:catch-up (dolist (x (append copies (list u))) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
+                      (nd::catch-up d rec))
+                     ;; ahead of its predecessor: the copies and the update are held, then the gap closes
+                     (:held (dolist (x (append copies (list u))) (ignore-errors (nd::handle-update d (w:update-event pub x))))
+                      (ignore-errors (nd::handle-update d (w:update-event pub (nth (1- k) chain))))))
+                   (unless (and (= (lg:ledger-sequence (nd:record-ledger rec)) k) (null (gethash id (nd::node-refused d))))
+                     (check (format nil "a replica, ~a, takes seq ~a past its ~a copies (it is at ~a)" how k (length copies)
+                                    (lg:ledger-sequence (nd:record-ledger rec)))
+                            nil)))))
+      (check "a replica takes every update past its copies: live, by catch-up, and held ahead of a gap" t))))
+
+;;; The shared vector: sets of updates as a relay may return them, and what a reader holds.
+
+(defun poison-cases ()
+  (let ((out '()))
+    (dolist (name '("the lock a majority cosigned, among the forged ones" "a ledger a member disputed and acquired"))
+      (multiple-value-bind (id us) (chain-case name)
+        (let* ((chain (nth-value 1 (nd:verified-ledger us id)))
+               (z (strangers-seq0 id))
+               (copies (loop for u in chain append (parity-copies-of u))))
+          (loop for (what . set) in (list (cons "a stranger's update at sequence 0, first" (cons z us))
+                                          (cons "a stranger's update at sequence 0, last" (append us (list z)))
+                                          (cons "every parity copy of every update, first" (append copies us))
+                                          (cons "every parity copy of every update, last" (append us copies))
+                                          (cons "the stranger's update and every parity copy, first" (cons z (append copies us))))
+                do (push (list (format nil "~a: ~a" name what) id set chain) out)))))
+    (nreverse out)))
+
+(defun read-summary (id set)
+  "What a reader holds of ID from SET: (values chain-hex operator-hex tip custody-operator-hex)."
+  (multiple-value-bind (l chain) (nd:verified-ledger set id)
+    (values (mapcar (lambda (u) (u:bytes->hex (up:encode-update u))) chain)
+            (and l (u:bytes->hex (lg:ledger-operator-key l))) (and l (lg:ledger-sequence l))
+            (let ((c (nd::custody-of set))) (and c (u:bytes->hex (nd::custody-operator c)))))))
+
+(when (uiop:getenv "CL_DEPOSITS_WRITE_READER_POISON_VECTORS")
+  (with-open-file (o (vector-path "reader_poison.json") :direction :output :if-exists :supersede)
+    (write-string
+     (w:json
+      (w:json-object
+       "description" "What a reader takes from a set of updates anyone can add to (shared cl-deposits / deposits-rust; generated by cl-deposits, inspect/reader-poison-test.lisp, from verified_chain.json). updates: the set, in the order given (a reader must reach the same result in any order). A stranger's update at sequence 0 is authentic (signed by the key it names) and is not the LedgerOpen the ledger id derives from. A parity copy is an update with the parity byte of its operator key or of cosigner keys flipped: same content hash, same chain hash, signatures verify, but the key is not the seated one. Expected: chain (the verified chain, whole encodings: the genuine updates, never a copy), operator and tip of the verified ledger, custody_operator (the operator in force by the custody of the whole set)."
+       "cases" (coerce (loop for (name id set chain) in (poison-cases)
+                             collect (multiple-value-bind (hexes operator tip custody) (read-summary id set)
+                                       (assert (equal hexes (mapcar (lambda (u) (u:bytes->hex (up:encode-update u))) chain)))
+                                       (w:json-object "name" name "ledger_id" id
+                                                      "updates" (coerce (mapcar (lambda (u) (u:bytes->hex (up:encode-update u))) set) 'vector)
+                                                      "chain" (coerce hexes 'vector) "operator" operator "tip" tip "custody_operator" custody)))
+                       'vector)))
+     o)))
+
+(with-gate ("reader_poison.json: what a reader holds of each set")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "reader_poison.json")))))
+    (check-equal "ten cases" (length (gethash "cases" v)) 10)
+    (loop for c across (gethash "cases" v)
+          do (let ((set (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))))
+               (dolist (order (list set (reverse set)))
+                 (multiple-value-bind (hexes operator tip custody) (read-summary (gethash "ledger_id" c) order)
+                   (check (format nil "~a~a" (gethash "name" c) (if (eq order set) "" " (reversed)"))
+                          (and (equal hexes (coerce (gethash "chain" c) 'list)) (equal operator (gethash "operator" c))
+                               (eql tip (gethash "tip" c)) (equal custody (gethash "custody_operator" c))))))))))
