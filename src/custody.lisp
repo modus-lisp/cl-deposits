@@ -87,12 +87,32 @@
                                          (equalp (up:chain-hash p) (up:update-prev-hash u))))
                         updates))))))
 
+(defvar *synthetic-origin* nil
+  "For gates only, and never set outside them: shared vectors written before 2026-12-16 are chains
+   built with made-up keys and ledger ids, whose first update does not derive the id it carries.
+   With this set, a list that holds NO LedgerOpen deriving its id is read as it used to be, from
+   its first update at sequence 0; a list that holds one is always read from that one.  To be
+   removed with those vectors.")
+
+(defun ledger-open-in (updates)
+  "The update of UPDATES that opens their ledger: a LedgerOpen at sequence 0 by the operator it
+   names, whose fields derive the ledger id it carries.  Nobody else can be named by one under
+   that id (a copy of it with a forged signature names the same operator, so the signature is
+   not asked for here; who needs authentic updates filters them, CHAIN-OF).  NIL when UPDATES
+   holds none."
+  (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates)
+      (and *synthetic-origin* (find-if (lambda (u) (zerop (up:update-seq u))) updates))))
+
 (defun custody-of (updates &key (binds (constantly t)))
   "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
-   its sequence 0.  A custody change counts once it is complete (%COMPLETES-P); before that the
+   its LedgerOpen.  A custody change counts once it is complete (%COMPLETES-P); before that the
    dispute the acquire ends is still the current one.  BINDS, of (acquire vaults claim-txid), judges
-   each acquire that would move custody."
-  (let ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates)))
+   each acquire that would move custody.
+   The first operator is the signer of the LedgerOpen the ledger id derives from, and of nothing
+   else: anyone can sign an update at sequence 0 under any ledger's id and publish it, and taking
+   the first operator from that one judged honest confiscation signers by a stranger's chain
+   (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
+  (let ((open (ledger-open-in updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
             (acquires (sort (copy-list (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash))
@@ -119,6 +139,25 @@
                 (dolist (u fork) (setf (gethash (up:content-hash u) (span-fork s)) t))
                 (setf custody (append custody (list s))
                       acquires (remove-if-not (lambda (x) (> (up:update-seq x) (up:update-seq a))) acquires))))))))))
+
+(defvar *authentic-memo* (make-hash-table :test #'equalp :synchronized t)
+  "Whole encodings of updates found authentic (never a hash: PARITY-COPIES).")
+
+(defun authentic-memo-p (u)
+  "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."
+  (let ((k (up:encode-update u)))
+    (or (gethash k *authentic-memo*)
+        (when (up:authentic-p u)
+          (when (> (hash-table-count *authentic-memo*) 200000) (clrhash *authentic-memo*))
+          (setf (gethash k *authentic-memo*) t)))))
+
+(defun chain-of (updates)
+  "The updates of UPDATES (a relay's, every signer's, authentic or not) that are their ledger's own
+   chain: signed by the custodian of their part of it (CUSTODY-OF, from the LedgerOpen the id
+   derives from), and authentic.  What reads a ledger's operator, vault or quorum out of a set
+   anyone can add to reads it from this, never from the set."
+  (let ((custody (custody-of updates)))
+    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
 
 (defun settled-updates (updates binds)
   "UPDATES without what follows a DisputeAcquire that moved no custody (BINDS refused it, or another
