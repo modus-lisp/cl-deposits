@@ -2811,8 +2811,10 @@
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
    it took 3 s a time and put the replica lane into a spiral.
-   A window's are only the authentic ones: anyone can publish under the tag.  Who reads the
-   whole history judges each as it applies it."
+   Only the authentic ones (remembered, AUTHENTIC-MEMO-P): anyone can publish under the tag, and
+   an update with a junk signature naming an honest key as its signer changed a confiscation
+   judge's verdict (reader-poison gate, \"a junk-signed update on the relay\").  As deposits-rust's
+   fetchers (decode_authentic)."
   (let ((events (bus:bus-fetch (node-bus node)
                                (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
@@ -2832,7 +2834,7 @@
         (let* ((u (w:event->update e)) (k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
-                     (or (null from) (up:authentic-p u)))
+                     (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))
 
@@ -6287,15 +6289,24 @@
    ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
    delegate's responses (their \"delegation\"), never published.")
 
-(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x)
-  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement that DELEGATE-X answers
-   for LEDGER-ID-HEX."
-  (let ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation)))))
+(defparameter *delegation-max-validity* 86400 "The longest a responder delegation may say it is valid (seconds).")
+(defparameter *delegation-clock-tolerance* 300 "Clock difference allowed either way (seconds).")
+
+(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x &optional (now (- (get-universal-time) 2208988800)))
+  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement, valid at NOW (unix
+   seconds), that DELEGATE-X answers for LEDGER-ID-HEX.  It is valid from its created_at to its
+   expiration tag, which it must carry: a delegate key that leaked answers for the operator no
+   longer than that after the operator's node stops reissuing it."
+  (let* ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation))))
+         (from (and e (ev:event-created-at e)))
+         (until (and e (ignore-errors (parse-integer (ev:first-tag-value e "expiration"))))))
     (and e (eql (ev:event-kind e) +kind-responder-delegation+)
          (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
          (ev:valid-event-p e)
          (equal (ev:first-tag-value e "d") ledger-id-hex)
          (stringp (ev:first-tag-value e "p")) (string-equal (ev:first-tag-value e "p") delegate-x)
+         (integerp from) (integerp until) (> until from) (<= (- until from) *delegation-max-validity*)
+         (<= from (+ now *delegation-clock-tolerance*)) (<= now (+ until *delegation-clock-tolerance*))
          t)))
 
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
@@ -6349,7 +6360,7 @@
             ;; Someone answered, and we did not take their word: say so, it is not a timeout.
             ((waiter-held wt)
              (values nil nil
-                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator (DEP-04).  Not taken."
+                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now (DEP-04).  Not taken."
                              (car (first (waiter-held wt))))
                      h (eq from :anyone)))
             (t (values nil nil "timeout" h (eq from :anyone)))))))
@@ -8875,6 +8886,12 @@
 ;;; lottery over a set the cut yields for some subset of the arms.  Never "one we know of": a
 ;;; member that missed the dispute rebuilds it from the relay like anyone else.
 
+(defun judged-updates (updates)
+  "UPDATES without those whose signatures do not verify.  A judge reads nothing else, whoever
+   handed it the set (a relay read, a peer's challenge answers, a caller yet to be written): an
+   update naming an honest key as its signer under a junk signature convicted that key's owner."
+  (if (every #'authentic-memo-p updates) updates (remove-if-not #'authentic-memo-p updates)))
+
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
    operator's) give them: its own chain (every custodian's part of it, CUSTODY-OF), and for each
@@ -8883,8 +8900,9 @@
    Linear in UPDATES: the chain is walked by a sequence table (a search of every operator update
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
    chain its state is taken from a checkpoint instead of replayed."
-  (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
-         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)) (up:authentic-p u))) sorted)
+  (let* ((updates (judged-updates updates))
+         (sorted (sort (copy-list updates) #'< :key #'up:update-seq))
+         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
          (custody (custody-of updates))
          (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
@@ -8916,12 +8934,39 @@
       ;; operator chain that carries on past it carries the fault itself (a colluding majority's
       ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
       ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
-      (let ((fork-points (loop for op being the hash-keys of by-operator using (hash-value mine)
-                               for e = (find :dispute-enter mine :key #'op:update-type)
-                               when (and op e) collect (op:field (op:update-op e) :last-valid-sequence))))
-        (when fork-points
-          (let ((last-fork (reduce #'max fork-points)))
-            (setf chain (or (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
+      ;; A seated member's entry names the fork point; a stranger's, only when no member entered.
+      (let* ((entries (loop for op being the hash-keys of by-operator using (hash-value mine)
+                            for e = (find :dispute-enter mine :key #'op:update-type)
+                            when (and op e) collect e))
+             (lvs-of (lambda (e) (op:field (op:update-op e) :last-valid-sequence)))
+             (deciding (or (remove-if-not (lambda (e) (custody-seated-p custody updates e (funcall lvs-of e))) entries) entries)))
+        (when deciding
+          (let* ((last-fork (reduce #'max deciding :key lvs-of))
+                 ;; The chain is the one the dispute forked from: back by hash links from the
+                 ;; update the entries at the last fork point chain to.  Walking forward from the
+                 ;; LedgerOpen stopped at the first sequence with two updates, so the accused
+                 ;; voided an honest confiscation after the fact by signing a second update below
+                 ;; the fork point (vector confiscation_sibling.txt).  With no entry naming a
+                 ;; chain update, or entries naming different ones, the forward walk stands.
+                 (named (remove-duplicates
+                         (loop for e in deciding
+                               for at = (and (= (funcall lvs-of e) last-fork)
+                                             (find (up:update-prev-hash e) (gethash last-fork at-seq) :test #'equalp :key #'up:chain-hash))
+                               when at collect at)
+                         :test #'equalp :key #'up:chain-hash))
+                 (back (and (= (length named) 1)
+                            (loop with tip = (first named) with out = (list (first named))
+                                  until (zerop (up:update-seq tip))
+                                  do (let ((prev (find (up:update-prev-hash tip) (gethash (1- (up:update-seq tip)) at-seq)
+                                                       :test #'equalp :key #'up:chain-hash)))
+                                       (unless prev (return nil))
+                                       (setf tip prev) (push prev out))
+                                  finally (return (and (equalp (up:chain-hash tip) (up:chain-hash open)) (reverse out)))))))
+            ;; DEP-06 §Authorised confiscation: the base ends at the dispute's last fork point.  An
+            ;; operator chain that carries on past it carries the fault itself (a colluding majority's
+            ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
+            ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
+            (setf chain (or back (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
       (setf base chain))                                  ; newest first
     (let* ((s (%make-node :pubkey (let ((k (make-array 33 :element-type '(unsigned-byte 8))))
                                     (setf (aref k 0) 2) (loop for i from 1 below 33 do (setf (aref k i) (random 256))) k)
@@ -9020,7 +9065,7 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p nil)))
-    (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
+    (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
            (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
