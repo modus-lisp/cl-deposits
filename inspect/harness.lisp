@@ -150,3 +150,13 @@ test integer (or already such a buffer, returned as is).  Tests only."
   (dolist (f (reverse *failures*)) (format t "  ~a~%" f))
   (finish-output)
   (uiop:quit (if *failures* 1 0)))
+
+(defun output-line (w height-of)
+  "The chain view an \"output txid vout block script sats\" line (split into W) gives a verifier: that one
+   output, and every block HEIGHT-OF knows."
+  (destructuring-bind (txid vout blk spk sats) (rest w)
+    (lambda (tx v b)
+      (let ((h (funcall height-of b)))
+        (cond ((null h) (values :no-block 1000000))
+              ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (equalp b (hx blk))) (values :paid h (hx spk) (parse-integer sats)))
+              (t :absent))))))
