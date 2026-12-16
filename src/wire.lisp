@@ -14,7 +14,7 @@
                     (#:ev #:cl-nostr.event) (#:k #:cl-nostr.keys) (#:js #:json-simple))
   (:export #:+kind-update+ #:+kind-request+ #:+kind-response+ #:+kind-advertisement+
            #:+kind-fraud-proof+ #:+kind-lottery-reveal+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event #:reveal-event #:reveal-message
-           #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event
+           #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event #:manifest-json #:manifest-arms-of
            #:event-member #:event-d-tag
            #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag
            #:request-event #:response-event #:advertisement-event
@@ -177,15 +177,31 @@ string is the key file's content)."
                                      "update" update-b64))
                   :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)))))
 
+(defun manifest-json (arms)
+  "An arm manifest, ((armer-pubkey33 seq &optional operator-digest) ...), as its JSON `arms`."
+  (coerce (loop for (k q h) in arms
+                collect (apply #'json-object "armer" (bytes->hex k) "seq" q (and h (list "digest" (bytes->hex h)))))
+          'vector))
+
+(defun manifest-arms-of (v)
+  "The arm manifest a JSON `arms` holds; NIL when it is empty or any entry is malformed.  Manifests
+   from before the digest have none."
+  (ignore-errors
+   (loop for a in (coerce v 'list)
+         for k = (hex->bytes (jget a "armer")) for q = (jget a "seq") for d = (jget a "digest")
+         for h = (and d (hex->bytes d))
+         unless (and (= (length k) 33) (integerp q) (>= q 0) (or (null h) (= (length h) 32))) do (return nil)
+         collect (if h (list k q h) (list k q)))))
+
 (defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64 &key arms (round 1))
   "Kind 9112: the signed updates (base64 TLV) answering a challenge of the spent ledger's vault.
-   ARMS, a list of (armer-pubkey-hex seq): DEP-06 §Arm manifests, the arm set the spend TXID-HEX
-   (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from."
+   ARMS, a list of (armer-pubkey33 seq &optional operator-digest): DEP-03 §Arm manifests, the arm set
+   the spend TXID-HEX (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from."
   (ev:build-event keypair +kind-challenge-answer+
                   (json (apply #'json-object "challenged_ledger_id" spent-ledger-id-hex "txid" txid-hex "anchor" anchor-hex
                                "updates" (coerce updates-b64 'vector)
                                (and arms (list "round" round
-                                               "arms" (coerce (loop for (k q) in arms collect (json-object "armer" k "seq" q)) 'vector)))))
+                                               "arms" (manifest-json arms)))))
                   :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)))))
 
 (defun event-member (event) (ev:first-tag-value event "member"))

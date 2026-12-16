@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# redteam/check-quorum-freeze.sh [cl|rust|outsider|residue] — a quorum that expires with its operator gone: the
+# redteam/check-quorum-freeze.sh [cl|rust|outsider|residue|cl-rust|rust-cl] — a quorum that expires with its operator gone: the
 # members confiscate respectfully, a lottery winner acquires custody, and then nobody rotates the vault
 # into a quorum.  Open on signet until 2026-12 (seven ledgers frozen); ruled 2026-12-16: the winner rotates.
 #
@@ -10,6 +10,11 @@
 #   cl        five cl members.  The winner leaves four, so its new quorum is three of them.
 #   rust      four cl members and the reference node R.  The cl members withhold their reveals, so R is
 #             the only one that can claim: a Rust winner, its rotation cosigned by cl members.
+#   cl-rust   three cl members and the reference node R, which keeps its default 720-block grace and so
+#             enters no first-round dispute: a cl winner that leaves two cl members and R, and needs
+#             all three.  It must seat R (asked at R's own ledger, where a reference member answers).
+#   rust-cl   three cl members and R; as `rust`, with no member to spare: a Rust winner that needs
+#             every one of its three cl former members.
 #   outsider  three cl members.  The winner leaves two, so it needs one operator from outside, with
 #             collateral on chain (DEP-06 §Phase 4 "Whom it seats"): OUT, whose own ledger is formed first.
 #   residue   five cl members, and an operator that cheats before it walks away: it never credits a wallet's
@@ -44,25 +49,29 @@ case $MODE in
   cl|residue) pick OP M1 M2 M3 M4 M5; CL=($M1 $M2 $M3 $M4 $M5); ALL=("${CL[@]}");;
   rust)     pick OP M1 M2 M3 M4;    CL=($M1 $M2 $M3 $M4);     ALL=("${CL[@]}" "$R");;
   outsider) pick OP M1 M2 M3 OUT;   CL=($M1 $M2 $M3);         ALL=("${CL[@]}");;
-  *) echo "usage: $0 [cl|rust|outsider|residue]" >&2; exit 2;;
+  cl-rust|rust-cl) pick OP M1 M2 M3; CL=($M1 $M2 $M3);        ALL=("${CL[@]}" "$R");;
+  *) echo "usage: $0 [cl|rust|outsider|residue|cl-rust|rust-cl]" >&2; exit 2;;
 esac
+RWIN=""; case $MODE in rust|rust-cl) RWIN=1;; esac   # the modes about a Rust winner
+SEATED=""                                            # a key the new quorum must seat
 RLOG="$CLD_ROOT/$R/node.log"
 cleanup() {
   cld_running $OP || start_cld $OP >/dev/null 2>&1
   if [ $MODE = residue ]; then cld_ctl $OP "(:adversary :set :withhold-credit nil)" >/dev/null 2>&1; fi
-  [ $MODE = rust ] || return 0
+  [ -n "$RWIN" ] || return 0
   "$CLD_SRC/devnet/regtest-net.sh" ticker start
   for n in "${CL[@]}"; do cld_ctl $n "(:adversary :set :withhold-reveal nil)" >/dev/null 2>&1; done
   stop_ref $R >/dev/null 2>&1; start_ref $R >/dev/null 2>&1
 }
 trap cleanup EXIT
-if [ $MODE = rust ]; then
+if [ -n "$RWIN" ]; then
   # A reference member waits 720 blocks past an expiry before it disputes; here it must be in the first round.
   stop_ref $R >/dev/null 2>&1; REF_EXTRA_ENV="DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=3" start_ref $R >/dev/null || invalid "$R did not restart"
   RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"
   RADDR=$(bcli deriveaddresses "$(bcli getdescriptorinfo "wpkh($RPUB)" | python3 -c 'import json,sys; print(json.load(sys.stdin)["descriptor"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0])')
   wcli sendtoaddress "$RADDR" 0.5 >/dev/null && mine 2 >/dev/null || invalid "could not fund $R's pledge at $RADDR"
 fi
+if [ $MODE = cl-rust ]; then RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"; SEATED=$RPUB; fi
 for n in "${ALL[@]}" ${OUT:-}; do live $n || invalid "$n is not answering: too few live nodes to seat a quorum"; done
 ROW=${REDTEAM_QF:-QF$RANDOM}; [ $MODE = cl ] || ROW+="-$MODE"   # a row names one ledger
 if [ $MODE = outsider ]; then
@@ -74,7 +83,7 @@ L=$(COLLATERAL_SATS=25000000 FORM_EXPIRY=${FORM_EXPIRY:-30} RESP=${RESP:-5} form
 FROM=$(fresh_deposits "$ROW" $OP "$L" 1 $MSAT | head -1); [ -n "$FROM" ] || fail "no deposit on the ledger"
 VAULT=$(cld_ctl $OP '(:vaults)' | tr '()' '\n\n' | grep -F "\"$L\"" -A1 | grep -oE '[0-9a-f]{64}:[0-9]+' | tail -1)
 [ -n "$VAULT" ] || fail "no vault for $L"
-[ $MODE = rust ] && for n in "${CL[@]}"; do expect "$(cld_ctl $n "(:adversary :set :withhold-reveal t)")"; done
+[ -n "$RWIN" ] && for n in "${CL[@]}"; do expect "$(cld_ctl $n "(:adversary :set :withhold-reveal t)")"; done
 RESIDUE=""
 if [ $MODE = residue ]; then
   taint $OP; expect "$(cld_ctl $OP "(:adversary :set :withhold-credit t)")" "withhold switch on $OP"
@@ -106,7 +115,7 @@ echo "== confiscation $CONF; waiting for a winner"
 # recovery voters attest over several of its passes: minutes.  The ticker stands still meanwhile: with
 # it the chain reached round 2's arm window about 150 blocks on in ten minutes, the cl members revealed
 # there (the switch withholds round 1's), and one of them won (1216-smoke2: cld1887, INVALID).
-if [ $MODE = rust ]; then
+if [ -n "$RWIN" ]; then
   "$CLD_SRC/devnet/regtest-net.sh" ticker stop
   for i in $(seq 1 8); do mine 10 >/dev/null; sleep 5; done
 fi
@@ -116,7 +125,7 @@ acquired() { cld_ctl $1 "(:forks :ledger \"$L\")" 2>/dev/null | grep -oE "\(:OPE
 verdict() {
   local out
   out=$(cd "$CLD_SRC" && QFV_LEDGER="$(cld_dir $M1)/ledger_${L:0:16}.json" QFV_BCLI="$BCLI" QFV_OWED=$OWED QFV_NETWORK=$CLD_CHAIN \
-        QFV_DEPOSIT="$FROM" QFV_MSAT=$MSAT QFV_RESIDUE="$RESIDUE" CL_SOURCE_REGISTRY="$(cld_registry)" \
+        QFV_DEPOSIT="$FROM" QFV_MSAT=$MSAT QFV_RESIDUE="$RESIDUE" QFV_SEATED="$SEATED" CL_SOURCE_REGISTRY="$(cld_registry)" \
         "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive --load redteam/quorum-freeze-verdict.lisp 2>/dev/null | grep -E '^(OK|FAIL|ERROR) ')
   case "$out" in
     *"NO RECORD of the residue"*) echo "ERROR proves nothing: $out";;
@@ -138,8 +147,9 @@ for i in $(seq 1 $((WAIT / 5))); do
   [ $((i % 6)) -eq 0 ] && mine 1 >/dev/null; sleep 5
 done
 [ -n "$WIN" ] || invalid "proves nothing: no member won $L's lottery within ${WAIT}s"
-[ $MODE = rust ] && "$CLD_SRC/devnet/regtest-net.sh" ticker start
-[ $MODE = rust ] && [ "$WIN" != "$R" ] && invalid "$WIN won the lottery, not $R: this mode is about a Rust winner"
+[ -n "$RWIN" ] && "$CLD_SRC/devnet/regtest-net.sh" ticker start
+[ -n "$RWIN" ] && [ "$WIN" != "$R" ] && invalid "$WIN won the lottery, not $R: this mode is about a Rust winner"
+[ $MODE = cl-rust ] && [ "$WIN" = "$R" ] && invalid "$R won the lottery: this mode is about a cl winner that needs it"
 WK=$(pubkey_of $WIN)
 [ $MODE = residue ] && { echo "== killing $WIN, which has just won"; stop_cld $WIN; start_cld $WIN >/dev/null || invalid "$WIN did not restart"; }
 # the residue is due half of OWED after a QuorumBegin as late as it may be (DEP-06 §Residue)
@@ -168,6 +178,7 @@ case "$V" in
   *) fail "$(echo "$V" | sed 's/^FAIL //' | paste -sd';')";;
 esac
 if [ $MODE = outsider ]; then case "$V" in *"members=3"*) ;; *) fail "the new quorum is not two former members and one outsider: $V";; esac; fi
+case $MODE in cl-rust|rust-cl) case "$V" in *"members=3"*) ;; *) fail "the new quorum is not the three former members: $V";; esac;; esac
 echo "== rotated by block $AT; do the members follow?"
 tip() { cld_ctl "$1" "(:tip :ledger \"$L\")" 2>/dev/null | grep -oE ':TIP "[0-9a-f]{64}"'; }
 for n in "${CL[@]}"; do
