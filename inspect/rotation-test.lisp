@@ -670,8 +670,10 @@
                                              (list :notice-update (dec "notice") :qb-update (dec "qb"))
                                              (list :uncredited-proof (gethash (if (member kind '("payment" "short") :test #'string=) "payment" "late") kv)
                                                    :records (and (search "-fork" kind)
-                                                                 (fr::fork-recorded-payments (gethash (if (string= kind "late-on-a-fork") "3" "5") kv)
-                                                                                             4 (up:update-seq (acquire))))))))
+                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged"))
+                                                                                                          :test #'string=))
+                                                                                              kv)
+                                                                                             (find 4 history :key #'up:update-seq) (up:update-seq (acquire))))))))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
                        ((string= (first w) "output") (setf chain (output-line w #'hob)))

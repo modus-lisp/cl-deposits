@@ -1140,11 +1140,18 @@
   (let ((q (custody-vault-seq history aseq)))
     (uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) history))))
 
-(defun fork-recorded-payments (updates q aseq)
+(defun fork-recorded-payments (updates vault-qb aseq)
   "The same from UPDATES, of other forks of the ledger, each author's its own: those of a participant in
-   the dispute over the vault of the QuorumBegin at Q that the custody change at ASEQ ended, which
-   entered at a fork point from Q to ASEQ and armed above the record."
-  (flet ((by (u type test)
+   the dispute over VAULT-QB's vault (the QuorumBegin update) that the custody change at ASEQ ended, which
+   entered at a fork point from it to ASEQ and armed above the record.  A participant is one of the quorum
+   VAULT-QB seated, and each update carries its signature: anyone may publish a fork of any ledger, and a
+   stranger's record would convict a winner on what it had no cause to read."
+  (let* ((q (if vault-qb (up:update-seq vault-qb) -1))
+         (members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members)))
+         (updates (remove-if-not (lambda (u) (and (member (ignore-errors (op:update-type u)) '(:dispute-enter :obligation-record :dispute-armed))
+                                                  (member (up:update-operator-id u) members :test #'equalp) (up:verify-operator-signature u)))
+                                 updates)))
+   (flet ((by (u type test)
            (loop for x in updates
                  when (and (eq (ignore-errors (op:update-type x)) type) (equalp (up:update-operator-id x) (up:update-operator-id u))
                            (funcall test (up:update-seq x) (up:update-seq u)))
@@ -1156,7 +1163,7 @@
              (let ((enter (reduce (lambda (a b) (if (and a (> (up:update-seq a) (up:update-seq b))) a b)) (by u :dispute-enter #'<) :initial-value nil)))
                (and enter (<= q (op:field (op:update-op enter) :last-valid-sequence)) (< (op:field (op:update-op enter) :last-valid-sequence) aseq)
                     (by u :dispute-armed #'>)))))
-      updates))))
+      updates)))))
 
 (defun payment-recorded-p (history aseq uncredited-proof records)
   "The payment UNCREDITED-PROOF (JSON) proves is on record: on the custodian's own chain, or in

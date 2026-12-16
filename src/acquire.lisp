@@ -536,12 +536,12 @@
   "The proofs of uncredited payments (JSON texts) on record for the custody change ACQUIRE made on REC's
    chain: on that chain since the QuorumBegin whose vault was confiscated, and on the forks of the other
    participants of that dispute, below their arms."
-  (let* ((aseq (up:update-seq acquire)) (q (let ((u (record-latest rec :quorum-begin :below aseq))) (if u (up:update-seq u) -1))))
+  (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1)))
     (remove-duplicates
      (append (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record)))
              (loop for f in (forks-of node (record-id-hex rec))
                    unless (eq f rec)
-                     append (fr::fork-recorded-payments (loop for ty in '(:dispute-enter :obligation-record :dispute-armed) append (fork-own-updates f ty)) q aseq)))
+                     append (fr::fork-recorded-payments (loop for ty in '(:dispute-enter :obligation-record :dispute-armed) append (fork-own-updates f ty)) qb aseq)))
      :test #'string= :from-end t)))
 
 (defun held-obligation-records (node id-hex)
