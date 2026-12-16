@@ -1338,6 +1338,32 @@
 ;; Case C5 of the yield-builder audit, ruled 2026-11-24 (option B): an un-armed expiry fork
 ;; standing down for our punitive dispute of the same ledger yields naming that dispute's
 ;; DisputeEnter, reason 4 superseded_by (TLV 373: its content hash; DEP-06 "What a yield must say").
+;;; DEP-03 "MUST sign at most one update per parent": ONE lock per (node, disputed ledger) for
+;;; everything that signs on our fork of it: entering (ENTER-DISPUTE), driving (DRIVE-DISPUTE,
+;;; DRIVE-DISPUTE-NOW), re-arming (DRIVE-REARM) and standing down (YIELD-ONCE).  They had three:
+;;; DRIVE-LOCK, ENTER-LOCK and none for re-arms, so a re-arm pass and a drive, or an entry's
+;;; stand-down yield and the expiry watch's, could each find our fork's tip free and both sign
+;;; at its next sequence.  Recursive: entering drives and stands down while it holds it.
+
+(defvar *fork-locks* (make-hash-table :test #'equalp))
+(defvar *fork-locks-lock* (bt:make-lock "fork-locks"))
+
+(defun fork-lock (node id-hex)
+  "The recursive lock of (NODE, the disputed ledger ID-HEX)."
+  (let ((key (cons (node-pubkey node) id-hex)))
+    (bt:with-lock-held (*fork-locks-lock*)
+      (or (gethash key *fork-locks*) (setf (gethash key *fork-locks*) (bt:make-recursive-lock "dispute-fork"))))))
+
+(defun try-fork-lock (lock)
+  "Take LOCK without waiting: T when taken (release it with RELEASE-FORK-LOCK), :HELD when this
+   thread already holds it (nothing to release), NIL when another thread does."
+  (cond ((sb-thread:holding-mutex-p lock) :held)
+        ((sb-thread:grab-mutex lock :waitp nil) t)
+        (t nil)))
+
+(defun release-fork-lock (lock taken)
+  (when (eq taken t) (sb-thread:release-mutex lock)))
+
 (defun stand-down-for-punitive (node expiry superseding)
   "Yield our un-armed expiry fork EXPIRY because our DisputeEnter SUPERSEDING (a signed update, not
    yet committed) of the same ledger supersedes it.  Earlier rulesets: no reason, as before."
@@ -1366,6 +1392,11 @@
                                  enter draft :chain (node-chain-view node))))))
 
 (defun yield-once (node fork &key reason also)
+  "%YIELD-ONCE under FORK's FORK-LOCK (waiting for it: a stand-down is not skipped)."
+  (bt:with-recursive-lock-held ((fork-lock node (record-id-hex fork)))
+    (%yield-once node fork :reason reason :also also)))
+
+(defun %yield-once (node fork &key reason also)
   "Yield our FORK: adopt the DisputeYield of ours the relays already hold at its next sequence,
    or sign one only when nothing of ours is there.  NIL (and a note) when holding: the query
    failed, or something of ours other than that yield is already at that sequence.  REASON is
@@ -1375,11 +1406,11 @@
    valid (YIELD-SELF-CHECK, ALSO its extra updates): invalid is never signed, pending waits."
   (when (and (fork-yield-evidence-p fork) (/= 1 (count-if (lambda (k) (getf reason k)) '(:lost-to :reestablished :excluded-by :superseded-by))))
     (log! node "yield of ~a held: yield-evidence-v9 needs exactly one reason, have ~s" (subseq (record-id-hex fork) 0 8) reason)
-    (return-from yield-once nil))
+    (return-from %yield-once nil))
   (let* ((tip (tip fork)) (seq (if tip (1+ (up:update-seq tip)) 0))
          (ours (handler-case (our-updates-at node fork seq)
                  (error (e) (log! node "yield of ~a held: the relay query failed: ~a" (subseq (record-id-hex fork) 0 8) e)
-                   (return-from yield-once nil)))))
+                   (return-from %yield-once nil)))))
     (cond ((and (null ours) (not (eq :valid (yield-self-check node fork reason :also also))))
            (log! node "yield of ~a held: our own judge reads ~s as ~(~a~) (DEP-06 \"What a yield must say\")"
                  (subseq (record-id-hex fork) 0 8) reason (yield-self-check node fork reason :also also))
@@ -5446,15 +5477,10 @@
                           (error (e) (note-dispute node id "confiscation not yet: ~a" e))))
                        (t (note-dispute node id "armed; another armer proposes first"))))))))))))
 
-(defvar *drive-locks* (make-hash-table :test #'equalp))
-(defvar *drive-locks-lock* (bt:make-lock "drive-locks"))
-
 (defun drive-lock (node fork)
-  "One lock per (node, disputed ledger): a fork is never driven twice at once, and a long
-   pass over old forks never blocks arming a new one."
-  (let ((key (cons (node-pubkey node) (record-id-hex fork))))
-    (bt:with-lock-held (*drive-locks-lock*)
-      (or (gethash key *drive-locks*) (setf (gethash key *drive-locks*) (bt:make-lock "drive-fork"))))))
+  "FORK-LOCK of FORK's ledger: a fork is never driven twice at once, and a long pass over old
+   forks never blocks arming a new one."
+  (fork-lock node (record-id-hex fork)))
 
 (defparameter *max-drive-threads* 3
   "Forks one node drives at once in the watch.  Unbounded, every fork of every node ran
@@ -5524,10 +5550,11 @@
              (unwind-protect
                   ;; The slot takes the fork's lock itself (a mutex is released by its owner);
                   ;; a fork DRIVE-DISPUTE-NOW holds is skipped, not waited on.
-                  (when (bt:acquire-lock lock nil)
-                    (unwind-protect (handler-case (funcall *drive-fn* node rec)
-                                      (error (e) (note-dispute node id "error: ~a" e)))
-                      (bt:release-lock lock)))
+                  (let ((taken (try-fork-lock lock)))
+                    (when taken
+                      (unwind-protect (handler-case (funcall *drive-fn* node rec)
+                                        (error (e) (note-dispute node id "error: ~a" e)))
+                        (release-fork-lock lock taken))))
                (bt:with-lock-held (*drive-threads-lock*)
                  (remhash (cons pk id) *drive-inflight*))))))
     (bt:with-lock-held (*drive-threads-lock*)
@@ -5562,7 +5589,7 @@
     (when parallel (ignore-errors (log-stalled-drives node)))
     (if (not parallel)
         (dolist (rec forks)
-          (bt:with-lock-held ((drive-lock node rec))
+          (bt:with-recursive-lock-held ((drive-lock node rec))
             (handler-case (drive-dispute node rec)
               (error (e) (note-dispute node (record-id-hex rec) "error: ~a" e)))))
         ;; Dormant forks share one slot, so live disputes always have the rest: three slow
@@ -5618,10 +5645,11 @@
    handler)."
   (let ((lock (drive-lock node fork)))
     (flet ((drive ()
-             (when (bt:acquire-lock lock nil)
-               (unwind-protect (handler-case (drive-dispute node fork)
-                                 (error (e) (note-dispute node (record-id-hex fork) "error: ~a" e)))
-                 (bt:release-lock lock)))))
+             (let ((taken (try-fork-lock lock)))
+               (when taken
+                 (unwind-protect (handler-case (drive-dispute node fork)
+                                   (error (e) (note-dispute node (record-id-hex fork) "error: ~a" e)))
+                   (release-fork-lock lock taken))))))
       (when *drive-dispute-on-enter*
         (if *drive-dispute-async*
             ;; Off the caller's thread: entering is the worker handling a fraud proof, and a
@@ -6542,14 +6570,9 @@
   (cond ((and accused33 (equalp accused33 us)) "the proof accuses us")
         ((and operator33 (equalp operator33 us)) "we operate the ledger")))
 
-(defvar *enter-locks* (make-hash-table :test #'equalp))
-(defvar *enter-locks-lock* (bt:make-lock "enter-locks"))
-
 (defun enter-lock (node id-hex)
-  "One recursive lock per (node, disputed ledger), held across ENTER-DISPUTE."
-  (let ((key (cons (node-pubkey node) id-hex)))
-    (bt:with-lock-held (*enter-locks-lock*)
-      (or (gethash key *enter-locks*) (setf (gethash key *enter-locks*) (bt:make-recursive-lock "enter-dispute"))))))
+  "FORK-LOCK of ID-HEX, held across ENTER-DISPUTE."
+  (fork-lock node id-hex))
 
 (defun enter-dispute (node rec last-valid-seq &rest args &key reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "We are a quorum member of REC's ledger and have grounds: fork it and publish DisputeEnter.  A
@@ -9227,25 +9250,32 @@
         (fourth (first (sort (copy-list mine) #'> :key #'sixth))))))
 
 (defun drive-rearm (node id-hex)
+  "%DRIVE-REARM under ID-HEX's FORK-LOCK; skipped (NIL) this pass while another thread holds it."
+  (let* ((lock (fork-lock node id-hex)) (taken (try-fork-lock lock)))
+    (when taken
+      (unwind-protect (%drive-rearm node id-hex)
+        (release-fork-lock lock taken)))))
+
+(defun %drive-rearm (node id-hex)
   "One pass of the re-arm round for ID-HEX (DEP-06 Phase 4, strict-lottery-v8): follow a spent
    lottery output into the next round; arm a round that has opened; past its window, as a voter,
    build and sign the recovery spend; in a later round, reveal and claim against its output."
-  (unless (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery) (return-from drive-rearm nil))
+  (unless (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery) (return-from %drive-rearm nil))
   (let ((fork (find-fork node id-hex (node-pubkey node))))
     ;; A DisputeAcquire ends our part only when it is literal: the confiscation's lottery output is
     ;; spent.  One for a claim that never landed (751e6951's restart, before claims had to be
     ;; accepted first) took nothing, and must not keep us out of the round that recovers it.
     (unless (and fork (fork-op fork :dispute-enter)
                  (not (and (fork-op fork :dispute-acquire) (or (not (node-chain-fn node)) (lottery-output-spent-p node id-hex)))))
-      (return-from drive-rearm nil))
+      (return-from %drive-rearm nil))
     (multiple-value-bind (tx lottery round height) (current-lottery node id-hex)
       (unless tx
         ;; The newest output we know of is gone: follow it (a claim ends the dispute; a re-arm
         ;; spend opens the next round).
         (let ((r (first (rearm-rounds node id-hex))))
           (when r (follow-rearm-spend node id-hex r)))
-        (return-from drive-rearm nil))
-      (unless height (return-from drive-rearm (note-dispute node id-hex "lottery round ~a: its output is not confirmed yet" round)))
+        (return-from %drive-rearm nil))
+      (unless height (return-from %drive-rearm (note-dispute node id-hex "lottery round ~a: its output is not confirmed yet" round)))
       (when (and (= round 1) (not (rearm-rounds node id-hex)))
         (note-rearm-round node id-hex 1 tx height :lottery lottery))
       (let* ((h (height node)) (idx (revealed-indices node id-hex lottery))
@@ -9275,7 +9305,7 @@
                                                             :confiscation-txid (let ((r1 (find 1 (rearm-rounds node id-hex) :key (lambda (r) (getf r :round)))))
                                                                                  (and r1 (btx:tx-txid (getf r1 :tx))))))
                 (error (e) (note-dispute node id-hex "re-arm round ~a: claim not yet: ~a" round e)))
-              (return-from drive-rearm nil)))
+              (return-from %drive-rearm nil)))
           (multiple-value-bind (wj wo wc) (lot:rearm-open-window opens (- closes opens) h)
           (let ((due (rearm-round-window-of node id-hex (1+ round) opens closes)))
           (cond
@@ -9352,7 +9382,7 @@
                ;; passes over a node's disputes are serial: back off by blocks, or one stuck
                ;; ledger stalls the rest (regtest, 2026-11-10: 5d50d654 delayed 3151f272's claim).
                (when (and backoff (< h (car backoff)))
-                 (return-from drive-rearm
+                 (return-from %drive-rearm
                    (note-dispute node id-hex "lottery round ~a unclaimed; re-arm signing backed off until block ~a" round (car backoff))))
                (dolist (tier-try (rearm-open-tiers lottery height h)
                                  (when last-error
