@@ -3779,7 +3779,10 @@
 ;;; balance, when the deposit's own key asked for it.  Nothing here is judged: it only refuses.
 ;;; Pinned by inspect/vectors/promise_policy.json, shared with deposits-rust.
 
-(defparameter *max-offer-blocks* 144 "The most blocks an offer we make stays open (about a day).")
+(defparameter *max-offer-blocks* 1008
+  "The most blocks an offer we make stays open: about a week, as long as a lock may be held by
+   default.  Long enough for an exit that pays the offer to wait for its source's next rotation
+   (DEP-20 §10).")
 (defparameter *unbacked-promise-share-bps* 5000
   "Of the free room (reserves less obligations and an accepted migration), the share, in basis
    points, that promises not backed by their deposit's own balance may hold.")

@@ -48,7 +48,7 @@
                  (nd:node-error (e) (if (search text (princ-to-string e)) nil (princ-to-string e))))))
         ;; The attack as it was: all the room, for two years, for nothing.
         (check-equal "a stranger's offer for all the room, open for 100000 blocks, is refused for its lifetime"
-                     (refused "open for 100000 blocks, the most is 144"
+                     (refused "open for 100000 blocks, the most is 1008"
                               (lambda () (nd:wallet-make-offer stranger id 15000 :min-sats 1 :blocks-valid 100000)))
                      nil)
         (check-equal "asked again for a day, it is refused for its size"
