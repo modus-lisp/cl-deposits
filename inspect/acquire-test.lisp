@@ -310,6 +310,32 @@
       (check "over the replacement that confirmed, at its value"
              (= (getf (w-utxo w (op:field o :new-outpoint-txid) 0) :value-sats) (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000))))))
 
+(with-gate ("acquisition: a dispute of the new custodian looks for its vaults, never past the custody change")
+  (let* ((w (acquired-world "vaults" :exit t)) (out (add-outsider w 50)) (win (winner w)) (id (w-id w)))
+    (declare (ignorable out))
+    (flet ((op-vault (u) (list (op:field (op:update-op u) :new-outpoint-txid) (op:field (op:update-op u) :new-outpoint-vout))))
+      (dolist (n (list win (first (remove win (w-nodes w)))))
+        (let ((node n) (chain (nd::node-chain-fn n)))
+          (drive-all w 7)                       ; its QuorumBegin, then the rotation that pays the exit
+          (let* ((rec (base node w)) (qbs (nd::record-updates-of rec :quorum-begin)) (first-own (op-vault (second qbs)))
+                 (deposed (op-vault (third qbs))))
+            (check-equal "three QuorumBegins: the deposed operator's, the custodian's, its rotation" (length qbs) 3)
+            (check "executed: no hold" (not (nd::confiscation-held-p node id)))
+            (check-equal "the operator of the vault is the custodian" (nth-value 4 (nd::disputed-reserves node rec)) (nd:node-pubkey win))
+            (flet ((only (v) (setf (nd::node-chain-fn node)
+                                   (lambda (txid vout &rest r) (declare (ignore r))
+                                     (and (equalp (list txid vout) v) (list :value-sats 40000 :confirmations 9))))))
+              ;; the custodian's rotation recorded, no rung of it on chain: held, as any operator's is (P1)
+              (only first-own)
+              (check "its own recorded, never executed rotation holds a confiscation" (nd::confiscation-held-p node id))
+              (check-equal "which would be of the vault its first QuorumBegin funded"
+                           (nth-value 1 (nd::disputed-reserves node rec)) (first first-own))
+              ;; the deposed operator's vault is not the custodian's, even where a chain view still shows it
+              (only deposed)
+              (check-equal "never of the deposed operator's vault" (nth-value 7 (nd::disputed-reserves node rec)) :spent)
+              (check "and that holds nothing" (not (nd::confiscation-held-p node id))))
+            (setf (nd::node-chain-fn node) chain)))))))
+
 (with-gate ("acquisition: the exits the deposed operator left due are paid by the rotation that follows at once (DEP-20)")
   (let* ((w (acquired-world "exits" :exit t)) (out (add-outsider w 50)) (win (winner w)) (id (w-id w))
          (spk (nd:address->spk (w-exit-addr w))))

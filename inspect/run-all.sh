@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"
 SBCL="${SBCL:-sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""   # ahead of ~: see cld_registry in devnet/_common.sh
-export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL (:tree \"$ROOT/..\") :inherit-configuration)"
+export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
 pass=0; fail=0; failed=()
 run_gate () {
   local name="$1"; shift
