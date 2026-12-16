@@ -2,6 +2,7 @@
 ;;;; its claim into a fresh quorum's vault by itself, and the ledger is an ordinary one again.
 ;;;; Whole nodes over a mock bus and a mock chain that mines: an output confirms in the block after
 ;;;; its broadcast (none while *MINING* is nil), and double spends and unpaid bumps are refused.
+(load (asdf:system-relative-pathname "cl-deposits" "redteam/quorum-freeze-verdict.lisp"))
 (in-package #:cl-deposits.test)
 (defvar *height* 1000)
 (defvar *mining* t "Whether broadcast transactions confirm in the next block.")
@@ -420,32 +421,36 @@
 
 ;;; What a member cosigns.
 
+(defun fake-vault (w win kind f claim ours)
+  "WIN asks its staged members to cosign a QuorumBegin over a vault that is wrong in the way KIND says."
+  (nd::stage-quorum win f 432 48000)
+  (let* ((res (nd:prepare-quorum win f :expiry-blocks 900)) (sats 48000)
+         (txid (ecase kind
+                 (:own-claim (setf sats (getf (w-utxo w claim 0) :value-sats)) claim)
+                 (:tiny (setf sats 1000) (w-fund w (hx "0b0c") 1000 ours))
+                 ;; the right script, from another coin: the claim itself stays in the winner's hands
+                 (:not-the-claim (w-fund w (hx "0b0d") sats (rs:reserves-spk res)))
+                 ;; the claim, less half of it
+                 ((:short :kept)
+                  (let* ((in (getf (w-utxo w claim 0) :value-sats)) (_ (setf sats (if (eq kind :short) (floor in 2) (- in 300))))
+                         (tx (nd::unsigned-spend (list (list claim 0)) (list* (cons sats (rs:reserves-spk res)) (and (eq kind :short) (list (cons (- in sats 300) ours)))) 0)))
+                    (declare (ignore _))
+                    (w-broadcast w (btx:serialize-tx tx)) (mine w 1) (btx:tx-txid tx)))))
+         (msats (* 1000 sats)))
+    (when (member kind '(:own-claim :tiny)) (setf (rs::reserves-address res) (nd::our-target-address win)))
+    (handler-case (let ((nd:*cosign-timeout* 2))
+                    (nd:begin-quorum win f :funding-txid txid :funding-vout 0 :collateral-msats (if (eq kind :kept) (- msats 2000000) (* 2 (floor msats 5)))
+                                           :amount-msats (if (eq kind :kept) 2000000 (- msats (* 2 (floor msats 5))))))
+      (error () nil))))
+
 (with-gate ("acquisition: a member refuses a vault that is not the declared quorum's, not the claim's, or short")
   (let ((tries '()))
     (dolist (kind '(:own-claim :tiny :not-the-claim :short :kept))
       (let* ((w (acquired-world (format nil "fake~a" kind))) (out (add-outsider w 50)) (win (winner w)) (claim (claim-of w win)) (f (winner-fork w win))
              (ours (lot:key-path-spk (up:x-only (nd:node-pubkey win)))))
         (declare (ignorable out))
-        (nd::stage-quorum win f 432 48000)
-        (let* ((res (nd:prepare-quorum win f :expiry-blocks 900)) (sats 48000)
-               (txid (ecase kind
-                       (:own-claim (setf sats (getf (w-utxo w claim 0) :value-sats)) claim)
-                       (:tiny (setf sats 1000) (w-fund w (hx "0b0c") 1000 ours))
-                       ;; the right script, from another coin: the claim itself stays in the winner's hands
-                       (:not-the-claim (w-fund w (hx "0b0d") sats (rs:reserves-spk res)))
-                       ;; the claim, less half of it
-                       ((:short :kept)
-                        (let* ((in (getf (w-utxo w claim 0) :value-sats)) (_ (setf sats (if (eq kind :short) (floor in 2) (- in 300))))
-                               (tx (nd::unsigned-spend (list (list claim 0)) (list* (cons sats (rs:reserves-spk res)) (and (eq kind :short) (list (cons (- in sats 300) ours)))) 0)))
-                          (declare (ignore _))
-                          (w-broadcast w (btx:serialize-tx tx)) (mine w 1) (btx:tx-txid tx)))))
-               (msats (* 1000 sats)))
-          (when (member kind '(:own-claim :tiny)) (setf (rs::reserves-address res) (nd::our-target-address win)))
-          (handler-case (let ((nd:*cosign-timeout* 2))
-                          (nd:begin-quorum win f :funding-txid txid :funding-vout 0 :collateral-msats (if (eq kind :kept) (- msats 2000000) (* 2 (floor msats 5)))
-                                                 :amount-msats (if (eq kind :kept) 2000000 (- msats (* 2 (floor msats 5))))))
-            (error () nil))
-          (push (list kind (settled-p w win) (loop for n in (w-nodes w) thereis (find-if (lambda (l) (search "refused cosign" l)) (nd::node-log n)))) tries))))
+        (fake-vault w win kind f claim ours)
+        (push (list kind (settled-p w win) (loop for n in (w-nodes w) thereis (find-if (lambda (l) (search "refused cosign" l)) (nd::node-log n)))) tries)))
     (flet ((why (kind text) (destructuring-bind (k done log) (assoc kind tries) (declare (ignore k))
                               (check (format nil "~(~a~) is not recorded" kind) (not done))
                               (check (format nil "~(~a~): ~a" kind text) (and log (search text log)) log))))
@@ -454,6 +459,35 @@
       (why :not-the-claim "between the claim and the vault")
       (why :short "less than the claim output")
       (why :kept "below the"))))
+
+;;; What redteam/check-quorum-freeze.sh says of the same chains, had the members signed them.
+
+(with-gate ("quorum-freeze check: it passes a rotation that is whole and fails every fake one, cosigned or not")
+  (labels ((judge (w n &key (updates (chain-updates (base n w))) (owed 72) (msats *credit*))
+             (values (cl-deposits.quorum-freeze:quorum-freeze-problems
+                      updates :tx-fn (lambda (txid) (first (gethash txid (w-txs w)))) :utxo-fn (lambda (txid vout) (w-utxo w txid vout))
+                      :owed owed :network (intern (string-upcase (nd::node-network n)) :keyword) :deposit (w-dep w) :msats msats)))
+           (chain-updates (rec) (loop for s from 0 to (lg:ledger-sequence (nd:record-ledger rec)) collect (nd::record-update-at rec s)))
+           (says (text problems) (check (format nil "it says: ~a" text) (find-if (lambda (p) (search text p)) problems) problems)))
+    (let* ((w (acquired-world "judged")) (out (add-outsider w 50)) (win (winner w)))
+      (declare (ignorable out))
+      (says "no QuorumBegin after" (judge w win :updates (chain-updates (winner-fork w win))))
+      (drive-all w 4)
+      (let ((all (chain-updates (base win w))))
+        (check-equal "a real rotation is whole" (judge w win) nil)
+        (says "due by" (judge w win :owed 0))
+        (says "the depositor holds" (judge w win :msats 4000000))
+        (let* ((bare (mapcar #'copy-structure all)) (qb (find :quorum-begin bare :key #'op:update-type :from-end t)))
+          (setf (up:update-cosignatures qb) (subseq (up:update-cosignatures qb) 0 1))
+          (says "not cosigned by a majority" (judge w win :updates bare)))))
+    (loop for (kind text) in '((:own-claim "its members do not control it") (:tiny "not funded by the claim") (:not-the-claim "still holds it alone")
+                               (:short "msats of a claim of") (:kept "against obligations of"))
+          do (let* ((w (acquired-world (format nil "judged~a" kind))) (out (add-outsider w 50)) (win (winner w)))
+               (declare (ignorable out))
+               (sb-int:encapsulate 'nd::check-reserves-outpoint 'blind (lambda (f &rest r) (declare (ignore f r)) nil))
+               (unwind-protect (fake-vault w win kind (winner-fork w win) (claim-of w win) (lot:key-path-spk (up:x-only (nd:node-pubkey win))))
+                 (sb-int:unencapsulate 'nd::check-reserves-outpoint 'blind))
+               (says text (judge w win :updates (chain-updates (or (winner-fork w win) (base win w)))))))))
 
 (with-gate ("acquisition: what a member's chain view cannot say refuses for now")
   (let* ((w (acquired-world "blind")) (out (add-outsider w 50)) (win (winner w)))
