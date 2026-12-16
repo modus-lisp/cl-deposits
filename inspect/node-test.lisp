@@ -4209,6 +4209,64 @@
       (check-equal "an answer carries at most *ledger-history-max*"
                    (length items) (min nd::*ledger-history-max* (1+ (lg:ledger-sequence (nd:record-ledger la))))))))
 
+;;; C2 (signet 2026-12-11, cld3 on L fdeb53f9): a relay-tip lookup that found none of the operator's
+;;; updates read as "current", and a replica ~86k behind disputed an expiry its operator had moved.
+;;; Unknown is not current.
+(defclass %down-bus (bus:mock-bus) ())
+(defmethod bus:bus-fetch ((b %down-bus) filter) (declare (ignore filter)) (error "relay down"))
+
+(with-gate ("C2: an expired quorum is judged only on a replica the relays show current (cld3 on L, signet 2026-12-11)")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:c2" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "c2f0")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100)
+    ;; a credit after the QuorumBegin: the tail a stale replica misses is not the expiry itself
+    (let* ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (dw (nd:wallet-open-deposit w id)))
+      (nd:credit-onchain a la dw 1000 :txid (u:sha256 (hx "c2c1"))))
+    (let* ((expiry (lg:ledger-quorum-expiry (nd:record-ledger la)))
+           (*height* (+ expiry 4)))
+      (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
+                   (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
+      (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
+      ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
+      ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
+      (let* ((rc (nd:find-record c id))
+             (stale (nd::make-record :id-hex id :ledger (lg:replay (reverse (rest (nd::record-history rc))))
+                                     :history (rest (nd::record-history rc)))))
+        (setf (gethash id (nd:node-ledgers c)) stale)
+        (sb-int:encapsulate 'nd::relay-tip-seq 'blind (lambda (f &rest args) (declare (ignore f args)) nil))
+        (unwind-protect
+             (progn (check "c's stale replica still shows the lapsed expiry" (nd::expired-quorum-p c stale *height* 3))
+                    (check-equal "a replica behind, the tip lookup blind: behind, by number" (nd::replica-currency c stale) :behind)
+                    (check-equal "so c does not judge" (nd:dispute-expired-quorums c :grace 3) '())
+                    (check "and says why" (search "behind the relay" (gethash id (nd::node-dispute-notes c)))))
+          (sb-int:unencapsulate 'nd::relay-tip-seq 'blind))
+        (setf (gethash id (nd:node-ledgers c)) rc))
+      ;; the relays fail outright
+      (setf (nd::node-bus d) (make-instance '%down-bus))
+      (check-equal "a lookup that fails: unknown" (nd::replica-currency d (nd:find-record d id)) :unknown)
+      (check-equal "and unknown is not current: d does not judge" (nd:dispute-expired-quorums d :grace 3) '())
+      (check "it says the relays do not show it current" (search "do not show our replica current" (gethash id (nd::node-dispute-notes d))))
+      (setf (nd::node-bus d) bus)
+      ;; the relays lost our tip: nothing shows the replica current
+      (let* ((saved (bus:mock-bus-events bus))
+             (tipseq (lg:ledger-sequence (nd:record-ledger (nd:find-record d id)))))
+        (setf (bus::mock-bus-events bus)
+              (remove-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                          (let ((u (ignore-errors (w:event->update e))))
+                                            (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (= (up:update-seq u) tipseq)))))
+                         saved))
+        (check-equal "relays without our tip: unknown" (nd::replica-currency d (nd:find-record d id)) :unknown)
+        (check-equal "d does not judge" (nd:dispute-expired-quorums d :grace 3) '())
+        (setf (bus::mock-bus-events bus) saved))
+      ;; positive control: the same d, the relays healthy
+      (check-equal "positive control: shown current, d disputes the lapsed quorum" (nd:dispute-expired-quorums d :grace 3) (list id)))))
+
 ;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
 ;; 2026-12-12, unexecuted).
 (report)

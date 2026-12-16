@@ -3971,13 +3971,45 @@
 
 (defun relay-tip-seq (node id-hex operator33)
   "The highest sequence among the newest updates the relays hold for ID-HEX from
-   its OPERATOR33 (members' forks share the ledger's tag), or NIL."
-  (loop for e in (bus:bus-fetch (node-bus node)
-                                (flt:make-filter :kinds (list w:+kind-update+) :limit 20
-                                                 :tags (list (cons "d" (list (subseq id-hex 0 16))))))
-        for u = (ignore-errors (w:event->update e))
-        when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (equalp (up:update-operator-id u) operator33))
-          maximize (up:update-seq u)))
+   its OPERATOR33 (members' forks share the ledger's tag), or NIL when none of them is the
+   operator's.  (It was a LOOP MAXIMIZE, which SBCL answers with 0 over no values: a lookup that
+   found none of the operator's updates -- the 20 newest all members' forks, as on a ledger in
+   dispute -- read as \"the relay's tip is 0\", i.e. as our replica being current.)"
+  (let ((best nil))
+    (dolist (e (bus:bus-fetch (node-bus node)
+                              (flt:make-filter :kinds (list w:+kind-update+) :limit 20
+                                               :tags (list (cons "d" (list (subseq id-hex 0 16))))))
+               best)
+      (let ((u (ignore-errors (w:event->update e))))
+        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (equalp (up:update-operator-id u) operator33))
+          (setf best (max (or best 0) (up:update-seq u))))))))
+
+(defparameter *currency-probe-window* 8
+  "Sequences past our tip REPLICA-CURRENCY asks the relays for by number: a relay that lost one
+   (or a few) of them still shows the ones after.")
+
+(defun replica-currency (node rec)
+  "Whether the relays SHOW our replica REC of another operator's ledger to be current: :CURRENT
+   when they hold the operator's update at our tip's sequence, the same update as ours, and
+   nothing of the operator's past it (by number, *CURRENCY-PROBE-WINDOW* past the tip, nor among
+   the newest RELAY-TIP-SEQ reads); :BEHIND when they hold the operator's update past our tip;
+   :UNKNOWN otherwise -- the lookup failed, or the relays do not hold even our tip.  Unknown is
+   not current (signet 2026-12-11, cld3 on L: a lookup that found none of the operator's updates
+   read as current, and it disputed from seq 730422, ~86k behind, quoting an expiry the operator
+   had long since moved; ref3 rejected the proof)."
+  (handler-case
+      (let* ((id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger))
+             (operator (lg:ledger-operator-key ledger)) (mine-tip (tip rec))
+             (near (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+                                  (ledger-updates-from-relays node id :from ours :to (+ ours *currency-probe-window*))))
+             (newest (relay-tip-seq node id operator)))
+        (cond ((or (some (lambda (u) (> (up:update-seq u) ours)) near) (and newest (> newest ours))) :behind)
+              ((and mine-tip (find-if (lambda (u) (and (= (up:update-seq u) ours)
+                                                       (equalp (up:content-hash u) (up:content-hash mine-tip))))
+                                      near))
+               :current)
+              (t :unknown)))
+    (error () :unknown)))
 
 (defun dispute-expired-quorums (node &key (grace *expiry-grace-blocks*))
   "Dispute every quorum we sit on that is past expiry — judged only on a replica
@@ -3985,19 +4017,24 @@
    would accuse an operator who rotated: on the soak cld1, just restarted, held
    ledger D at 127572 of 138728, a rotation at 128928 never reached, and
    disputed it.  A replica behind the relay is left alone (the replica lane
-   catches it up; catching up here raced that lane).  Returns the ids disputed."
+   catches it up; catching up here raced that lane), and so is one the relays cannot show current
+   either way (REPLICA-CURRENCY: unknown is not current).  Returns the ids disputed."
   ;; ADVERSARY :ignore-fraud — a derelict member also lets an expired quorum lie.
   (when (getf (node-adversary node) :ignore-fraud) (return-from dispute-expired-quorums nil))
   (let ((h (height node)))
     (when (plusp h)
       (let* ((stale (loop for rec being the hash-values of (node-ledgers node)
-                          when (expired-quorum-p node rec h grace)
-                            when (let ((tip (ignore-errors (relay-tip-seq node (record-id-hex rec) (lg:ledger-operator-key (record-ledger rec))))))
-                                   (and tip (> tip (lg:ledger-sequence (record-ledger rec)))))
-                              collect (record-id-hex rec)))
-             (disputed (check-expired-quorums node :grace grace :skip stale
+                          ;; judged only on a replica the relays show current: one behind, or one
+                          ;; we cannot show either way, is not
+                          for currency = (and (expired-quorum-p node rec h grace) (replica-currency node rec))
+                          when (and currency (not (eq currency :current)))
+                            collect (cons (record-id-hex rec) currency)))
+             (disputed (check-expired-quorums node :grace grace :skip (mapcar #'car stale)
                                                    :anchor-block-hash (and (node-block-hash-fn node) (funcall (node-block-hash-fn node) h)))))
-        (dolist (id stale) (note-dispute node id "quorum looks expired but our replica is behind the relay: not judging"))
+        (loop for (id . currency) in stale
+              do (note-dispute node id (if (eq currency :behind)
+                                           "quorum looks expired but our replica is behind the relay: not judging"
+                                           "quorum looks expired but the relays do not show our replica current: not judging")))
         (dolist (id disputed) (log! node "quorum expired on ~a at height ~a: disputed" (subseq id 0 8) h))
         disputed))))
 
