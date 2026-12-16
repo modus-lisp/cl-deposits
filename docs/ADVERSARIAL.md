@@ -286,20 +286,36 @@ together is out of that dispute's lottery, as if two of them conflicted. That ke
 what it was meant to be, a bound on how often an armer can move the cut, and allows honest
 re-entries. In DEP-18 as an open choice; not implemented.
 
-### A pending rung that confirms during a dispute: open, not built (2026-12-16)
+### A pending rung that confirms during a dispute: built; the winner's books need a ruling (2026-12-16)
 
-DEP-05 §When a rotation takes effect, "Disputes": when a rung of a rotation pending at the fork point
-spent the effective vault, the confiscation spends that rung's output 0 and is built as if the
-rotation had taken effect at the fork point, with its quorum the voters, its expiry the tiers and its
-settlement applied to the obligations. Neither implementation builds that confiscation yet.
-deposits-rust looks only for the effective vault, which is spent. cl finds the rung's vault
-(`live-vault-quorum-begin`) but still takes its voters from the old quorum and applies no settlement
-(read from the code, not run as a scenario). Both accept an acquire that descends from either vault.
+*The attack*, under `confirmed-vault-v10`: an operator records a rotation, commits fraud before its
+`RotationConfirm`, and lets a rung confirm. The rung spends the vault the dispute was about, and the
+frozen ledger never records that the rotation took effect. Until this was built no confiscation existed
+that both implementations build, and the new vault stood.
 
-*What it lets an operator do* under `confirmed-vault-v10`: record a rotation, commit fraud before its
-`RotationConfirm`, and let a rung confirm. No confiscation exists that both implementations build, and
-the new vault stands.
-Until it is built, v10 must not be declared.
+*Now* the confiscation follows the rung (DEP-05 "Disputes"): it spends the rung's output 0 and is built
+as if the rotation had taken effect at the fork point, its quorum the voters, its expiry the tiers, its
+settlement applied to the obligations. A builder and a voter learn which rung from their own chain, a
+judge from the spend's input. cl `followed-rotation` and what reads it, Rust `deposits_core::followed`.
+Gates: cl `inspect/followed-rung.lisp` and `inspect/followed-rung-node-test.lisp`, Rust
+`followed_rung_tests.rs`; shared vector `followed_rung.json`; live script `attack-rung-race.sh`
+(scenario `rung-race`), not yet run.
+
+*If the new quorum holds colluders, or will not sign.* The old quorum cosigned that rotation and signed
+its rungs, so the exposure is the one every rotation has under every ruleset.
+- Until a rung confirms, the old quorum's confiscation of the old vault races it, with the old quorum's
+  votes alone.
+- A new quorum that refuses only delays. Its vault's tiers open with the rotation's own expiry, down to
+  one signature. The operator picks that expiry, within the longest the ruleset allows.
+- A new quorum whose majority colludes can spend its vault outside the rules, as any colluding majority
+  can. That spend is an `UnauthorizedVaultSpend`, provable against every signer's own ledgers.
+
+*Open, needs a ruling: what the winner's ledger says afterwards.* `DisputeAcquire` voids the pending
+rotations, so the winner's books still owe every exit and spin-out the rung already paid. In cl,
+checked: obligations are 700M msat after the acquire where the followed confiscation counted 650M, and
+the paid exit is due again. The winner's first rotation after its quorum is seated pays what is due, so
+the depositor is paid twice, from the winner's funds. DEP-18 lists the options. v10 must not be
+declared before this is settled.
 
 ## Quorum freeze, 2026-12 (scenario quorum-freeze)
 

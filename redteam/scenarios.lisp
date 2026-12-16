@@ -187,6 +187,12 @@
    (make-sc :name "arm-heldback" :script "check-arm-heldback.sh" :ledger-var "REDTEAM_AH"
             :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow)
             :note "the same with ten more arms held back and released one at a time")
+   (make-sc :name "withheld-rotation" :script "attack-withheld-rotation.sh" :ledger-var "REDTEAM_WR"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow)
+            :note "confirmed-vault-v10: a recorded rotation whose rungs are withheld shields no fraud")
+   (make-sc :name "rung-race" :script "attack-rung-race.sh" :ledger-var "REDTEAM_RR"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow)
+            :note "confirmed-vault-v10: the rung confirms after the fraud; the confiscation follows it with the new quorum")
    (make-sc :name "quorum-freeze" :script "check-quorum-freeze.sh" :ledger-var "REDTEAM_QF"
             :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow)
             :note "an expiry winner rotates its claim into a fresh quorum within service_response_blocks, and the ledger serves")
