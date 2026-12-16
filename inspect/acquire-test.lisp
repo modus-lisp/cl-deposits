@@ -285,8 +285,9 @@
       (drive-all w 4)
       (check "with one it settles" (settled-p w win))
       (let ((o (op:update-op (nd::record-latest (base win w) :quorum-begin))))
-        (check "reserves cover what it owes" (>= (op:field o :amount) (lg:total-obligations (nd:record-ledger (base win w)))))
-        (check-equal "the claim went in whole" (+ (op:field o :amount) (op:field o :collateral-amount)) 19500000000))))
+        (check "reserves cover what it owes, and the slack" (>= (op:field o :amount) (+ (lg:total-obligations (nd:record-ledger (base win w))) nd::*repeat-credit-slack-msat*)))
+        ;; 19,500,000 sats are 80% owed: the coin brings the 2 sats the slack and its share of the floor take
+        (check-equal "the claim went in whole" (+ (op:field o :amount) (op:field o :collateral-amount)) 19500002000))))
   (let ((*res* 15600000000) (*col* 3900000000) (*credit* 7800000000) (*pledge* 1956000))
     (let* ((w (acquired-world "bump")) (out (add-outsider w 50 :stake 7000000000)) (win (winner w)))
       (declare (ignorable out))

@@ -192,9 +192,12 @@
             :note "the same with a Rust winner and cl members (the cl members withhold their reveals)")
    (make-sc :name "quorum-freeze-outsider" :script "check-quorum-freeze.sh" :args '("outsider") :ledger-var "REDTEAM_QF"
             :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
-            :note "the same with two former members left: one outsider with collateral on chain fills the third seat")))
+            :note "the same with two former members left: one outsider with collateral on chain fills the third seat")
+   (make-sc :name "quorum-freeze-residue" :script "check-quorum-freeze.sh" :args '("residue") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "an accused operator left a 400-sat payment uncredited; the winner, killed after its acquire, rotates and credits it under the new quorum")))
 
-(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-reveal))
+(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-credit :withhold-residue :withhold-reveal))
 
 ;;; --- the devnet, as devnet/_common.sh describes it -------------------------------------
 
