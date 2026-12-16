@@ -11314,7 +11314,11 @@
             (if (and hit (not lapsed) (< (- (get-universal-time) (first hit)) *vault-spend-verdict-ttl*))
                 (values (second hit) (third hit))
                 (let* ((srec (find-record node spent-id))
-                       (relay (ledger-updates-from-relays node spent-id))
+                       ;; The relay's are every signer's and unjudged: the spent vault, its operator and
+                       ;; its quorum are read from the ledger's own chain among them (CHAIN-OF).  Read
+                       ;; from the set, a stranger's LedgerOpen or DisputeAcquire under the id named
+                       ;; another operator's vault (review 2026-12-16).
+                       (relay (chain-of (ledger-updates-from-relays node spent-id)))
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))

@@ -85,6 +85,16 @@
       (check-equal "the relay clean: the proof against the signer fails, the spend is answered" (verdict) '(nil "the spend is answered"))
       (publish-as-stranger w (strangers-seq0 id) 500)
       (check-equal "the stranger's event on the relay, older than everything: the same verdict" (verdict) '(nil "the spend is answered"))
+      ;; a stranger's LedgerOpen under the id, and its DisputeAcquire below the vault's QuorumBegin
+      ;; naming itself: read from the set, they made the spent vault another operator's
+      (let* ((k (w:even-y-privkey (tk 424242424242424243))) (me (up:compressed-pubkey k))
+             (mk (lambda (seq op) (let ((u (up:make-signed-update :operator-id me :ledger-id (u:hex->bytes id) :seq seq
+                                                                  :prev-hash (u:sha256 (hx "5e")) :block-height 1 :block-hash (u:sha256 (hx "01"))
+                                                                  :message (op:encode-operation op))))
+                                    (up:sign-operator u k) u))))
+        (publish-as-stranger w (funcall mk 0 (list :type :ledger-open :operator-id me :reserves-id "genesis:stranger" :genesis-block 1 :reserves-amount 1000 :collateral-amount 1000)) 400)
+        (publish-as-stranger w (funcall mk 3 (list :type :dispute-acquire :new-custodian me :claim-txid (u:sha256 (hx "c1")) :new-reserves-address "bcrt1qx")) 400)
+        (check-equal "a stranger's LedgerOpen and DisputeAcquire on the relay too: the same verdict" (verdict) '(nil "the spend is answered")))
       (let* ((ups (nd::ledger-updates-from-relays judge id)) (z (strangers-seq0 id)))
         (check "the relay now returns the stranger's update" (find (up:encode-update z) ups :key #'up:encode-update :test #'equalp))
         (dolist (order (list (cons z (remove (up:encode-update z) ups :key #'up:encode-update :test #'equalp)) (append ups (list z))))

@@ -130,6 +130,25 @@
                 (setf custody (append custody (list s))
                       acquires (remove-if-not (lambda (x) (> (up:update-seq x) (up:update-seq a))) acquires))))))))))
 
+(defvar *authentic-memo* (make-hash-table :test #'equalp :synchronized t)
+  "Whole encodings of updates found authentic (never a hash: PARITY-COPIES).")
+
+(defun authentic-memo-p (u)
+  "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."
+  (let ((k (up:encode-update u)))
+    (or (gethash k *authentic-memo*)
+        (when (up:authentic-p u)
+          (when (> (hash-table-count *authentic-memo*) 200000) (clrhash *authentic-memo*))
+          (setf (gethash k *authentic-memo*) t)))))
+
+(defun chain-of (updates)
+  "The updates of UPDATES (a relay's, every signer's, authentic or not) that are their ledger's own
+   chain: signed by the custodian of their part of it (CUSTODY-OF, from the LedgerOpen the id
+   derives from), and authentic.  What reads a ledger's operator, vault or quorum out of a set
+   anyone can add to reads it from this, never from the set."
+  (let ((custody (custody-of updates)))
+    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
+
 (defun settled-updates (updates binds)
   "UPDATES without what follows a DisputeAcquire that moved no custody (BINDS refused it, or another
    ended that dispute): the change it claims, its author's QuorumBegins past it and the disputes
