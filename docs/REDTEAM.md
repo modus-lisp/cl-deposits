@@ -1116,7 +1116,9 @@ Rows with the evidence and the fix options are in docs/ADVERSARIAL.md.
 | `window-edge` | check-window-edge.sh | PASS | arms at exactly o and o+w; the tier-0 re-arm spend is signed by the reference voter |
 | `window-edge-late` | check-window-edge.sh `MODE=late` | **KNOWN-OPEN** | round 2's claim spends the counted arm's pledge, not a late arm's |
 | `arm-equivocate` | check-arm-equivocate.sh | **KNOWN-OPEN** | two DisputeArmed at one fork seq, held differently by two voters; round 2 still re-arms |
-| `quorum-freeze` | check-quorum-freeze.sh | **KNOWN-OPEN** (cl winner) | a lottery winner of an expired quorum records its acquisition rotation within 144 blocks |
+| `quorum-freeze` | check-quorum-freeze.sh + quorum-freeze-verdict.lisp | not yet run since the rotation was implemented | a lottery winner of an expired quorum rotates its claim, whole, into a fresh quorum's vault within `service_response_blocks`. Judged from a member's replica and bitcoind: the vault's script rebuilt, its value and reserves against obligations, the cosignatures, the signed heights, the claim output spent into it, the old depositor's balance; then the ledger serves. Too few live nodes is INVALID |
+| `quorum-freeze-rust` | check-quorum-freeze.sh rust | not yet run | the same with a Rust winner and cl members |
+| `quorum-freeze-outsider` | check-quorum-freeze.sh outsider | not yet run | the same with two former members left: one outsider with collateral on chain takes the third seat |
 
 Each script FAILs as "proves nothing" when its precondition did not happen (no split, arm not at the
 boundary height, relay ignores REQ rules, branches not published, spammer sent too little).

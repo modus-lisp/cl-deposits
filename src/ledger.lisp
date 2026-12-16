@@ -23,7 +23,7 @@
            #:exit-dust-msats #:completion-satisfied-p #:fees-due #:spk-type #:dust-floor-sats #:standard-output-p #:*update-seq* #:ledger-reference-feerate #:rotation-feerate #:exit-cost
            #:ledger-dormancy-notice #:dormancy-spin-outs #:dormancy-amount-msats #:deposit-last-signed-activity
            #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:dormancy-offer-entries #:segwit-address-spk
-           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
+           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
            #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
@@ -902,7 +902,7 @@
                (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
                (ledger-active-ruleset ledger) (f :protocol-version)
                (ledger-quorum-members ledger) promoted
-               (ledger-quorum-state ledger) :active)))
+               (ledger-quorum-state ledger) :active (ledger-quorum-at-fork ledger) '())))
       (:deposit-open
        (let ((id (f :deposit-id)))
          (when (gethash id (ledger-deposits ledger)) (fail :deposit-exists))
@@ -1047,10 +1047,18 @@
                          :joined-at-sequence (1+ (ledger-sequence ledger)))
                    (ledger-joined-quorums ledger)))))
       (:ledger-close nil)
-      (:dispute-enter (setf (ledger-dispute-state ledger) :disputed (ledger-disputant ledger) *update-operator*)
+      (:dispute-enter   ; a dispute of a custodian (its acquire left the state :normal) starts at round 1,
+                      ;; whatever round the custodian won in
+                      (when (eq (ledger-dispute-state ledger) :normal) (setf (ledger-arm-round ledger) nil))
+                      (setf (ledger-dispute-state ledger) :disputed (ledger-disputant ledger) *update-operator*)
                       ;; a live fork cleared its quorum and set this already (MAKE-FORK); a replay sets it here
                       (when (ledger-quorum-members ledger)
-                        (setf (ledger-quorum-at-fork ledger) (ledger-quorum-members ledger))))
+                        (setf (ledger-quorum-at-fork ledger) (ledger-quorum-members ledger)))
+                      ;; A fork has no active quorum and nothing staged (DEP-06 §Phase 4): what follows
+                      ;; is cosigned by the set its operator stages.  The replay of a ledger whose
+                      ;; custody moved (PROMOTE-FORK made the winner's fork its base) must fold as the
+                      ;; live fork did, or it judges the winner's QuorumBegin by the old quorum.
+                      (setf (ledger-quorum-members ledger) '() (ledger-next-quorum-members ledger) '()))
       (:dispute-armed
        ;; DEP-03 (vector dispute_rearm.json): a re-arm repeats the commitment and declares
        ;; collateral; a fresh pledge after a failed one is a valid re-arm.
@@ -1109,7 +1117,9 @@
        (setf (ledger-confiscation-txid ledger) (f :confiscation-txid)
                               (ledger-operator-key ledger) (f :new-custodian)
                               (ledger-vault-current-p ledger) nil (ledger-dormancy-notice ledger) nil
-                              (ledger-dispute-state ledger) :normal (ledger-quorum-at-fork ledger) '())
+                              (ledger-dispute-state ledger) :normal)
+       ;; quorum-at-fork stays until the acquirer's QuorumBegin: the quorum the dispute ended is who
+       ;; may dispute a custodian that has seated none yet (DEP-06 proof 11).
        ;; the acquirer is the ledger's operator now: a later dispute is a new one
        (setf (ledger-disputant ledger) nil))
       (:dormancy-notice
@@ -1345,6 +1355,11 @@
           ((< height (+ expiry +tier-2-offset+)) :tier1)
           ((< height (+ expiry +tier-3-offset+)) :tier2)
           (t :tier3))))
+
+(defun ledger-disputing-quorum (ledger)
+  "The quorum that may dispute LEDGER: its active one, or, between a DisputeAcquire and its custodian's
+   QuorumBegin, the one the dispute ended (DEP-06 §Phase 4; vector acquisition_quorum.json)."
+  (or (ledger-quorum-members ledger) (ledger-quorum-at-fork ledger)))
 
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the

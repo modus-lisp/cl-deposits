@@ -1,38 +1,69 @@
 #!/usr/bin/env bash
-# redteam/check-quorum-freeze.sh — a quorum that expires with its operator gone: the members
-# confiscate respectfully, a lottery winner acquires custody, and then nobody rotates the vault into
-# a quorum.  KNOWN-OPEN for a cl winner.
+# redteam/check-quorum-freeze.sh [cl|rust|outsider] — a quorum that expires with its operator gone: the
+# members confiscate respectfully, a lottery winner acquires custody, and then nobody rotates the vault
+# into a quorum.  Open on signet until 2026-12 (seven ledgers frozen); ruled 2026-12-16: the winner rotates.
 #
-# ATTACK: a cl ledger (Q = 3 cl members M1 M2 M3) formed with a short expiry (FORM_EXPIRY, 30
-# blocks); its operator is stopped right after formation (an operator that walks away).  The chain
-# runs past the expiry; the members dispute the expired quorum, confiscate, and one wins the lottery
-# and records the DisputeAcquire: it now holds the depositors' funds alone.
-# PASS = the winner records an update past its DisputeAcquire on the acquired ledger (DEP-20 §110-113
-#   and DEP-06 §717: the winner owes an acquisition rotation, a QuorumBegin into a fresh quorum)
-#   within OWED (144) blocks of its win; and the stopped operator's records are untouched.
-# PROVES NOTHING (INVALID) if there was no confiscation, no winner logged a win, or the winner's fork
-#   holds no DisputeAcquire.  The acquired ledger is the winner's FORK (its DisputeAcquire makes the
-#   winner the fork's operator, state NORMAL), read with (:forks): (:tip) reads the replica of the
-#   operator's chain, which the acquire never touches, so it said ":OWNED NIL" of a winner that had
-#   acquired (regtest 1213-063500: cld1686's fork carried DisputeAcquire at seq 9, and the run was
-#   scored KNOWN-OPEN on "won but does not own the acquired ledger").
-# KNOWN-OPEN: a cl winner never rotates (signet 2026-12-11: A C E G I K, all six confiscated for
-#   expiry, are frozen in their winners' custody; cld2 won A at 22:29:43Z).  A manual
-#   (:begin-quorum) on the acquired ledger fails "the vault ... is already spent; not rotating",
-#   because the rotation reads the pre-fork QuorumBegin's vault, not the claim's output.  deposits-rust
-#   does rotate (auto_rotate_to_quorum).  The spec owes the rotation but names no deadline and gives a
-#   depositor no unilateral exit, so OWED is this scenario's choice, not a protocol constant.
-#   Options: docs/ADVERSARIAL.md §Quorum freeze.
+# ATTACK: a cl ledger formed with a short expiry (FORM_EXPIRY, 30 blocks); its operator is stopped right
+# after formation (an operator that walks away).  The chain runs past the expiry; the members dispute the
+# expired quorum, confiscate, and one wins the lottery and records the DisputeAcquire: it now holds the
+# depositors' funds alone.
+#   cl        five cl members.  The winner leaves four, so its new quorum is three of them.
+#   rust      four cl members and the reference node R.  The cl members withhold their reveals, so R is
+#             the only one that can claim: a Rust winner, its rotation cosigned by cl members.
+#   outsider  three cl members.  The winner leaves two, so it needs one operator from outside, with
+#             collateral on chain (DEP-06 §Phase 4 "Whom it seats"): OUT, whose own ledger is formed first.
+# PASS = all of (DEP-06 §Phase 4, "The acquirer's rotation"), read by redteam/quorum-freeze-verdict.lisp
+# from a member's replica and bitcoind, never from what a node says of itself:
+#   - a QuorumBegin after the DisputeAcquire, no later than OWED blocks (service_response_blocks, 72 when
+#     no member declares one) after it by the signed block heights;
+#   - cosigned by a majority of the members it declares, with nothing but the quorum's own operations
+#     between the two;
+#   - its outpoint exists, confirmed and unspent, at the recorded value, and pays the script rebuilt from
+#     the custodian and the declared members: not merely some address;
+#   - reserves at least the ledger's obligations, and the depositor's balance what it was;
+#   - the claim output is spent, and into that vault, whole but for fees;
+# and then: every member holds L at the winner's chain, the old depositor reads its balance from the
+# winner, and a new wallet opens a deposit.
+# PROVES NOTHING (INVALID): no confiscation, no win (or another winner than the mode is about), or too few
+# live nodes to seat a quorum.
 source "$(dirname "$0")/../devnet/_common.sh"; S="$CLD_ROOT/soak"; source "$S/env"; WAIT=${WAIT:-1800}
 source "$(dirname "$0")/_lib.sh"
-OWED=${OWED:-144}
-pick OP M1 M2 M3
-ROW=${REDTEAM_QF:-QF$RANDOM}
-L=$(COLLATERAL_SATS=25000000 FORM_EXPIRY=${FORM_EXPIRY:-30} RESP=${RESP:-5} form_ledger "$ROW" $OP "" $M1 $M2 $M3) || exit 1; echo "== ledger $L"
-FROM=$(fresh_deposits "$ROW" $OP "$L" 1 | head -1); [ -n "$FROM" ] || fail "no deposit on the ledger"
+MODE=${1:-cl}; R=${R:-ref7}
+OWED=${OWED:-72}   # DEP-05 service_response_blocks; form_ledger declares none
+MSAT=20000000
+live() { case $1 in ref*) ref_running "$1";; *) [ -n "$(cld_ctl "$1" '(:info)' 2>/dev/null)" ];; esac; }
+case $MODE in
+  cl)       pick OP M1 M2 M3 M4 M5; CL=($M1 $M2 $M3 $M4 $M5); ALL=("${CL[@]}");;
+  rust)     pick OP M1 M2 M3 M4;    CL=($M1 $M2 $M3 $M4);     ALL=("${CL[@]}" "$R");;
+  outsider) pick OP M1 M2 M3 OUT;   CL=($M1 $M2 $M3);         ALL=("${CL[@]}");;
+  *) echo "usage: $0 [cl|rust|outsider]" >&2; exit 2;;
+esac
+RLOG="$CLD_ROOT/$R/node.log"
+cleanup() {
+  cld_running $OP || start_cld $OP >/dev/null 2>&1
+  [ $MODE = rust ] || return 0
+  for n in "${CL[@]}"; do cld_ctl $n "(:adversary :set :withhold-reveal nil)" >/dev/null 2>&1; done
+  stop_ref $R >/dev/null 2>&1; start_ref $R >/dev/null 2>&1
+}
+trap cleanup EXIT
+if [ $MODE = rust ]; then
+  # A reference member waits 720 blocks past an expiry before it disputes; here it must be in the first round.
+  stop_ref $R >/dev/null 2>&1; REF_EXTRA_ENV="DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=3" start_ref $R >/dev/null || invalid "$R did not restart"
+  RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"
+  RADDR=$(bcli deriveaddresses "$(bcli getdescriptorinfo "wpkh($RPUB)" | python3 -c 'import json,sys; print(json.load(sys.stdin)["descriptor"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0])')
+  wcli sendtoaddress "$RADDR" 0.5 >/dev/null && mine 2 >/dev/null || invalid "could not fund $R's pledge at $RADDR"
+fi
+for n in "${ALL[@]}" ${OUT:-}; do live $n || invalid "$n is not answering: too few live nodes to seat a quorum"; done
+ROW=${REDTEAM_QF:-QF$RANDOM}; [ $MODE = cl ] || ROW+="-$MODE"   # a row names one ledger
+if [ $MODE = outsider ]; then
+  OL=$(COLLATERAL_SATS=25000000 form_ledger "${ROW}o" $OUT "" $M1 $M2 $M3) || invalid "the outsider's own ledger did not form"
+  echo "== $OUT operates $OL, with collateral on chain"
+fi
+L=$(COLLATERAL_SATS=25000000 FORM_EXPIRY=${FORM_EXPIRY:-30} RESP=${RESP:-5} form_ledger "$ROW" $OP "" "${ALL[@]}") || exit 1; echo "== ledger $L"
+FROM=$(fresh_deposits "$ROW" $OP "$L" 1 $MSAT | head -1); [ -n "$FROM" ] || fail "no deposit on the ledger"
 VAULT=$(cld_ctl $OP '(:vaults)' | tr '()' '\n\n' | grep -F "\"$L\"" -A1 | grep -oE '[0-9a-f]{64}:[0-9]+' | tail -1)
 [ -n "$VAULT" ] || fail "no vault for $L"
-trap 'cld_running $OP || start_cld $OP >/dev/null 2>&1' EXIT
+[ $MODE = rust ] && for n in "${CL[@]}"; do expect "$(cld_ctl $n "(:adversary :set :withhold-reveal t)")"; done
 echo "== $OP walks away"
 stop_cld $OP
 fault_landed "$L" "operator stopped before expiry"
@@ -44,29 +75,67 @@ for i in $(seq 1 $((WAIT / 5))); do
 done
 [ -n "$CONF" ] || invalid "proves nothing: the expired vault was not confiscated within ${WAIT}s"
 echo "== confiscation $CONF; waiting for a winner"
+# The lone revealer claims once the others' reveals are overdue (72 blocks).
+[ $MODE = rust ] && for i in $(seq 1 8); do mine 10 >/dev/null; sleep 5; done
+# acquired NODE KEY16 — the state of KEY16's fork of L, as NODE holds it: (:OPERATOR "key" :SEQ n :STATE :S
+acquired() { cld_ctl $1 "(:forks :ledger \"$L\")" 2>/dev/null | grep -oE "\(:OPERATOR \"$2\" :SEQ [0-9]+ :STATE :[A-Z]+" | head -1; }
+# verdict — quorum-freeze-verdict.lisp on M1's replica; "WAIT ..." while the rotation is not recorded there.
+verdict() {
+  local out
+  out=$(cd "$CLD_SRC" && QFV_LEDGER="$(cld_dir $M1)/ledger_${L:0:16}.json" QFV_BCLI="$BCLI" QFV_OWED=$OWED QFV_NETWORK=$CLD_CHAIN \
+        QFV_DEPOSIT="$FROM" QFV_MSAT=$MSAT CL_SOURCE_REGISTRY="$(cld_registry)" \
+        "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive --load redteam/quorum-freeze-verdict.lisp 2>/dev/null | grep -E '^(OK|FAIL|ERROR) ')
+  case "$out" in
+    *"FAIL no DisputeAcquire"*|*"FAIL no QuorumBegin"*) echo "WAIT $out";;
+    "") echo "ERROR the verdict printed nothing";;
+    *) echo "$out";;
+  esac
+}
 WIN=""; WON_AT=""
 for i in $(seq 1 $((WAIT / 5))); do
-  for n in $M1 $M2 $M3; do
-    cld_ctl $n '(:log)' 2>/dev/null | tr '"' '\n' | grep -qE "dispute ${L:0:8}:.*: won" && { WIN=$n; WON_AT=$(bcli getblockcount); break 2; }
+  for n in "${ALL[@]}"; do
+    case $n in
+      ref*) [[ "$(acquired $M1 "${RPUB:0:16}")" == *":STATE :NORMAL" ]] && { WIN=$n; break; };;
+      *) cld_ctl $n '(:log)' 2>/dev/null | tr '"' '\n' | grep -qE "dispute ${L:0:8}:.*: won" && { WIN=$n; break; };;
+    esac
   done
+  [ -n "$WIN" ] && { WON_AT=$(bcli getblockcount); break; }
   [ $((i % 6)) -eq 0 ] && mine 1 >/dev/null; sleep 5
 done
-[ -n "$WIN" ] || invalid "proves nothing: no member logged a win of $L's lottery within ${WAIT}s"
-WK=$(pubkey_of $WIN | cut -c1-16)
-acquired() {   # the winner's own fork of L, as (:forks) lists it: (:OPERATOR "wk" :SEQ n :STATE :S
-  cld_ctl $WIN "(:forks :ledger \"$L\")" 2>/dev/null | grep -oE "\(:OPERATOR \"$WK\" :SEQ [0-9]+ :STATE :[A-Z]+" | head -1
-}
-t=""; for i in $(seq 1 24); do t=$(acquired); [[ "$t" == *":STATE :NORMAL" ]] && break; sleep 5; done
-S0=$(grep -oE ':SEQ [0-9]+' <<<"$t" | grep -oE '[0-9]+')
-echo "   $WIN won at $WON_AT; its fork of $L: ${t:-none}"
-[[ "$t" == *":STATE :NORMAL" ]] && [ -n "$S0" ] || invalid "proves nothing: $WIN won but its fork of $L holds no DisputeAcquire (${t:-no fork})"
-echo "== the winner owes a rotation; mining $OWED blocks"
-while [ "$(bcli getblockcount)" -lt $((WON_AT + OWED)) ]; do
-  mine 1 >/dev/null; sleep 2
-  t=$(acquired); [ "$(grep -oE ':SEQ [0-9]+' <<<"$t" | grep -oE '[0-9]+')" -gt "$S0" ] 2>/dev/null && break
+[ -n "$WIN" ] || invalid "proves nothing: no member won $L's lottery within ${WAIT}s"
+[ $MODE = rust ] && [ "$WIN" != "$R" ] && invalid "$WIN won the lottery, not $R: this mode is about a Rust winner"
+WK=$(pubkey_of $WIN)
+echo "== $WIN won by block $WON_AT; it owes a rotation $OWED blocks after its DisputeAcquire"
+V="WAIT"
+while [ "$(bcli getblockcount)" -le $((WON_AT + OWED + 6)) ]; do
+  V=$(verdict); case "$V" in WAIT*|ERROR*) ;; *) break;; esac
+  mine 1 >/dev/null; sleep ${PACE:-8}
 done
-echo "   $WIN at $(bcli getblockcount): $t"
-cld_ctl $WIN '(:log)' 2>/dev/null | tr '"' '\n' | grep -F "${L:0:8}" | grep -iE "rotat|quorum" | tail -3 | sed "s/^/   $WIN: /"
-S1=$(grep -oE ':SEQ [0-9]+' <<<"$t" | grep -oE '[0-9]+')
-[ "${S1:-0}" -gt "$S0" ] || fail "KNOWN-OPEN: $WIN has held $L's funds alone for $OWED blocks since its win and recorded no rotation (DEP-20: the acquisition rotation is owed)"
-echo "PASS: $WIN, custodian by lottery, recorded an update past its acquisition (seq $S0 -> $S1) within $OWED blocks."
+AT=$(bcli getblockcount)
+case $WIN in
+  ref*) sed 's/\x1b\[[0-9;]*m//g' "$RLOG" | grep -aF "${L:0:16}" | grep -iE "acquisition|rotat" | tail -5;;
+  *) cld_ctl $WIN '(:log)' 2>/dev/null | tr '"' '\n' | grep -F "${L:0:8}" | grep -iE "acquisition|continues under" | tail -5;;
+esac | cut -c1-300 | sed "s/^/   $WIN: /"
+case "$V" in
+  OK*) echo "== $V";;
+  ERROR*) invalid "$V";;
+  WAIT*)
+    up=0; for n in "${ALL[@]}"; do [ "$n" = "$WIN" ] || { live $n && up=$((up + 1)); }; done
+    need=3; [ $MODE = outsider ] && { need=2; live $OUT || invalid "the outsider $OUT is down: too few live nodes to seat a quorum"; }
+    live $WIN || invalid "$WIN is down"
+    [ $up -ge $need ] || invalid "only $up of the old quorum still answer ($need needed): too few live nodes to seat a quorum"
+    fail "$WIN has held $L's funds alone for $((AT - WON_AT)) blocks since its win and recorded no rotation (DEP-06 §Phase 4: due in $OWED)";;
+  *) fail "$(echo "$V" | sed 's/^FAIL //' | paste -sd';')";;
+esac
+if [ $MODE = outsider ]; then case "$V" in *"members=3"*) ;; *) fail "the new quorum is not two former members and one outsider: $V";; esac; fi
+echo "== rotated by block $AT; do the members follow?"
+tip() { cld_ctl "$1" "(:tip :ledger \"$L\")" 2>/dev/null | grep -oE ':TIP "[0-9a-f]{64}"'; }
+for n in "${CL[@]}"; do
+  ok=""; for i in $(seq 1 24); do want=$(tip $M1); [ -n "$want" ] && [ "$(tip $n)" = "$want" ] && { ok=1; break; }; sleep 5; done
+  [ -n "$ok" ] || { live $n || invalid "$n went down during the run"; fail "$n does not hold $L at $M1's tip: $(tip $n)"; }
+done
+out=$("$CLD_SRC/devnet/cld-wallet.sh" w1 "$L" balance "$FROM")
+[ "$(sx "$out" ":BALANCE")" = "$MSAT" ] || fail "the old depositor reads ${out:-no reply} from $WIN, not $MSAT msats"
+out=$("$CLD_SRC/devnet/cld-wallet.sh" "wqf" "$L" open); [ -n "$(sx "$out" ":DEPOSIT")" ] || fail "$L does not serve under $WIN: ${out:-no reply}"
+V=$(verdict); case "$V" in OK*) ;; *) fail "after serving: $V";; esac
+echo "PASS: $WIN ($MODE, ${WK:0:16}), custodian by lottery, rotated $L: ${V#OK }; its members follow, the depositor's balance stands, and it serves."

@@ -185,10 +185,16 @@
             :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow :known-open)
             :note "two DisputeArmed at one fork seq split the voters; no tie-break in DEP-03/06 (needs a ruling)")
    (make-sc :name "quorum-freeze" :script "check-quorum-freeze.sh" :ledger-var "REDTEAM_QF"
-            :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow :known-open)
-            :note "an expiry winner owes an acquisition rotation; a cl winner never makes one (needs a deadline ruling + cl work)")))
+            :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow)
+            :note "an expiry winner rotates its claim into a fresh quorum within service_response_blocks, and the ledger serves")
+   (make-sc :name "quorum-freeze-rust" :script "check-quorum-freeze.sh" :args '("rust") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "the same with a Rust winner and cl members (the cl members withhold their reveals)")
+   (make-sc :name "quorum-freeze-outsider" :script "check-quorum-freeze.sh" :args '("outsider") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "the same with two former members left: one outsider with collateral on chain fills the third seat")))
 
-(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-reveal))
+(defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-reveal))
 
 ;;; --- the devnet, as devnet/_common.sh describes it -------------------------------------
 

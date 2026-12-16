@@ -38,5 +38,12 @@ lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/
 lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
+lisp_gate acquire  inspect/acquire-test.lisp
+lisp_gate second-dispute inspect/second-dispute-test.lisp
+lisp_gate acquire-author inspect/acquire-author-test.lisp
+lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
+lisp_gate request-auth inspect/request-auth-test.lisp
+lisp_gate offer-evidence inspect/offer-evidence-test.lisp
+lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

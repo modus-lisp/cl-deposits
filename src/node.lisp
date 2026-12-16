@@ -163,6 +163,7 @@
   (ln nil)                                     ; a cl-deposits.lightning backend, or NIL
   (broadcast-fn nil)                           ; (lambda (tx-bytes)) -> txid or NIL; NIL = collect only
   (broadcasts '())                             ; what we would have broadcast (newest first)
+  (output-in-block nil)                        ; FR:NO-CHAIN-VIEW's contract: what our chain holds at (txid vout block-hash)
   (height-of-block nil)                        ; (lambda (hash32)) -> height or NIL (fraud-proof anchors)
   (block-hash-fn nil)                          ; (lambda (height)) -> hash32 or NIL (TransferFail anchors)
   (reveals (make-hash-table :test #'equal :synchronized t))    ; ledger id hex -> alist (member-pubkey33 . preimage)
@@ -194,6 +195,7 @@
   ;; replica key -> plist (:seq :since :next :tries): the highest sequence we cosigned that our
   ;; replica does not hold yet (NOTE-COSIGNED, CHASE-COSIGNED-GAPS).
   (cosigned-ahead (make-hash-table :test #'equal :synchronized t))
+  (early (make-hash-table :test #'equal :synchronized t))   ; see HOLD-EARLY
   ;; ledger_history budget key -> the time (ms) of the last answer under it (HANDLE-LEDGER-HISTORY)
   (history-answers (make-hash-table :test #'equal :synchronized t))
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
@@ -268,7 +270,7 @@
   (let ((o (op:decode-operation (up:update-message update))))
     (dolist (h (node-hooks node)) (handler-case (funcall h rec update o) (error (e) (log! node "hook: ~a" e))))))
 
-(defun make-node (&key priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn)
+(defun make-node (&key priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this node owns
          (pub (up:compressed-pubkey priv))
          (node (gossamer:own (%make-node :priv priv :pubkey pub :pubkey-hex (bytes->hex pub)
@@ -276,7 +278,7 @@
                            :height-fn (or height-fn (lambda () 0)) :data-dir data-dir
                            :chain-fn chain-fn :pledge-fn pledge-fn :spender-fn spender-fn :utxos-fn utxos-fn :min-confs min-confs :ln ln :relays relays
                            :feerate-fn feerate-fn :tx-confs-fn tx-confs-fn :tx-fn tx-fn :tx-height-fn tx-height-fn
-                           :broadcast-fn broadcast-fn :height-of-block height-of-block :block-hash-fn block-hash-fn
+                           :broadcast-fn broadcast-fn :height-of-block height-of-block :output-in-block output-in-block :block-hash-fn block-hash-fn
                            ;; We subscribe below, before the caller loads the data dir.  A
                            ;; cosign request handled then found no record, took the ledger
                            ;; for a replica we had lost, and rebuilt it from the relay: 80k
@@ -342,7 +344,7 @@
    spent and refused an honest rotation (signet soak, 2026-10-22)."
   (or (= (ev:event-kind event) w:+kind-update+)
       (and (= (ev:event-kind event) w:+kind-request+)
-           (member (w:event-action event) '("cosign_update" "rotation_sign") :test #'equal))))
+           (member (w:event-action event) '("cosign_update" "rotation_sign" "acquisition_sign") :test #'equal))))
 
 (defun fast-event-ledger (event)
   "The ledger an event on the replica lane concerns, by its 16-hex prefix: an update's d
@@ -393,8 +395,20 @@
   (or (funcall (node-height-fn node))
       (fail "chain height unknown: bitcoind has not answered getblockcount since we started; retry")))
 (defun find-record (node id-hex) (gethash id-hex (node-ledgers node)))
-(defun own-ledger (node) (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))
-(defun tip (rec) (car (record-hot rec)))
+(defun own-ledger (node)
+  "Our own ledger, what we vouch with: the one named at start, else (its custody moved, and we follow
+   its new operator now) another we operate."
+  (let ((r (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node)))))
+    (if (or (null r) (record-owned-p r))
+        r
+        (or (loop for x being the hash-values of (node-ledgers node)
+                  when (and (record-owned-p x) (not (record-fork-p x))) return x)
+            r))))
+(defun tip (rec)
+  "REC's newest update.  A fork with none of its own yet whose fork point is in its base's cold store
+   holds nothing in memory: without reading it there, its first update was built at sequence 0."
+  (or (car (record-hot rec))
+      (and (record-fork-base rec) (record-update-at rec (record-fork-seq rec)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Record indexes.  Every update a record gains goes through RECORD-PUSH, which keeps the
@@ -1102,10 +1116,11 @@
   (if (record-fork-base fork) (gethash type (record-index (ensure-indexed fork))) (record-updates-of fork type)))
 
 (defun spent-vault-updates (rec &optional seq)
-  "What FR:SPENT-VAULT reads of REC: its LedgerOpen and QuorumBegins (all of them when SEQ is
-   NIL, else the one at SEQ), not the whole chain."
+  "What FR:SPENT-VAULT reads of REC: its LedgerOpen, DisputeAcquires and QuorumBegins (all of them
+   when SEQ is NIL, else the one at SEQ), not the whole chain."
   (remove nil (cons (record-update-at rec 0)
-                    (if seq (list (record-update-at rec seq)) (record-updates-of rec :quorum-begin)))))
+                    (append (record-updates-of rec :dispute-acquire)   ; whose vault it is after a custody change
+                            (if seq (list (record-update-at rec seq)) (record-updates-of rec :quorum-begin))))))
 
 (defun make-view (rec seq &key fork-p fork-operator owned-p ledger)
   "A record that inherits REC's history through SEQ (shared, not copied), with LEDGER (default:
@@ -1595,12 +1610,21 @@
     (end-cosign-round node update)
     update))
 
-(defun append-operation (node rec op &key (height nil height-p) op-fn tier-floor)
+(defun custody-acquired-p (rec)
+  "REC's chain changed custody and its new operator has not yet begun a quorum: its next
+   QuorumBegin is the acquisition rotation (DEP-06 §Phase 4)."
+  (let ((qb (record-latest rec :quorum-begin)) (acq (record-latest rec :dispute-acquire)))
+    (and acq (or (null qb) (< (up:update-seq qb) (up:update-seq acq))))))
+
+(defun append-operation (node rec op &key (height nil height-p) op-fn tier-floor staged-floor)
   "The operator's one entry point: chain OP onto REC's ledger with whatever
    cosignatures DEP-05 requires at HEIGHT.  With OP-FN, OP is (funcall OP-FN tip-chain-hash),
    built under the append lock on the tip it extends (a rotation's anchor, DEP-03).  TIER-FLOOR
    (keys . need): also NEED valid cosignatures by KEYS, or nothing is recorded (a rotating
    QuorumBegin answers its rungs only at the spent tier's floor, FR:ANSWER-COSIGN-NEED).
+   STAGED-FLOOR: a majority of the staged set, whatever the lifecycle tier asks (an acquisition's
+   QuorumBegin is judged at the tier of the quorum_expiry it inherits, and long past that tier asks
+   for no cosignature at all: nobody but us would then have looked for its vault on chain).
    HEIGHT defaults to our tip read under the append lock; a defaulted draft whose height falls out
    of the cosigners' window before its cosignatures are in is re-stamped (DRAFT-STALE-P)."
   (unless (record-owned-p rec) (fail "not our ledger"))
@@ -1611,6 +1635,9 @@
   ;; traffic a rotation never won that race and only succeeded post-expiry,
   ;; when value-moving operations were being refused and nothing competed.
   (bt:with-lock-held ((record-append-lock rec))
+   ;; again, under the lock: an acquired fork may have become its ledger's base while we waited
+   ;; (PROMOTE-FORK), and an update signed on the retired record would be a second one at its sequence
+   (unless (record-owned-p rec) (fail "not our ledger any more"))
    ;; RE-STAMPING.  An update that needs cosignatures is a DRAFT until COMMIT-UPDATE: we sign it
    ;; only after the cosignatures are in (DEP-02 §Operator, "the operator signs after collecting
    ;; the required majority"), and only a signed update is written ahead.  So a draft whose
@@ -1680,6 +1707,9 @@
                     (length disputing) (length signers) required)))
           (when (eq (solicit-cosignatures node rec update signers required :stale-p (and may-restamp #'stale-p)) :stale)
             (restamp update)))
+        (when (and staged-floor signers (null tier-floor))
+          (setf tier-floor (cons (mapcar (lambda (m) (up:x-only (lg:member-pubkey m))) signers)
+                                 (lg:majority-threshold (length signers)))))
         (when (and tier-floor (plusp (cdr tier-floor)))
           (let ((have (fr:tier-cosignatures update (car tier-floor))))
             (when (< have (cdr tier-floor))
@@ -1691,8 +1721,11 @@
                 (restamp update))
               (let ((have (fr:tier-cosignatures update (car tier-floor))))
                 (when (< have (cdr tier-floor))
-                  (fail "~a: ~a of the ~a cosignatures by the spent vault's tier that answer its rungs (DEP-06); not recording a rotation no judge could answer"
-                        (op:operation-type op) have (cdr tier-floor))))))))
+                  (if staged-floor
+                      (fail "~a: ~a of the ~a cosignatures a majority of its new quorum makes; not recording a vault its members did not look at"
+                            (op:operation-type op) have (cdr tier-floor))
+                      (fail "~a: ~a of the ~a cosignatures by the spent vault's tier that answer its rungs (DEP-06); not recording a rotation no judge could answer"
+                            (op:operation-type op) have (cdr tier-floor)))))))))
       (commit-update node rec update)
       ;; DEP-05 §Cosign Rounds: a different update is signed at this sequence; the stale drafts' rounds are dead.
       (dolist (d stale-drafts) (end-cosign-round node d))
@@ -2169,7 +2202,8 @@
                                                            (cur (fr:spent-vault (spent-vault-updates rec) (getf plan :governing-seq))))
                                                       (when cur
                                                         (multiple-value-bind (keys need) (fr:answer-cosign-need cur (getf plan :tier-index))
-                                                          (cons keys need))))))))
+                                                          (cons keys need)))))
+                                      :staged-floor (and (null rotation) (custody-acquired-p rec)))))
         (setf (record-reserves rec) reserves (record-pinned rec) nil)
         (if (null rotation)
             (values update reserves nil)
@@ -2238,6 +2272,90 @@
         (setf (gethash "responder" (car (waiter-responses wt))) (ev:event-pubkey event))
         (bt:condition-notify (waiter-cv wt))))))
 
+;;; Who may ask us for what (DEP-04 §Who may ask; docs/ADVERSARIAL.md §Who may ask says why).
+;;; HANDLE-REQUEST reads this table before anything answers, an action that is not in it is refused,
+;;; and a gate (inspect/request-auth-test.lisp) compares it with the dispatch below, so a new action
+;;; has to say here who may call it.  Nothing here acts on the operator's own word: credit, quorum and
+;;; vault commands are the control socket's (src/daemon.lisp), on the loopback interface.
+
+(defparameter +request-rules+
+  ;; caller:
+  ;;   :ledger-operator  the operator of the ledger named: its key, or one its key attests (v/va)
+  ;;   :depositor        anyone; the operation inside carries the deposit's authorisation
+  ;;   :evidence         anyone; we sign only what we rebuild, or act only on what proves itself
+  ;;   :anyone           anyone, by design
+  ;;   :adversary        nobody: answered only under a red-team switch
+  ;; about:
+  ;;   :operated  a ledger we operate      :any  the handler judges from what it holds
+  ;;   :addressed only when the p tag is ours
+  '(("cosign_update"         :evidence        :any)
+    ("cosign_offer"          :ledger-operator :any)
+    ("cosign_invoice"        :ledger-operator :any)
+    ("consent_request"       :evidence        :any)
+    ("rotation_sign"         :evidence        :any)
+    ("acquisition_sign"      :evidence        :any)
+    ("confiscation_sign"     :evidence        :any)
+    ("lottery_subset_attest" :evidence        :any)
+    ("lottery_rearm_sign"    :evidence        :any)
+    ("lottery_reveal"        :evidence        :any)
+    ("theft_sign"            :adversary       :any)
+    ("ledger_history"        :anyone          :any)
+    ("transfer_lock"         :depositor       :operated)
+    ("transfer_complete"     :depositor       :operated)
+    ("exit_request"          :depositor       :operated)
+    ("exit_cancel"           :depositor       :operated)
+    ("pay_invoice"           :depositor       :operated)
+    ("deposit_open"          :anyone          :operated)
+    ("make_offer"            :anyone          :operated)
+    ("complete_offer"        :anyone          :operated)
+    ("make_invoice"          :anyone          :operated)
+    ("balance_query"         :anyone          :operated)
+    ("delivery_embed"        :anyone          :operated)
+    ("request_route"         :anyone          :addressed)))
+
+(defun request-rule (action) (rest (assoc action +request-rules+ :test #'equal)))
+
+(defun register-action (node action fn)
+  "Let a role layered on the node (a courier) answer ACTION, which the table must already allow."
+  (unless (eq (second (request-rule action)) :addressed)
+    (error "~a is not an addressed action of +REQUEST-RULES+: say there who may ask for it" action))
+  (setf (gethash action (extra-actions node)) fn))
+
+(defun speaks-for-p (operator33 sender-hex &optional account sig)
+  "Whether a request SENDER-HEX sent, carrying ACCOUNT and SIG (its v and va tags), is OPERATOR33's:
+   sent by its key, or by one its key attests (DEP-04 §Subkeys: BIP-340 over
+   SHA256(\"nostr301:\" || sender))."
+  (let ((x (bytes->hex (up:x-only operator33))))
+    (or (equal sender-hex x)
+        (and (equal account x) (stringp sig) (= (length sig) 128)
+             (ignore-errors (schnorr:schnorr-verify (up:x-only operator33)
+                                                    (sha256 (ascii->bytes (concatenate 'string "nostr301:" sender-hex)))
+                                                    (hex->bytes sig)))
+             t))))
+
+(defun request-refusal (node event action params)
+  "Why EVENT may not ask for ACTION, or NIL.  Second value: T when we do not answer at all."
+  (destructuring-bind (&optional caller about) (request-rule action)
+    (let ((rec (find-record node (w:event-ledger-id event))))
+      (case about
+        (:operated (unless (and rec (record-owned-p rec)) (return-from request-refusal (values "not our ledger" t))))
+        (:addressed (unless (and (ev:first-tag-value event "p") (gethash action (extra-actions node)))
+                      (return-from request-refusal (values "not addressed to us" t)))))
+      (ecase caller
+        ((nil) (values (format nil "unknown action ~a" action) (not (and rec (record-owned-p rec)))))
+        (:adversary (unless (getf (node-adversary node) :theft-sign) (values "refused" t)))
+        ;; DEP-10: our signature on an offer or an invoice is evidence of the operator's debt.  Given
+        ;; to anyone, it lets them make the operator owe, or a wallet pay, an address of their own.
+        (:ledger-operator
+         (cond ((or (null rec) (record-owned-p rec)) (values "not a ledger we cosign" t))
+               ((not (speaks-for-p (lg:ledger-operator-key (record-ledger rec)) (ev:event-pubkey event)
+                                   (ev:first-tag-value event "v") (ev:first-tag-value event "va")))
+                (format nil "~a is for this ledger's operator, not ~a" action (subseq (ev:event-pubkey event) 0 8)))
+               ((let ((named (w:jget params "operator_id")))
+                  (and named (not (equalp named (bytes->hex (lg:ledger-operator-key (record-ledger rec)))))))
+                "not this ledger's operator")))
+        ((:depositor :evidence :anyone) nil)))))
+
 (defun handle-request (node event)
   ;; Addressed requests (a "p" tag) for someone else are not ours: the reference
   ;; CLI talks to its own daemon this way, encrypted, over the same relay.
@@ -2248,23 +2366,36 @@
   ;; a watcher that only replicates.
   (when (getf (node-adversary node) :mute) (return-from handle-request nil))
   (let ((action (w:event-action event)) (params (w:parse-json (ev:event-content event))))
-    (cond ((and (ev:first-tag-value event "p") (string= (ev:first-tag-value event "p") (k:public-hex (node-keypair node)))
-                (gethash action (extra-actions node)))
-           (funcall (gethash action (extra-actions node)) event params))
-          ((string= action "cosign_update") (handle-cosign node event params))
-          ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
-          ((string= action "theft_sign") (handle-theft-sign node event params))
-          ((string= action "rotation_sign") (handle-rotation-sign node event params))
-          ((string= action "cosign_offer") (handle-cosign-offer node event params))
-          ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
-          ((string= action "lottery_rearm_sign") (handle-lottery-rearm-sign node event params))
-          ((string= action "lottery_reveal") (handle-lottery-reveal-request node event params))
-          ((string= action "consent_request") (handle-consent node event params))
-          ((string= action "cosign_invoice") (handle-cosign-invoice node event params))
-          ((string= action "ledger_history") (handle-ledger-history node event params))
-          (t (let ((rec (find-record node (w:event-ledger-id event))))
-               (when (and rec (record-owned-p rec))
-                 (handle-wallet-request node rec event action params)))))))
+    (multiple-value-bind (why silent) (request-refusal node event action params)
+      (when why
+        (cond ((and silent (eq (second (request-rule action)) :operated)
+                    ;; Not ours to operate yet: say so, or a wallet times out on every request.
+                    (let* ((rec (find-record node (w:event-ledger-id event)))
+                           (f (and rec (find-fork node (record-id-hex rec) (node-pubkey node)))))
+                      (and f (custody-acquired-p f) (acquire-binds-p node f))))
+               (respond node event nil :error "we took custody of this ledger and are establishing its new quorum; retry"))
+              ((not silent)
+               (log! node "refused ~a from ~a: ~a" action (subseq (ev:event-pubkey event) 0 8) why)
+               (respond node event nil :error why)))
+        (return-from handle-request nil)))
+    (dispatch-request node event action params)))
+
+(defun dispatch-request (node event action params)
+  "Answer ACTION, which REQUEST-REFUSAL let through."
+  (cond ((string= action "cosign_update") (handle-cosign node event params))
+        ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
+        ((string= action "theft_sign") (handle-theft-sign node event params))
+        ((string= action "rotation_sign") (handle-rotation-sign node event params))
+        ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
+        ((string= action "cosign_offer") (handle-cosign-offer node event params))
+        ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
+        ((string= action "lottery_rearm_sign") (handle-lottery-rearm-sign node event params))
+        ((string= action "lottery_reveal") (handle-lottery-reveal-request node event params))
+        ((string= action "consent_request") (handle-consent node event params))
+        ((string= action "cosign_invoice") (handle-cosign-invoice node event params))
+        ((string= action "ledger_history") (handle-ledger-history node event params))
+        ((string= action "request_route") (funcall (gethash action (extra-actions node)) event params))
+        (t (handle-wallet-request node (find-record node (w:event-ledger-id event)) event action params))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: another operator's published update (we replicate ledgers we cosign)
@@ -2280,6 +2411,10 @@
          (id (bytes->hex (up:update-ledger-id update)))
          (rec (and (not (lagging-p node id)) (find-record node id)))
          (signer (up:update-operator-id update)))
+    ;; Before anything else is spent on it, a relay fetch above all: anyone can publish this.
+    (when (and rec (not (up:authentic-p update)))
+      (log! node "ignored an update on ~a at seq ~a that its author did not sign" (subseq id 0 8) (up:update-seq update))
+      (return-from handle-update nil))
     (when rec
       (cond
         ;; The operator's own chain.
@@ -2290,21 +2425,24 @@
              ;; NonConformingUpdate provable on sight, not a gap to backfill.
              ((and (not (record-fork-p rec))
                    (> (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
-                   (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger))
-                   (up:verify-operator-signature update))
+                   (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger)))
               (report-non-conforming node rec update
                                      (format nil "sequence skip: ~a follows ~a" (up:update-seq update) (lg:ledger-sequence ledger))))
              (t
               (when (and (not (record-fork-p rec)) (> (up:update-seq update) (1+ (lg:ledger-sequence ledger))))
                 (catch-up node rec))
-              (accept-update node rec update)))))
+              (if (and (not (record-fork-p rec)) (> (up:update-seq update) (1+ (lg:ledger-sequence ledger))))
+                  (hold-early node rec update)
+                  (accept-update node rec update))))))
         ;; FAULT :blind-relay: we follow the operator's chain but read none of the dispute's
         ;; updates (regtest 1121-next4c: confiscation-answer's blind judge saw every member's fork
         ;; and arm on the live subscription, confiscated itself, and had nothing to challenge).
         ((relay-blind-p node id) nil)
         ;; A quorum member's dispute fork (or its continuation).
         ((not (equalp signer (node-pubkey node)))
-         (ingest-member-update node rec id signer update))))))
+         (ingest-member-update node rec id signer update)
+         ;; the new custodian's QuorumBegin makes its fork the ledger's base
+         (when (eq (%op-type update) :quorum-begin) (promote-acquired node id)))))))
 
 ;;; DEP-03 "The dispute": a disputant's counted DisputeEnter is a function of the SET of its
 ;;; updates, never of their order (two honest nodes receive them in different orders).
@@ -2488,38 +2626,61 @@
 (defun accept-update (node rec update)
   "Validate an operator's update against our replica and apply it, one writer at a time."
   (sb-thread:with-recursive-lock ((record-apply-lock rec))
-    (%accept-update node rec update)))
+    (let ((r (%accept-update node rec update)))
+      (when (eq r :applied) (apply-early node rec))
+      r)))
+
+(defun report-conflict (node rec update)
+  "Same sequence, different content, both signed by the operator: equivocation, whether UPDATE's
+   rival is the one we applied or another we hold and could not apply (HOLD-EARLY)."
+  (when (and (not (record-fork-p rec))            ; a fork's is not the operator's
+             (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp))
+    (let* ((seq (up:update-seq update))
+           (applied (and (<= seq (lg:ledger-sequence (record-ledger rec))) (record-update-at rec seq)))
+           ;; By what the operator signed, not CONTENT-HASH, which also covers each cosignature's
+           ;; member_ledger_hash: anyone can alter that in a copy of an honest update.
+           (ours (find-if (lambda (u) (and (= (up:update-seq u) seq)
+                                           (not (equalp (up:operator-digest u) (up:operator-digest update)))
+                                           (fr:equivocation-pair-p u update)))
+                          (append (and applied (list applied)) (gethash (record-id-hex rec) (node-early node))))))
+      (when ours
+        ;; ...and only if both follow this ledger's chain.  ledger_id is unsigned and
+        ;; the operator signs its other ledgers with the same key: one of their
+        ;; updates, relabelled with this ledger's id, is not an equivocation.
+        (if (let ((bound (if (record-fork-base rec) (fr:bound-hashes (record-history rec)) (record-by-hash (ensure-indexed rec)))))
+              ;; our chain-hash index is exactly BOUND-HASHES of the history
+              (and (fr:update-binds-to-ledger-p update (up:update-ledger-id ours) bound)
+                   (fr:update-binds-to-ledger-p ours (up:update-ledger-id ours) bound)))
+            (progn (log! node "EQUIVOCATION on ~a at seq ~a" (subseq (record-id-hex rec) 0 8) seq)
+                   (broadcast-fraud node (fr:make-equivocation-proof (up:update-operator-id update) (up:update-ledger-id update) ours update)))
+            (log! node "ignored an update on ~a at seq ~a that is not on its chain (another ledger's, relabelled?)"
+                  (subseq (record-id-hex rec) 0 8) seq))))))
 
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
-    (unless (up:verify-operator-signature update) (fail "bad operator signature at seq ~a" (up:update-seq update)))
+    (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
     (when (and (record-fork-p rec) (not (equalp (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
-      ;; Same sequence, different content, validly signed by the operator: equivocation.
-      (let ((ours (record-update-at rec (up:update-seq update))))
-        (when (and ours (not (record-fork-p rec))
-                   (fr:equivocation-pair-p ours update)   ; a fork's is not the operator's; both signed
-                   (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp))
-          ;; ...and only if it follows this ledger's chain.  ledger_id is unsigned and
-          ;; the operator signs its other ledgers with the same key: one of their
-          ;; updates, relabelled with this ledger's id, is not an equivocation.
-          (if (fr:update-binds-to-ledger-p update (up:update-ledger-id ours)
-                                          ;; our chain-hash index is exactly BOUND-HASHES of the history
-                                          (if (record-fork-base rec) (fr:bound-hashes (record-history rec)) (record-by-hash (ensure-indexed rec))))
-              (progn (log! node "EQUIVOCATION on ~a at seq ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq update))
-                     (broadcast-fraud node (fr:make-equivocation-proof (up:update-operator-id update) (up:update-ledger-id update) ours update)))
-              (log! node "ignored an update on ~a at seq ~a that is not on its chain (another ledger's, relabelled?)"
-                    (subseq (record-id-hex rec) 0 8) (up:update-seq update)))))
+      (report-conflict node rec update)
       (return-from %accept-update :echo))
     (multiple-value-bind (required signers tier operator-alone allowed)
         (lg:cosign-requirement ledger op (up:update-block-height update))
       (declare (ignore tier operator-alone))
+      ;; A dispute's winner's chain re-read from our own file (CLD_VERIFY_ON_LOAD): its DisputeEnter
+      ;; opened a fork, which no quorum cosigns; the fold clears the quorum there.
+      (when (and *replaying* (eq (op:operation-type op) :dispute-enter)) (setf required 0 allowed t))
       (unless allowed (fail "uncosignable operation at seq ~a" (up:update-seq update)))
       (when (plusp required)
         (multiple-value-bind (ok why)
             (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
-          (unless ok (fail "seq ~a: ~a" (up:update-seq update) why)))))
+          (unless ok
+            ;; Still the operator's word, against another it signed for this sequence: one we hold
+            ;; already, or one yet to come.
+            (when (= (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
+              (report-conflict node rec update)
+              (hold-update node rec update))
+            (fail "seq ~a: ~a" (up:update-seq update) why)))))
     (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
@@ -2542,7 +2703,9 @@
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
-   it took 3 s a time and put the replica lane into a spiral."
+   it took 3 s a time and put the replica lane into a spiral.
+   A window's are only the authentic ones: anyone can publish under the tag.  Who reads the
+   whole history judges each as it applies it."
   (let ((events (bus:bus-fetch (node-bus node)
                                (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
@@ -2561,7 +2724,8 @@
       (dolist (e events)
         (let* ((u (w:event->update e)) (k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
-                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only))))
+                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
+                     (or (null from) (up:authentic-p u)))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))
 
@@ -2594,6 +2758,7 @@
              (updates (handler-case (ledger-updates-from-relays node (record-id-hex rec) :from lo :to hi)
                         (error (e) (log! node "catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex rec) 0 8) e) '()))))
         (dolist (u updates)
+          (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
                      (equalp (up:update-operator-id u) (lg:ledger-operator-key ledger))
                      ;; Not one that follows something else: a relabelled update here
@@ -2611,11 +2776,54 @@
                 ;; verifies the proof by replay before publishing anything.
                 (ignore-errors (report-non-conforming node rec u e))
                 (return))
-              (error (e) (log! node "catch-up on ~a stopped at seq ~a: ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u) e)
-                (return)))))
+              ;; Not one we take (short of its cosignatures): the one that counts may be beside
+              ;; it at the same sequence.
+              (error (e) (log! node "catch-up on ~a: not seq ~a: ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u) e)))))
         (when (zerop applied) (return))))
     (when (plusp n) (log! node "caught up ~a from seq ~a to ~a" (subseq (record-id-hex rec) 0 8) from (lg:ledger-sequence ledger)))
     n))
+
+;;; AN UPDATE AHEAD OF OUR REPLICA whose predecessor the relays do not have yet.  The relay
+;;; delivers an event once: dropped, the replica stays behind until the next update shows the gap
+;;; again, and a quiet ledger has none (deposits-rust, regtest 2026-12-16, its early_updates.rs).
+
+(defparameter *early-max* 16 "Updates held ahead of one replica, those nearest its tip.")
+
+(defun note-rival (node rec update)
+  "UPDATE, met in a run whose sequence REC is past: judged if it is not the one REC holds there."
+  (let ((ours (record-update-at rec (up:update-seq update))))
+    (when (and ours (not (equalp (up:content-hash ours) (up:content-hash update))) (up:authentic-p update))
+      (report-conflict node rec update))))
+
+(defun hold-early (node rec update)
+  "Keep UPDATE, REC's operator's and authentic, until what it follows is here (APPLY-EARLY), and
+   have the watch chase that (CHASE-COSIGNED-GAPS): its signature proves there is something to chase."
+  (hold-update node rec update)
+  (note-cosigned node rec (1- (up:update-seq update)))
+  :held)
+
+(defun hold-update (node rec update)
+  (let ((key (record-id-hex rec)) (table (node-early node)))
+    (unless (record-fork-p rec)
+      (sb-ext:with-locked-hash-table (table)
+        (let ((held (gethash key table)))
+          (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
+            (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
+              (setf (gethash key table) (subseq l 0 (min *early-max* (length l)))))))))))
+
+(defun apply-early (node rec)
+  "What was held for REC and now continues it, in order; what was held at the sequence now applied
+   is the operator's other word there (REPORT-CONFLICT).  Each one applied comes back here."
+  (unless (or *replaying* (record-fork-p rec))
+    (let* ((key (record-id-hex rec)) (table (node-early node)) (next (1+ (lg:ledger-sequence (record-ledger rec))))
+           ;; The ones beside the update just applied: dropped below, so judged now.
+           (past (remove next (gethash key table) :key #'up:update-seq :test #'<=))
+           (now (sb-ext:with-locked-hash-table (table)
+                  (let ((held (remove-if (lambda (u) (< (up:update-seq u) next)) (gethash key table))))
+                    (if held (setf (gethash key table) held) (remhash key table))
+                    (remove next held :key #'up:update-seq :test-not #'eql)))))
+      (dolist (u past) (report-conflict node rec u))
+      (apply-update-run node rec now :source "held"))))
 
 (defun catch-up-fork (node fork &optional upto)
   "Another member's dispute fork past whose tip an update arrived (or, at startup, any it
@@ -2632,10 +2840,13 @@
                  (equalp (up:update-operator-id u) (record-fork-operator fork))
                  (chains-on-p fork u))
         (handler-case (when (eq (accept-update node fork u) :applied) (incf n))
-          (error (e)
+          (lg:ledger-error (e)
             (log! node "fork catch-up on ~a by ~a stopped at seq ~a: ~a" (subseq (record-id-hex fork) 0 8)
                   (subseq (bytes->hex (record-fork-operator fork)) 0 8) (up:update-seq u) e)
-            (return n)))))))
+            (return n))
+          (error (e)
+            (log! node "fork catch-up on ~a by ~a: not seq ~a: ~a" (subseq (record-id-hex fork) 0 8)
+                  (subseq (bytes->hex (record-fork-operator fork)) 0 8) (up:update-seq u) e)))))))
 
 ;;; DEP-05 §Cosign Rounds, catching up to answer (red team catchup-amplify, 2026-12-12).  A cosign
 ;;; request is unauthenticated until its update is checked (its Nostr author may be a delegate's
@@ -2731,8 +2942,10 @@
 
 (defun apply-update-run (node rec updates &key (below most-positive-fixnum) (source "piggybacked"))
   "Apply, in order, the run of UPDATES (ascending) that continues REC's chain, stopping at sequence
-   BELOW, at the first that does not chain, and at the first ACCEPT-UPDATE refuses.  Only the
-   ledger's operator's (a fork's: its operator's) and only for this ledger.  Returns how many."
+   BELOW, at a gap, and at the first the rules refuse.  Only the ledger's operator's (a fork's: its
+   operator's) and only for this ledger: anything else, or what ACCEPT-UPDATE refuses for its
+   signatures, is passed over, for the genuine one may follow it at the same sequence.  Returns
+   how many."
   (let ((n 0) (id (hex->bytes (record-id-hex rec))))
     (when (or (record-owned-p rec) (lagging-p node (record-id-hex rec))) (return-from apply-update-run 0))
     (sb-thread:with-recursive-lock ((record-apply-lock rec))
@@ -2740,17 +2953,18 @@
             (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
         (dolist (u updates)
           (let ((next (1+ (lg:ledger-sequence ledger))))
-            (cond ((< (up:update-seq u) next))                        ; held already
+            (cond ((< (up:update-seq u) next)                         ; held already, or its rival
+                   (unless (record-fork-p rec) (note-rival node rec u)))
                   ((or (> (up:update-seq u) next) (>= (up:update-seq u) below)) (return))
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
                   ((not (and (equalp (up:update-ledger-id u) id) (equalp (up:update-operator-id u) operator)
-                             (chains-on-p rec u)))
-                   (return))
-                  (t (handler-case (if (eq (accept-update node rec u) :applied) (incf n) (return))
-                       (error (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
-                                        (subseq (record-id-hex rec) 0 8) e)
-                         (return)))))))))
+                             (chains-on-p rec u))))
+                  (t (flet ((note (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
+                                            (subseq (record-id-hex rec) 0 8) e)))
+                       (handler-case (when (eq (accept-update node rec u) :applied) (incf n))
+                         (lg:ledger-error (e) (note e) (return))
+                         (error (e) (note e))))))))))
     (when (plusp n)
       (log! node "applied ~a ~a update(s) of ~a, now at seq ~a" n source (subseq (record-id-hex rec) 0 8)
             (lg:ledger-sequence (record-ledger rec))))
@@ -2778,7 +2992,8 @@
         (let ((r (find-record node key))) (and r (not (record-fork-p r)) r)))))
 
 (defun note-cosigned (node rec seq)
-  "We cosigned SEQ of REC: until our replica holds it, the watch chases it.  Kept per replica, the
+  "SEQ of REC exists, for we cosigned it or hold what follows it (HOLD-EARLY): until our replica
+   has it, the watch chases it.  Kept per replica, the
    highest sequence only (every one below it is on the same chain)."
   (let ((table (node-cosigned-ahead node)) (key (cosign-key rec)))
     (sb-ext:with-locked-hash-table (table)
@@ -2843,7 +3058,7 @@
                          (setf (gethash k table) cur)
                          (push k missing)
                          (when (= tries 1)
-                           (log! node "we cosigned seq ~a of ~a and still hold only ~a: neither the relay nor its operator has sent it"
+                           (log! node "seq ~a of ~a exists and we still hold only ~a: neither the relay nor its operator has sent it"
                                  (getf cur :seq) (subseq (record-id-hex rec) 0 8) (or at "?")))))))))
     missing))
 
@@ -2959,9 +3174,14 @@
                      (or (zerop (up:update-seq u))
                          (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec))))
                      (chains-on-p rec u)
-                     (up:verify-operator-signature u))
-            (accept-update node rec u)))
+                     (up:authentic-p u))
+            ;; One short of its cosignatures is passed over: the genuine one may be beside it.
+            (handler-case (accept-update node rec u)
+              (lg:ledger-error (e) (error e))
+              (error (e) (log! node "following ~a: not seq ~a: ~a" (subseq id-hex 0 8) (up:update-seq u) e)))))
         (setf (gethash id-hex (node-ledgers node)) rec)
+        ;; ...and on past a custody change: the winner's chain, once its DisputeAcquire binds.
+        (ignore-errors (adopt-custodian node rec))
         rec)))
 
 ;;; ---------------------------------------------------------------------------
@@ -2974,9 +3194,16 @@
 
 (defun handle-cosign (node event params)
   (let* ((rec (let ((fo (w:jget params "fork_operator")))
+                (promote-acquired node (w:event-ledger-id event))
                 (if fo
-                    (find-fork node (w:event-ledger-id event) (hex->bytes fo))
-                    (or (find-record node (w:event-ledger-id event))
+                    (or (find-fork node (w:event-ledger-id event) (hex->bytes fo))
+                        ;; the fork is its ledger's base here already (PROMOTE-FORK)
+                        (let ((r (find-record node (w:event-ledger-id event))))
+                          (and r (equalp (lg:ledger-operator-key (record-ledger r)) (hex->bytes fo)) r)))
+                    ;; A winner that names no fork (deposits-rust makes the fork its base at once)
+                    ;; means the chain its DisputeAcquire moved custody to.
+                    (or (acquired-fork node (w:event-ledger-id event))
+                        (find-record node (w:event-ledger-id event))
                         ;; A ledger we do not hold — perhaps a replica we LOST (see
                         ;; save-record).  Rebuild it from the relay; keep it only if
                         ;; its quorum names us, and cosign again from here on.
@@ -3012,7 +3239,7 @@
                (let ((r (lg:ledger-active-ruleset ledger)))
                  (when (and r (not (member r lg:+supported-rulesets+ :test #'string=)))
                    (fail "the ledger's ruleset ~a is not one we enforce" r)))
-               (unless (record-fork-p rec) (check-not-deposed node rec))
+               (if (record-fork-p rec) (check-fork-custody node rec) (check-not-deposed node rec))
                ;; DEP-02: our tip is only a bound.  A height a little above it we wait for (the
                ;; operator saw a block before we did); the hash is never judged against our chain.
                ;; Only a height within the tolerance is worth waiting for: one further above is
@@ -3075,6 +3302,25 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: consent_request (an operator wants us in their quorum)
 
+(defparameter *consent-catchup-min-interval-ms* 10000
+  "Least time between two relay fetches consent requests about one ledger make us do (*COSIGN-CATCHUP*'s
+   gate, for a whole ledger rather than a few updates): anybody can ask, and each fetch may read it all.")
+
+(defun call-with-consent-fetch (node id-hex fn)
+  "FN of a function that the request calls before it reads the relays for ID-HEX: it returns once per
+   *CONSENT-CATCHUP-MIN-INTERVAL-MS*, one request at a time, and signals \"not yet\" otherwise."
+  (let ((table (node-cosign-catchups node)) (key (concatenate 'string "consent:" id-hex)) (mine nil))
+    (unwind-protect
+         (funcall fn (lambda ()
+                       (unless mine
+                         (let ((now (%now-ms)))
+                           (sb-ext:with-locked-hash-table (table)
+                             (let ((st (gethash key table)))
+                               (when (or (car st) (and (cdr st) (< (- now (cdr st)) *consent-catchup-min-interval-ms*)))
+                                 (fail "not yet: we asked the relays for ~a a moment ago; retry" (subseq id-hex 0 8)))
+                               (setf (gethash key table) (cons t now) mine t)))))))
+      (when mine (sb-ext:with-locked-hash-table (table) (setf (car (gethash key table)) nil))))))
+
 (defun handle-consent (node event params)
   ;; For us if the l tag names a ledger we operate (the reference's addressing),
   ;; or the p tag names our key.
@@ -3089,7 +3335,9 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    (promote-acquired node their-id)
     (handler-case
+       (call-with-consent-fetch node their-id (lambda (may-fetch)
         (let* ((genesis-operator (if history (up:update-operator-id (first history)) operator))
                (known (find-record node their-id))
                ;; Forked when the requester is not the operator of our replica: a custodian
@@ -3104,17 +3352,25 @@
                          ;; or — no history sent (a long ledger) — from the relay.
                          (if history
                              (let ((b (make-record :id-hex their-id :ledger (lg:make-ledger))))
-                               (dolist (u (if forked (subseq history 0 div) history)) (accept-update node b u))
+                               ;; its first operator's own part; what later custodians signed is on
+                               ;; their forks, followed below
+                               (dolist (u (loop for u in history while (equalp (up:update-operator-id u) genesis-operator) collect u))
+                                 (accept-update node b u))
                                (setf (gethash their-id (node-ledgers node)) b)
                                b)
-                             (follow-ledger node their-id))))
+                             (progn (funcall may-fetch) (follow-ledger node their-id)))))
                (rec (cond ((not forked) base)
                           ;; A dispute winner re-establishing on its fork: find or build the fork.
                           ((find-fork node their-id operator))
                           ;; Our replica already follows the winner's chain.
                           ((equalp (lg:ledger-operator-key (record-ledger base)) operator) base)
                           ;; The history is a prefix that ends before the fork (the operator
-                          ;; sends at most a few dozen updates): nothing to build the fork from.
+                          ;; sends at most a few dozen updates): the relays hold the fork.
+                          ;; First past every custody change that binds: it may have taken the ledger
+                          ;; from a custodian we never followed.
+                          ((progn (funcall may-fetch)
+                                  (ignore-errors (adopt-custodian node base))
+                                  (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator))))
                           ((not div) (fail "not yet: no replica of ~a's fork of ~a; retry once it reaches us"
                                            (subseq (bytes->hex operator) 0 8) (subseq their-id 0 8)))
                           (t (make-fork node base (1- (up:update-seq (nth div history))) operator)))))
@@ -3126,12 +3382,13 @@
           ;; the operator from a stale copy refused every consent the custodian asked for.
           (let ((want (w:jget params "ledger_sequence")))
             (when (and (integerp want) (> want (lg:ledger-sequence (record-ledger rec))))
-              (catch-up-to node rec want))
+              (funcall may-fetch) (catch-up-to node rec want))
             (unless (equalp (lg:ledger-operator-key (record-ledger rec)) operator)
               (if (and (integerp want) (< (lg:ledger-sequence (record-ledger rec)) want))
                   (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
                         (subseq their-id 0 8) (lg:ledger-sequence (record-ledger rec)) want)
                   (fail "history is not this operator's"))))
+          (check-fork-custody node rec)
           (unless (record-fork-p rec) (setf (gethash their-id (node-ledgers node)) rec))
           ;; Member policy: a seat on a quorum past its expiry is offered, never owed.
           (let ((e (lg:ledger-quorum-expiry (record-ledger rec))))
@@ -3141,15 +3398,17 @@
                  (consent (schnorr:schnorr-sign (node-priv node)
                                                 (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") operator (ascii->bytes their-id)))
                                                 (random-aux)))
-                 (blob (member-response-blob node operator their-id (w:jget params "chosen_ruleset") until params))
+                 (own (joining-ledger node))
+                 (blob (member-response-blob node operator their-id (w:jget params "chosen_ruleset") until params
+                                             (record-id-hex own)))
                  (blob-sig (schnorr:schnorr-sign (node-priv node) (tagged-hash "deposits/quorum-member-response/v1" blob) (random-aux))))
             ;; Record the membership on OUR ledger.
-            (append-operation node (own-ledger node)
+            (append-operation node own
                               (list :type :quorum-join :operator-id operator :ledger-id their-id :membership-expires until))
             (respond node event t
                      :result (w:json-object "status" "CONSENT_GRANTED" "consent_signature" (bytes->hex consent)
-                                            "membership_expires" until "member_ledger_id" (node-member-ledger-hex node)
-                                            "member_response" (base64-encode blob) "member_signature" (bytes->hex blob-sig)))))
+                                            "membership_expires" until "member_ledger_id" (record-id-hex own)
+                                            "member_response" (base64-encode blob) "member_signature" (bytes->hex blob-sig)))))))
       (error (e) (log! node "refused consent: ~a" e) (respond node event nil :error (princ-to-string e))))))
 
 (defun address-spk (node address)
@@ -3274,7 +3533,7 @@
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
         (check-rotation-rungs node rec o rungs height)
         (check-reference-feerate node o height))
-      (progn (check-reserves-outpoint node o) (check-reference-feerate node o height))))
+      (progn (check-reserves-outpoint node rec o) (check-reference-feerate node o height))))
 
 ;;; DEP-03 §Fee ladder: every rung of a recorded rotation we hold, (re)broadcast until one confirms.
 ;;; Rung i goes out once the QuorumBegin is 6·i blocks old with none confirmed: every holder
@@ -3361,15 +3620,38 @@
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
 
-(defun check-reserves-outpoint (node o)
-  "DEP-03: a cosigner verifies the QuorumBegin outpoint against its own chain
-   view — exists, unspent, value = (reserves + collateral)/1000 sats, confirmed."
-  (when (node-chain-fn node)
-    (let* ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout)))   ; internal-order bytes
-           (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
-      (unless info (fail "reserves outpoint not found or spent"))
-      (unless (= (getf info :value-sats) want) (fail "reserves outpoint value ~a != ~a" (getf info :value-sats) want))
-      (unless (>= (getf info :confirmations) (node-min-confs node)) (fail "reserves outpoint has ~a confirmations" (getf info :confirmations))))))
+(defvar *require-chain-view* t
+  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
+   QuorumBegin over a vault it cannot see.  NIL only for the offline gates whose nodes have no chain.")
+
+(defun check-reserves-outpoint (node rec o)
+  "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it
+   declares, under REC's operator (the custodian after a custody change), and its outpoint, in our own
+   chain view, is that script's, confirmed, unspent and worth reserves + collateral.  After a
+   DisputeAcquire also: it is the claim's output moved whole, the reserves cover what the ledger owes,
+   and nothing but the quorum's own operations was recorded since.  What our chain view cannot say
+   refuses for now."
+  (let* ((acquire (and (custody-acquired-p rec) (record-latest rec :dispute-acquire)))
+         (spk (rs:reserves-spk (rs:build-reserves :operator (lg:ledger-operator-key (record-ledger rec)) :members (op:field o :quorum-members)
+                                                  :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
+                                                  :ruleset (or (op:field o :protocol-version) "cltv-offset-v2")
+                                                  :network (intern (string-upcase (node-network node)) :keyword))))
+         (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
+    (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
+      (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
+    (when acquire (check-acquisition-chain rec acquire))
+    (if (null (node-chain-fn node))
+        (when *require-chain-view* (fail "not yet: no chain view to see the reserves outpoint in"))
+        (let ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))   ; internal-order bytes
+          (unless info (fail "reserves outpoint not found or spent"))
+          (if (getf info :spk)
+              (unless (equalp (getf info :spk) spk) (fail "reserves outpoint does not pay reserves_id ~a" (op:field o :reserves-id)))
+              (when *require-chain-view* (fail "not yet: our chain view does not give the reserves outpoint's script")))
+          (unless (= (getf info :value-sats) want) (fail "reserves outpoint value ~a != ~a" (getf info :value-sats) want))
+          (unless (>= (getf info :confirmations) (node-min-confs node)) (fail "reserves outpoint has ~a confirmations" (getf info :confirmations)))
+          (when acquire
+            (unless (eql (op:field o :new-outpoint-vout) 0) (fail "the vault is not output 0 of its funding transaction"))
+            (check-claim-vault node rec acquire (op:field o :new-outpoint-txid) want (op:field o :amount)))))))
 
 (defun random-aux ()
   "32 bytes from the OS.  CL's RANDOM is deterministic in a fresh image — three
@@ -3377,13 +3659,13 @@
   (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8))
     (let ((a (make-array 32 :element-type '(unsigned-byte 8)))) (read-sequence a in) a)))
 
-(defun member-response-blob (node operator their-id ruleset until params)
+(defun member-response-blob (node operator their-id ruleset until params own-id)
   "QuorumMemberResponse TLV (deposits-protocol/src/types/quorum_member_response.rs)."
   (tlv:encode
    (remove nil
            (list (cons 1 (int->be 1 2)) (cons 2 (node-pubkey node)) (cons 3 operator)
                  (cons 4 (ascii->bytes their-id)) (cons 5 (ascii->bytes (or ruleset "cltv-offset-v2")))
-                 (cons 6 (ascii->bytes (node-member-ledger-hex node)))
+                 (cons 6 (ascii->bytes own-id))
                  ;; ADVERSARY :withhold-rulesets — a member that declares fewer rulesets (red team:
                  ;; DEP-18's refusal of a ruleset a seated member did not declare).
                  (cons 7 (apply #'cat (mapcar (lambda (s) (cat (octets (length s)) (ascii->bytes s)))
@@ -3931,7 +4213,13 @@
   (let ((rec (find-record node (w:event-ledger-id event))))
     (when (and rec (not (record-owned-p rec)))
       (handler-case
-          (let* ((hash (hex->bytes (w:jget params "payment_hash")))
+          (let* ((hash (progn
+                         ;; as for an offer: a member of an operator in good standing
+                         (check-not-deposed node rec)
+                         (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
+                                         :key #'lg:member-pubkey :test #'equalp)
+                           (fail "not a quorum member"))
+                         (hex->bytes (w:jget params "payment_hash"))))
                  (deposit-id (hex->bytes (w:jget params "deposit_id")))
                  (amount (w:jget params "amount_msat"))
                  (ledger (record-ledger rec)))
@@ -4126,7 +4414,7 @@
   ;; (751e6951).  The txid of a confiscation we saw confirm is kept (known-confiscations): take
   ;; the block from it first.
   (when (node-chain-fn node)
-    (dolist (txid (gethash id-hex (node-known-confiscations node)))
+    (dolist (txid (current-confiscations node id-hex))
       (note-confiscation-height node id-hex (funcall (node-chain-fn node) txid 0))))
   ;; One rebuild is up to 2 shapes x 4 tiers x 247 armer sets, and each build used to ask the
   ;; chain again which rung of the (spent) vault confirmed and recompute the eligibility cut twice,
@@ -4180,11 +4468,20 @@
                                        (error () :unknown))
                                      nil))))))))))
 
+(defun current-confiscations (node id-hex)
+  "The confiscations of ID-HEX we saw confirmed (known-confiscations) less those its own chain has
+   settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
+   next dispute's it put that dispute's whole set above its cut."
+  (let* ((base (find-record node id-hex))
+         (settled (and base (not (record-fork-p base))
+                       (loop for u in (record-updates-of base :dispute-acquire) collect (op:field (op:update-op u) :confiscation-txid)))))
+    (remove-if (lambda (txid) (member txid settled :test #'equalp)) (gethash id-hex (node-known-confiscations node)))))
+
 (defun lottery-output-spent-p (node id-hex)
   "Literal: a confiscation of ID-HEX we know confirmed (known-confiscations) has its lottery
    output (output 0) spent."
   (and (node-chain-fn node)
-       (loop for txid in (gethash id-hex (node-known-confiscations node))
+       (loop for txid in (current-confiscations node id-hex)
              thereis (null (funcall (node-chain-fn node) txid 0)))))
 
 (defun confiscation-on-chain (node id-hex)
@@ -4310,7 +4607,7 @@
    point, its grounds, its later rounds) until something rebuilt the confiscation.  The chain is
    asked at most once a block while it has no answer."
   (or (gethash id-hex (node-confiscation-heights node))
-      (let ((known (gethash id-hex (node-known-confiscations node))) (h (height node)))
+      (let ((known (current-confiscations node id-hex)) (h (height node)))
         (when (and known (or (node-chain-fn node) (node-tx-confs-fn node) (node-tx-height-fn node))
                    (not (eql (gethash id-hex (node-confiscation-height-probes node)) h)))
           (setf (gethash id-hex (node-confiscation-height-probes node)) h)
@@ -5115,6 +5412,7 @@
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
       (wstep :obligation-watch (lambda () (drive-obligation-watch node)))
+      (wstep :acquisition (lambda () (drive-acquisition-rotations node)))
       (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
     (let* ((ms (ms-since t0)) (steps (nreverse steps))
            (st (alexandria:remove-from-plist (gethash pk *watch-stats*) :current))
@@ -5433,13 +5731,13 @@
   (let ((u (record-latest rec :quorum-begin))) (if u (up:update-seq u) 0)))
 
 (defun fork-live-p (node fork)
-  "FORK still speaks for its ledger's current dispute: it has custody (DisputeAcquire: the
-   base chain is dead), or it is unconcluded and its DisputeEnter is at or after the base's
+  "FORK still speaks for its ledger's current dispute: it has custody (ACQUIRE-BINDS-P: the
+   base chain is dead; one that does not bind is absent), or it is unconcluded and its DisputeEnter is at or after the base's
    latest QuorumBegin.  A yielded fork, or one from before a later QuorumBegin, is history:
    it must not stop us detecting, disputing or acting on what happens on the ledger now."
   (let ((base (find-record node (record-fork-of fork))))
     (multiple-value-bind (enter eo) (fork-op fork :dispute-enter)
-      (cond ((fork-op fork :dispute-acquire) t)
+      (cond ((acquire-binds-p node fork) t)
             ((fork-op fork :dispute-yield) nil)
             ((null enter) t)
             ((null base) t)
@@ -5713,6 +6011,23 @@
                             (setf txid (btx:txin-prev-hash i) vout (btx:txin-prev-index i))))
                      finally (return :not-this-lottery)))))))
 
+(defun judge-own-acquire (tx-fn vaults claim author custodian)
+  "JUDGE-ACQUIRE for the DisputeAcquire AUTHOR signed, naming CUSTODIAN (33-byte keys): it binds only
+   when the claim is the author's own.  Who claimed is read from the claim's witness
+   (LOT:CLAIM-CLAIMANT), never from a target or a collateral an arm declared: those are public, and a
+   later arm can declare the winner's.  :NOT-A-CLAIM when the lottery was spent through no claim leaf;
+   :OTHERS-CLAIM when another participant claimed it.  A transaction given without its witness is
+   :UNCONFIRMED: no verdict."
+  (multiple-value-bind (v round) (judge-acquire tx-fn vaults claim)
+    (if (not (eq v :binds))
+        v
+        (let* ((tx (funcall tx-fn claim)) (witness (first (coerce (btx:tx-witnesses tx) 'list)))
+               (claimant (and witness (lot:claim-claimant witness))))
+          (cond ((null witness) :unconfirmed)
+                ((null claimant) :not-a-claim)
+                ((not (and (equalp claimant (up:x-only author)) (equalp author custodian))) :others-claim)
+                (t (values :binds round)))))))
+
 ;;; DEP-06 "What a yield must say" (yield-evidence-v9, ruled 2026-11-23): a DisputeYield names why
 ;;; its round ended, and a judge checks it from public state.  Shared vector
 ;;; inspect/vectors/yield_evidence.json (deposits-rust deposits-node judge_yield).
@@ -5814,20 +6129,25 @@
              (mapcar (lambda (r) (list r (op:field o :new-outpoint-vout))) (fr:rotation-rungs o))))))
 
 (defvar *acquire-verdicts* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> a final verdict: never re-read.")
+  "ACQUIRE-KEY -> a final verdict: never re-read.")
 (defvar *acquire-rounds* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> the round a binding claim closes (JUDGE-ACQUIRE's second value).")
+  "ACQUIRE-KEY -> the round a binding claim closes (JUDGE-ACQUIRE's second value).")
 (defvar *unconfirmed-claims* (make-hash-table :test #'equalp :synchronized t)
-  "(claim-txid vault-rung-0) -> when we last judged it :UNCONFIRMED: asked again after a minute,
+  "ACQUIRE-KEY -> when we last judged it :UNCONFIRMED: asked again after a minute,
    not on every co-sign check (a phantom acquire's claim never confirms, and every check paid a
    getrawtransaction, which waits on the txindex).")
 
+(defun acquire-key (fork u)
+  "What the verdict on the DisputeAcquire U of FORK is remembered by: its claim, its dispute's vault
+   (rung 0), who signed it and whom it names.  Two participants can name one claim, and it is only
+   one's.  NIL without a claim or a vault."
+  (let* ((o (op:update-op u)) (txid (op:field o :claim-txid)) (vaults (and txid (fork-acquire-vaults fork u))))
+    (and vaults (list txid (first (first vaults)) (up:update-operator-id u) (op:field o :new-custodian)))))
+
 (defun acquire-round (fork)
   "The round FORK's binding DisputeAcquire closes, once judged (*ACQUIRE-ROUNDS*), else NIL."
-  (multiple-value-bind (u o) (fork-op fork :dispute-acquire)
-    (let* ((txid (and o (op:field o :claim-txid)))
-           (vaults (and txid (fork-acquire-vaults fork u))))
-      (and vaults (gethash (list txid (first (first vaults))) *acquire-rounds*)))))
+  (let* ((u (fork-op fork :dispute-acquire)) (key (and u (acquire-key fork u))))
+    (and key (gethash key *acquire-rounds*))))
 
 (defun acquire-confirmed-p (node fork)
   "%ACQUIRE-CLAIM-BINDS-P, and for an acquire after its author's own yield (DEP-06 \"A claim after
@@ -5841,7 +6161,7 @@
 
 (defun %acquire-claim-binds-p (node fork)
   "FORK carries a DisputeAcquire that binds: its claim_txid confirmed AND spending its dispute's
-   lottery outpoint (JUDGE-ACQUIRE).  With no TX-FN, the confirmation alone (TX-CONFS-FN); with
+   lottery outpoint by the acquire's own author (JUDGE-OWN-ACQUIRE).  With no TX-FN, the confirmation alone (TX-CONFS-FN); with
    neither, T: the acquire as published, the reading before the rule.  The round it closes is
    kept (ACQUIRE-ROUND)."
   (multiple-value-bind (u o) (fork-op fork :dispute-acquire)
@@ -5850,7 +6170,7 @@
            (cond
              ((node-tx-fn node)
               (let* ((vaults (and txid (fork-acquire-vaults fork u)))
-                     (key (and vaults (list txid (first (first vaults))))))
+                     (key (acquire-key fork u)))
                 (when key
                   (let ((v (gethash key *acquire-verdicts*)))
                     (if v
@@ -5859,10 +6179,10 @@
                           (unless (and seen (< (- (get-universal-time) seen) 60))
                             (let ((v (or (ignore-errors
                                           (multiple-value-bind (v round)
-                                              (judge-acquire (lambda (t1)
-                                                               (multiple-value-bind (tx confs) (funcall (node-tx-fn node) t1)
-                                                                 (and tx (values tx (and confs (plusp confs))))))
-                                                             vaults txid)
+                                              (judge-own-acquire (lambda (t1)
+                                                                   (multiple-value-bind (tx confs) (funcall (node-tx-fn node) t1)
+                                                                     (and tx (values tx (and confs (plusp confs))))))
+                                                                 vaults txid (up:update-operator-id u) (op:field o :new-custodian))
                                             (when (eq v :binds) (setf (gethash key *acquire-rounds*) round))
                                             v))
                                          :unconfirmed)))
@@ -5878,6 +6198,13 @@
               (let ((c (and txid (ignore-errors (funcall (node-tx-confs-fn node) txid)))))
                 (and c (plusp c))))
              (t t))))))
+
+(defun check-fork-custody (node rec)
+  "A member extends a fork past its DisputeAcquire only once that binds (DEP-06: one that does not is
+   absent): a lottery's loser that named the winner's claim seated a quorum of the winner's own members."
+  (when (and (record-fork-p rec) (fork-op rec :dispute-acquire) (not (acquire-binds-p node rec)))
+    (fail "not yet: the DisputeAcquire on this fork of ~a does not bind here (its claim unconfirmed, or not its author's)"
+          (subseq (record-id-hex rec) 0 8))))
 
 (defun cosign-refusal (own members qb-seq disputes &key ruleset)
   "DEP-05 \"Deposed operator\": a reason string when member OWN of MEMBERS must refuse to
@@ -5902,23 +6229,36 @@
           ((> (* 2 (length freezing)) (length members))
            (format nil "~a of ~a members disputed it" (length freezing) (length members)))))))
 
+(defun settled-by-custody-change-p (rec enter)
+  "The dispute opened by ENTER, a DisputeEnter, is of a chain that ended at a custody change REC has
+   been through: it forked below REC's latest DisputeAcquire, or off an update REC does not hold at
+   that sequence (the deposed operator's later ones)."
+  (let ((acquired (record-latest rec :dispute-acquire)) (seq (1- (up:update-seq enter))))
+    (and acquired
+         (or (< seq (up:update-seq acquired))
+             (let ((parent (record-update-at rec seq)))
+               (and parent (not (equalp (up:chain-hash parent) (up:update-prev-hash enter)))))))))
+
 (defun check-not-deposed (node rec)
   "A member refuses to extend REC's base chain once its operator is deposed (DEP-05):
    custody moved by a DisputeAcquire, or we, or a majority of the quorum, disputed it
    at or after the latest QuorumBegin other than for expiry (under strict-lottery-v8: whenever,
-   and an acquire only once its claim confirmed; see COSIGN-REFUSAL)."
+   and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
+   chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
+   the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
   (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
          (disputes (loop for f in (forks-of node (record-id-hex rec))
                          for (u o) = (multiple-value-list (fork-op f :dispute-enter))
-                         when o collect (list :by (record-fork-operator f)
-                                              :last-valid (or (op:field o :last-valid-sequence) -1)
-                                              ;; by its ground: a legacy generic label on an expiry
-                                              ;; dispute stops freezing co-signing (DEP-05)
-                                              :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
-                                              :acquired (and (fork-op f :dispute-acquire) t)
-                                              :acquire-confirmed (acquire-confirmed-p node f))))
+                         when (and o (not (settled-by-custody-change-p rec u)))
+                           collect (list :by (record-fork-operator f)
+                                         :last-valid (or (op:field o :last-valid-sequence) -1)
+                                         ;; by its ground: a legacy generic label on an expiry
+                                         ;; dispute stops freezing co-signing (DEP-05)
+                                         :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
+                                         :acquired (and (fork-op f :dispute-acquire) t)
+                                         :acquire-confirmed (acquire-confirmed-p node f))))
          (why (cosign-refusal (node-pubkey node)
                               (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec)))
                               qb-seq disputes :ruleset (lg:ledger-active-ruleset (record-ledger rec)))))
@@ -6076,12 +6416,16 @@
           v))))
 
 (defun %recovery-voters (rec fork-point)
-  (let* ((genesis (record-update-at rec 0))
-         (operator (and genesis (up:update-operator-id genesis)))
+  ;; The custodian in force when the vault's quorum began, not the key LedgerOpen names (DEP-06
+  ;; §Phase 4 "The acquirer's rotation").  NIL between a DisputeAcquire and the custodian's first
+  ;; QuorumBegin: the confiscation spent the vault the earlier ones name.
+  (let* ((below (if fork-point (1+ fork-point) most-positive-fixnum))
+         (acq (record-latest rec :dispute-acquire :below below))
+         (operator (chain-operator-at rec below))
          (qb (and operator
-                  (find-if (lambda (u) (and (equalp (up:update-operator-id u) operator)
-                                            (or (null fork-point) (<= (up:update-seq u) fork-point))))
-                           (record-updates-of rec :quorum-begin))))
+                  (record-latest rec :quorum-begin :below below
+                                 :test (lambda (u) (and (equalp (up:update-operator-id u) operator)
+                                                        (or (null acq) (> (up:update-seq u) (up:update-seq acq))))))))
          (members (and qb (op:field (op:update-op qb) :quorum-members))))
     (remove-duplicates (mapcar #'up:x-only (remove operator members :test #'equalp)) :test #'equalp)))
 
@@ -6195,12 +6539,24 @@
                                                          :claim-txid claim :new-reserves-address "")))
     claim))
 
+(defun hold-entered-payment (node fork)
+  "The uncredited payment our own DisputeEnter on FORK carries, kept to be recorded before we arm (a
+   restart forgets it).  While our chain cannot show it we do not arm: a fork armed without the
+   record never pays the debt it was entered for."
+  (let* ((u (record-latest fork :dispute-enter)) (json (and u (op:field (op:update-op u) :fraud-proof)))
+         (proof (and json (ignore-errors (fr:json->broadcast (w:parse-json json)))))
+         (base (find-record node (record-id-hex fork))))
+    (when (and proof base (offer-proof-p proof))
+      (multiple-value-bind (kept unknown) (note-obligation-proof node base proof)
+        (when (and unknown (not kept)) (fail "not arming yet: the payment we dispute over is not readable on our chain"))))))
+
 (defun arm-dispute (node fork &key seed replacement (round 1))
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
   (let ((held (confiscation-held-p node (record-id-hex fork)))) (when held (fail "~a" held)))
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
+    (hold-entered-payment node fork)
     ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
     (handler-case (record-obligations node fork)
       (error (e) (log! node "obligation record on ~a: ~a" (subseq (record-id-hex fork) 0 8) e)))
@@ -6299,9 +6655,13 @@
 ;;; Mirrors deposits-rust's rotation_order::dispute_scope; vector inspect/vectors/dispute_scope.txt.
 
 (defun dispute-scope-q (base-rec top-lvs)
-  "The sequence of BASE-REC's latest QuorumBegin at or below TOP-LVS, or 0."
-  (let ((qb (and base-rec top-lvs (record-latest base-rec :quorum-begin :below (1+ top-lvs)))))
-    (if qb (up:update-seq qb) 0)))
+  "The sequence of BASE-REC's latest QuorumBegin at or below TOP-LVS, or 0.  Between a DisputeAcquire
+   and the custodian's first QuorumBegin, the acquire's: the disputes before it are over."
+  (if (and base-rec top-lvs)
+      (loop for type in '(:quorum-begin :dispute-acquire)
+            for u = (record-latest base-rec type :below (1+ top-lvs))
+            maximize (if u (up:update-seq u) 0))
+      0))
 
 (defun fork-enters (node id-hex fork)
   "FORK's own DisputeEnters that may count in ID-HEX's dispute, newest first: all of them, and
@@ -6429,7 +6789,10 @@
   (let* ((eo (op:update-op enter)) (yo (op:update-op yield))
          (lvs (or (op:field eo :last-valid-sequence) -1))
          (named (loop for k in '(:lost-to :reestablished :excluded-by :superseded-by) when (op:field yo k) collect k))
-         (origin (let ((o (find-if (lambda (u) (zerop (up:update-seq u))) updates))) (and o (up:update-operator-id o)))))
+         ;; The operator this fork disputes, and its chain; a later custodian's QuorumBegin answers
+         ;; nothing of an earlier one's.
+         (custody (custody-of (updates-as-of-enter updates enter)))
+         (now (custody-of updates)))
     (cond ((null named) :valid)
           ((rest named) :invalid)
           (t (let ((v (op:field yo (first named))))
@@ -6442,9 +6805,10 @@
                             ((> (first c) (up:update-block-height yield)) :invalid)
                             (t :valid))))
                    (:reestablished
-                    (let ((q (find-if (lambda (u) (and (equalp (up:update-operator-id u) origin)
-                                                       (equalp (up:content-hash u) v)
-                                                       (eq (%op-type u) :quorum-begin)))
+                    (let ((q (find-if (lambda (u) (and (equalp (up:content-hash u) v)
+                                                       (eq (%op-type u) :quorum-begin)
+                                                       (custody-on-chain-p custody u)
+                                                       (>= (up:update-seq u) (custody-start custody))))
                                       updates)))
                       (cond ((not (expiry-reason-p (op:field eo :reason))) :invalid)
                             ((null q) :pending)
@@ -6464,7 +6828,7 @@
                                       (>= (up:update-seq n) (up:update-seq enter))))
                              :invalid)
                             (t (let* ((nl (op:field (op:update-op n) :last-valid-sequence))
-                                      (base (find-if (lambda (u) (and (equalp (up:update-operator-id u) origin) (eql (up:update-seq u) nl)))
+                                      (base (find-if (lambda (u) (and (eql (up:update-seq u) nl) (custody-on-chain-p now u)))
                                                      updates)))
                                  (cond ((null base) :pending)
                                        ((not (equalp (up:chain-hash base) (up:update-prev-hash n))) :invalid)
@@ -6476,22 +6840,22 @@
    (COUNTED-ENTRY: canonical order, latest counts, an acquired fork never superseded) and the
    updates on the chain it is on, from that chain's first entry (CHAIN-ROOT, CHAIN-FROM), past its
    fork point; superseding ends no pledge
-   (DEP-03 \"When a pledge is live\").  As deposits-rust's rotation_order::dispute_scope.  Vector
-   inspect/vectors/enter_after_yield.txt."
-  (let* ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates))
-         (origin (and open (up:update-operator-id open)))
-         (enters (and origin
-                      (remove-if-not (lambda (u) (and (not (equalp (up:update-operator-id u) origin))
-                                                      (eq (%op-type u) :dispute-enter)))
+   (DEP-03 \"When a pledge is live\").  A ledger that has changed hands is every custodian's part of
+   its chain (CUSTODY-OF), and only a dispute of the latest counts.  As deposits-rust's
+   rotation_order::dispute_scope.  Vectors inspect/vectors/enter_after_yield.txt, second_dispute.json."
+  (let* ((custody (custody-of updates))
+         (enters (and custody
+                      (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-enter)
+                                                      (custody-disputant-p custody u)
+                                                      (>= (%enter-lvs u) (custody-start custody))))
                                      updates))))
     (if (null enters)
-        updates
+        (if (custody-changed-p custody)
+            (remove-if-not (lambda (u) (custody-on-chain-p custody u)) updates)
+            updates)
         (let* ((top (reduce #'max enters :key (lambda (u) (op:field (op:update-op u) :last-valid-sequence))))
-               (q (or (loop for u in updates
-                            when (and (equalp (up:update-operator-id u) origin) (<= (up:update-seq u) top)
-                                      (eq (%op-type u) :quorum-begin))
-                              maximize (up:update-seq u))
-                      0))
+               ;; between an acquire and the custodian's QuorumBegin there is none: the acquire stands for it
+               (q (let ((qb (custody-quorum-begin-at custody updates top))) (if qb (up:update-seq qb) (custody-start custody))))
                (by (make-hash-table :test #'equalp))
                (keep (make-hash-table :test #'eq)))
           (dolist (e enters)
@@ -6509,7 +6873,7 @@
                      (dolist (u (chain-from mine (chain-root mine cur)))
                        (when (and (> (up:update-seq u) lvs) (not (eq (%op-type u) :dispute-enter)))
                          (setf (gethash u keep) t)))))
-          (remove-if-not (lambda (u) (or (equalp (up:update-operator-id u) origin) (gethash u keep))) updates)))))
+          (remove-if-not (lambda (u) (or (gethash u keep) (custody-on-chain-p custody u))) updates)))))
 
 (defun node-chain-view (node)
   "NODE's chain view for REENTRY-YIELD-VERDICT: txid -> the height of the block confirming it,
@@ -6726,6 +7090,15 @@
 ;;; a member may arm on another's grounds by citing them.  Mirrors deposits-rust's
 ;;; armers::grounds_verdict; vector inspect/vectors/grounded_arms.txt.
 
+(defun chain-outputs (node) (or (node-output-in-block node) #'fr:no-chain-view))
+
+(defun verify-proof-here (node proof &rest args)
+  "FR:VERIFY-PROOF of PROOF on NODE's own view of the chain; ARGS its :HISTORY and the rest."
+  (apply #'fr:verify-proof proof
+         ;; no chain view: trust our own tip for an anchor
+         :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
+         :output-in-block (chain-outputs node) args))
+
 (defun verify-received-proof (node proof)
   "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check; DEP-03 §Grounded
    arms: its embedding is not asked for, the DisputeEnter that carries it being a signed, dated
@@ -6750,14 +7123,14 @@
                  (values nil "the accused ledger is not held" :unknown)
                  (case (getf proof :type)
                    (:unhonoured-obligation
-                    (fr:verify-proof proof :history (reverse (record-history (ledger-chain-record node id))) :height-of-block hob))
+                    (verify-proof-here node proof :history (reverse (record-history (ledger-chain-record node id)))))
                    (:dispute-dereliction
                     (let ((original (getf (getf proof :evidence) :original-proof)))
                       (if original
-                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob
+                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
                                                          :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
                           (values nil "no original proof"))))
-                   (t (fr:verify-proof proof :history (reverse (record-history rec)) :height-of-block hob
+                   (t (verify-proof-here node proof :history (reverse (record-history rec))
                                              :prefix-ledger-fn (prefix-ledger-fn rec))))))))
       (error (e) (values nil (format nil "not judged yet: ~a" e) :unknown)))))
 
@@ -6945,6 +7318,14 @@
                               (car (push (cons rec (multiple-value-list (%disputed-reserves node rec))) (car memo))))))
         (%disputed-reserves node rec))))
 
+(defun chain-operator-at (rec seq)
+  "Who operated REC's ledger just before SEQ: the custodian of its latest DisputeAcquire below SEQ,
+   else the key its LedgerOpen names.  A vault's script holds the operator that began its quorum,
+   which after a custody change is not the one that opened the ledger."
+  (let ((acq (record-latest rec :dispute-acquire :below seq)) (open (record-latest rec :ledger-open)))
+    (cond (acq (op:field (op:update-op acq) :new-custodian))
+          (open (op:field (op:update-op open) :operator-id)))))
+
 (defun named-reserves (node rec)
   "DISPUTED-RESERVES of the latest QuorumBegin, whether or not its rotation ever confirmed: the vault
    the ledger NAMES.  The rotation and DormancyAccept checks ask this (a rotation is built and
@@ -6969,7 +7350,12 @@
               can rebuild\", with the real vault unspent);
    :SPENT     no vault among the newest *VAULT-WALK-MAX* is unspent: QBU is the latest, its vault
               spent (a rotation, a confiscation, or theft)."
-  (let ((qbs (record-updates-of rec :quorum-begin)))   ; newest first
+  (let ((qbs (record-updates-of rec :quorum-begin))    ; newest first
+        (acq (record-latest rec :dispute-acquire)))
+    ;; Never past a custody change: its confiscation spent the vault of every QuorumBegin before it,
+    ;; and the custodian's first QuorumBegin is recorded over a vault already confirmed.
+    (when (and acq qbs (> (up:update-seq (first qbs)) (up:update-seq acq)))
+      (setf qbs (remove-if (lambda (u) (< (up:update-seq u) (up:update-seq acq))) qbs)))
     (cond ((null qbs) (values nil nil nil))
           ((null (node-chain-fn node)) (values (first qbs) :named nil))
           (t (loop for qbu in qbs for i from 0 below *vault-walk-max*
@@ -6998,12 +7384,10 @@
         (and (eq status :never-confirmed) (hold-reason skipped txid vout))))))
 
 (defun %disputed-reserves (node rec &key (resolve t))
-  (let* ((open (record-latest rec :ledger-open))
-         (operator (and open (op:field (op:update-op open) :operator-id)))
-         (latest (record-latest rec :quorum-begin)))
+  (let* ((latest (record-latest rec :quorum-begin)))
     (unless latest (fail "no QuorumBegin"))
     (multiple-value-bind (qbu status skipped) (if resolve (live-vault-quorum-begin node rec) (values latest :named nil))
-     (let ((qb (op:update-op qbu)))
+     (let ((qb (op:update-op qbu)) (operator (chain-operator-at rec (up:update-seq qbu))))
       (multiple-value-bind (txid sats) (vault-rung node qb)
       (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
                                  :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
@@ -7144,8 +7528,7 @@
                                     (incf residue (floor (getf e :amount) 1000)))))))))))))))))
     ;; DEP-06: proven-uncredited offer payments recorded on the participants' forks are owed too
     ;; (paid from the vault: the payment itself sits at the operator's offer address).
-    (let ((hist nil) (paid '())
-          (hob (or (node-height-of-block node) (lambda (b) (declare (ignore b)) nil))))
+    (let ((hist nil) (paid '()))
       (dolist (p participants)
         (let ((fork (find-fork node id-hex (first p))))
           (dolist (u (and fork (reverse (dispute-fork-updates node id-hex fork :obligation-record))))
@@ -7157,18 +7540,24 @@
                        (txid (and proof (ignore-errors (hex->bytes (fr::e proof :txid)))))
                        (vout (and proof (fr::e proof :vout))))
                   (when (and txid (not (member (cons txid vout) paid :test #'equalp))
-                             (string-equal (getf proof :ledger-id) id-hex)
-                             (fr:verify-proof proof :history hist :height-of-block hob)
+                             (offer-proof-p proof) (string-equal (getf proof :ledger-id) id-hex)
                              (not (fr::onchain-credited-p hist (or lvs most-positive-fixnum) txid vout)))
-                    (push (cons txid vout) paid)
-                    (let ((e (fr::payment-entry proof)))
-                      (multiple-value-bind (spk v) (lg:owed-spk-sats e)
-                        (if spk
-                            (push (list* (getf e :deposit-id) spk v) outs)
-                            (incf residue (floor (getf e :amount) 1000)))))))))))))
+                    (multiple-value-bind (paid-sats why unknown) (verify-proof-here node proof :history hist)
+                      ;; A payment we cannot read yet is no reason to build a confiscation without
+                      ;; it: the others' would differ.
+                      (when unknown (fail "an obligation's payment: ~a" why))
+                      (when paid-sats
+                        (push (cons txid vout) paid)
+                        (let ((e (fr::payment-entry proof paid-sats)))
+                          (multiple-value-bind (spk v) (lg:owed-spk-sats e)
+                            (if spk
+                                (push (list* (getf e :deposit-id) spk v) outs)
+                                (incf residue (floor (getf e :amount) 1000)))))))))))))))
     (values (sort swept (lambda (x y) (or (bytes< (first x) (first y))
                                           (and (equalp (first x) (first y)) (< (second x) (second y))))))
-            (mapcar #'cdr (sort outs #'bytes< :key #'first))
+            ;; by deposit id; one deposit's own by value (its descriptor gives them one script)
+            (mapcar #'cdr (sort outs (lambda (x y) (or (bytes< (first x) (first y))
+                                                       (and (equalp (first x) (first y)) (< (cddr x) (cddr y)))))))
             residue)))
 
 (defun build-confiscation (node id-hex &key respectful fee tier-index armers snapshot)
@@ -7178,7 +7567,9 @@
    CLTV.  Its lottery is over ARMERS, by default the DEP-03 eligibility cut
    (lottery-armers).  Returns (values tx lottery prevouts reserves tier-index rungs): TX is rung 0
    of RUNGS, the fee ladder (DEP-03 §Confiscation ladder)."
-  (let* ((base (or (find-record node id-hex) (fail "unknown ledger")))
+  (let* ((base (let ((r (or (find-record node id-hex) (fail "unknown ledger"))))
+                 ;; what its last QuorumBegin names is the vault the dispute before already spent
+                 (if (custody-acquired-p r) (fail "~a's custodian has seated no quorum: there is no vault to confiscate" (subseq id-hex 0 8)) r)))
          (armers (sort (copy-list (or armers (lottery-armers node id-hex))) #'bytes< :key #'first))
          (voters (recovery-voters base (dispute-last-valid-seq node id-hex)))   ; the vault's members, for the fee
          (participants (loop for (pk c target) in armers collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target)))
@@ -7580,8 +7971,8 @@
 
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
-   operator's) give them: the original operator's chain, and for each member that entered a
-   dispute, the base to its DisputeEnter's fork point then its own updates.  It shares NODE's
+   operator's) give them: its own chain (every custodian's part of it, CUSTODY-OF), and for each
+   member that entered a dispute of the operator in force, the base to its DisputeEnter's fork point then its own updates.  It shares NODE's
    chain functions, so the eligibility cut and obligations are judged on the same chain.
    Linear in UPDATES: the chain is walked by a sequence table (a search of every operator update
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
@@ -7589,15 +7980,20 @@
   (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
          (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
-         (origin (up:update-operator-id open))
-         (by-operator (make-hash-table :test #'equalp))   ; operator -> its updates, ascending
+         (custody (custody-of updates))
+         (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
+         (by-operator (make-hash-table :test #'equalp))   ; disputant -> its updates, ascending
          (base nil))
-    (dolist (u (reverse sorted)) (push u (gethash (up:update-operator-id u) by-operator)))
+    ;; Past a custody change, a disputant's updates of an earlier dispute (below the acquire, or
+    ;; chained from a DisputeEnter below it) are no part of this one; DISPUTE-SCOPE has dropped them.
+    (dolist (u (reverse sorted))
+      (when (and (custody-disputant-p custody u) (or (not (custody-changed-p custody)) (> (up:update-seq u) (custody-start custody))))
+        (push u (gethash (up:update-operator-id u) by-operator))))
     ;; The operator's chain by its hash links, from LedgerOpen until it forks (an equivocation):
     ;; every dispute forks before its fault, so that prefix is the one the forks share.
     (let ((at-seq (make-hash-table)) (chain (list open))
           (ours (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
-      (dolist (u (gethash origin by-operator)) (push u (gethash (up:update-seq u) at-seq)))
+      (dolist (u chain-updates) (push u (gethash (up:update-seq u) at-seq)))
       (loop for tip = (first chain)
             ;; TIP's chain hash, without hashing when our replica holds the same update (the
             ;; operator's signature commits to its content): our next update's previous_hash
@@ -7615,8 +8011,8 @@
       ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
       ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
       (let ((fork-points (loop for op being the hash-keys of by-operator using (hash-value mine)
-                               for e = (and (not (equalp op origin)) (find :dispute-enter mine :key #'op:update-type))
-                               when e collect (op:field (op:update-op e) :last-valid-sequence))))
+                               for e = (find :dispute-enter mine :key #'op:update-type)
+                               when (and op e) collect (op:field (op:update-op e) :last-valid-sequence))))
         (when fork-points
           (let ((last-fork (reduce #'max fork-points)))
             (setf chain (or (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
@@ -7626,7 +8022,7 @@
                           :network (node-network node) :height-fn (node-height-fn node) :chain-fn (node-chain-fn node)
                           :pledge-fn (node-pledge-fn node) :spender-fn (node-spender-fn node) :feerate-fn (node-feerate-fn node)
                           :tx-confs-fn (node-tx-confs-fn node) :tx-fn (node-tx-fn node) :tx-height-fn (node-tx-height-fn node)
-                          :height-of-block (node-height-of-block node) :block-hash-fn (node-block-hash-fn node)
+                          :height-of-block (node-height-of-block node) :output-in-block (node-output-in-block node) :block-hash-fn (node-block-hash-fn node)
                           :parent node))
            (top (first base))
            (ours (find-record node id-hex))
@@ -7638,7 +8034,6 @@
                      (index-record (make-record :id-hex id-hex :ledger (lg:replay (reverse base)) :history base)))))
       (setf (gethash id-hex (node-ledgers s)) brec)
       (loop for op being the hash-keys of by-operator using (hash-value mine)
-            unless (equalp op origin)
               do (let ((enter (find :dispute-enter mine :key #'op:update-type)))
                    (when enter
                      (let* ((lvs (op:field (op:update-op enter) :last-valid-sequence))
@@ -7720,6 +8115,10 @@
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p nil)))
     (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
+           ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
+           ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
+           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
+                      (if in (updates-as-of-vault settled (btx:txin-prev-hash in) (btx:txin-prev-index in)) settled)))
            (disputes (count-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed :obligation-record)))
                                updates))
            (miss (gethash txid *rebuilt-misses*)))
@@ -7736,7 +8135,8 @@
              (verdict (or (manifest-confiscation-p node id-hex tx scoped spend-height)
                           (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
                             (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
-                          (and (/= (length scoped) (length updates))
+                          ;; no confiscation of a ledger that had changed hands was built under that reading
+                          (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
                                (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
                                  (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))))))
         ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
@@ -8034,6 +8434,34 @@
                   (log! node "residue of ~a: the confiscation ~a is not one we can rebuild" (subseq id-hex 0 8) (txid-hex txid)))))
             (values :won signed)))))))
 
+(defun migration-paid-p (node qb conf)
+  "The migration the source's QuorumBegin QB records reached this ledger's old vault: the confiscation
+   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing."
+  (or (null (op:field qb :migration-manifest)) (fr::migration-dangled-p qb conf)
+      (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid))))
+        (let ((out (and tx confs (plusp confs) (ignore-errors (elt (btx:tx-outputs tx) (op:field qb :migration-vout))))))
+          (and out (>= (btx:txout-value out) (floor (reduce #'+ (op:field qb :migration-manifest) :key (lambda (m) (getf m :amount))) 1000)))))
+      (progn (log! node "a migration is not credited: its output is not confirmed") nil)))
+
+(defparameter *residue-chain-tries* 10 "Reads of our chain, 3 s apart, before a payment it cannot show is left uncredited.")
+
+(defun residue-payment-sats (node fork proof)
+  "What our chain says the payment of the offer proof PROOF is owed; an error when it proves nothing.
+   A record is only a member's claim.  Asked again while the chain does not answer, since what we
+   leave uncredited convicts us."
+  (let ((hist (reverse (record-history fork))))
+    (loop for try from 1
+          do (multiple-value-bind (sats why unknown) (if (offer-proof-p proof) (verify-proof-here node proof :history hist) (values nil "not an offer proof"))
+               (cond (sats (return sats))
+                     ((and unknown (< try *residue-chain-tries*)) (sleep 3))
+                     (t (error "~a" why)))))))
+
+(defun commit-with-balances (node fork op)
+  "Commit OP on FORK declaring the balances it leaves (DEP-02 §Balance Commitments): the fold refuses
+   a credit that declares none."
+  (let ((u (new-update node fork op)))
+    (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u))))))
+
 (defun credit-residue (node fork conf)
   "DEP-06 §Residue, as the new operator after DisputeAcquire on FORK: credit every owed entry
    the confiscation CONF did not pay.  A migration dangling at the fork point: one MigrationCredit
@@ -8046,7 +8474,7 @@
          (n 0))
     (when (and a (not (getf a :resolved)) (getf a :source))
       (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
-        (when qu
+        (when (and qu (migration-paid-p node (op:update-op qu) conf))
           (commit-update node fork (new-update node fork (list :type :migration-credit
                                                                :source-notice-update (up:encode-update nu)
                                                                :source-qb-update (up:encode-update qu)
@@ -8063,17 +8491,17 @@
                   :test #'string=)))
       (dolist (json jsons)
         (handler-case
-            (let* ((proof (fr:json->proof (w:parse-json json))) (e (fr::payment-entry proof))
+            (let* ((proof (fr:json->proof (w:parse-json json)))
+                   (e (fr::payment-entry proof (residue-payment-sats node fork proof)))
                    (txid (hex->bytes (fr::e proof :txid))) (vout (fr::e proof :vout)))
               (when (and (string-equal (getf proof :ledger-id) id)
                          (fr::unpaid-in-tx (list e) conf)
                          (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
                 (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
-                  (commit-update node fork (new-update node fork (list :type :deposit-open :deposit-id (getf e :deposit-id)
-                                                                       :descriptor (getf e :descriptor)))))
-                (commit-update node fork (new-update node fork (list :type :onchain-credit :txid txid :vout vout
-                                                                     :deposit-id (getf e :deposit-id) :amount (getf e :amount)
-                                                                     :funding-address (fr::e proof :funding-address))))
+                  (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
+                (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
+                                                      :deposit-id (getf e :deposit-id) :amount (getf e :amount)
+                                                      :funding-address (fr::e proof :funding-address)))
                 (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
                 (incf n)))
           (error (err) (log! node "residue of ~a: a payment not credited: ~a" (subseq id 0 8) err)))))
@@ -9306,7 +9734,7 @@
    whose vault is already confiscated (CONTAGION-TARGET-P)."
   (let ((qb (governing-quorum-begin-seq rec (up:update-seq update))))
     (when qb
-      (dolist (signer (cons (up:update-operator-id update) (mapcar #'up:cosig-pubkey (up:update-cosignatures update))))
+      (dolist (signer (cons (up:update-operator-id update) (mapcar #'up:cosig-pubkey (remove-if-not (lambda (c) (up:verify-cosignature update c)) (up:update-cosignatures update)))))
         (dolist (target (remove-if-not (lambda (id) (contagion-target-p node id))
                                        (remove (record-id-hex rec) (ledgers-operated-by node signer) :test #'string=)))
           (log! node "contagion: ~a signed the fault on ~a; proof against its ledger ~a"
@@ -9383,6 +9811,8 @@
          (lvs (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence))
          (qb (governing-quorum-begin rec lvs))
          (all nil)
+         ;; what a member did in a dispute the ledger has left behind is no answer to this one
+         (since (let ((a (record-latest rec :dispute-acquire :below (1+ lvs)))) (if a (up:update-seq a) -1)))
          ;; Who acted is read from the disputes alone, not from every transfer on the chain.
          (acts (append (loop for type in '(:dispute-enter :dispute-armed) append (record-updates-of rec type))
                        (loop for f in (forks-of node id)
@@ -9399,7 +9829,7 @@
                                (setf hit u)))
                            hit)))
                (required (and vis (fr::member-response-blocks (reverse (record-updates-of rec :quorum-add-member)) mk (up:update-seq qb)))))
-          (when (and vis (notany (lambda (u) (fr::acted-on-p u mk (hex->bytes id))) acts))
+          (when (and vis (notany (lambda (u) (and (> (up:update-seq u) since) (fr::acted-on-p u mk (hex->bytes id)))) acts))
             (dolist (target (ledgers-operated-by node mk))
               (let* ((mrec (find-record node target))
                      (key (format nil "~a:~a:~a" target (bytes->hex mk) id))
@@ -9413,6 +9843,7 @@
                     (multiple-value-bind (ok why)
                         (fr:verify-dispute-dereliction d (reverse (record-history mrec))
                                                        (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
+                                                       :output-in-block (chain-outputs node)
                                                        :defrauded-updates (or all (setf all (updates-of-ledger node id))))
                       (if (not ok)
                           (log! node "not reporting ~a on ~a: our own dereliction proof does not verify: ~a"
@@ -9514,7 +9945,7 @@
   "REC's reserves are spent and we know a confirmed confiscation of its ledger: no vault is left
    to dispute.  A later custodian's reserves are a new outpoint, unspent, so this is NIL for them."
   (and rec (node-chain-fn node)
-       (gethash (record-id-hex rec) (node-known-confiscations node))
+       (current-confiscations node (record-id-hex rec))
        (multiple-value-bind (r txid vout) (ignore-errors (disputed-reserves node rec))
          (and r txid (not (funcall (node-chain-fn node) txid vout))))))
 
@@ -9899,8 +10330,7 @@
                              (unless proof (setf (gethash key (node-watch-memo node)) (tip rec)))
                              (when proof
                                (multiple-value-bind (ok why)
-                                   (fr:verify-proof proof :history history
-                                                          :height-of-block (or (node-height-of-block node) (lambda (b) (declare (ignore b)) (height node))))
+                                   (verify-proof-here node proof :history history)
                                  (if ok
                                      (progn (setf (gethash key (node-migrations-watched node)) :done)
                                             (log! node "UNHONOURED OBLIGATION: ~a's new operator left an obligation's residue uncredited; proof broadcast"
@@ -9944,8 +10374,7 @@
                                       (proof (fr:uncredited-migration-proof (record-chain rec) rhist (getf conf :hash) (getf conf :height))))
                                (cond (proof
                                       (multiple-value-bind (ok why)
-                                          (fr:verify-proof proof :history rhist
-                                                                 :height-of-block (or (node-height-of-block node) (lambda (b) (declare (ignore b)) (height node))))
+                                          (verify-proof-here node proof :history rhist)
                                         (if ok
                                             (progn (log! node "UNCREDITED MIGRATION: ~a has not credited ~a's migration; proof broadcast"
                                                          (subseq rid 0 8) (subseq (record-id-hex rec) 0 8))
@@ -10220,13 +10649,23 @@
   (reduce #'max (mapcar (lambda (n) (max 0 (- (cdr n) (or (replica-tip node (car n)) 0)))) needs)
           :initial-value 0))
 
-(defun park-proof (node proof needs &optional (now (get-universal-time)))
-  "Park PROOF under its accused ledger.  Returns :parked, :already-parked, :parked-displacing
+(defparameter *chain-rejudge-seconds* 60 "How often a proof that waits for our chain is judged again.")
+
+(defun settle-parked-proof (node proof)
+  "PROOF reached a verdict: it waits for nothing."
+  (let* ((id (getf proof :ledger-id)) (set (gethash id (node-parked-proofs node))))
+    (when set
+      (let* ((hash (fr:proof-hash proof)) (keep (remove hash set :key (lambda (p) (getf p :hash)) :test #'equalp)))
+        (if keep (setf (gethash id (node-parked-proofs node)) keep) (remhash id (node-parked-proofs node)))))))
+
+(defun park-proof (node proof needs &key (now (get-universal-time)) on-chain)
+  "Park PROOF under its accused ledger, ON-CHAIN when it waits for our chain view and not for an
+   update.  Returns :parked, :already-parked, :parked-displacing
    (the set was full and PROOF reaches less far than the one it displaced) or :full."
   (let* ((id (getf proof :ledger-id)) (hash (fr:proof-hash proof))
          (set (remove-if (lambda (p) (>= (- now (getf p :at)) *parked-proof-ttl*))
                          (gethash id (node-parked-proofs node))))
-         (entry (list :hash hash :proof proof :content *received-broadcast* :needs needs :at now
+         (entry (list :hash hash :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
                       :tips (proof-need-tips node needs))))
     (flet ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome))
       (cond ((find hash set :key (lambda (p) (getf p :hash)) :test #'equalp) (done set :already-parked))
@@ -10246,13 +10685,18 @@
   (let ((p (getf (node-adversary node) :blind-relay)))
     (and (stringp p) (>= (length id-hex) (length p)) (string-equal p (subseq id-hex 0 (length p))))))
 
-(defun judge-later-p (node proof why)
+(defun judge-later-p (node proof why &optional unknown)
   "PROOF failed verification for WHY.  When our replica of a ledger it rests on is behind, park
    it and start a catch-up of that ledger (KICK-PROOF-CATCH-UP): true, and the caller reports no
-   rejection.  NIL when every need is met (the proof is invalid).  Nothing here waits on a relay:
+   rejection.  UNKNOWN: our chain could not say (DEP-06 §The payment), so it is parked too, and
+   judged again every *CHAIN-REJUDGE-SECONDS*.  NIL otherwise (the proof is invalid).  Nothing here waits on a relay:
    fraud proofs are handled on the main worker, which also answers consent requests, and a
    catch-up is a 5 s fetch per 200-sequence window for as many windows as the replica is behind."
   (let* ((needs (fr:proof-history-needs proof)) (unmet (proof-unmet-needs node needs)))
+    (when (and unknown (null unmet))
+      (log! node "fraud proof ~a on ~a not judgeable yet (~a); ~(~a~)" (getf proof :type) (subseq (getf proof :ledger-id) 0 8) why
+            (park-proof node proof needs :on-chain t))
+      (return-from judge-later-p t))
     (when (eq (fr:proof-verdict needs (lambda (id) (replica-tip node id)) nil) :park)
       (let ((n (first unmet)) (id (getf proof :ledger-id)))
         (log! node "fraud proof ~a on ~a not judgeable yet (~a): it needs seq ~a of ~a, our replica is at ~a; ~(~a~), catching up"
@@ -10298,6 +10742,9 @@
                (dolist (p (gethash id (node-parked-proofs node)))
                  (let ((tips (proof-need-tips node (getf p :needs))))
                    (cond ((>= (- now (getf p :at)) *parked-proof-ttl*) (incf expired))
+                         ((getf p :on-chain)
+                          (when (>= (- now (getf p :judged)) *chain-rejudge-seconds*) (setf (getf p :judged) now) (push p ready))
+                          (push p keep))
                          ((null (proof-unmet-needs node (getf p :needs))) (push p ready))
                          ((some #'> tips (getf p :tips))
                           (setf (getf p :tips) tips) (push p ready) (push p keep))
@@ -10305,9 +10752,9 @@
                (if keep (setf (gethash id (node-parked-proofs node)) (nreverse keep))
                    (remhash id (node-parked-proofs node)))))
     (when (plusp expired)
-      (log! node "dropped ~a parked fraud proof(s) unjudged: our replica did not catch up in ~a s" expired *parked-proof-ttl*))
+      (log! node "dropped ~a parked fraud proof(s) unjudged: what they wait for did not come in ~a s" expired *parked-proof-ttl*))
     (dolist (p ready (length ready))
-      (log! node "judging parked fraud proof ~a on ~a again: our replica has caught up"
+      (log! node "judging parked fraud proof ~a on ~a again"
             (getf (getf p :proof) :type) (subseq (getf (getf p :proof) :ledger-id) 0 8))
       (let ((*received-broadcast* (getf p :content)))
         (ignore-errors (dispatch-fraud node (getf p :proof)))))))
@@ -10317,12 +10764,13 @@
 
 (defun note-obligation-proof (node rec proof)
   "DEP-06: an offer-evidence proof against REC that verifies is owed at confiscation; keep it
-   to record on our fork before arming.  True when kept."
-  (when (and (offer-proof-p proof) (string-equal (getf proof :ledger-id) (record-id-hex rec))
-             (fr:verify-proof proof :history (reverse (record-history rec))
-                                    :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))))
-    (pushnew (w:json (fr:proof->json proof)) (gethash (record-id-hex rec) (node-obligation-proofs node)) :test #'string=)
-    t))
+   to record on our fork before arming.  True when kept; second value true when our chain cannot
+   say yet."
+  (when (and (offer-proof-p proof) (string-equal (getf proof :ledger-id) (record-id-hex rec)))
+    (multiple-value-bind (ok why unknown) (verify-proof-here node proof :history (reverse (record-history rec)))
+      (declare (ignore why))
+      (when ok (pushnew (w:json (fr:proof->json proof)) (gethash (record-id-hex rec) (node-obligation-proofs node)) :test #'string=))
+      (values (and ok t) (and unknown t)))))
 
 (defun dispute-new-operator (node chain proof)
   "A verified UnhonouredObligation (DEP-06) against the operator CHAIN's ledger has had since a
@@ -10331,14 +10779,11 @@
    the winner's chain as its fork) the acquired fork.  Returns our new fork, or NIL."
   (let* ((id (record-id-hex chain)) (l (record-ledger chain))
          (accused (hex->bytes (getf proof :accused))) (us (node-pubkey node))
-         ;; DEP-06: judged by the quorum the dispute forked from.  The acquired fork carries
-         ;; none (its DisputeEnter cleared it, the DisputeAcquire cleared quorum-at-fork), so
-         ;; every member found itself outside it and no one disputed (regtest 2026-10-14);
-         ;; the base replica holds the ledger's last QuorumBegin quorum.
+         ;; DEP-06: judged by the quorum the dispute forked from.  A fork folded by an earlier build
+         ;; carries none (its DisputeAcquire cleared quorum-at-fork), so every member found itself
+         ;; outside it and no one disputed (regtest 2026-10-14); the base replica holds it.
          (base (find-record node id))
-         (members (or (lg:ledger-quorum-members l) (lg:ledger-quorum-at-fork l)
-                      (and base (or (lg:ledger-quorum-members (record-ledger base))
-                                    (lg:ledger-quorum-at-fork (record-ledger base)))))))
+         (members (or (lg:ledger-disputing-quorum l) (and base (lg:ledger-disputing-quorum (record-ledger base))))))
     (cond ((equalp accused us) nil)
           ((not (equalp accused (lg:ledger-operator-key l)))
            (log! node "unhonoured-obligation proof on ~a names ~a, not its operator" (subseq id 0 8) (subseq (bytes->hex accused) 0 8)) nil)
@@ -10367,12 +10812,11 @@
     ;; custody change, never by disputing the old operator's chain.
     (when (and rec (eq (getf proof :type) :unhonoured-obligation))
       (let ((chain (ledger-chain-record node id)))
-        (multiple-value-bind (ok why)
-            (fr:verify-proof proof :history (reverse (record-history chain))
-                                   :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node))))
+        (multiple-value-bind (ok why unknown) (verify-proof-here node proof :history (reverse (record-history chain)))
+          (unless unknown (settle-parked-proof node proof))
           (if ok
               (dispute-new-operator node chain proof)
-              (unless (judge-later-p node proof why)
+              (unless (judge-later-p node proof why unknown)
                 (log! node "unhonoured-obligation proof on ~a rejected: ~a" (subseq id 0 8) why)))))
       (return-from handle-operator-fraud nil))
     ;; DEP-06 §Enter: a proof against us, or on a ledger we operate, is never ours to act on
@@ -10393,18 +10837,18 @@
     (when (and rec (not (record-owned-p rec))
                (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired)))))
-      (multiple-value-bind (ok why)
+      (multiple-value-bind (ok why unknown)
           (let ((hob (or (node-height-of-block node)
                          ;; no chain view: trust our own tip for the anchor
                          (lambda (hash) (declare (ignore hash)) (height node)))))
             (if (eq (getf proof :type) :dispute-dereliction)
                 (let ((original (getf (getf proof :evidence) :original-proof)))
                   (if original
-                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob
+                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
                                                      :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
                       (values nil "no original proof")))
-                (fr:verify-proof proof :history (reverse (record-history rec)) :height-of-block hob
-                                       :prefix-ledger-fn (prefix-ledger-fn rec))))
+                (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))))
+        (unless unknown (settle-parked-proof node proof))
         (when (and ok (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update)))
           ;; DEP-06: a proven-uncredited payment is owed at confiscation: keep it to record before arming
           (pushnew (w:json (fr:proof->json proof)) (gethash id (node-obligation-proofs node)) :test #'string=))
@@ -10419,7 +10863,7 @@
                                          :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))
                 (unless (member (getf proof :type) '(:dispute-dereliction :quorum-expired))
                   (watch-derelicts node id proof fork))))
-            (unless (judge-later-p node proof why)
+            (unless (judge-later-p node proof why unknown)
               (log! node "fraud proof rejected: ~a" why)))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -10758,6 +11202,12 @@
     ;; where each persisted entry's line is (an entry that did not apply ends the file's use)
     (setf (record-line-offsets rec) (and (plusp (record-persisted rec)) (= (record-persisted rec) (length entries))
                                          (entries-offsets entries)))
+    ;; Custody may have moved since the LedgerOpen: the ledger is its current operator's.
+    (unless fork-p
+      (setf owned-p (and (lg:ledger-operator-key (record-ledger rec))
+                         (or (equalp (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node))
+                             (and owned-p (null (record-latest rec :dispute-acquire)))))
+            (record-owned-p rec) owned-p))
     (unless fork-p (compact-record rec path :force t))
     (unless clean (log! node "~a: damaged after seq ~a; will rewrite, catch-up refills the rest" (file-namestring path) (lg:ledger-sequence (record-ledger rec))))
     (when (and clean fork-p inherited-in-file (plusp inherited-in-file))
@@ -10828,6 +11278,8 @@
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))
     (handler-case (load-side-forks node) (error (e) (funcall log-fn "could not load side forks: ~a" e)))
+    ;; killed between a promoted base's rename and the removal of its fork's file, or before it
+    (handler-case (promote-all node) (error (e) (funcall log-fn "could not settle acquired forks: ~a" e)))
     (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))
     (publish-pending node)
     (when *fill-ladder-after-load* (start-ladder-fill node))

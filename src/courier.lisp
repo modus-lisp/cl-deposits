@@ -26,7 +26,7 @@
 (defun make-courier (node)
   (let ((c (%make-courier :node node)))
     (nd:add-hook node (lambda (rec update o) (courier-observe c rec update o)))
-    (setf (gethash "request_route" (nd::extra-actions node)) (lambda (event params) (handle-route-request c event params)))
+    (nd::register-action node "request_route" (lambda (event params) (handle-route-request c event params)))
     c))
 
 (defun courier-serve (c ledger-hex deposit-id wallet &key (fee-in-fixed 100) (fee-in-bps 10) (fee-out-fixed 100) (fee-out-bps 30))
@@ -97,7 +97,11 @@
                  (point-b (and ptlc (point-add point-p point-t)))     ; P_b = P + T: what leg 1 locks to
                  (route (list :source source :dest dest :dest-deposit dest-deposit :amount amount :fee fee :forward (- amount fee)
                               :hash hash :point-p point-p :point-b point-b :blinding t-scalar)))
-            (setf (gethash (route-key route) (courier-routes c)) route)
+            ;; The hash is public once asked for: a second request for it must not redirect the first.
+            (let ((old (gethash (route-key route) (courier-routes c))))
+              (cond ((null old) (setf (gethash (route-key route) (courier-routes c)) route))
+                    ((notevery (lambda (k) (equalp (getf old k) (getf route k))) '(:source :dest :dest-deposit :amount))
+                     (error "a route for this hash already exists"))))
             (nd::respond node event t
                          :result (apply #'w:json-object
                                         "courier_deposit_id" (bytes->hex (getf (gethash source (courier-ledgers c)) :deposit-id))
