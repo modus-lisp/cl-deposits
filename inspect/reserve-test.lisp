@@ -29,7 +29,7 @@
                  (check-equal (format nil "~a: a cosigner's verdict" name) (null (refused ledger u)) conforms)
                  (check-equal (format nil "~a: a NonConformingUpdate proof of it" name)
                               (and (fr:verify-non-conforming-update proof before) t) (not conforms))))
-      (check-equal "reserve_rules: every case read" n 10)
+      (check-equal "reserve_rules: every case read" n 13)
       (let ((m 0))
         (loop for p across (gethash "promises" v)
               do (incf m)
@@ -189,12 +189,13 @@
         (check "a lock at the cap is built and cosigned" (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks cap))
         (check "on every replica" (every (lambda (n) (= (funcall locked n) 1000)) (list a b c d)))))))
 
-;;; OPEN (2026-12-16), as the reference: a TransferComplete on a ledger already over its reserves is
-;;; refused though it raises nothing (it moves a locked amount from one deposit to another).  The
-;;; recipient has shown its preimage and the lock then times out back to the payer.  A ledger is over
-;;; its reserves only by a path the rule does not judge (a MigrationCredit, or a history recorded before
-;;; cl held an InvoiceCredit to it); here the fold's reserves are set under what is owed by hand.
-(with-gate ("DEP-05 Obligation Limits: a ledger over its reserves completes no transfer, and the lock times out (OPEN)")
+;;; Ruled 2026-12-16, as the reference: a TransferComplete is judged on a ledger over its reserves as on
+;;; any other.  It raises nothing (it moves a locked amount from one deposit to another); held to the
+;;; reserves it was refused, the recipient's preimage out, and the lock timed out back to the payer.  A
+;;; ledger is over its reserves only by a path the rule does not judge (reserve_rules.json `over`: a
+;;; MigrationCredit after its accept's reservation lapsed); here the fold's reserves are set under what is
+;;; owed by hand.
+(with-gate ("DEP-05 Obligation Limits: a ledger over its reserves completes a transfer, and still takes no credit")
   (let* ((bus (bus:make-mock-bus)) (h 1000) (hf (lambda () h))
          (a (nd:make-node :priv (tk 11111111111111111931) :bus bus :height-fn hf))
          (ms (loop for i from 2 to 4 collect (nd:make-node :priv (tk (+ 11111111111111111931 (* i 1000))) :bus bus :height-fn hf)))
@@ -212,12 +213,11 @@
         (check-equal "the payer's 40000 are locked for the recipient" (funcall bal d1) '(100000 40000))
         ;; the ledger is over its reserves, on every replica
         (dolist (n (cons a ms)) (setf (lg:ledger-reserves-amount (nd:record-ledger (nd:find-record n id))) 50000))
-        (check "the recipient's completion, preimage and all, is refused"
-               (not (ignore-errors (nd:wallet-complete-transfer w2 id tid preimage))))
-        (check-equal "nothing moved" (list (funcall bal d1) (funcall bal d2)) '((100000 40000) (0 0)))
-        (setf h 1021)
-        (check-equal "the lock times out" (nd::fail-expired-transfers a) 1)
-        (check-equal "and the payer has its money back less the fail fee, the recipient nothing, the preimage public"
-                     (list (funcall bal d1) (funcall bal d2)) '((99998 0) (0 0)))))))
+        (check "a credit is refused" (not (ignore-errors (nd:credit-onchain a la d2 1 :txid (u:sha256 (hx "0e5002"))))))
+        (nd:wallet-complete-transfer w2 id tid preimage)
+        (check-equal "the recipient's completion is committed, cosigned by its members, and pays it"
+                     (list (funcall bal d1) (funcall bal d2)) '((60000 0) (40000 0)))
+        (check "on every replica"
+               (every (lambda (n) (= 40000 (lg:deposit-balance (lg:find-deposit (nd:record-ledger (nd:find-record n id)) d2)))) ms))))))
 
 (report)
