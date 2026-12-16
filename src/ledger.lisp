@@ -22,7 +22,7 @@
            #:ledger-active-ruleset #:ledger-pending-exits #:ledger-vault-current-p #:due-exits #:+exit-cutoff-margin+
            #:exit-dust-msats #:completion-satisfied-p #:fees-due #:spk-type #:dust-floor-sats #:standard-output-p #:*update-seq* #:ledger-reference-feerate #:rotation-feerate #:exit-cost
            #:ledger-dormancy-notice #:dormancy-spin-outs #:dormancy-amount-msats #:deposit-last-signed-activity
-           #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:dormancy-offer-entries #:segwit-address-spk
+           #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:accept-taken-over #:dormancy-offer-entries #:segwit-address-spk
            #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
@@ -364,7 +364,7 @@
   (reference-feerate nil)           ; the governing QuorumBegin's reference_feerate_sat_vb (DEP-03)
   (dormancy-blocks 26280) (dormancy-notice-blocks 2016)   ; DEP-20 §8, from the promoted members
   (dormancy-notice nil)             ; outstanding DormancyNotice: (:height h :rotation-height r [:manifest :receiver :spk :total :premium])
-  (dormancy-accept nil)             ; receiver: our DormancyAccept (:hash :spk :total :expires :premium-deposit :resolved :outpoint)
+  (dormancy-accept nil)             ; receiver: our DormancyAccept (:hash :spk :total :expires :premium-deposit :resolved :outpoint :source [:since-acquire])
   (confiscation-txid nil)           ; DEP-06: the confiscation a custody change followed (DisputeAcquire)
   (quorum-at-fork '())              ; the quorum at the fork point (DisputeEnter), which a fork's records are judged by
   (arm-commitment nil)              ; the commitment_hash of this fork's DisputeArmed, which a re-arm must repeat (DEP-03)
@@ -536,6 +536,13 @@
   "DEP-20 §8.3 receiver: an accept not yet resolved, below expires_at_height + 6 at HEIGHT."
   (let ((a (ledger-dormancy-accept ledger)))
     (and a (not (getf a :resolved)) (< height (+ (getf a :expires) +accept-grace-blocks+)))))
+
+(defun accept-taken-over (ledger)
+  "The DormancyAccept LEDGER's operator took over with custody, or NIL: one made before the last
+   DisputeAcquire that names a confiscation.  DEP-06 §Residue says what it is still credited; one the
+   operator made since is any receiver's (DEP-20 §8.3)."
+  (let ((a (ledger-dormancy-accept ledger)))
+    (and a (ledger-confiscation-txid ledger) (not (getf a :since-acquire)) a)))
 
 (defun %reserves-bind-p (ledger)
   "Whether DEP-05 §Obligation Limits is judged on LEDGER.  A ledger that has begun a quorum is
@@ -1163,7 +1170,14 @@
        ;; quorum-at-fork stays until the acquirer's QuorumBegin: the quorum the dispute ended is who
        ;; may dispute a custodian that has seated none yet (DEP-06 proof 11).
        ;; the acquirer is the ledger's operator now: a later dispute is a new one
-       (setf (ledger-disputant ledger) nil))
+       (setf (ledger-disputant ledger) nil)
+       ;; DEP-20 §8.3 Splice: an output credited and not spliced yet pays the vault the confiscation
+       ;; spent, which swept it; confirmed too late for that, it is at a script no rotation spends any more.
+       (let ((taken (copy-list (ledger-dormancy-accept ledger))))
+         (when taken
+           (setf (getf taken :outpoint) nil)
+           (remf taken :since-acquire)
+           (setf (ledger-dormancy-accept ledger) taken))))
       (:dormancy-notice
        (when (ledger-dormancy-notice ledger) (fail :dormancy-notice "a notice is already outstanding"))
        (unless (>= (f :rotation-height) (+ *block-height* (ledger-dormancy-notice-blocks ledger)))
@@ -1214,12 +1228,14 @@
            (fail :dormancy-accept (format nil "obligations ~a + ~a exceed reserves ~a" (total-obligations ledger)
                                           (f :accepted-total) (ledger-reserves-amount ledger))))
          (setf (ledger-dormancy-accept ledger)
-               (list :hash (f :manifest-hash) :spk (f :exit-address) :total (f :accepted-total)
-                     :expires (f :expires-at-height) :premium-deposit (f :deposit-id) :resolved nil :outpoint nil
-                     :source (f :source-ledger-id)))))
+               (list* :hash (f :manifest-hash) :spk (f :exit-address) :total (f :accepted-total)
+                      :expires (f :expires-at-height) :premium-deposit (f :deposit-id) :resolved nil :outpoint nil
+                      :source (f :source-ledger-id)
+                      (and (ledger-confiscation-txid ledger) (list :since-acquire t))))))
       (:migration-credit
        ;; DEP-20 §8.3: positive evidence — the source's signed notice and the QuorumBegin that consumed it.
-       (let ((a (or (ledger-dormancy-accept ledger) (fail :migration-credit "no DormancyAccept to resolve"))))
+       (let ((a (or (ledger-dormancy-accept ledger) (fail :migration-credit "no DormancyAccept to resolve")))
+             (taken-over (accept-taken-over ledger)))
          (when (getf a :resolved) (fail :migration-credit "the accept is already resolved"))
          (multiple-value-bind (notice qb qu to-us) (migration-evidence ledger (f :source-notice-update) (f :source-qb-update))
            (unless (equalp (op:field notice :manifest-hash) (getf a :hash))
@@ -1228,7 +1244,7 @@
                (let* ((sum (reduce #'+ (op:field qb :migration-manifest) :key (lambda (e) (getf e :amount))))
                       (premium (or (op:field notice :premium) 0))
                       ;; DEP-06: after a custody change only what the confiscation did not pay
-                      (entries (if (ledger-confiscation-txid ledger)
+                      (entries (if taken-over
                                    (let ((tx (or (f :confiscation-tx) (fail :migration-credit "after a custody change a MigrationCredit carries the confiscation"))))
                                      (unpaid-entries ledger (op:field qb :migration-manifest) tx))
                                    (op:field qb :migration-manifest))))
@@ -1238,9 +1254,9 @@
                      (%open-migrated-deposit ledger e))
                    (%credit (find-deposit ledger (getf e :deposit-id)) (getf e :amount)))
                  (let ((pd (and (getf a :premium-deposit) (gethash (getf a :premium-deposit) (ledger-deposits ledger)))))
-                   (when (and pd (plusp premium) (not (ledger-confiscation-txid ledger))) (%credit pd premium)))
+                   (when (and pd (plusp premium) (not taken-over)) (%credit pd premium)))
                  (setf (getf (ledger-dormancy-accept ledger) :outpoint)
-                       (and (not (ledger-confiscation-txid ledger))   ; a confiscation swept it
+                       (and (not taken-over)   ; the confiscation swept it
                             (cons (op:field qb :new-outpoint-txid) (op:field qb :migration-vout)))
                        (getf (ledger-dormancy-accept ledger) :resolved) t))
                ;; consumed without migrating to us: the accept is resolved, nothing credited
