@@ -563,16 +563,21 @@
 
 (defun migration-paid-p (node qb conf)
   "The migration the source's QuorumBegin QB records reached this ledger's old vault: the confiscation
-   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing."
+   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing.  NIL with a
+   second value, why, when our chain could not be read: that is not yet, never that it did not."
   (or (null (op:field qb :migration-manifest)) (fr::migration-dangled-p qb conf)
-      (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid))))
+      (multiple-value-bind (tx confs unread)
+          (handler-case (if (node-tx-fn node) (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid)) (values nil nil "no chain view"))
+            (error (e) (values nil nil (princ-to-string e))))
+        (when (and (null tx) unread)
+          (return-from migration-paid-p (values nil (format nil "the migration output ~a:~a not read: ~a" (txid-hex (op:field qb :new-outpoint-txid)) (op:field qb :migration-vout) unread))))
         (let ((out (and tx confs (plusp confs) (ignore-errors (elt (btx:tx-outputs tx) (op:field qb :migration-vout))))))
           (and out (>= (btx:txout-value out) (floor (reduce #'+ (op:field qb :migration-manifest) :key (lambda (m) (getf m :amount))) 1000)))))))
 
 (defun residue-migration (node rec acquire conf own-only)
   "What CONF left unpaid of the migration REC's unresolved DormancyAccept waits for: a residue item as
-   RESIDUE-OWED gives, NIL for none; second value true when there is one we cannot find the source's
-   updates of.  OWN-ONLY: from the ObligationRecords on REC's own chain, with no look at the relays."
+   RESIDUE-OWED gives, NIL for none; second value why when we cannot say yet: the source's updates are not
+   found, or our chain is not read.  OWN-ONLY: from the ObligationRecords on REC's own chain, with no look at the relays."
   (let* ((l (record-ledger rec)) (a (lg:ledger-dormancy-accept l)) (id (record-id-hex rec)))
     (when (and a (not (getf a :resolved)))
       (flet ((recorded (updates)
@@ -588,15 +593,18 @@
                                         (multiple-value-bind (nu qu) (ignore-errors (migration-source-updates node a (bytes->hex (getf a :source))))
                                           (and qu (cons (up:encode-update nu) (up:encode-update qu))))))))))
           (if (null source)
-              (values nil (and (not own-only) (cdr (coerce (btx:tx-inputs conf) 'list)) t))   ; it swept more than the vault
+              (values nil (and (not own-only) (cdr (coerce (btx:tx-inputs conf) 'list))   ; it swept more than the vault
+                               "the migration it swept: its source's updates are not on our relays"))
               (multiple-value-bind (notice qb qu to-us) (ignore-errors (lg:migration-evidence l (car source) (cdr source)))
                 (declare (ignore notice))
-                (when (and qb (migration-paid-p node qb conf))
+                (multiple-value-bind (paid unread) (and qb (migration-paid-p node qb conf))
+                 (if (not paid)
+                  (values nil unread)
                   (list :kind :migration :notice (car source) :qb (cdr source)
                         :duty (and (op:field qb :migration-manifest) (fr::migration-dangled-p qb conf) t)
                         :msats (if (and to-us (< (up:update-block-height qu) (getf a :expires)))
                                    (reduce #'+ (fr::unpaid-in-tx (op:field qb :migration-manifest) conf) :key (lambda (e) (getf e :amount)))
-                                   0))))))))))
+                                   0)))))))))))
 
 (defun residue-owed (node rec acquire conf &key own-only (through most-positive-fixnum))
   "What the confiscation CONF left unpaid and REC's chain has not credited by THROUGH: (values items undecided).
@@ -609,9 +617,9 @@
          (items '()) (undecided '()) (seen '())
          (records (obligation-records node rec acquire))
          (jsons (if own-only records (append records (gethash id (node-obligation-proofs node))))))
-    (multiple-value-bind (m missing) (residue-migration node rec acquire conf own-only)
+    (multiple-value-bind (m unsaid) (residue-migration node rec acquire conf own-only)
       (when m (push m items))
-      (when missing (push "the migration it swept: its source's updates are not on our relays" undecided)))
+      (when unsaid (push unsaid undecided)))
     (when jsons
       (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
       (when own-only (setf jsons (fr::recorded-payments history aseq))))
@@ -702,14 +710,16 @@
     (and stamp (not (and (equalp (car st) stamp) (eql (cdr st) 0))))))
 
 (defun residue-held-msats (node rec)
-  "The room REC keeps for residue it has yet to credit and must; its accept's total, held apart, covers a migration's."
+  "The room REC keeps for residue it has yet to credit and must; its accept's total, held apart, covers a migration's.
+   Signals while our chain cannot say how much that is: for a record nobody can read, until the residue is due."
   (if (not (residue-pending-p node rec))
       0
-      (handler-case
-          (let* ((acq (record-latest rec :dispute-acquire)) (items (residue-owed node rec acq (residue-confiscation node rec acq))))
-            (residue-total items (lambda (i) (and (getf i :duty)
-                                                  (or (eq (getf i :kind) :payment) (not (lg::accept-outstanding-p (record-ledger rec) (height node))))))))
-        (error () 0))))
+      (let ((acq (record-latest rec :dispute-acquire)))
+        (multiple-value-bind (items undecided) (residue-owed node rec acq (residue-confiscation node rec acq))
+          (when (and undecided (< (height node) (residue-deadline rec)))
+            (fail "not yet: what its confiscation left unpaid: ~a" (first undecided)))
+          (residue-total items (lambda (i) (and (getf i :duty)
+                                                (or (eq (getf i :kind) :payment) (not (lg::accept-outstanding-p (record-ledger rec) (height node)))))))))))
 
 (defun drive-residue (node rec)
   "One pass over the residue REC, ours and with a quorum again, still owes; taken again until none is left."
@@ -1082,7 +1092,9 @@
               nil)
         (let ((at (early-op-refused ops owed (lambda (o)
                                                (let ((conf (residue-confiscation node rec acquire)))
-                                                 (and conf (migration-paid-p node (op:update-op (up:decode-update (op:field o :source-qb-update))) conf)))))))
+                                                 (and conf (multiple-value-bind (paid unread) (migration-paid-p node (op:update-op (up:decode-update (op:field o :source-qb-update))) conf)
+                                                             (when unread (push unread undecided))
+                                                             paid)))))))
           (when at
             (fail "~:[~;not yet: ~]seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it~@[ (~a)~]"
                   undecided (+ aseq 1 at) (op:operation-type (nth at ops)) (first undecided))))))))

@@ -192,6 +192,15 @@
                         (check-equal "each payment its chain shows is" (kinds (first (owed)))
                                      (mapcar (lambda (p) (list :payment t (* 1000 (fr::e p :amount-sats)))) proofs))
                         (setf (lg:ledger-dormancy-accept (nd:record-ledger fork)) accept)
+                        (let ((read (nd::node-tx-fn win)))
+                          (dolist (silent (list (lambda (txid) (declare (ignore txid)) (values nil nil "bitcoind gave no answer")) (lambda (txid) (declare (ignore txid)) (error "timed out"))))
+                            (setf (nd::node-tx-fn win) silent)
+                            (destructuring-bind (items undecided) (owed)
+                              (check "a migration our chain is not read for is not yet, not nothing"
+                                     (and (notany (lambda (i) (eq (getf i :kind) :migration)) items) (some (lambda (u) (search "not read" u)) undecided)) undecided))
+                            (check-equal "one the confiscation swept needs no reading" (first (kinds (first (owed (u:sha256 (hx "beef")))))) '(:migration t 1000000)))
+                          (setf (nd::node-tx-fn win) read)
+                          (check-equal "read, the chain says it was not made, and nothing waits" (second (owed)) '()))
                         (check-equal "a migration nothing shows to have been made is not" (count :migration (first (owed)) :key (lambda (i) (getf i :kind))) 0)
                         (check-equal "and one the confiscation swept is" (first (kinds (first (owed (u:sha256 (hx "beef")))))) '(:migration t 1000000)))
               (setf (lg:ledger-dormancy-accept (nd:record-ledger fork)) nil)
@@ -232,6 +241,15 @@
           (let ((conf (btx:make-tx :version 2 :locktime 0 :inputs '() :outputs '())))
             (check "or one confirmed on its chain" (nd::migration-paid-p a (qb (third owed) 3000) conf))
             (check "not for less than it migrated" (not (nd::migration-paid-p a (qb (third owed) 3001) conf)))))))))
+
+(with-gate ("bitcoind that does not know a transaction is told from one that did not answer")
+  (flet ((why (says)
+           (uiop:with-temporary-file (:pathname p :stream s :direction :output)
+             (format s "echo '~a' >&2; exit 5~%" says) (finish-output s)
+             (multiple-value-list (funcall (cl-deposits.daemon:bitcoin-cli-tx-fn (format nil "sh ~a" (namestring p))) (u:sha256 (hx "01")))))))
+    (check-equal "unknown" (third (why "error code: -5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions.")) nil)
+    (check "not answered" (search "Could not connect" (or (third (why "error: Could not connect to the server")) "")))
+    (check "nor when it says nothing" (third (why "")))))
 
 ;;; An offer paid again and again (2026-12-16, found by review; docs/ADVERSARIAL.md).  Every output that
 ;;; pays an offer's address by its deadline is owed its own credit, and the promise accounting holds the

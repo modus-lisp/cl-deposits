@@ -185,6 +185,11 @@
     (setf (getf (nd::node-adversary win) :withhold-residue) nil)
     (let ((b (base win w)))
       (check-equal "held" (nd::accepted-msats win b) 300000)
+      (let ((*chain-read* nil))
+        (check-signals "its chain unread, the room is unknown, not free" nd:node-error (nd::accepted-msats win b))
+        (nd::drive-residue win b))
+      (check "and the residue still waits" (nd::residue-pending-p win b))
+      (check-equal "uncredited" (count :onchain-credit (types-since w win)) 0)
       (nd::drive-residue win b)
       (check-equal "until it is credited" (nd::accepted-msats win b) 0))))
 ;;; What redteam/check-quorum-freeze.sh residue says of the same chains.

@@ -618,11 +618,13 @@
 
 (defun bitcoin-cli-tx-fn (cli)
   "txid (wire bytes) -> (values the parsed transaction, its confirmations (0 in the mempool)), or
-   NIL when bitcoind does not know it (getrawtransaction through -txindex).  Judges a
-   DisputeAcquire's claim (DEP-06, ND::JUDGE-ACQUIRE)."
+   NIL when bitcoind does not know it (getrawtransaction through -txindex): with a third value, why,
+   when bitcoind did not say so but did not answer.  Judges a DisputeAcquire's claim (DEP-06,
+   ND::JUDGE-ACQUIRE)."
   (lambda (txid)
-    (let ((out (run-cli cli "getrawtransaction" (txid-hex txid) "true")))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
+    (multiple-value-bind (out err) (run-cli-detailed cli "getrawtransaction" (txid-hex txid) "true")
+      (if (not (and (plusp (length out)) (char= (char out 0) #\{)))
+          (if (and err (search "No such mempool or blockchain transaction" err)) nil (values nil nil (or err "bitcoind gave no answer")))
         (let* ((j (js:parse out)) (hex (gethash "hex" j)) (c (gethash "confirmations" j)))
           (when (stringp hex)
             (values (cl-consensus.tx:parse-tx (cl-consensus.wire:make-reader (hex->bytes hex)))
