@@ -927,10 +927,6 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun invoice-cosign-digest (ledger-id-hex payment-hash deposit-id amount-msat cosigner-ledger-hash)
-  (tagged-hash "deposits/invoice_cosign" (ascii->bytes ledger-id-hex) payment-hash deposit-id
-               (int->le amount-msat 8) cosigner-ledger-hash))
-
 (defun verify-uncredited-lightning (proof history)
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
    hashes to the payment hash; a member of a quorum the accused had on the ledger cosigned the
@@ -943,7 +939,7 @@
              (seq (e proof :proof-sequence)) (pu (find seq history :key #'up:update-seq)))
         (unless (equalp (sha256 (hex->bytes (e proof :preimage))) hash) (error "the preimage does not hash to the payment hash"))
         (unless (schnorr:schnorr-verify (up:x-only cosigner)
-                                        (invoice-cosign-digest (getf proof :ledger-id) hash (offer-deposit-id proof) (e proof :amount-msat)
+                                        (cl-deposits.lightning::invoice-cosign-message (getf proof :ledger-id) hash (offer-deposit-id proof) (e proof :amount-msat)
                                                                (hex->bytes (e proof :cosigner-ledger-hash)))
                                         (hex->bytes (e proof :cosign-signature)))
           (error "invoice cosignature does not verify"))
