@@ -295,7 +295,8 @@
 (defparameter *acquisition-outsiders-per-pass* 8 "Operators outside the old quorum asked for consent in one pass.")
 (defparameter *acquisition-membership-blocks* 4320 "The membership an acquisition asks its members for.")
 (defparameter *acquisition-min-feerate* 2 "sat/vB, the least the spend of a claim output pays by choice.")
-(defparameter *min-member-collateral-msats* nil
+(defparameter *min-member-collateral-msats*
+  (ignore-errors (parse-integer (or (uiop:getenv "CLD_MIN_MEMBER_COLLATERAL_MSATS") "")))
   "DEP-05 min_member_collateral, what an outsider must have at stake to be seated in an acquisition's
    quorum; NIL: the default, a third of the claim output (OUTSIDER-COLLATERAL-FLOOR).")
 (defparameter *acquisition-async* nil "Drive each acquisition on its own thread (the daemon sets it; tests drive inline).")
@@ -445,10 +446,12 @@
   (or *min-member-collateral-msats* (ceiling (* 1000 claim-sats) 3)))
 
 (defun live-consents (node rec margin)
+  "The staged members of REC whose commitment runs past our tip by MARGIN.  One with no commitment
+   recorded consented to nobody we can hold it to."
   (loop with h = (height node)
         for m in (lg:ledger-next-quorum-members (record-ledger rec))
         for until = (lg:member-membership-until m)
-        when (or (null until) (> until (+ h margin))) collect (lg:member-pubkey m)))
+        when (and until (> until (+ h margin))) collect (lg:member-pubkey m)))
 
 (defun ask-consents (node rec keys)
   "Ask KEYS into REC's next quorum, all at once; each that consents is staged.  A member's silence
