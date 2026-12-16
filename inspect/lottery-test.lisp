@@ -453,6 +453,22 @@
                                              (let ((f (gethash txid pledges)))
                                                (and f (list :created (first f) :value-sats (second f) :spend :unspent))))))
            (id (gethash "ledger" kv)))
+     ;; A stranger's own DisputeEnter naming the sequence below the fork point, chained to the
+     ;; chain's update there, is judged like a sibling: it changes no verdict.  (It moved
+     ;; deposits-rust's fork point; cl-deposits is held to the same.)
+     (let* ((open (find 0 updates :key #'up:update-seq))
+            (lvss (loop for u in updates when (eq (ignore-errors (op:update-type u)) :dispute-enter)
+                        collect (op:field (op:update-op u) :last-valid-sequence)))
+            (fork (and lvss (reduce #'min lvss)))
+            (at (and fork (plusp fork) open
+                     (find-if (lambda (u) (and (= (up:update-seq u) (1- fork)) (equalp (up:update-operator-id u) (up:update-operator-id open)))) updates)))
+            (k (w:even-y-privkey (tk 424242424242424253))))
+       (when at
+         (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id (up:update-ledger-id open) :seq fork
+                                         :prev-hash (up:chain-hash at) :block-height (up:update-block-height at) :block-hash (u:sha256 (hx "01"))
+                                         :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence (1- fork) :reason "quorum_expired")))))
+           (up:sign-operator u k)
+           (push (cons "a stranger's DisputeEnter one below the fork point" u) siblings))))
      (dolist (sib (cons nil (reverse siblings)))
       (let ((view (nd::dispute-view proto id (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))
                                     :confiscated-at (parse-integer (gethash "spend_height" kv)))))
@@ -478,7 +494,7 @@
 ;;; dispute, between the arms and the confiscation, and after it).  None changes a verdict: the
 ;;; chain judged is the one the dispute forked from (written by inspect/reader-poison-test.lisp).
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
-  (check-equal "nine siblings" (authorised-confiscation-vector "confiscation_sibling.txt") 9))
+  (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
 
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with

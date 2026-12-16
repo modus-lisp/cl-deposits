@@ -7897,9 +7897,21 @@
 (defun dispute-last-valid-seq (node id-hex)
   "The dispute's fork point: the lowest last_valid_sequence any fork of the current dispute
    (DISPUTE-FORKS) names in its DisputeEnter."
-  (loop for f in (dispute-forks node id-hex)
-        for (u o) = (multiple-value-list (dispute-enter-of node id-hex f))
-        when u minimize (op:field o :last-valid-sequence)))
+  ;; A seated member's entry names it (a member of the QuorumBegin governing the sequence its
+  ;; entry names).  Anyone can sign a DisputeEnter, and a judge's view holds a fork for each: a
+  ;; stranger's naming a lower sequence moved the fork point, and an honest confiscation no
+  ;; longer rebuilt.  Others' entries name it only when no member has entered.
+  (let ((base (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))) (seated '()) (all '()))
+    (dolist (f (dispute-forks node id-hex))
+      (multiple-value-bind (u o) (dispute-enter-of node id-hex f)
+        (when u
+          (let* ((lvs (op:field o :last-valid-sequence))
+                 (qb (and base (record-latest base :quorum-begin :below (1+ lvs))))
+                 (qo (and qb (ignore-errors (op:update-op qb)))))
+            (push lvs all)
+            (when (and qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'equalp))
+              (push lvs seated))))))
+    (cond (seated (reduce #'min seated)) (all (reduce #'min all)))))
 
 (defun fork-point-anchor (update)
   "DEP-03 §On-Chain State Anchor: a confiscation's anchor from the update at the dispute's fork
