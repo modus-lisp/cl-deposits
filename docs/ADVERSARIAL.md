@@ -246,60 +246,43 @@ Unit evidence:
 |---|---|---|
 | Arms signed exactly on round 2's window boundaries, o and o+w, with a reference voter | have | `check-window-edge.sh`: the tier-0 re-arm spend lands only if cl and Rust both put the arm at o outside and the one at o+w inside (`rearm_window_arms.json` end to end) |
 | A late same-round arm after the window closed: which pledge does the claim spend? | **known-open, needs a ruling** | `window-edge-late`. The cut and the manifest keep the in-window arm, but the claim takes "the latest arm of the round" (cl `round-arm-of`, Rust `round_arm_of`; DEP-03 claim text says "the latest of that round"), so the late arm's pledge is claimed while the counted arm's is not. A winner could swap its collateral after being counted; possible `WinnerCollateralDeviation` interaction unchecked. Fix once ruled: pin the claimed coin to the arm the cut counted (the manifest's `(armer, seq)`) |
-| **Arm equivocation**: two DisputeArmed at one fork sequence, different contents | **known-open, needs a ruling** | `check-arm-equivocate.sh`, cl control `(:arm-sibling ...)` (testing only), read back with `(:arm-of ...)`. Neither implementation detects it and the spec has no tie-break (DEP-03 has a content_hash tie-break for DisputeEnter only; DEP-03 and DEP-06 take "the latest by sequence"; DEP-02 forbids signing twice, but no proof covers a fork author). cl keeps the first one it received (`ingest-member-update` holds the second aside); Rust stores both (the relay dedupes by content hash), `collect_armers_in` reads in relay order, `pick_round_arms` is last-wins, and both siblings count against MAX_ARMS. Manifests name arms by `(armer, seq)`, which is ambiguous here. Effect: voters that kept different siblings rebuild different round-2 spends and refuse each other's ("the re-arm spend is not the one we rebuild", cl node.lisp, Rust rearm.rs); tier 0 never forms, and the output waits for tier 1 (1008), 2 (4032) or the timeout tier (8064). Options: **(a)** a canonical sibling (lowest content_hash) everywhere arms are collected; **(b)** an armer with two arms at one sequence is out of the cut (it cannot win; its pledge stays at risk); **(c)** extend Equivocation to fork authors, so the double arm is provable and punishes the armer's collateral; (b) or (c) with (a) so honest voters still agree |
+| **Arm equivocation**: two DisputeArmed at one fork sequence, different contents | **fixed under `confirmed-vault-v10` (ruled 2026-12-16; cl and Rust node gates, vector `fork_siblings.json`); open on every ledger below it; live check not yet run since** | `check-arm-equivocate.sh`, `check-arm-heldback.sh`. An armer two of whose arms conflict is out of every round of that dispute's lottery for whoever builds or votes (DEP-03 "Conflicting arms"); a spend that exists is judged by its manifest, which names arms by operator digest; the pair is an `Equivocation` against the ledgers its author operates (DEP-06 "A fork author's equivocation"). Below v10: voters that kept different siblings rebuild different spends and refuse each other's, tier 0 never forms, and the output waits for tier 1 (1008), 2 (4032) or the timeout tier (8064) |
 
-### Sibling churn under "lowest hash counts" (confirmed-vault-v10, 2026-12-16)
+### Sibling churn (confirmed-vault-v10, ruled 2026-12-16)
 
-Ruled: two arms at one fork sequence, everyone counts the lowest `content_hash`, and signing two is
-punishable (DEP-03 §"Siblings on a fork", DEP-06 "A fork author's equivocation"). That converges
-for an armer who signs two and publishes both. It does not converge for one who holds siblings back.
+"Of two arms at one fork sequence, everyone counts the lowest hash" converges for an armer that
+publishes both. It does not for one that holds siblings back.
 
-*Timeline.* A is a colluding member of the quorum. `w` = `dispute_arm_blocks`.
+*Attack.* A enters the dispute, then signs N arms on its `DisputeEnter`, all with one header height,
+each with another commitment or pledge, and sorts them, highest first. It publishes the first. Each time a
+confiscation over the last one is about to reach its threshold, it releases the next, which is
+lower: every voter that sees it rebuilds another spend and refuses the one in flight. N updates
+cost nothing to sign, the arm window is judged by a height A writes itself, the siblings share one
+sequence of the four-arm bound, and the one `Equivocation` they prove does not grow with N.
 
-1. h0: the honest members, and A, enter the dispute. A's `DisputeEnter` is at fork sequence n.
-2. h0+1: A signs N arms at sequence n+1, all chained on its `DisputeEnter` and all with header
-   height h0+1. They differ in `commitment_hash`, or in pledge, or in header height: anything the
-   spend reads. A sorts them by `content_hash`, highest first, and publishes S_1. Signing N updates
-   costs nothing, so N is as large as A likes.
-3. h0+w: the window closes. The builder proposes a confiscation over S_1, and voters sign it.
-4. Before the tier threshold is reached, A publishes S_2, which is lower, to some voters. Those
-   voters now count S_2, rebuild a different spend, and refuse the one in flight. Once the relay
-   delivers S_2 to everyone, the builder proposes again.
-5. A repeats step 4 with S_3, S_4, and so on, once per collection round, until it runs out. It
-   never has to.
+*Ruled: an armer two of whose arms conflict is out of the cut*, in every round of that dispute,
+for whoever builds or votes (DEP-03 "Conflicting arms"). Once out, more siblings change nothing, so the
+attack buys one attempt. Lowest hash still decides among other siblings (yields, acquires), by
+operator digest: `content_hash` covers fields the author does not sign, so anyone could grind a copy.
 
-*Do the existing rules bound it? No.*
+*Split view.* A publishes one arm over relays only some voters read and another over relays only the
+others read. Nobody holds a pair, and every voter refuses. So a member that refuses a spend, or
+whose own finds too few signatures, publishes the arms it counts with the updates behind them, and
+every pair it holds: each side then sees both (DEP-03). Gates: cl `inspect/sibling-node-test.lisp`, Rust
+`sibling_tests.rs`. Under v9 both attacks stall every attempt; under v10 the second lands.
 
-- The arm window is judged by the arm's signed header height, which on a fork is the author's
-  choice (never cosigned, only non-decreasing). Every S_i carries h0+1.
-- The four-arm bound counts arms by sequence, and the siblings share one.
-- Arm manifests judge a spend only after it exists. Before that, voters sign only their own
-  rebuild ("a late backdated arm can at most delay a spend until views converge"), and here the
-  views never converge.
-- Tier escalation does not help either, because every tier builds the same way.
-- A's cost is one `Equivocation` proof on its own ledgers, however large N is. That is a deterrent,
-  not a bound on liveness.
+### Re-entry churn: open, needs a ruling (2026-12-16)
 
-*Already fixed in the draft (within the ruling).* A spend that was signed, and confirmed, over S_i
-must stay judgeable after S_{i+1} appears. DEP-03 now says manifests name arms by content hash, and
-a spend is judged by its manifest, never by the lowest hash.
+The same attack with entries in place of arms, under every ruleset, and rule 2 does not cure it. An
+armer may enter one dispute more than once (a later `DisputeEnter` at or above Q supersedes the one
+before), and at one sequence the lowest hash counts. So A signs several entries, each with its own
+arm behind it, and releases them one per attempt. No two of those arms conflict: each is on an entry
+of its own, and re-entering is allowed (a member whose first proof did not verify must be able to).
 
-*Options (need a ruling; not in the spec):*
-
-- **(a) An armer with two known siblings is out of the cut** (recommended). A builder or voter that
-  holds two siblings of A leaves A out of the eligibility snapshot, in every round of the dispute.
-  This is monotone: once out, more siblings change nothing. So views converge one relay
-  propagation after the second sibling is published, and releasing more buys nothing. A spend
-  signed before the pair was known, which still names one of A's siblings, is judged by its
-  manifest (above). This is ADVERSARIAL option (b) from the Re-arm rounds table, added to (a) and
-  (c). It goes beyond "everyone counts the lowest", which then holds only for other sibling kinds
-  (yields, acquires).
-- (b) Count siblings against the four-arm bound in (sequence, hash) order, and leave an armer with
-  more than four arm updates out. This is (a) with a delay of up to three extra rebuilds.
-- (c) Count only siblings that some published manifest carried by the window's close. Manifests are
-  permissionless, so A publishes its own, and this does not converge.
-- (d) Count the first sibling seen. This is not deterministic, and it is the split `arm-equivocate`
-  reproduced.
+*Recommended:* an armer known to have signed more than four arms on all its entries of one dispute
+together is out of that dispute's lottery, as if two of them conflicted. That keeps the four-arm bound
+what it was meant to be, a bound on how often an armer can move the cut, and allows honest
+re-entries. In DEP-18 as an open choice; not implemented.
 
 ## Quorum freeze, 2026-12 (scenario quorum-freeze)
 

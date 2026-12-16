@@ -182,8 +182,11 @@
             :env '("MODE=late" "WAIT=1800") :timeout 7200 :tags '(:contagion :disruptive :slow :known-open)
             :note "DEP-06 late-rearm residual: the claim spends the latest arm's pledge, not the counted one's (needs a ruling)")
    (make-sc :name "arm-equivocate" :script "check-arm-equivocate.sh" :ledger-var "REDTEAM_AE"
-            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow :known-open)
-            :note "two DisputeArmed at one fork seq split the voters; no tie-break in DEP-03/06 (needs a ruling)")
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow)
+            :note "two DisputeArmed at one fork seq: under confirmed-vault-v10 their armer is out, and round 2 re-arms")
+   (make-sc :name "arm-heldback" :script "check-arm-heldback.sh" :ledger-var "REDTEAM_AH"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:contagion :disruptive :slow)
+            :note "the same with ten more arms held back and released one at a time")
    (make-sc :name "quorum-freeze" :script "check-quorum-freeze.sh" :ledger-var "REDTEAM_QF"
             :env '("WAIT=1800") :timeout 4800 :tags '(:disruptive :slow)
             :note "an expiry winner rotates its claim into a fresh quorum within service_response_blocks, and the ledger serves")
