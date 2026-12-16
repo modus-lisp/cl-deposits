@@ -47,8 +47,12 @@
 ;; balance-anchor-v6 is anchor-ladder-v5's rules plus that one.  We enforce every rule of every
 ;; registered ruleset, so we declare them all.  A ruleset's rules are frozen once registered: a
 ;; change is a new name.
-(defparameter +rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9"))
-(defparameter +supported-rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9"))
+(defparameter +rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9" "confirmed-vault-v10"))
+;; confirmed-vault-v10 is declared so that the rules it adds can be built and tested against a
+;; ledger that names it; no policy names it (+current-ruleset+, PLANNED-RULESET and
+;; PROPOSED-RULESET stop at yield-evidence-v9).  DEP-18 §confirmed-vault-v10: a release MUST NOT
+;; declare it until it enforces all four rules.
+(defparameter +supported-rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9" "confirmed-vault-v10"))
 (defparameter +current-ruleset+ "yield-evidence-v9"
   "What a new ledger's LedgerOpen names, and what a quorum moves to when every member declares it.")
 
@@ -65,7 +69,18 @@
     ;; (DEP-06 "What a yield must say"; vector yield_evidence.json).
     ("yield-evidence-v9" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
      :grounded-arms :strict-lottery :fraud-survives-rotation :acquire-on-confirm
-     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence))
+     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence)
+    ;; DEP-18 §confirmed-vault-v10 (draft, rulings of 2026-12-16): yield-evidence-v9's rules plus
+    ;;   :ledger-bound-signatures  DEP-17: the operation preimage names the ledger (version 0x02);
+    ;;   :canonical-arms           DEP-03/DEP-06: siblings on a fork count by lowest content hash,
+    ;;                             and a fork author signing two is an Equivocation;
+    ;;   :confirmed-rotation       DEP-05 §When a rotation takes effect: a rotating QuorumBegin
+    ;;                             takes effect at its RotationConfirm, not when recorded;
+    ;;   :yield-claim-witness      DEP-06: a yield's lost_to claim is judged by its witness.
+    ("confirmed-vault-v10" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
+     :grounded-arms :strict-lottery :fraud-survives-rotation :acquire-on-confirm
+     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence
+     :ledger-bound-signatures :canonical-arms :confirmed-rotation :yield-claim-witness))
   "DEP-18: the gated rules each ruleset adds to the intrinsic ones.")
 
 (defun ruleset-rule-p (ruleset rule)
@@ -160,11 +175,14 @@
 
 (defun planned-ruleset (current declarations)
   "DEP-18 §operator policy, not consensus: the ruleset an operator names at its next QuorumBegin.
+   A ledger already on confirmed-vault-v10 (named explicitly; no policy moves to it) keeps it
+   while every member declares it.  Otherwise
    yield-evidence-v9 (+current-ruleset+) when every member declares it, else strict-lottery-v8, else grounded-arms-v7, else balance-anchor-v6 when
    every member declares that; otherwise a balance-commit-v4 ledger keeps it (anchor-ladder-v5 lacks MissingBalanceCommitment), any other
    moves to anchor-ladder-v5 when every member declares it; else the current ruleset, else
    cltv-offset-v2."
-  (cond ((every-declares-p +current-ruleset+ declarations) +current-ruleset+)
+  (cond ((and (equal current "confirmed-vault-v10") (every-declares-p current declarations)) current)
+        ((every-declares-p +current-ruleset+ declarations) +current-ruleset+)
         ((every-declares-p "strict-lottery-v8" declarations) "strict-lottery-v8")
         ((every-declares-p "grounded-arms-v7" declarations) "grounded-arms-v7")
         ((every-declares-p "balance-anchor-v6" declarations) "balance-anchor-v6")
