@@ -63,7 +63,81 @@
         ;; past the deadline nothing is owed
         (setf *height* (+ (w:jget offer "deadline_block") 1))
         (pay-offer w offer 4000 :seed "b4")
-        (check-equal "a payment confirmed after the deadline is not credited" (list (nd::drive-offer-watch a) (funcall balance a)) '(0 6500000))))))
+        (check-equal "a payment confirmed after the deadline is not credited, however far the watch reads"
+                     (list (loop repeat 12 sum (nd::drive-offer-watch a)) (funcall balance a) (nd::ow-scanned (nd::offer-watch-state a)))
+                     (list 0 6500000 *height*))))))
+
+;; The watch reads each block once and matches its outputs against every watched address.  It used to
+;; ask bitcoind for the coins at each offer's address, a scantxoutset per offer per block: that flushes
+;; the chainstate under cs_main (regtest, 2026-12: getblockcount waited 13 s behind back-to-back scans)
+;; and cannot see a payment that was spent before it looked.
+(with-gate ("the offer watch reads blocks: a spent payment, a reorganisation, a restart, and no call per offer")
+  (multiple-value-bind (w a ms la) (offer-world "blocks" :dirs t)
+    (declare (ignorable ms la))
+    (clrhash *forks*)
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (drain (lambda (n) (loop repeat 20 sum (nd::drive-offer-watch n))))
+           (offer (nd:wallet-make-offer wallet (w-id w) 50000)))
+      (funcall drain a)
+      ;; paid, and spent again before the watch looks
+      (let ((txid (pay-offer w offer 3000 :seed "c1")))
+        (setf (gethash (okey txid 0) (w-spent w)) t)
+        (check "the coin is gone from the UTXO set" (null (w-utxo w txid 0)))
+        (check-equal "a payment spent before the watch saw it is credited" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 3000000)))
+      ;; chain calls: one read per new block, whatever the number of offers, and no UTXO scan
+      (flet ((reads (blocks)
+               (setf *block-reads* 0 *utxo-scans* 0)
+               (dotimes (i blocks) (incf *height*) (nd::drive-offer-watch a))
+               (list *block-reads* *utxo-scans*)))
+        (check-equal "one offer: five blocks are five reads and no UTXO scan" (reads 5) '(5 0))
+        (dotimes (i 12) (nd:wallet-make-offer wallet (w-id w) 50000))
+        (check-equal "thirteen offers" (hash-table-count (nd::record-offers (base a w))) 13)
+        (check-equal "thirteen offers: five blocks are still five reads and no UTXO scan" (reads 5) '(5 0))
+        (setf *block-reads* 0)
+        (nd::drive-offer-watch a)
+        (check-equal "and a pass with no new block reads none" *block-reads* 0))
+      ;; a reorganisation: the block we scanned is replaced by one that pays the offer
+      (let ((h *height*) (before (funcall balance a)))
+        (setf (gethash h *forks*) "aa")
+        (let ((txid (w-fund w (hx "c2") 2000 (nd:address->spk (w:jget offer "funding_address")))))
+          (setf (second (gethash txid (w-txs w))) h))
+        (incf *height*)
+        (funcall drain a)
+        (check-equal "a payment in the block that replaced one we had scanned is credited" (- (funcall balance a) before) 2000000)
+        (check-equal "and the scan is back at the tip" (nd::ow-scanned (nd::offer-watch-state a)) *height*))
+      ;; a credit that fails for now (no cosigner answers) is kept, not lost and not in the scan's way
+      (let ((before (funcall balance a)))
+        (dolist (m ms) (nd:stop-node m))
+        (pay-offer w offer 1200 :seed "c4")
+        (check-equal "with its quorum silent the payment is read and not credited"
+                     (list (nd::drive-offer-watch a) (length (nd::ow-owed (nd::offer-watch-state a))) (nd::ow-scanned (nd::offer-watch-state a)))
+                     (list 0 1 *height*))
+        (loop for m in ms for i from 1 do (w-restart w m (gen-priv w i)))
+        (check-equal "it is not tried again before a new block" (nd::drive-offer-watch a) 0)
+        (incf *height*)
+        (check-equal "and is credited at the next, the quorum back"
+                     (list (nd::drive-offer-watch a) (- (funcall balance a) before) (nd::ow-owed (nd::offer-watch-state a)))
+                     (list 1 1200000 nil)))
+      (let ((scanned (nd::ow-scanned (nd::offer-watch-state a))) (before (funcall balance a)))
+        (nd:stop-node a)
+        (pay-offer w offer 1500 :seed "c3")
+        (incf *height* 60)
+        (let ((a (w-node w (gen-priv w 0) :dir t)))
+          (setf (w-nodes w) (cons a (rest (w-nodes w))))
+          (check-equal "the restarted watch knows where it stopped" (nd::ow-scanned (nd::offer-watch-state a)) scanned)
+          (setf *block-reads* 0)
+          (nd::drive-offer-watch a)
+          (check-equal "it reads a bounded number of blocks a pass" *block-reads* nd::*offer-watch-blocks-per-pass*)
+          (funcall drain a)
+          (check-equal "and credits what was paid while it was down" (- (funcall balance a) before) 1500000)
+          (check-equal "having read each block once" *block-reads* 61)
+          ;; the scan on record lost: it starts again from the offers' own heights, and credits nothing twice
+          (setf (nd::node-offer-watch a) (nd::make-offer-watch))
+          (let ((credits (length (nd::record-updates-of (base a w) :onchain-credit))))
+            (check-equal "a scan started over credits nothing twice"
+                         (list (funcall drain a) (length (nd::record-updates-of (base a w) :onchain-credit)) (nd::ow-scanned (nd::offer-watch-state a)))
+                         (list 0 credits *height*))))))))
 
 (with-gate ("payments the operator never credited convict it, and the confiscation pays each")
   (multiple-value-bind (w ms proofs) (owed-world "owed")

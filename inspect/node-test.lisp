@@ -4146,6 +4146,36 @@
            (check "it waited before giving up" (>= (funcall count) 2)))
       (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
+(with-gate ("offer watch: a block is one getblockhash and one getblock, an unread block is never an empty one")
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-block-test-~a" (random 1000000000))))
+         (script (merge-pathnames "fake-cli.sh" dir))
+         (hash (make-string 64 :initial-element #\b)) (prev (make-string 64 :initial-element #\a))
+         (txid "cc00000000000000000000000000000000000000000000000000000000000001"))
+    (ensure-directories-exist dir)
+    (with-open-file (o script :direction :output :if-exists :supersede)
+      (format o "#!/bin/sh~%echo \"$3\" >> '~acalls'~%case \"$3 $4\" in~%" (namestring dir))
+      (format o "'getblockhash 7') echo ~a;;~%" hash)
+      (format o "'getblockhash 9') echo ~a;;~%" prev)
+      (format o "'getblockhash 8') printf 'error code: -8~~nerror message:~~nBlock height out of range~~n' >&2; exit 1;;~%")
+      (format o "'getblock ~a') printf '%s\\n' '{\"hash\":\"~a\",\"previousblockhash\":\"~a\",\"tx\":[{\"txid\":\"~a\",\"vout\":[{\"value\":0.00012345,\"n\":0,\"scriptPubKey\":{\"hex\":\"0014aabb\"}},{\"value\":1.5,\"n\":1,\"scriptPubKey\":{\"hex\":\"51\"}}]}]}';;~%"
+              hash hash prev txid)
+      (format o "*) echo 'error: timeout' >&2; exit 1;;~%esac~%"))
+    (unwind-protect
+         (let ((read (cl-deposits.daemon:bitcoin-cli-block-outputs-fn (format nil "sh ~a -regtest -rpcport=1" (namestring script)))))
+           (multiple-value-bind (h p outs) (funcall read 7)
+             (check-equal "the block's hash and its parent's, internal byte order"
+                          (list (u:txid-hex h) (u:txid-hex p)) (list hash prev))
+             (check-equal "every output: txid, index, sats, script"
+                          (loop for (txid vout sats spk) in outs collect (list (u:txid-hex txid) vout sats (u:bytes->hex spk)))
+                          (list (list txid 0 12345 "0014aabb") (list txid 1 150000000 "51"))))
+           (check-equal "two calls for the block"
+                        (with-open-file (in (merge-pathnames "calls" dir)) (loop for l = (read-line in nil) while l collect l))
+                        '("getblockhash" "getblock"))
+           (check-equal "above the tip there is no block" (funcall read 8) nil)
+           (check-signals "a block that was not read signals" error (funcall read 9))
+           (check-signals "and so does a bitcoind that does not answer" error (funcall read 10)))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
+
 (with-gate ("collateral wallet: an unknown coin set keeps the dispute's reservation")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (unknown nil)
