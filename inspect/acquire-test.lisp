@@ -452,3 +452,5 @@
           ;; it goes on: appended to the file it was cut into
           (nd:append-operation b r (list :type :quorum-join :operator-id (nd:node-pubkey a) :ledger-id id :membership-expires 9000) :height 6000000)
           nil)))))
+
+(report)
