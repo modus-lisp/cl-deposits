@@ -43,6 +43,21 @@
       (check "which rotates too" (rotate-again w second-winner))
       (check "everyone follows" (followers-agree-p w (remove win (w-nodes w)))))))
 
+(with-gate ("which disputes a custody change settled")
+  (let* ((w (acquired-world "settled")) (win (winner w)) (a (first (w-nodes w))))
+    (add-outsider w 50) (drive-all w 4)
+    (let* ((b (base win w)) (acq (up:update-seq (nd::record-latest b :dispute-acquire))) (qb (nd::record-latest b :quorum-begin)) (seq (up:update-seq qb)))
+      (flet ((settled (parent-seq parent-hash)
+               (and (nd::settled-by-custody-change-p
+                     b (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes (w-id w)) :seq (1+ parent-seq) :prev-hash parent-hash
+                                              :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence parent-seq :reason "fraud_proof"))
+                                              :block-height 1 :block-hash (u:sha256 (hx "01"))))
+                    t)))
+        (check-equal "one from below the acquire" (settled (1- acq) (up:chain-hash (nd::record-update-at b (1- acq)))) t)
+        (check-equal "one off the deposed operator's later updates, however far it got" (settled seq (u:sha256 (hx "dead"))) t)
+        (check-equal "not one of the custodian, at its acquire" (settled acq (up:chain-hash (nd::record-update-at b acq))) nil)
+        (check-equal "nor at its QuorumBegin" (settled seq (up:chain-hash qb)) nil)))))
+
 ;;; A loser that names the winner's claim.
 
 (defun false-fork (w thief)
