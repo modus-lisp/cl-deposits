@@ -62,7 +62,7 @@
   "(values updates lvs): the winner's fork up to its acquire A, oldest first, and its fork point:
    back by previous_hash to the author's DisputeEnter that opened it.  Where UPDATES lacks one
    between (a fetch by type), the author's latest DisputeEnter below A and its updates from there."
-  (let* ((mine (sort (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) (up:update-operator-id a)) (< (up:update-seq u) (up:update-seq a)))) updates)
+  (let* ((mine (sort (copy-list (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) (up:update-operator-id a)) (< (up:update-seq u) (up:update-seq a)))) updates))
                      #'> :key #'up:update-seq))
          (fork (list a)))
     (dolist (u mine)
@@ -95,7 +95,7 @@
   (let ((open (find-if (lambda (u) (zerop (up:update-seq u))) updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
-            (acquires (sort (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash)
+            (acquires (sort (copy-list (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash))
                             (lambda (a b) (or (< (up:update-seq a) (up:update-seq b))
                                               (and (= (up:update-seq a) (up:update-seq b)) (bytes< (up:content-hash a) (up:content-hash b))))))))
         (loop
@@ -161,7 +161,7 @@
               (when (>= (up:update-seq u) acquired) (setf (gethash (up:chain-hash u) known) t))
               (when (or (later-p u) (and (= (up:update-seq u) acquired) (gethash (up:content-hash u) (span-fork next))))
                 (setf (gethash (up:chain-hash u) tips) t)))
-            (dolist (u (sort (remove-if-not (lambda (u) (> (up:update-seq u) acquired)) updates) #'< :key #'up:update-seq))
+            (dolist (u (sort (copy-list (remove-if-not (lambda (u) (> (up:update-seq u) acquired)) updates)) #'< :key #'up:update-seq))
               (when (or (let ((lvs (%enter-lvs u)) (prev (up:update-prev-hash u)))
                           (and lvs (>= lvs acquired) (or (gethash prev tips) (not (gethash prev known)))))
                         (gethash (up:update-prev-hash u) gone))
