@@ -61,19 +61,23 @@
     (values signed winner pledge)))
 
 (defvar *aa-cases* '())
+(defun aa-flag (object key value)
+  "OBJECT with KEY true or false (JSON-OBJECT omits NIL)."
+  (setf (gethash key object) (and value t))
+  object)
 (defun aa-case (name txs claim author expect &key (round 0) custodian claimant (min-round 0) targets pledges unconfirmed strip (vaults (list *aa-vault*)))
   "AUTHOR's DisputeAcquire names CLAIM, with TXS what the judge's chain shows."
-  (push (w:json-object
+  (push (aa-flag (w:json-object
          "name" name
          "vaults" (map 'vector (lambda (v) (w:json-object "txid" (aa-txid v) "vout" 0)) vaults)
-         "txs" (map 'vector (lambda (tx) (w:json-object "hex" (u:bytes->hex (btx:serialize-tx tx :witness (not (eq tx strip)))) "confirmed" (if (eq tx unconfirmed) :false t))) txs)
+         "txs" (map 'vector (lambda (tx) (aa-flag (w:json-object "hex" (u:bytes->hex (btx:serialize-tx tx :witness (not (eq tx strip))))) "confirmed" (not (eq tx unconfirmed)))) txs)
          "claim_txid" (aa-txid (btx:tx-txid claim))
          "author" (u:bytes->hex (aa-pub author)) "new_custodian" (u:bytes->hex (aa-pub (or custodian author)))
          "declared_targets" (map 'vector (lambda (s) (u:bytes->hex s)) targets)
          "declared_pledges" (map 'vector (lambda (p) (format nil "~a:0" (aa-txid p))) pledges)
          "claimant" (if claimant (u:bytes->hex (aa-x claimant)) "")
-         "min_round" min-round "reason" expect "round" round
-         "moves_custody" (if (and (string= expect "binds") (>= round min-round)) t :false))
+         "min_round" min-round "reason" expect "round" round)
+         "moves_custody" (and (string= expect "binds") (>= round min-round)))
         *aa-cases*))
 
 (let* ((l (aa-lottery '(1 2 3))) (c (aa-confiscation l)))
