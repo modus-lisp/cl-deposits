@@ -97,4 +97,4 @@
               (mine w 1)
               (check "the rotation spent the output" (spender-of w txid2 vout2))
               (check "and closed the accept" (null (lg:ledger-dormancy-accept (nd:record-ledger rec))))
-              (check "every replica follows" (followers-agree-p w))))))))))
+              (check "every replica follows" (followers-agree-p w (cons win (members-of w win))))))))))))
