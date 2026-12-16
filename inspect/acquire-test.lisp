@@ -446,6 +446,55 @@
     (drive-all w 5)
     (check "which settles" (settled-p w win))))
 
+(defun drop-tx (w txid)
+  "TXID and whatever spent its outputs leave W's chain and mempool."
+  (let ((e (gethash txid (w-txs w))))
+    (when e
+      (loop for o in (btx:tx-outputs (first e)) for i from 0 for k = (okey txid i)
+            do (let ((by (gethash k (w-spent w)))) (when by (drop-tx w by))) (remhash k (w-utxos w)))
+      (dolist (in (btx:tx-inputs (first e))) (remhash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-spent w)))
+      (remhash txid (w-txs w)))))
+
+(defun put-tx (w tx height)
+  "TX is in W's block at HEIGHT, and whatever spent the same outputs is gone: a block, or a reorganisation."
+  (dolist (in (btx:tx-inputs tx))
+    (let* ((k (okey (btx:txin-prev-hash in) (btx:txin-prev-index in))) (by (gethash k (w-spent w))))
+      (when (and by (not (equalp by (btx:tx-txid tx)))) (drop-tx w by))
+      (setf (gethash k (w-spent w)) (btx:tx-txid tx))))
+  (loop for o in (btx:tx-outputs tx) for i from 0
+        do (setf (gethash (okey (btx:tx-txid tx) i) (w-utxos w)) (list (btx:tx-txid tx) (btx:txout-value o) (btx:txout-script o))))
+  (setf (gethash (btx:tx-txid tx) (w-txs w)) (list tx height)))
+
+(with-gate ("acquisition: every signed plan is kept until a vault has its confirmations (a reorganisation, review 2026-12)")
+  ;; The first spend lapses unmined and is outbid.  The FIRST then confirms, once; the block is
+  ;; reorganised away for one with the second.  Whichever stands, its plan says whose vault it funds.
+  (dolist (order '((:first :second) (:second :first)))
+    (let* ((w (acquired-world (format nil "reorg~(~a~)" (first order)))) (out (add-outsider w 50)) (win (winner w))
+           (nd::*acquisition-membership-blocks* 1000) spends)
+      (declare (ignorable out))
+      (flet ((plan () (nd::acquisition-plan win (w-id w))) (spend (which) (getf spends which)))
+        (let ((*mining* nil))
+          (nd::drive-acquisition-rotations win)
+          (setf (getf spends :first) (first (nd::plan-transactions (plan))) *height* (1+ (getf (plan) :expiry)))
+          (nd::drive-acquisition-rotations win)
+          (check "the lapsed spend is outbid" (getf (plan) :replaces))
+          (setf (getf spends :second) (first (nd::plan-transactions (plan))))
+          (incf *height*) (put-tx w (spend (first order)) *height*)
+          (nd::drive-acquisition-rotations win)
+          (check "one confirmation of one lets go of neither plan"
+                 (let ((s (prin1-to-string (plan))))
+                   (loop for (nil tx) on spends by #'cddr always (search (u:bytes->hex (btx:serialize-tx tx)) s))))
+          (incf *height*) (put-tx w (spend (second order)) *height*))
+        (drive-all w 12)
+        (check (format nil "the ~(~a~) spend confirmed once, the ~(~a~) replaced it in a reorganisation: settled" (first order) (second order))
+               (settled-p w win))
+        ;; the first spend's quorum had lapsed: its vault is moved on into another before anything is recorded
+        (let ((vault (op:field (op:update-op (nd::record-latest (base win w) :quorum-begin)) :new-outpoint-txid))
+              (stands (btx:tx-txid (spend (second order)))))
+          (check "over the vault that stands, or the one it was moved into"
+                 (or (equalp vault stands) (equalp vault (gethash (okey stands 0) (w-spent w))))))
+        (check "everyone follows" (followers-agree-p w))))))
+
 (with-gate ("acquisition: a member signs no other spend of a lapsed vault")
   (let* ((w (acquired-world "movecheck")) (out (add-outsider w 50)) (win (winner w)) (nd::*acquisition-membership-blocks* 1000))
     (nd::drive-acquisition-rotations win) (mine w 1)
