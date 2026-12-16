@@ -28,7 +28,12 @@
         (op:decode-operation (raw (u:cat (u:int->be 1 2) (framed inner) (u:octets 0)))))
       (check-signals "nor one cut short" op:op-error
         (op:decode-operation (raw (u:cat (u:int->be 2 2) (framed inner))))))
-    (check "a batch carries at least one operation" (op:batch-refusal '()))))
+    (check "a batch may carry only what every check looks inside a batch for"
+           (and (null (op:batch-refusal (list (list :type :invoice-lock) (list :type :invoice-fulfill)
+                                              (list :type :deposit-open) (list :type :invoice-credit))))
+                (op:batch-refusal (list fail))
+                (op:batch-refusal (list (list :type :quorum-begin)))
+                (op:batch-refusal '())))))
 
 ;;; batch_rules.json: each case appends updates to a funded ledger; all but the last conform, and
 ;;; `conforms` says whether the last does.  Judged as a cosigner asked for it would (the depositor's
@@ -63,8 +68,8 @@
                             (equalp (op:encode-operation
                                      (lg:fill-balance-commitments ledger o (up:update-block-height u) (up:update-seq u)))
                                     (up:update-message u)))))))
-      (check-equal "batch_rules: every case read" n 18)
-      (check "most of them batches" (>= batches 13)))))
+      (check-equal "batch_rules: every case read" n 19)
+      (check "most of them batches" (>= batches 14)))))
 
 ;;; The theft on whole nodes: a Batch of an InvoiceLock the depositor never signed and the
 ;;; InvoiceFulfill that spends it.

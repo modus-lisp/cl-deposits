@@ -17,7 +17,7 @@
   (:local-nicknames (#:tlv #:cl-deposits.tlv) (#:up #:cl-deposits.update))
   (:export #:message-type #:update-type #:update-op #:decode-operation #:encode-operation #:operation-type #:field
            #:op-error #:discriminant #:type-of-discriminant
-           #:leaves #:batchable-p #:batch-refusal #:+max-batch-ops+
+           #:leaves #:batchable-p #:batch-refusal #:+max-batch-ops+ #:+batchable+
            #:deposit-id #:compute-ledger-id #:*operations*
            #:fees #:transfer-fees #:make-fees #:make-transfer-fees
            #:fees-annualized-msats #:fees-annualized-bps #:fees-frequency-blocks
@@ -317,7 +317,12 @@
   (apply #'cat (int->be (length ops) 2)
          (loop for o in ops collect (let ((b (encode-operation o))) (cat (int->be (length b) 4) b)))))
 
-(defun batchable-p (o) "A Batch may carry anything but a Batch." (not (eq (operation-type o) :batch)))
+(defparameter +batchable+ '(:deposit-open :invoice-credit :invoice-lock :invoice-fulfill)
+  "The operations a Batch may carry (DEP-02 §Batch).  Every check that reads an update's operation
+   outside the fold and conformance looks inside a batch for each of these (LEAVES); the list
+   holds only those for which every such check does.")
+
+(defun batchable-p (o) (and (member (operation-type o) +batchable+) t))
 
 (defun leaves (o)
   "The operations O stands for: a Batch's inner operations, else O itself.  What a check keyed on
