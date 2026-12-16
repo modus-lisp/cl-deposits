@@ -19,7 +19,7 @@
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
-           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
+           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
 (in-package #:cl-deposits.daemon)
 
 (defun arg (form key &optional default) (getf (cdr form) key default))
@@ -824,6 +824,28 @@
                                         :absent)))
                              ((search "in the provided block" err) :absent)
                              (t (values :unread err))))))))))))
+
+(defun bitcoin-cli-block-outputs-fn (cli)
+  "Height -> (values hash prev-hash outputs) of that block of the best chain, OUTPUTS every output
+   in it as (txid vout sats scriptPubKey), hashes and txids in internal byte order; NIL when the
+   chain has no block there yet.  One getblockhash and one getblock (verbosity 2) per block,
+   however many addresses the caller watches (ND:DRIVE-OFFER-WATCH).  Signals when bitcoind does
+   not answer: an unread block is never an empty one."
+  (lambda (height)
+    (multiple-value-bind (hash err) (run-cli-detailed cli "getblockhash" (princ-to-string height))
+      (cond ((= (length hash) 64)
+             (let* ((out (run-cli cli "getblock" hash "2"))
+                    (blk (and (plusp (length out)) (char= (char out 0) #\{) (js:parse out))))
+               (unless blk (error "block ~a (height ~a) was not read" hash height))
+               (values (txid-bytes hash)
+                       (let ((p (gethash "previousblockhash" blk))) (and (stringp p) (txid-bytes p)))
+                       (loop for tx across (gethash "tx" blk)
+                             append (let ((txid (txid-bytes (gethash "txid" tx))))
+                                      (loop for o across (gethash "vout" tx)
+                                            collect (list txid (gethash "n" o) (round (* (gethash "value" o) 100000000))
+                                                          (hex->bytes (gethash "hex" (gethash "scriptPubKey" o))))))))))
+            ((and err (search "out of range" err)) nil)
+            (t (error "no block hash at height ~a: ~a" height (or err "no answer")))))))
 
 (defun bitcoin-cli-height-of-block-fn (cli)
   "Block hash -> confirmed height, or NIL (fraud-proof anchors)."

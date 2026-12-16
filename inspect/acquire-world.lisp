@@ -58,7 +58,20 @@
     (setf (gethash txid (w-txs w)) (list tx (- *height* 10)) (gethash (okey txid 0) (w-utxos w)) (list txid sats spk))
     txid))
 
-(defun w-block (height) (u:sha256 (hx (format nil "~8,'0x" height))))
+(defvar *forks* (make-hash-table) "height -> two hex digits: the block there was replaced by another.")
+(defun w-block (height) (u:sha256 (hx (format nil "~8,'0x~@[~a~]" height (gethash height *forks*)))))
+
+(defvar *block-reads* 0 "How many blocks a node's chain was asked to read whole.")
+(defvar *utxo-scans* 0 "How many UTXO-set scans a node's chain was asked for.")
+(defun w-block-outputs (w height)
+  "ND:NODE-BLOCK-OUTPUTS-FN over W's chain: the block at HEIGHT, its parent, every output in it."
+  (when (<= height *height*)
+    (incf *block-reads*)
+    (values (w-block height) (w-block (1- height))
+            (loop for e being the hash-values of (w-txs w) using (hash-key txid)
+                  when (eql (second e) height)
+                    append (loop for o in (btx:tx-outputs (first e)) for i from 0
+                                 collect (list txid i (btx:txout-value o) (btx:txout-script o)))))))
 
 (defvar *chain-read* t "Whether a node's chain answers what it holds at an output.")
 (defun w-output (w)
@@ -79,8 +92,12 @@
                           :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
                           :tx-confs-fn (lambda (txid) (confs w txid)) :output-in-block (w-output w)
                           :broadcast-fn (lambda (b) (w-broadcast w b))
-                          :utxos-fn (lambda (addr) (declare (ignore addr))
-                                      (loop for k being the hash-keys of (w-utxos w) using (hash-value u)
+                          :block-outputs-fn (lambda (h) (w-block-outputs w h))
+                          ;; the coins at ADDR; our own when it is no address this world can read
+                          :utxos-fn (lambda (addr)
+                                      (incf *utxo-scans*)
+                                      (loop with spk = (or (ignore-errors (nd:address->spk addr)) spk)
+                                            for k being the hash-keys of (w-utxos w) using (hash-value u)
                                             when (and (equalp (third u) spk) (not (gethash k (w-spent w))))
                                               collect (list :txid (first u) :vout (cdr k) :sats (second u) :confirmations (confs w (first u))))))))
     (when dir (nd:load-data-dir n))

@@ -360,12 +360,98 @@ operation, must name the ledger too. The check itself is one comparison; the gat
 | Attack | Status | Notes |
 |---|---|---|
 | An uncredited-payment proof made of nothing (both) | **fixed** | A stranger with a key of its own and a made-up txid had every member enter a punitive dispute against an honest operator, and was paid `amount_sats` from the vault. Now the offer's or invoice's cosigner must have been seated by the accused, and the payment is read from the verifier's own chain: in the named block, to the offer's address, before its deadline, at least `required_confirmations` deep at the proof's update. The amount owed is the chain's. A chain that cannot be read is no verdict: the proof is parked and judged again. DEP-06 §The cosigner, §The payment; `offer-evidence-test.lisp`, `offer_evidence.json`, `offer_confiscation.json` |
-| The same by one seated member (both) | **open, needs a ruling** | It signs an offer its operator never made and pays it itself: real money, but the operator is convicted and the vault owes it back. The same with an invoice and a preimage of its own. A former member can do it at a past height. Closing it needs the operator's own signature in the evidence (Rust offers carry one, cl's do not, and the cosigned digest has no room for it) |
+| The same by one seated member (both) | **open, needs a ruling** | It signs an offer its operator never made and pays it itself: real money, but the operator is convicted and the vault owes it back. The same with an invoice and a preimage of its own. A former member can do it at a past height. Closing it needs the operator's own signature in the evidence (Rust offers carry one, cl's do not, and the cosigned digest has no room for it). Design below |
 | An altered copy of an honest update as an `Equivocation` (both) | **fixed** | The operator's signature covers the cosignatures' bytes, not the `member_ledger_hash` beside each, which `content_hash` covers. Anyone could alter one and convict the operator of signing twice. The operator digests are compared now. DEP-06 §What a signature covers; `equivocation_detect.json` |
 | An honest armer written into a fault (both) | **fixed** | The keys a dispute's grounds convict (DEP-03: out of the lottery) were read from the faulty update's cosigner pubkeys, and from any 64 bytes in a vault spend's witness. A disputant could rename a cosigner, or fill a rival's empty slot, in the copy its `DisputeEnter` carries. Only signatures that verify count. `lottery_accused.txt` |
 | A stale cosignature (Rust; cl refuses the type) | **fixed; the type now convicts no one** | The verifier checked neither the cosignature nor the accused, and accused the **operator**: an old hash written beside 64 zero bytes had an honest operator's ledger confiscated (the end-to-end test did just that), and so did one member that declared an old hash. The accused is now the member that declared it, by a cosignature that verifies. A proof names one ledger, the operator's, so no ledger of the member's is at stake: to punish it needs a field, a ruling. And it needs a rule on time first: a member that cosigns and then advances its own ledger in the same block looks stale though it is not |
-| A claim that deviates from an arm nobody signed (Rust; cl refuses the type) | **fixed for a stranger; a gap is open** | Type 7 took any `DisputeArmed`, unsigned, in any key's name, beside any transaction on the chain: a stranger could have any operator's ledger disputed. The arm must now be the accused's and the claim its own. Open: nothing ties the claim to the dispute the arm is of, so a winner's honest claim of one ledger beside its older arm on another looks like a deviation |
-| A vault spend that never confirmed (both) | **open** | Proof 10 requires the block it names on the chain, not the spend in that block. Members that signed a rotation the operator then dropped could be shown as having spent the vault, if the operator also leaves the challenge unanswered. The chain read added for uncredited payments answers this; not wired |
+| A claim that deviates from an arm nobody signed (Rust; cl refuses the type) | **fixed; two cases cannot be judged** | Type 7 took any `DisputeArmed`, unsigned, in any key's name, beside any transaction on the chain: a stranger could have any operator's ledger disputed. The arm must now be the accused's and the claim its own. It also bound the claim to no arm, so a winner's honest claim of one ledger beside its older arm on another (or of an earlier round) read as a deviation: the arm must now be the one the claim's lottery was built from, which the claim's leaf shows (it holds that arm's `commitment_hash` for the claimant's key; DEP-03 §Claim transaction). And the claim is read in the named block of the verifier's chain, where before any block on the chain would do. Open, below: a sole participant's leaf holds no commitment, and a same-round re-arm that kept its commitment |
+| A vault spend in a block it is not in (both) | **fixed, shown** | Proof 10 required the block it names on the chain, never the spend in that block, and judged the spend at that block's height. A confiscation is the rebuild as of its block (the eligibility cut), so a copy of a **real** confiscation's proof naming a block from before its arms rebuilt nothing, found no answer, and convicted the confiscation's honest signers, on a `QuorumChallenge` the accuser signed itself and dated as it liked (`node-test.lisp`: `(T NIL)` before the fix). A rung that was signed and never confirmed could be proven in any block too, where its `QuorumBegin` could not be found. The spend is now read from the verifier's own chain as a payment is: absent rejects, an unread chain is no verdict and the proof is parked and judged again; the answer is looked for at the chain's height. The members-of-a-dropped-rotation case I first suspected does not arise by itself: a member signs rungs only for a final `QuorumBegin` (DEP-03 §Rotation ordering) and holds the answer. All 81 recorded proofs (23 spends) name the block their spend is in. `vault_spend_anchor.txt` (`chain` lines), `vault_spend_tests.rs` |
+| A copy naming a wrong block silences the right proof (cl) | **fixed** | The verdict cache for a vault-spend proof was keyed without its blocks, so a rejected copy answered for the genuine proof for ten minutes, and it was then dropped, not parked. The key holds the blocks; a rebuild's miss, cached by txid, no longer depends on a height the prover chose |
+| A lapse judged where answers could not be read (both) | **fixed** | DEP-06 says no verdict, judged again. Rust logged the proof as rejected and counted it Ungrounded as a disputant's grounds; cl returned "unknown" and then dropped it. Both park it now |
+| A second payment to an offer; an offer the operator forgot (both) | **fixed** | The evidence against an operator is its cosigned offer and any output paying the address by the deadline: no completion need be sent. Rust credited the first output it found and then held the offer completed (a second payment, a second output of one transaction), refused a completion of an offer it had marked expired, and watched pending offers only. cl kept offers in memory (a restart forgot them: "unknown offer"), credited one payment, and watched nothing. Each left a real payment uncredited and the proof of it true. Both now credit every qualifying output once, told apart by the ledger's `OnchainCredit`, keep the offer on disk, and watch every offer's address until 144 blocks past its deadline. DEP-10 §Completion; `offer-evidence-test.lisp`, `every_payment_an_offer_is_owed_is_credited_once` |
+| A guilty cosigner writes itself out of its own grounds (both) | **open, shown** | Only a cosignature that verifies names a signer (the row above). So a member that cosigned a real fault spoils its own entry (its `member_ledger_hash`) in the copy its `DisputeEnter` carries: the operator's signature still verifies, the fault is still a fault, and that copy does not accuse it. Members that enter on its broadcast carry its copy. It keeps its place in the lottery of its own fraud unless some entrant carries the copy the operator published. `lottery-test.lisp` and `a_cosigner_that_spoils_its_own_entry_hides_from_that_copy_only` state it. Proposal below |
+
+**A guilty cosigner hides: what would close it.** The cosignature's 64 bytes cannot be altered (the operator signed
+them); only the pubkey and `member_ledger_hash` beside them can.
+
+| Option | What it does | Cost |
+|---|---|---|
+| A. The operator digest covers each cosignature's pubkey and `member_ledger_hash` (recommended) | No altered copy verifies at all: this row, the forged equivocation and the renamed cosigner are closed at the root, and `content_hash` becomes safe to compare again | A new digest tag under a ruleset (DEP-18); every update signed under it. No wire change. Updates under earlier rulesets keep today's rules |
+| B. A spoiled slot is tried under every seat | A slot that does not verify is tried under each key of the quorum governing the update, with the stated hash: a renamed cosigner is found again | Finds a changed pubkey, not a changed hash (the hash is the signed message, and nothing recovers it); needs no ruleset but only narrows the hole |
+| C. Entrants carry the fullest copy | A member entering on a received proof looks the fault up by operator digest (its store, the relays) and carries the copy on which most cosignatures verify | No format change; closes it wherever one honest entrant can find the published copy. Policy, so a colluding set of entrants is not bound by it |
+| D. Grounds must carry a copy whose every cosignature verifies | The spoiled copy is no ground | Rejected: an operator adds one junk cosignature to its own fault and no copy of it is ever a ground |
+
+**Offers: what is still open, for a ruling.** The evidence shows the address, the deadline and the payment. It does not
+show the offer's minimum or maximum, which the member never signed (DEP-10 digest).
+
+| Question | Today | Options |
+|---|---|---|
+| A payment below the offer's minimum | DEP-10: not credited. DEP-06: convicts all the same, since no verifier can know the minimum. A payer sends dust to an offer's address and the honest operator is convicted | (1) drop the minimum: every output is credited, the dust costs the payer a transaction and the operator one update; (2) sign the range (the format change below); (3) a protocol-wide floor a verifier knows (the dust limit), which helps only below it |
+| A payment above the maximum, or more payments than the operator reserved room for | DEP-10 caps each credit at the maximum; the ledger's fold refuses a credit past its obligation room (DEP-05), so an operator that reserved one maximum cannot credit a second payment in full, and one it cannot credit convicts it | (1) the operator credits what its room allows, the rest when room returns: any `OnchainCredit` naming the output answers the evidence, since the amount is not judged (below); (2) only the first payment to an address is owed: a verifier cannot tell which was first from one block; (3) sign the range and the count |
+| The amount of a credit | The proof is answered by any `OnchainCredit` that names the output, for any amount: an operator credits 1 msat for a real payment and is not convicted. A verifier cannot know the cap, so it cannot judge the amount | (1) the credit must be the output's value, no cap (drops DEP-10's maximum); (2) sign the range, then the credit must be min(value, maximum) |
+| What the confiscation pays | DEP-06 §Confiscation obligations: the output's full value on the chain, which is more than DEP-10's capped credit would have been | Stays as it is unless the range is signed; then min(value, maximum) |
+
+*The format change, described only.* The cosigned offer digest gains `min_sats` and `max_sats` (and the evidence the two fields),
+under a ruleset. A verifier then rejects a proof of a payment below the minimum, judges a credit's amount, and the
+confiscation pays the capped value. It is the same change the operator's signature (below) needs, and they should be one.
+
+**The operator's signature in the evidence (design; nothing of it is built).** One seated member can still frame its
+operator: it signs an offer the operator never made, pays the address itself, and the proof is true by every rule
+above. The money is real, but the operator is convicted, loses the ledger, and the vault pays the member back.
+
+- *What is signed.* The operator signs each offer: `tag("deposits/offer/v2")` over `ledger_id`, `offer_id`,
+  `deposit_id`, the address, `deadline_block`, `min_sats` and `max_sats`, with the key that operates the ledger when
+  the offer is made. The member's cosignature covers that statement and the operator's signature, so both name one
+  set of terms. The evidence carries the operator's signature and the range. A verifier requires it to verify under
+  the ledger's operator at the payment's height (the lookup §The cosigner already does, custody changes included).
+  The same for an invoice: its digest names the operator and the operator signs it.
+- *What cl must add.* cl offers carry no operator signature (Rust's do, over another message, never checked by a
+  verifier). `make-offer` signs; `handle-cosign-offer` refuses a request whose statement the operator did not sign;
+  the proof builder, both verifiers, the `ObligationRecord` fold and the confiscation rebuild read the new fields.
+  In Rust the same places, and the wallets that check an offer before paying it.
+- *What wallets must refuse.* An offer without the operator's signature under the ledger's current operator, one
+  whose cosignature covers other terms, and a payment outside the signed range. A wallet that pays an unsigned
+  offer on a ledger under the new ruleset holds no evidence.
+- *Old offers.* Judged by the ruleset governing the ledger at the payment's height. Under an earlier ruleset the
+  evidence is what it is today, and so is the hole. Under the new one, evidence without the operator's signature
+  convicts no one: an offer made before the upgrade and paid after it is void, so an operator lets its outstanding
+  offers run out (144 blocks by default) before it upgrades, and a wallet asks again.
+- *Ruleset.* Yes. It changes a signed digest, the proof's bytes and hash, what the `ObligationRecord` fold accepts,
+  and so the confiscation's bytes; and it narrows what convicts. Every verifier must judge alike (DEP-18). Vectors
+  with a new-form twin: `offer_cosign.txt`, `offer_evidence.json`, `offer_confiscation.json`,
+  `unhonoured_obligation.txt`, `migration_proof.txt` where it embeds offer evidence.
+- *What it does not close.* An operator and a member together can still make any offer. That is the operator's
+  own debt, which is the point.
+
+**Type 7: what is still open.**
+
+| Case | Today | Options |
+|---|---|---|
+| A sole participant's claim | Its leaf holds a key and no commitment, so no evidence ties it to an arm: the proof is rejected, and a sole winner's deviation goes unproven | The proof carries the confiscation (or the fork from its `DisputeEnter` to the arm), and the verifier rebuilds the lottery output the claim spends; or the sole leaf commits to the arm (a script change) |
+| A same-round re-arm that kept its `commitment_hash` | DEP-03: the latest arm of the round is the declaration. The proof carries one arm; an earlier one of the same round with the same commitment and another pledge still convicts. Whether either implementation re-arms with the same commitment is not checked | The verifier holds the won fork (it is the ledger's history after the claim) and takes the round's arm from it by `round-arm-of`, when the proof is presented on that ledger; elsewhere the proof carries the fork's arms |
+| cl | Refuses the type, as before | cl needs the verifier before it can act on one |
+
+**Smaller, open.**
+
+| What | Notes |
+|---|---|
+| A causal link's `member_ledger_hash` is not checked against the source ledger's history (Rust) | The link's cosignature must verify (fixed), but the hash it declares is not looked up. Type 2 and the censorship proofs rest on links |
+| `operator_id` parity is in no digest (both) | BIP-340 verifies x-only, and `content_hash` and `chain_hash` do not cover the parity byte: a copy with it flipped has the same hashes. Verdicts fail closed. What a store keyed by `content_hash` keeps when it sees both is not checked |
+| A payment proven after a member armed (both) | Its `ObligationRecord` is below no `DisputeArmed`, so the confiscation does not pay it; only the winner's residue credit does |
+| A debt vouched by a member since replaced (both) | The proof convicts (the cosigner was seated by the payment), but the fold accepts an `ObligationRecord` only for a cosigner in the quorum at the fork point, so it cannot be recorded |
+| A payment after the operator's last update (both) | The proof needs an update of the accused's at least `service_response_blocks` after the payment. An operator that stops signing is reached by expiry, not by this proof |
+| The Electrum backend (Rust) | Sees 2016 blocks back: older evidence is "no verdict" there for ever, never a verdict |
+| Lightning embeddings (cl) | cl verifies none, so it declines to enter on type 2 |
+| `OnchainFulfill`'s txid byte order (both) | Not verified against the chain by either; `OnchainCredit` was (and Rust recorded the display order before 2026-12) |
+| `deposits-wallet` prints a raw-order txid (`payments.rs:1879`) | Cosmetic, and confusing beside an explorer |
+| `complete_offer` parameters (Rust) | DEP-10 names `offer_id`, `txid`, `vout`. Rust requires `amount_sats`, ignores it and `vout`, and credits every output of `txid` that pays the address; cl takes `vout`. The same payments are credited; the request differs |
+| Three recorded `DisputeDereliction` proofs | Found in the 2026-12 rescan, not judged again under the new rules |
+| The lightning invoice digest does not name the operator (both) | A member's cosignature on an invoice binds no operator. Closed by the design above |
+| The type-3 end-to-end test has not run since it was rewritten | `deposits-test` `fraud_proof_stale_cosig` (`#[ignore]`) asserts that a forged stale cosignature arms nobody. It needs the docker cluster of `./bin/setup.sh 3` (bitcoind, electrs, two relays, the node daemons); without it the test prints "skipping" and passes, which is all it did here (no docker on this host) |
+| A signer of a rung whose `QuorumBegin` cannot be found | Proof 10's answer rests on DEP-03 §Rotation ordering: a member signs rungs only for a final `QuorumBegin`, and so holds the answer. Both `rotation_sign` handlers refuse one that is not final (read 2026-12). A member that loses its replica, with the relays' copies gone, has no answer left: its rung is safe now only because it must also be in the block the proof names |
+| The offer watch over Electrum sees no spent payment | Fixed for bitcoind and Esplora in both implementations (2026-12): the watch reads each new block once and matches it against every watched address (no `scantxoutset`, which flushed the chainstate under `cs_main` and stalled `getblockcount` 13 s on regtest; no call per offer; a payment spent before the watch looked is credited; persisted height, 24 blocks a pass, rescan from the fork). The Electrum protocol serves no block, so Rust over Electrum still asks the index for the unspent outputs of each offer, once per offer per block, and misses a payment spent before it looked. `blockchain.scripthash.get_history` would see it |
+| A credit a reorganisation took back | The watch rescans from the fork and credits what the new chain pays, but an `OnchainCredit` already on the ledger for a payment the reorganisation removed stays (as it did before). `CLD_MIN_CONFS` (cl) delays the watch; Rust credits at one confirmation |
+| An offer made before its height was recorded (cl) | Offers saved before this change have no `:created`; the watch takes them as a difficulty period (2016 blocks) older than their deadline, and only when no scan is on record. One made longer before its deadline than that, already paid and unscanned, is missed |
 
 
 ## Infrastructure attacks
