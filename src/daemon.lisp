@@ -19,7 +19,7 @@
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
-           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
+           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
 (in-package #:cl-deposits.daemon)
 
 (defun arg (form key &optional default) (getf (cdr form) key default))
@@ -207,7 +207,7 @@
                                                        (funcall (nd::node-block-hash-fn node) h) (arg form :confirmations 6)
                                                        (car (last history)))))
            (multiple-value-bind (ok why)
-               (fr:verify-proof proof :history history :height-of-block (nd:node-height-of-block node))
+               (nd::verify-proof-here node proof :history history)
              (unless ok (error "the proof does not verify: ~a" why))
              (nd::broadcast-fraud node proof)
              (ok :hash (bytes->hex (fr:proof-hash proof))))))
@@ -797,6 +797,33 @@
     (let ((out (run-cli cli "getblockstats" (princ-to-string height) "[\"avgfeerate\"]")))
       (when (and (plusp (length out)) (char= (char out 0) #\{))
         (gethash "avgfeerate" (js:parse out))))))
+
+(defun bitcoin-cli-output-fn (cli)
+  "(txid vout block-hash) -> what our chain holds there, by FR:NO-CHAIN-VIEW's contract.  The
+   transaction is read from the block itself (getrawtransaction with a blockhash), so it needs no
+   -txindex, and \"not in that block\" is told apart from \"we cannot look\" (a pruned block,
+   bitcoind down)."
+  (lambda (txid vout block-hash)
+    (flet ((ask (&rest args)
+             (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+               (values (and (plusp (length out)) out) (or err "no answer")))))
+      ;; The tip first: a block missing from a chain read after it is missing below it.
+      (let ((tip (parse-integer (or (ask "getblockcount") "") :junk-allowed t)))
+        (multiple-value-bind (header err) (ask "getblockheader" (txid-hex block-hash))
+          (let* ((j (and header (char= (char header 0) #\{) (js:parse header)))
+                 (height (and j (plusp (or (gethash "confirmations" j) 0)) (gethash "height" j))))
+            (cond ((null tip) (values :unread "no block count"))
+                  ((and (null j) (not (search "not found" err))) (values :unread err))
+                  ((null height) (values :no-block tip))
+                  (t (multiple-value-bind (hex err) (ask "getrawtransaction" (txid-hex txid) "0" (txid-hex block-hash))
+                       (cond (hex (let ((out (nth vout (coerce (cl-consensus.tx:tx-outputs
+                                                                (cl-consensus.tx:parse-tx (cl-consensus.wire:make-reader (hex->bytes hex))))
+                                                               'list))))
+                                    (if out
+                                        (values :paid height (cl-consensus.tx:txout-script out) (cl-consensus.tx:txout-value out))
+                                        :absent)))
+                             ((search "in the provided block" err) :absent)
+                             (t (values :unread err))))))))))))
 
 (defun bitcoin-cli-height-of-block-fn (cli)
   "Block hash -> confirmed height, or NIL (fraud-proof anchors)."

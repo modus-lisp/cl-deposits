@@ -51,6 +51,7 @@
                 :utxos-fn (and cli (cl-deposits.daemon:bitcoin-cli-utxos-fn cli))
                 :broadcast-fn (and cli (cl-deposits.daemon:bitcoin-cli-broadcast-fn cli))
                 :height-of-block (and cli (cl-deposits.daemon:bitcoin-cli-height-of-block-fn cli))
+                :output-in-block (and cli (cl-deposits.daemon:bitcoin-cli-output-fn cli))
                 :block-hash-fn (and cli (cl-deposits.daemon:bitcoin-cli-block-hash-fn cli))
                 :min-confs (parse-integer (env "CLD_MIN_CONFS" "1"))
                 :ln (let ((hp (env "CLD_LN_CONTROL")))
