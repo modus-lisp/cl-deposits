@@ -295,6 +295,14 @@ start_esplora() {   # Esplora-compatible API over our bitcoind, for the referenc
   for i in $(seq 1 120); do curl -sf "$ESPLORA_URL/blocks/tip/height" >/dev/null 2>&1 && return 0; sleep 1; done
   echo "esplora shim did not come up" >&2; return 1
 }
+stop_esplora() {   # the pid file, then whoever still listens on the port: started as `setsid nohup python3 &`,
+  # $! can be the setsid wrapper's pid, and the shim then outlived `down` (found 2026-12-16, seven hours
+  # after a down, still serving its old index to the next run).
+  local p; p=$(cat "$CLD_ROOT/esplora.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/esplora.pid"
+  for p in $(ss -ltnpH "sport = :$ESPLORA_PORT" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+    grep -qa 'esplora\.py' "/proc/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+  done; return 0
+}
 relay_running() { (echo >/dev/tcp/127.0.0.1/$RELAY_PORT) 2>/dev/null; }
 relay_events() {   # stored events, for status lines
   if [ "$RELAY_IMPL" = py ]; then wc -l < "$RELAY_STORE" 2>/dev/null || echo 0
