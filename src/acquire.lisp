@@ -15,7 +15,8 @@
 ;;;;      recorded only after its vault confirmed, so it can never name a vault that does not exist;
 ;;;;   5. PROMOTE-FORK: the winner's fork becomes its ledger's base, here and on every replica that
 ;;;;      accepts that QuorumBegin, and the ledger is an ordinary one again;
-;;;;   6. the exits due (DEP-20): a QuorumBegin with no current vault settles none, so an ordinary
+;;;;   6. the residue: what the confiscation left unpaid is credited, cosigned by the new quorum;
+;;;;   7. the exits due (DEP-20): a QuorumBegin with no current vault settles none, so an ordinary
 ;;;;      rotation follows at once when any is due.
 
 (in-package #:cl-deposits.node)
@@ -522,6 +523,212 @@
 
 ;;; What the new vault must hold, and who pays to get it there.
 
+;;; ---------------------------------------------------------------------------
+;;; What the confiscation left unpaid (DEP-06 §Residue)
+;;;
+;;; The winner owes it from its acquire, sizes its new reserves for it, and credits it once its quorum
+;;; can cosign: before that QuorumBegin nobody can, and members refuse the QuorumBegin of a chain that
+;;; moved value without them (until 2026-12 the credits went on right after the acquire, and 300 sats
+;;; of residue froze a ledger for good).  Every step reads what is owed from the chain and the records
+;;; again and leaves out what is credited, so one cut short anywhere is simply taken again.
+
+(defun obligation-records (node rec acquire)
+  "The proofs of uncredited payments (JSON texts) on record for the custody change ACQUIRE made on REC's
+   chain: on that chain since the QuorumBegin whose vault was confiscated, and on the forks of the other
+   participants of that dispute, below their arms."
+  (let* ((aseq (up:update-seq acquire)) (q (let ((u (record-latest rec :quorum-begin :below aseq))) (if u (up:update-seq u) -1))))
+    (remove-duplicates
+     (append (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record)))
+             (loop for f in (forks-of node (record-id-hex rec))
+                   unless (eq f rec)
+                     append (fr::fork-recorded-payments (loop for ty in '(:dispute-enter :obligation-record :dispute-armed) append (fork-own-updates f ty)) q aseq)))
+     :test #'string= :from-end t)))
+
+(defun held-obligation-records (node id-hex)
+  "OBLIGATION-RECORDS of the last custody change of ID-HEX's ledger, for a judge of a proof 11."
+  (let* ((rec (and id-hex (ledger-chain-record node id-hex))) (acquire (and rec (record-latest rec :dispute-acquire))))
+    (and acquire (obligation-records node rec acquire))))
+
+(defun residue-confiscation (node rec acquire)
+  "The confiscation ACQUIRE names, or NIL when it names none (an earlier release's).  Signals while our
+   chain view does not have it."
+  (let ((txid (op:field (op:update-op acquire) :confiscation-txid)) (id (record-id-hex rec)))
+    (when txid
+      (or (and (node-tx-fn node) (values (ignore-errors (funcall (node-tx-fn node) txid))))
+          (find txid (loop for f in (forks-of node id) when (record-confiscation f) collect (record-confiscation f)) :key #'btx:tx-txid :test #'equalp)
+          (and (null (node-tx-fn node))
+               (let ((tx (first (ignore-errors (multiple-value-list (rebuild-confiscation-on-chain node id))))))
+                 (and tx (equalp (btx:tx-txid tx) txid) tx)))
+          (fail "not yet: the confiscation ~a is unknown to our chain view" (txid-hex txid))))))
+
+(defun migration-paid-p (node qb conf)
+  "The migration the source's QuorumBegin QB records reached this ledger's old vault: the confiscation
+   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing."
+  (or (null (op:field qb :migration-manifest)) (fr::migration-dangled-p qb conf)
+      (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid))))
+        (let ((out (and tx confs (plusp confs) (ignore-errors (elt (btx:tx-outputs tx) (op:field qb :migration-vout))))))
+          (and out (>= (btx:txout-value out) (floor (reduce #'+ (op:field qb :migration-manifest) :key (lambda (m) (getf m :amount))) 1000)))))))
+
+(defun residue-migration (node rec acquire conf own-only)
+  "What CONF left unpaid of the migration REC's unresolved DormancyAccept waits for: a residue item as
+   RESIDUE-OWED gives, NIL for none; second value true when there is one we cannot find the source's
+   updates of.  OWN-ONLY: from the ObligationRecords on REC's own chain, with no look at the relays."
+  (let* ((l (record-ledger rec)) (a (lg:ledger-dormancy-accept l)) (id (record-id-hex rec)))
+    (when (and a (not (getf a :resolved)))
+      (flet ((recorded (updates)
+               (dolist (u updates)
+                 (let* ((o (ignore-errors (op:update-op u))) (n (and o (op:field o :source-notice-update)))
+                        (notice (and n (ignore-errors (op:update-op (up:decode-update n))))))
+                   (when (and notice (< (up:update-seq u) (up:update-seq acquire)) (equalp (op:field notice :manifest-hash) (getf a :hash)))
+                     (return (cons n (op:field o :source-qb-update))))))))
+        (let ((source (or (recorded (record-updates-of rec :obligation-record))
+                          (and (not own-only)
+                               (or (loop for f in (forks-of node id) thereis (recorded (fork-own-updates f :obligation-record)))
+                                   (and (getf a :source)
+                                        (multiple-value-bind (nu qu) (ignore-errors (migration-source-updates node a (bytes->hex (getf a :source))))
+                                          (and qu (cons (up:encode-update nu) (up:encode-update qu))))))))))
+          (if (null source)
+              (values nil (and (not own-only) (cdr (coerce (btx:tx-inputs conf) 'list)) t))   ; it swept more than the vault
+              (multiple-value-bind (notice qb qu to-us) (ignore-errors (lg:migration-evidence l (car source) (cdr source)))
+                (declare (ignore notice))
+                (when (and qb (migration-paid-p node qb conf))
+                  (list :kind :migration :notice (car source) :qb (cdr source)
+                        :duty (and (op:field qb :migration-manifest) (fr::migration-dangled-p qb conf) t)
+                        :msats (if (and to-us (< (up:update-block-height qu) (getf a :expires)))
+                                   (reduce #'+ (fr::unpaid-in-tx (op:field qb :migration-manifest) conf) :key (lambda (e) (getf e :amount)))
+                                   0))))))))))
+
+(defun residue-owed (node rec acquire conf &key own-only (through most-positive-fixnum))
+  "What the confiscation CONF left unpaid and REC's chain has not credited by THROUGH: (values items undecided).
+   An item is a plist (:kind :msats :duty ...): DUTY when it is on record, or a migration CONF swept,
+   which is what the winner MUST credit; other payments proven to us it credits while its reserves have
+   room.  A record is only a member's claim: a payment counts as our chain holds it, and UNDECIDED
+   (a list of reasons) is what the chain cannot say yet.  OWN-ONLY: what REC's own chain has on record, the
+   same for everyone who holds it."
+  (let* ((id (record-id-hex rec)) (aseq (up:update-seq acquire)) (history nil) (prefix nil)
+         (items '()) (undecided '()) (seen '())
+         (records (obligation-records node rec acquire))
+         (jsons (if own-only records (append records (gethash id (node-obligation-proofs node))))))
+    (multiple-value-bind (m missing) (residue-migration node rec acquire conf own-only)
+      (when m (push m items))
+      (when missing (push "the migration it swept: its source's updates are not on our relays" undecided)))
+    (when jsons
+      (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
+      (when own-only (setf jsons (fr::recorded-payments history aseq))))
+    (loop for json in jsons for i from 0
+          do (let* ((proof (ignore-errors (fr:json->proof (w:parse-json json))))
+                    (txid (and proof (offer-proof-p proof) (ignore-errors (hex->bytes (fr::e proof :txid))))) (vout (and txid (fr::e proof :vout))))
+               (when (and txid (string-equal (getf proof :ledger-id) id) (not (member (cons txid vout) seen :test #'equalp))
+                          (not (fr::onchain-credited-p history through txid vout)))
+                 (multiple-value-bind (sats why unknown) (verify-proof-here node proof :history prefix)
+                   (cond (sats
+                          (push (cons txid vout) seen)
+                          (let ((e (fr::payment-entry proof sats)))
+                            (when (fr::unpaid-in-tx (list e) conf)
+                              (push (list :kind :payment :msats (getf e :amount) :duty (or own-only (< i (length records)))
+                                          :txid txid :vout vout :entry e :funding-address (fr::e proof :funding-address))
+                                    items))))
+                         (unknown (pushnew (format nil "the payment ~a:~a: ~a" (txid-hex txid) vout why) undecided :test #'string=)))))))
+    (values (nreverse items) undecided)))
+
+(defun residue-total (items &optional (key #'identity))
+  (loop for i in items when (funcall key i) sum (getf i :msats)))
+
+(defun acquisition-owed (node fork)
+  "What FORK's new vault is sized for: (values owed hold).  OWED, msats, is what its reserves must cover:
+   the ledger's obligations and the residue.  HOLD is room beside it they keep when the vault has it: for
+   payments proven to us and on no record, and for a DormancyAccept still outstanding, which the fold
+   counts against every credit."
+  (let* ((l (record-ledger fork)) (acquire (record-latest fork :dispute-acquire)) (conf (residue-confiscation node fork acquire)))
+    (if (null conf)
+        (values (lg:total-obligations l) 0)
+        (multiple-value-bind (items undecided) (residue-owed node fork acquire conf)
+          ;; waited for while there is time; a record nobody can read stops no rotation
+          (when (and undecided (< (height node) (- (acquisition-deadline fork)
+                                                   (floor (- (acquisition-deadline fork) (up:update-block-height acquire)) 2))))
+            (fail "not yet: what its confiscation left unpaid: ~a" (first undecided)))
+          (values (+ (lg:total-obligations l) (residue-total items (lambda (i) (getf i :duty))))
+                  (+ (residue-total items (lambda (i) (not (getf i :duty))))
+                     (if (and (lg::accept-outstanding-p l (height node)) (notany (lambda (i) (eq (getf i :kind) :migration)) items))
+                         (getf (lg:ledger-dormancy-accept l) :total) 0)))))))
+
+(defun recorded-owed (node rec acquire)
+  "What a member holds REC's reserves to: its obligations and the residue on record on its own chain."
+  (let ((conf (residue-confiscation node rec acquire)) (owed (lg:total-obligations (record-ledger rec))))
+    (if (null conf)
+        owed
+        (multiple-value-bind (items undecided) (residue-owed node rec acquire conf :own-only t)
+          (when undecided (fail "not yet: what the confiscation left unpaid: ~a" (first undecided)))
+          (+ owed (residue-total items (lambda (i) (getf i :duty))))))))
+
+(defun credit-residue (node rec conf)
+  "Credit what RESIDUE-OWED finds on REC, whose quorum is ours and cosigns each update: a MigrationCredit
+   carrying CONF first (it resolves the accept, which holds room), then each payment, its deposit opened
+   if need be.  (values credits-made reasons-left), no reason left when nothing is owed any more."
+  (let ((n 0) (acquire (record-latest rec :dispute-acquire)))
+    (multiple-value-bind (items left) (residue-owed node rec acquire conf)
+      (dolist (i items)
+        (handler-case
+            (progn
+              (if (eq (getf i :kind) :migration)
+                  (append-operation node rec (list :type :migration-credit :source-notice-update (getf i :notice) :source-qb-update (getf i :qb)
+                                                   :confiscation-tx (btx:serialize-tx conf :witness nil)))
+                  (let* ((e (getf i :entry)) (dep (getf e :deposit-id)))
+                    (unless (gethash dep (lg:ledger-deposits (record-ledger rec)))
+                      (append-operation node rec (list :type :deposit-open :deposit-id dep :descriptor (getf e :descriptor))))
+                    (append-operation node rec (list :type :onchain-credit :txid (getf i :txid) :vout (getf i :vout) :deposit-id dep
+                                                     :amount (getf e :amount) :funding-address (getf i :funding-address)))))
+              (incf n)
+              (log! node "residue of ~a: credited ~a (~a msat)" (subseq (record-id-hex rec) 0 8)
+                    (if (eq (getf i :kind) :migration) "the migration's unpaid entries" "an uncredited payment") (getf i :msats)))
+          (error (err) (push (format nil "~(~a~) of ~a msat: ~a" (getf i :kind) (getf i :msats) err) left))))
+      (values n left))))
+
+(defvar *residue-state* (make-hash-table :test #'equalp :synchronized t)
+  "(node pubkey . ledger id) -> (stamp . msats still to credit): what DRIVE-RESIDUE last found.")
+
+(defun residue-stamp (node rec)
+  "What the residue REC owes us to credit follows from, or NIL when it owes none: its custody is ours by an
+   acquire that names a confiscation, and it has a quorum since."
+  (let ((acq (and (record-owned-p rec) (record-latest rec :dispute-acquire))))
+    (and acq (equalp (op:field (op:update-op acq) :new-custodian) (node-pubkey node)) (op:field (op:update-op acq) :confiscation-txid)
+         (not (custody-acquired-p rec))
+         ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
+         (not (getf (node-adversary node) :withhold-residue))
+         (list (up:chain-hash acq) (length (obligation-records node rec acq)) (length (gethash (record-id-hex rec) (node-obligation-proofs node)))))))
+
+(defun residue-pending-p (node rec)
+  (let ((stamp (residue-stamp node rec)) (st (gethash (acquisition-key node (record-id-hex rec)) *residue-state*)))
+    (and stamp (not (and (equalp (car st) stamp) (eql (cdr st) 0))))))
+
+(defun residue-held-msats (node rec)
+  "The room REC keeps for residue it has yet to credit and must; its accept's total, held apart, covers a migration's."
+  (if (not (residue-pending-p node rec))
+      0
+      (handler-case
+          (let* ((acq (record-latest rec :dispute-acquire)) (items (residue-owed node rec acq (residue-confiscation node rec acq))))
+            (residue-total items (lambda (i) (and (getf i :duty)
+                                                  (or (eq (getf i :kind) :payment) (not (lg::accept-outstanding-p (record-ledger rec) (height node))))))))
+        (error () 0))))
+
+(defun drive-residue (node rec)
+  "One pass over the residue REC, ours and with a quorum again, still owes; taken again until none is left."
+  (let* ((id (record-id-hex rec)) (stamp (residue-stamp node rec)) (acq (record-latest rec :dispute-acquire)))
+    (when stamp
+      (multiple-value-bind (n left) (credit-residue node rec (residue-confiscation node rec acq))
+        (setf (gethash (acquisition-key node id) *residue-state*) (cons stamp (length left)))
+        (when left (note-acquisition node id "its confiscation's residue waits (due by block ~a): ~{~a~^; ~}" (residue-deadline rec) left))
+        n))))
+
+(defun residue-deadline (rec)
+  "FR::RESIDUE-DUE of REC's last custody change."
+  (let* ((acq (record-latest rec :dispute-acquire)) (h (up:update-block-height acq))
+         (qb (find-if (lambda (u) (> (up:update-seq u) (up:update-seq acq))) (reverse (record-updates-of rec :quorum-begin)))))
+    (fr::residue-due h (- (acquisition-deadline rec) h) (up:update-block-height qb))))
+
+;;; ---------------------------------------------------------------------------
+;;; The vault and the spend into it
+
 (defun acquisition-floor-bps (ledger) (lg:collateral-floor-bps (lg:ledger-next-quorum-members ledger)))
 
 (defun divide-vault (vault-msats reserves collateral owed floor-bps)
@@ -540,11 +747,17 @@
     (loop until (divide-vault (* 1000 s) 0 0 owed floor-bps) do (incf s))
     s))
 
-(defun acquisition-amounts (ledger vault-msats)
-  "DIVIDE-VAULT for LEDGER; signals when the vault is too small."
-  (multiple-value-bind (r c) (divide-vault vault-msats (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)
-                                           (lg:total-obligations ledger) (acquisition-floor-bps ledger))
-    (unless r (fail "a vault of ~a msat cannot hold the ~a owed and the collateral floor" vault-msats (lg:total-obligations ledger)))
+(defun size-vault (vault-msats reserves collateral owed hold floor-bps)
+  "DIVIDE-VAULT for a vault whose reserves must cover OWED, the ledger's obligations and the residue, and
+   keep HOLD free beside it when they can (ACQUISITION-OWED).  Vector: winner_residue.json, `amounts`."
+  (multiple-value-bind (r c) (divide-vault vault-msats reserves collateral (+ owed hold) floor-bps)
+    (if r (values r c) (divide-vault vault-msats reserves collateral owed floor-bps))))
+
+(defun acquisition-amounts (ledger vault-msats owed hold)
+  "SIZE-VAULT for LEDGER; signals when the vault is too small."
+  (multiple-value-bind (r c) (size-vault vault-msats (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger) owed hold
+                                         (acquisition-floor-bps ledger))
+    (unless r (fail "a vault of ~a msat cannot hold the ~a owed and the collateral floor" vault-msats owed))
     (values r c)))
 
 (defconstant +acquisition-spend-vbytes+ 111 "One key-path input, one taproot output.")
@@ -655,7 +868,7 @@
          (tier-index (and cur (open-tier cur (height node))))
          (locktime (if cur (rs:tier-locktime (nth tier-index (rs:reserves-tiers cur))) 0))
          (vbytes (if cur (rot:rotation-vsize (length (rs:reserves-voters cur)) (list 34) nil) +acquisition-spend-vbytes+))
-         (least (least-vault-sats (lg:total-obligations ledger) (acquisition-floor-bps ledger)))
+         (least (least-vault-sats (acquisition-owed node rec) (acquisition-floor-bps ledger)))
          (spk (rs:reserves-spk (plan-reserves node plan))))
     (multiple-value-bind (fee need) (acquisition-fee sats least feerate vbytes last)
       (let ((coin (and need (acquisition-coin node (record-id-hex rec) need))) (value 0))
@@ -757,7 +970,7 @@
         (unless (= (length staged) (length members)) (fail "its vault is funded for ~a members and only ~a of them are staged" (length members) (length staged)))
         ;; the same script, its keys sorted, with the members in the order they are staged in now
         (setf (record-pinned fork) (cons (plan-reserves node (list* :members (mapcar #'bytes->hex staged) plan)) (getf plan :expiry)))))
-    (multiple-value-bind (r c) (acquisition-amounts (record-ledger fork) (* 1000 (second vault)))
+    (multiple-value-bind (r c) (multiple-value-call #'acquisition-amounts (record-ledger fork) (* 1000 (second vault)) (acquisition-owed node fork))
       (begin-quorum node fork :funding-txid (first vault) :funding-vout 0 :amount-msats r :collateral-msats c))))
 
 (defun drive-acquisition (node fork)
@@ -796,6 +1009,8 @@
                  (note-acquisition node id "its quorum began at seq ~a over ~a:0 (~a sats); due by block ~a, now ~a"
                                    (up:update-seq u) (txid-hex (first vault)) (second vault) (acquisition-deadline fork) (height node))
                  (promote-acquired node id)
+                 ;; the first thing its quorum cosigns; what is cut short here the next pass takes again
+                 (drive-residue node (or (acquired-fork node id) (find-record node id)))
                  :recorded))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -823,7 +1038,8 @@
 
 (defun acquisition-value-refusal (claim-sats hops vault-sats reserves owed)
   "Why a member refuses the amounts of an acquirer's first QuorumBegin, or NIL: the vault holds the claim
-   whole but for the fees, and the reserves what the ledger owes.  Vector: `values`."
+   whole but for the fees, and the reserves what the ledger owes, the residue on record included
+   (RECORDED-OWED).  Vector: `values`."
   (cond ((< vault-sats (least-moved-sats claim-sats hops)) :vault-below-claim)
         ((< reserves owed) :reserves-below-obligations)))
 
@@ -831,12 +1047,46 @@
   "May an operation of TYPE stand between a DisputeAcquire and the custodian's QuorumBegin (DEP-06 §Phase 4)?"
   (and (member type '(:quorum-add-member :quorum-remove-member :quorum-join)) t))
 
-(defun check-acquisition-chain (rec acquire)
-  "No value moved on REC since ACQUIRE: the custodian's signature alone would have moved it."
-  (loop for s from (1+ (up:update-seq acquire)) to (lg:ledger-sequence (record-ledger rec))
-        for u = (or (record-update-at rec s) (fail "not yet: our replica lacks seq ~a" s))
-        unless (before-quorum-op-p (%op-type u))
-          do (fail "seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it" s (%op-type u))))
+(defun early-op-refused (ops owed migration-reached-p)
+  "DEP-06 §Phase 4: the position of the first of OPS, what a custodian recorded between its DisputeAcquire
+   and its QuorumBegin, that a member refuses, or NIL.  Nobody cosigns there, so nothing may move but what
+   seats the quorum.  What the confiscation left unpaid is owed all the same, so a chain that credited it
+   early (an earlier release did) stands: a DepositOpen, which moves nothing; a MigrationCredit
+   MIGRATION-REACHED-P holds of; and the OnchainCredit of an item of OWED (RESIDUE-OWED's), whole, to its
+   deposit, once.  Vector: winner_residue.json, `early`."
+  (position-if-not
+   (lambda (o)
+     (let ((type (op:operation-type o)))
+       (or (before-quorum-op-p type)
+           (eq type :deposit-open)
+           (and (eq type :migration-credit) (funcall migration-reached-p o))
+           (let ((i (and (eq type :onchain-credit)
+                         (find-if (lambda (i) (and (eq (getf i :kind) :payment) (equalp (getf i :txid) (op:field o :txid)) (eql (getf i :vout) (op:field o :vout))
+                                                   (= (getf i :msats) (op:field o :amount)) (equalp (getf (getf i :entry) :deposit-id) (op:field o :deposit-id))))
+                                  owed))))
+             (when i (setf owed (remove i owed)) t)))))
+   ops))
+
+(defun check-acquisition-chain (node rec acquire)
+  "No value moved on REC since ACQUIRE, the custodian's signature alone having moved it, but the residue's
+   (EARLY-OP-REFUSED)."
+  (let* ((aseq (up:update-seq acquire)) (ops (mapcar #'op:update-op (record-updates-since rec aseq))))
+    (unless (every (lambda (o) (before-quorum-op-p (op:operation-type o))) ops)
+      (multiple-value-bind (owed undecided)
+          (if (find :onchain-credit ops :key #'op:operation-type)
+              (let ((conf (residue-confiscation node rec acquire))) (and conf (residue-owed node rec acquire conf :through aseq)))
+              nil)
+        (let ((at (early-op-refused ops owed (lambda (o)
+                                               (let ((conf (residue-confiscation node rec acquire)))
+                                                 (and conf (migration-paid-p node (op:update-op (up:decode-update (op:field o :source-qb-update))) conf)))))))
+          (when at
+            (fail "~:[~;not yet: ~]seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it~@[ (~a)~]"
+                  undecided (+ aseq 1 at) (op:operation-type (nth at ops)) (first undecided))))))))
+
+(defun record-updates-since (rec seq)
+  "REC's updates above SEQ, oldest first."
+  (loop for s from (1+ seq) to (lg:ledger-sequence (record-ledger rec))
+        collect (or (record-update-at rec s) (fail "not yet: our replica lacks seq ~a" s))))
 
 (defun check-own-claim (acquire claim-tx)
   "CLAIM-TX, the claim ACQUIRE names, is its author's own (LOT:CLAIM-CLAIMANT).  A vault that descends
@@ -853,15 +1103,16 @@
          (txs (or (node-tx-fn node) (fail "not yet: no chain view to follow the claim with")))
          (tx-fn (lambda (txid) (values (ignore-errors (funcall txs txid)))))
          (claim-tx (or (funcall tx-fn claim) (fail "not yet: the claim ~a is unknown to our chain view" (txid-hex claim))))
+         (owed (recorded-owed node rec acquire))
          (hops (claim-descent tx-fn claim funding)))
     (check-own-claim acquire claim-tx)
     (case hops
       (:unknown (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
       ((nil) (fail "the vault is not funded by output 0 of the claim ~a" (txid-hex claim))))
     (case (acquisition-value-refusal (btx:txout-value (elt (btx:tx-outputs claim-tx) 0)) hops vault-sats reserves
-                                     (lg:total-obligations (record-ledger rec)))
+                                     owed)
       (:vault-below-claim (fail "the vault's ~a sats are less than the claim output, whole but for the fees" vault-sats))
-      (:reserves-below-obligations (fail "reserves ~a are below the ~a msat the ledger owes" reserves (lg:total-obligations (record-ledger rec)))))))
+      (:reserves-below-obligations (fail "reserves ~a are below the ~a msat the ledger owes, its confiscation's residue included" reserves owed)))))
 
 (defun json-vault-reserves (node operator v)
   "The reserves the object V of an acquisition_sign names, under OPERATOR."
@@ -894,7 +1145,7 @@
                                             (cons (btx:txout-value out) (btx:txout-script out))))
                                 (btx:tx-inputs tx)))
                  (in0 (elt (btx:tx-inputs tx) 0)) (out0 (elt (btx:tx-outputs tx) 0)))
-            (check-acquisition-chain rec acq)
+            (check-acquisition-chain node rec acq)
             (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the vault"))
             (unless (and (eql (btx:txin-prev-index in0) 0) (equalp (cdr (aref prevouts 0)) (rs:reserves-spk cur))) (fail "input 0 is not the vault named"))
             (unless (<= (rs:reserves-quorum-expiry cur) h) (fail "the vault's quorum has not lapsed: its QuorumBegin can be recorded"))
@@ -910,7 +1161,7 @@
               (when (eq hops :unknown) (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
               (unless (integerp hops) (fail "the vault does not descend from the claim")))
             (unless (>= (btx:txout-value out0) (max (- (car (aref prevouts 0)) (acquisition-fee-allowance (car (aref prevouts 0))))
-                                                    (least-vault-sats (lg:total-obligations ledger) (acquisition-floor-bps ledger))))
+                                                    (least-vault-sats (recorded-owed node rec acq) (acquisition-floor-bps ledger))))
               (fail "the next vault would hold less than the vault, whole but for the fee, or than the ledger owes"))
             (log! node "signing ~a's move of its lapsed vault to its next quorum's" (subseq id 0 8))
             (respond node event t
@@ -943,14 +1194,16 @@
 
 (defun drive-acquisition-rotations (node)
   "DEP-06 §Phase 4: every ledger we took custody of and have not yet given a quorum, however long ago,
-   one step further; then any exits it left due."
+   one step further; then what its confiscation left unpaid, and any exits it left due."
   (promote-all node)
   (let ((work '()))
     (loop for r being the hash-values of (node-ledgers node)
           do (cond ((not (record-owned-p r)))
                    ((record-fork-p r)
                     (when (and (custody-acquired-p r) (acquire-binds-p node r)) (push (cons r #'drive-acquisition) work)))
-                   ((acquired-exits-due-p node r) (push (cons r #'settle-acquired-exits) work))))
+                   (t (when (acquired-exits-due-p node r) (push (cons r #'settle-acquired-exits) work))
+                      ;; first, so pushed last: the residue, while the reserves still are what they were sized as
+                      (when (residue-pending-p node r) (push (cons r #'drive-residue) work)))))
     (loop for (r . fn) in work
           do (let* ((r r) (fn fn) (id (record-id-hex r)) (k (acquisition-key node id))
                     (lock (sb-ext:with-locked-hash-table (*acquisition-locks*)

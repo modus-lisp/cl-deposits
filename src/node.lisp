@@ -3712,7 +3712,7 @@
          (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
     (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
       (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
-    (when acquire (check-acquisition-chain rec acquire))
+    (when acquire (check-acquisition-chain node rec acquire))
     (if (null (node-chain-fn node))
         (when *require-chain-view* (fail "not yet: no chain view to see the reserves outpoint in"))
         (let ((info (funcall (node-chain-fn node) (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))   ; internal-order bytes
@@ -3836,8 +3836,11 @@
                 collect (list (getf offer :deposit-id) (* 1000 (min sats (getf offer :max))) (getf offer :by-owner))))))
 
 (defun accepted-msats (node rec)
+  "What REC must keep room for beside its promises: an outstanding DormancyAccept's total, and the
+   residue of a confiscation we took custody after and have not credited yet (DEP-06 §Residue)."
   (let ((ledger (record-ledger rec)))
-    (if (lg::accept-outstanding-p ledger (height node)) (getf (lg:ledger-dormancy-accept ledger) :total) 0)))
+    (+ (if (lg::accept-outstanding-p ledger (height node)) (getf (lg:ledger-dormancy-accept ledger) :total) 0)
+       (residue-held-msats node rec))))
 
 (defun promised-msats (node rec &key (now (get-universal-time)))
   "What REC's open promises could still add to its obligations, an outstanding DormancyAccept's
@@ -4204,6 +4207,8 @@
 (defun dormancy-accept (node rec manifest offer-event-id total &key (expiry-blocks 288) premium-deposit source-ledger)
   "DEP-20 §8.3 receiver: accept a manifest.  Cosigners check its hash, our capacity and fee floors.
    Returns the signed update (its bytes go into the source's DormancyNotice)."
+  ;; the accept it took over may still wait for the credit of what the confiscation left (DEP-06 §Residue)
+  (when (residue-pending-p node rec) (fail "the residue of its confiscation is not credited yet"))
   (let ((hash (sha256 (op:encode-manifest manifest))))
     (multiple-value-bind (address spk) (accept-address node rec)
       (declare (ignore address))
@@ -7802,7 +7807,10 @@
   (apply #'fr:verify-proof proof
          ;; no chain view: trust our own tip for an anchor
          :height-of-block (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))
-         :output-in-block (chain-outputs node) args))
+         :output-in-block (chain-outputs node)
+         (if (and (eq (getf proof :type) :unhonoured-obligation) (not (getf args :records)))
+             (list* :records (held-obligation-records node (getf proof :ledger-id)) args)
+             args)))
 
 (defun verify-received-proof (node proof)
   "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check; DEP-03 §Grounded
@@ -9128,92 +9136,9 @@
                                                                    :claim-txid (btx:tx-txid signed) :new-reserves-address target
                                                                    ;; DEP-06: the confiscation whose residue we now owe
                                                                    :confiscation-txid txid))))
-            ;; DEP-06 §Residue: we owe it now, within the ledger's service_response_blocks.
-            ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
-            (unless (getf (node-adversary node) :withhold-residue)
-            (let ((ctx (if (and conf (equalp (btx:tx-txid conf) txid))
-                           conf
-                           (first (ignore-errors (rebuild-confiscation-on-chain node id-hex))))))
-              (if (and ctx (equalp (btx:tx-txid ctx) txid))
-                  (handler-case (credit-residue node fork ctx)
-                    (error (e) (log! node "residue of ~a: ~a" (subseq id-hex 0 8) e)))
-                  (log! node "residue of ~a: the confiscation ~a is not one we can rebuild" (subseq id-hex 0 8) (txid-hex txid)))))
+            ;; DEP-06 §Residue: what the confiscation left unpaid is credited once this ledger has a
+            ;; quorum again (DRIVE-RESIDUE, acquire.lisp), driven from what is recorded.
             (values :won signed)))))))
-
-(defun migration-paid-p (node qb conf)
-  "The migration the source's QuorumBegin QB records reached this ledger's old vault: the confiscation
-   CONF swept its output, or our chain has it confirmed.  True too when QB migrated nothing."
-  (or (null (op:field qb :migration-manifest)) (fr::migration-dangled-p qb conf)
-      (multiple-value-bind (tx confs) (and (node-tx-fn node) (ignore-errors (funcall (node-tx-fn node) (op:field qb :new-outpoint-txid))))
-        (let ((out (and tx confs (plusp confs) (ignore-errors (elt (btx:tx-outputs tx) (op:field qb :migration-vout))))))
-          (and out (>= (btx:txout-value out) (floor (reduce #'+ (op:field qb :migration-manifest) :key (lambda (m) (getf m :amount))) 1000)))))
-      (progn (log! node "a migration is not credited: its output is not confirmed") nil)))
-
-(defparameter *residue-chain-tries* 10 "Reads of our chain, 3 s apart, before a payment it cannot show is left uncredited.")
-
-(defun residue-payment-sats (node fork proof)
-  "What our chain says the payment of the offer proof PROOF is owed; an error when it proves nothing.
-   A record is only a member's claim.  Asked again while the chain does not answer, since what we
-   leave uncredited convicts us."
-  (let ((hist (reverse (record-history fork))))
-    (loop for try from 1
-          do (multiple-value-bind (sats why unknown) (if (offer-proof-p proof) (verify-proof-here node proof :history hist) (values nil "not an offer proof"))
-               (cond (sats (return sats))
-                     ((and unknown (< try *residue-chain-tries*)) (sleep 3))
-                     (t (error "~a" why)))))))
-
-(defun commit-with-balances (node fork op)
-  "Commit OP on FORK declaring the balances it leaves (DEP-02 §Balance Commitments): the fold refuses
-   a credit that declares none."
-  (signing-on-fork (node fork)
-    (let ((u (new-update node fork op)))
-      (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u)))))))
-
-(defun credit-residue (node fork conf)
-  "DEP-06 §Residue, as the new operator after DisputeAcquire on FORK: credit every owed entry
-   the confiscation CONF did not pay.  A migration dangling at the fork point: one MigrationCredit
-   carrying CONF (the fold credits only its unpaid entries, and resolves the accept).  A payment
-   proven uncredited (recorded on a fork, or verified by us): its deposit opened if need be, then
-   an OnchainCredit of its outpoint.  Returns how many credits were appended."
-  (let* ((id (record-id-hex fork)) (base (find-record node id)) (lvs (dispute-last-valid-seq node id))
-         (l (and base lvs (ledger-at base lvs)))
-         (a (and l (lg:ledger-dormancy-accept l)))
-         (n 0))
-    (when (and a (not (getf a :resolved)) (getf a :source))
-      (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
-        (when (and qu (migration-paid-p node (op:update-op qu) conf))
-          (signing-on-fork (node fork)
-            (commit-update node fork (new-update node fork (list :type :migration-credit
-                                                                 :source-notice-update (up:encode-update nu)
-                                                                 :source-qb-update (up:encode-update qu)
-                                                                 :confiscation-tx (btx:serialize-tx conf :witness nil)))))
-          (log! node "residue of ~a: credited the migration's unpaid entries" (subseq id 0 8))
-          (incf n))))
-    (let ((jsons (remove-duplicates
-                  (append (gethash id (node-obligation-proofs node))
-                          (loop for f in (dispute-forks node id)
-                                append (loop for u in (dispute-fork-updates node id f :obligation-record)
-                                             for o = (ignore-errors (op:update-op u))
-                                             when (and o (op:field o :uncredited-proof))
-                                               collect (bytes->ascii (op:field o :uncredited-proof)))))
-                  :test #'string=)))
-      (dolist (json jsons)
-        (handler-case
-            (let* ((proof (fr:json->proof (w:parse-json json)))
-                   (e (fr::payment-entry proof (residue-payment-sats node fork proof)))
-                   (txid (hex->bytes (fr::e proof :txid))) (vout (fr::e proof :vout)))
-              (when (and (string-equal (getf proof :ledger-id) id)
-                         (fr::unpaid-in-tx (list e) conf)
-                         (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
-                (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
-                  (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
-                (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
-                                                      :deposit-id (getf e :deposit-id) :amount (getf e :amount)
-                                                      :funding-address (fr::e proof :funding-address)))
-                (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
-                (incf n)))
-          (error (err) (log! node "residue of ~a: a payment not credited: ~a" (subseq id 0 8) err)))))
-    n))
 
 (defun subset-attestations (node id-hex lottery idx tx prevouts sighash)
   "The recovery voters' signatures on a revealer-subset claim, parallel to the
@@ -11026,22 +10951,17 @@
           do (handler-case
                  (let* ((history nil)   ; the whole chain, built only when a candidate needs a proof
                         (au (record-latest rec :dispute-acquire))
-                        (conf (find (lg:ledger-confiscation-txid l)
-                                    (loop for f in (forks-of node (record-id-hex rec)) when (record-confiscation f) collect (record-confiscation f))
-                                    :key #'btx:tx-txid :test #'equalp))
+                        (conf (and au (ignore-errors (residue-confiscation node rec au))))
                         (a (lg:ledger-dormancy-accept l))
                         (candidates '()))
                    (when (and au conf)
                      (when (and a (not (getf a :resolved)) (getf a :source))
                        (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
                          (when qu (push (list (format nil "obligation:~a:migration" (record-id-hex rec)) :notice-update nu :qb-update qu) candidates))))
-                     (dolist (u (reverse (record-updates-of rec :obligation-record)))
-                       (let ((o (ignore-errors (op:update-op u))))
-                         (when (and o (op:field o :uncredited-proof)
-                                    (< (up:update-seq u) (up:update-seq au)))
-                           (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (op:field o :uncredited-proof))))
-                                       :uncredited-proof (bytes->ascii (op:field o :uncredited-proof)))
-                                 candidates))))
+                     (dolist (json (obligation-records node rec au))
+                       (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (ascii->bytes json))))
+                                   :uncredited-proof json :records (obligation-records node rec au))
+                             candidates))
                      (dolist (c candidates)
                        (destructuring-bind (key &rest args) c
                          (unless (or (gethash key (node-migrations-watched node))
