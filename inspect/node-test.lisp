@@ -3064,7 +3064,24 @@
                ;; The arm that follows lands once, on the fork the peers hold.
                (nd:arm-dispute b f)
                (check-equal "the arm is at the sequence after the one DisputeEnter"
-                            (up:update-seq (nd::tip f)) (+ lvs 2))))
+                            (up:update-seq (nd::tip f)) (+ lvs 2))
+               ;; DEP-03 sign-once, one FORK-LOCK for entering, driving, re-arming and yielding:
+               ;; re-entries at the same fork point racing drives and re-arm passes on the same
+               ;; fork sign nothing new, and never a second update at a sequence.
+               (let ((ts (append (loop repeat 3 collect (bt:make-thread (lambda () (ignore-errors (nd:enter-dispute b la lvs :reason "quorum_expired"))) :name "re-enter"))
+                                 (loop repeat 3 collect (bt:make-thread (lambda () (let ((nd::*drive-dispute-on-enter* t) (nd::*drive-dispute-async* nil))
+                                                                                     (ignore-errors (nd::drive-dispute-now b f))))
+                                                                        :name "drive-now"))
+                                 (loop repeat 3 collect (bt:make-thread (lambda () (ignore-errors (nd::drive-rearm b id))) :name "rearm")))))
+                 (mapc #'bt:join-thread ts))
+               (let ((own (nd::fork-own-pool f (nd:node-pubkey b))))
+                 (check-equal "after the race: still one DisputeEnter of ours"
+                              (count-if (lambda (u) (eq (op:operation-type (op:decode-operation (up:update-message u))) :dispute-enter)) own)
+                              1)
+                 (check "after the race: never two updates of ours at one sequence"
+                        (= (length own) (length (remove-duplicates (mapcar #'up:update-seq own)))))
+                 (check-equal "and the DisputeEnter was never re-signed (its chain hash is the one the arm extends)"
+                              (up:update-seq (nd::tip f)) (+ lvs 2)))))
         (sb-int:unencapsulate 'nd::make-fork 'slow)
         (setf *height* saved)))))
 
