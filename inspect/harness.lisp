@@ -68,7 +68,77 @@ test integer (or already such a buffer, returned as is).  Tests only."
      (handler-case (progn ,@body)
        (error (e) (%fail "gate aborted" (princ-to-string e))))))
 
+;;; A refused update leaves no trace, whatever its operation.  Every gate's nodes fold their live
+;;; ledgers through LG:APPLY-UPDATE-ATOMICALLY; here the first few updates of each operation type
+;;; that any of them applies are first REFUSED at the worst moment (the whole operation folded,
+;;; then a ledger-error), and the ledger's full state (LG:ENCODE-STATE) compared before and after.
+;;; The update is then applied for real, so the gates run as they always did.  REPORT fails the
+;;; gate file on any difference and prints the types it saw.
+(defvar *refusal-probes-per-type* 3)
+(defvar *refusal-probed* (make-hash-table :test #'eq))      ; operation type -> how many probed
+(defvar *refusal-traces* '())                               ; (type . what differed)
+(defvar *refusal-lock* (sb-thread:make-mutex :name "refusal probe"))
+(defvar *refuse-after-fold* nil)                            ; bound by the probe, per thread
+(defvar *fold-depth* 0)
+
+;; Operations that no node folds on a live ledger in these gates are folded by the ledger's own
+;; tests, with LG:APPLY-OPERATION or LG:APPLY-UPDATE on a ledger of their own.  Those are probed
+;; here, one level down: the ledger is copied, the operation folded (or refused part-way), the
+;; copy restored over it as APPLY-UPDATE-ATOMICALLY restores it, and the state compared.
+(defvar *restore-probed* (make-hash-table :test #'eq))
+
+(let ((fold (fdefinition 'lg:apply-operation)))
+  (sb-ext:without-package-locks
+    (setf (fdefinition 'lg:apply-operation)
+          (lambda (ledger o)
+            (let ((type (op:operation-type o)))
+              (when (and (zerop *fold-depth*) (not *refuse-after-fold*)
+                         (sb-thread:with-mutex (*refusal-lock*)
+                           (when (< (gethash type *restore-probed* 0) *refusal-probes-per-type*)
+                             (incf (gethash type *restore-probed* 0)))))
+                (let ((before (lg:encode-state ledger)) (copy (lg:copy-ledger ledger)))
+                  (let ((*fold-depth* 1)) (ignore-errors (funcall fold ledger o)))
+                  (lg:restore-ledger ledger copy)
+                  (unless (string= before (lg:encode-state ledger))
+                    (sb-thread:with-mutex (*refusal-lock*)
+                      (push (cons type "the state restored differs") *refusal-traces*)))))
+              (multiple-value-prog1 (let ((*fold-depth* (1+ *fold-depth*))) (funcall fold ledger o))
+                (when (and *refuse-after-fold* (zerop *fold-depth*))
+                  (lg::fail :refused-by-the-probe type))))))))
+
+(let ((atomically (fdefinition 'lg:apply-update-atomically)))
+  (sb-ext:without-package-locks
+    (setf (fdefinition 'lg:apply-update-atomically)
+          (lambda (ledger update)
+            (let ((type (ignore-errors (op:operation-type (op:decode-operation (up:update-message update))))))
+              (when (and type (not *refuse-after-fold*)
+                         (= (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
+                         (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger))
+                         (sb-thread:with-mutex (*refusal-lock*)
+                           (when (< (gethash type *refusal-probed* 0) *refusal-probes-per-type*)
+                             (incf (gethash type *refusal-probed* 0)))))
+                (let ((before (lg:encode-state ledger))
+                      (refused (handler-case (let ((*refuse-after-fold* t)) (funcall atomically ledger update) nil)
+                                 (lg:ledger-error () t))))
+                  (unless (and refused (string= before (lg:encode-state ledger)))
+                    (sb-thread:with-mutex (*refusal-lock*)
+                      (push (cons type (if refused "the state changed" "the probe's refusal did not reach the fold"))
+                            *refusal-traces*))))))
+            (funcall atomically ledger update)))))
+
 (defun report ()
+  (let ((*gate* "a refused update leaves no trace")
+        (types (sort (loop for k being the hash-keys of *refusal-probed* collect k) #'string<))
+        (restored (sort (loop for k being the hash-keys of *restore-probed* collect k) #'string<)))
+    (when restored
+      (format t "~&~a~%  folded on a copy's original, then restored: ~(~{~a~^ ~}~)~%" *gate* restored)
+      (unless types
+        (check (format nil "~a operation types folded and restored: the state is as before" (length restored))
+               (null *refusal-traces*) (format nil "~s" *refusal-traces*))))
+    (when types
+      (format t "~&~a~%  refused once folded, then applied: ~(~{~a~^ ~}~)~%" *gate* types)
+      (check (format nil "~a operation types, each refused after its whole fold: the state is as before" (length types))
+             (null *refusal-traces*) (format nil "~s" *refusal-traces*))))
   (format t "~&~%~a checks, ~a failures~%" *checks* (length *failures*))
   (dolist (f (reverse *failures*)) (format t "  ~a~%" f))
   (finish-output)
