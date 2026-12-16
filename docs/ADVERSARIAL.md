@@ -64,6 +64,7 @@ observed block rate (`spb=` in its attacks.tsv row), not 3600 s: on Nov 21 those
 | Withholding a rotation tx after recording its QuorumBegin | idea | |
 | Racing a challenge answer: publishing the answer late, just inside the window | idea | |
 | Spam QuorumChallenges against honest spends | idea | Cost of answering at scale |
+| A depositor's operation inside a `Batch`, its witness forged or missing | have (2026-12), fixed under `confirmed-vault-v10` | Rust applied a batch's inner operations and judged only the batch, so its operator, cosigners, replicas and proof finder all took `Batch([InvoiceLock without a valid witness, InvoiceFulfill])`, which debits the depositor (**open in Rust below v10**; cl refuses every `Batch` as unsupported). Found while listing where signatures are checked for DEP-17 rule 1. Under v10 each inner operation is judged as it is alone (`check_batch`; test `a_batch_hides_no_signature`). Judging it under earlier rulesets too would be a change of rules for recorded chains |
 
 ## Member and quorum attacks
 
@@ -321,6 +322,7 @@ a spend is judged by its manifest, never by the lowest hash.
 |---|---|---|
 | Malformed and oversized descriptors | have (vector) | `descriptor_validity.json`; refusal-only rule |
 | Replayed / duplicated requests, nonce reuse | have (vector) | `nonce_delivery.json` |
+| Cross-ledger replay: one key holds a deposit on two ledgers, so one deposit id; what it signed on one is sent to the other by whoever saw the request | have (2026-12), fixed under `confirmed-vault-v10` | `inspect/ledger-bound-test.lisp` (gate `ledger-bound`), Rust `ledger_bound_tests.rs`: Alice pays Bob 40000 on A, Bob sends her request to B and completes it with the same preimage. Under v9 B pays him again (**open on every ledger below v10**); under v10 her signature names A and B refuses it, as do its cosigners and replicas. DEP-17 "the ledger-bound preimage", vector `operation_preimage_v2.json` |
 | Nonce window edge, a nonce replayed after its entry was garbage-collected, a nonce flood | have (2026-12) | `check-nonce-window.sh` (scenario `nonce-window`): expiry at tip+1008 commits and tip+1009 is refused `ExpiryBeyondWindow` (both bounds parsed from the refusal, else "proves nothing"); a byte-identical replay after its entry was dropped meets its own expiry, never a second commit; 40 transfers do not slow down. `nonce_window.json` +2 cases (13), cl and Rust. `devnet/hostile-wallet.lisp` gained `HOSTILE_NONCE` and an `exit` action |
 | Dust exits and policy exits designed to cost the operator fees | idea | DEP-20 / DEP-21: exits pay their own fees |
 | Mass dormancy or migration storms | idea | |

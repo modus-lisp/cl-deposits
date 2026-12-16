@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:authorized-p #:ledger-form #:form-under #:witness-refusal #:resign-ruleset #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal))
 (in-package #:cl-deposits.conformance)
 
@@ -32,17 +32,45 @@
                      :blocks-since-received (max 0 (- height (lg:deposit-last-received-block d)))
                      :height height))
 
-(defun authorized-p (o d height)
-  "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?"
+;;; DEP-17 §the ledger-bound preimage.  The form a signature takes on a ledger follows the ruleset in
+;;; force before the update that carries the operation.  The reference is deposits-protocol
+;;; signing_form.rs.
+
+(defun form-under (ruleset ledger-id)
+  "The form of a depositor's signature on LEDGER-ID (bytes) under RULESET: the ledger id, or NIL."
+  (and (lg:ruleset-rule-p ruleset :ledger-bound-signatures) ledger-id))
+
+(defun ledger-form (ledger)
+  (form-under (lg:ledger-active-ruleset ledger) (lg:ledger-id ledger)))
+
+(defun witness-refusal (ledger o d height)
+  "NIL when deposit D's descriptor authorizes O on LEDGER, else why not.  One signed in the other
+   form is refused like any wrong signature; the marker tells the wallet to sign again, and for which
+   ruleset (§across the switch)."
+  (let ((form (ledger-form ledger)))
+    (cond ((authorized-p form o d height) nil)
+          ((authorized-p (if form nil (lg:ledger-id ledger)) o d height)
+           (format nil "the depositor's witness does not authorize this operation: signed in the form of another ruleset, sign again [resign ruleset=~a]"
+                   (lg:ledger-active-ruleset ledger)))
+          (t "the depositor's witness does not authorize this operation"))))
+
+(defun resign-ruleset (err)
+  "The ruleset a refusal says to sign again for (WITNESS-REFUSAL's marker, or the reference's), or NIL."
+  (let* ((tag "[resign ruleset=") (at (and (stringp err) (search tag err)))
+         (end (and at (position #\] err :start at))))
+    (and end (subseq err (+ at (length tag)) end))))
+
+(defun authorized-p (form o d height)
+  "Does deposit D's descriptor authorize operation O with O's witness, signed in FORM, at HEIGHT?"
   (let ((desc (lg:deposit-descriptor d)) (witness (field o :witness)))
     (if (d17:descriptor-key desc)
-        (eq :ok (d17:verify-operation-witness o desc witness))
+        (eq :ok (d17:verify-operation-witness form o desc witness))
         (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
           (and id
                (let ((descriptor (handler-case (d16:parse-descriptor desc)
                                    ;; an unparseable descriptor authorizes nothing (as in the reference)
                                    (d16:eval-error () (return-from authorized-p nil))))
-                     (op (d16:make-operation :deposit-id id :op-type type :args args :nonce nonce :expiry expiry)))
+                     (op (d16:make-operation :form form :deposit-id id :op-type type :args args :nonce nonce :expiry expiry)))
                  (handler-case (d16:evaluate descriptor op (snapshot d height) (d16:witness-from-stack witness descriptor op))
                    (d16:eval-error () nil))))))))
 
@@ -75,7 +103,8 @@
             ((and expiry (< expiry height)) (format nil "ExpiryPassed: expiry ~a is below height ~a" expiry height))
             ((and (integerp nonce) (lg:nonce-live-p (lg:deposit-nonces d) nonce height))
              (format nil "NonceReplay: nonce ~a" nonce))
-            ((not (authorized-p o d height)) "Unauthorized: the depositor's witness does not authorize this operation")))))
+            (t (let ((why (witness-refusal ledger o d height)))
+                 (and why (format nil "Unauthorized: ~a" why))))))))
 
 ;;; DEP-05 §Operation expiry window: cosign policy, never conformance.  Within the quorum's window a
 ;;; member MUST cosign an otherwise valid depositor-signed operation; past it a member MAY refuse, and
@@ -143,7 +172,7 @@
   "The deposit a depositor-signed operation is signed for."
   (or (field o :source-deposit-id) (field o :deposit-id)))
 
-(defun signed-sighash (o)
-  "The DEP-17 operation sighash O's depositor signs, or NIL for operations no depositor signs."
+(defun signed-sighash (form o)
+  "The DEP-17 operation sighash O's depositor signs in FORM, or NIL for operations no depositor signs."
   (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
-    (when id (d17:operation-sighash (d17:operation-preimage id type args nonce expiry)))))
+    (when id (d17:operation-sighash (d17:operation-preimage form id type args nonce expiry)))))

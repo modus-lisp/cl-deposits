@@ -343,6 +343,7 @@
                                                                   "operator_pubkey" (nd:node-pubkey-hex node)
                                                                   "delegate_pubkey" ""
                                                                   "reserves_address" (lg:ledger-reserves-key l)
+                                                                  "ruleset" (lg:ledger-active-ruleset l)
                                                                   "operator_name" "cl-deposits"
                                                                   "annual_fee_bps" 0 "deposit_fee_bps" 0 "withdrawal_fee_bps" 0 "invoice_fee_bps" 0
                                                                   "annualized_fixed_msats" 0 "fee_period_blocks" 2016

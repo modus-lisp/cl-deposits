@@ -106,7 +106,7 @@
                       :amount 500 :fee 0 :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "01"))))
                       :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '())))
-        (setf (getf o :witness) (d17:sign-operation o (tk (cl-deposits.node::wallet-priv w1))))
+        (setf (getf o :witness) (d17:sign-operation nil o (tk (cl-deposits.node::wallet-priv w1))))
         (let* ((params (w:json-object "operation" (u:base64-encode (op:encode-operation o))))
                (before (lg:ledger-sequence (nd:record-ledger la))))
           (multiple-value-bind (ok1 r1) (nd:wallet-request w1 id "transfer_lock" params)
@@ -120,7 +120,7 @@
           ;; A different operation on the same nonce is still refused.
           (let ((o2 (copy-list o)))
             (setf (getf o2 :amount) 501 (getf o2 :witness) '())
-            (setf (getf o2 :witness) (d17:sign-operation o2 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o2 :witness) (d17:sign-operation nil o2 (tk (cl-deposits.node::wallet-priv w1))))
             (multiple-value-bind (ok3 r3 err3)
                 (nd:wallet-request w1 id "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o2))))
               (declare (ignore r3))
@@ -690,7 +690,7 @@
                                          :destination-deposit-id ka :amount amount :fee 0 :completion-script "sha256(00)"
                                          :timeout-height (+ *height* 400) :transfer-id (u:sha256 (u:cat (u:int->be amount 8) d1))
                                          :nonce (+ 7000 amount) :expiry (+ *height* 400) :witness '())))
-                            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv w1)))
+                            (setf (getf o :witness) (d17:sign-operation nil o (nd::wallet-priv w1)))
                             o)))
              (params (w:json-object "operation" (u:base64-encode (op:encode-operation (funcall sign-lock 100000)))))
              (h (nd:wallet-request-hash w1 ida "transfer_lock" params)))
@@ -734,7 +734,7 @@
                              :destination-deposit-id ka :amount 400000 :fee 0 :completion-script "sha256(00)"
                              :timeout-height (+ *height* 400) :transfer-id (u:sha256 (hx "d5"))
                              :nonce 9400 :expiry (+ *height* 400) :witness '())))
-              (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-priv w3)))
+              (setf (getf o4 :witness) (d17:sign-operation nil o4 (nd::wallet-priv w3)))
               (nd:credit-onchain a la d3 500000 :txid (u:sha256 (hx "d3")))
               (let* ((p4 (w:json-object "operation" (u:base64-encode (op:encode-operation o4))))
                      (h4 (nd:wallet-request-hash w3 ida "transfer_lock" p4)))
@@ -854,7 +854,7 @@
              (o (list :type :transfer-lock :transfer-nonce nonce :source-deposit-id d1 :destination-deposit-id d2 :amount 10000 :fee 0
                       :completion-script (format nil "sha256(~a)" (u:bytes->hex hash)) :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '()))
-             (sig (first (d17:sign-operation o (nd::wallet-priv w1)))))
+             (sig (first (d17:sign-operation nil o (nd::wallet-priv w1)))))
         (multiple-value-bind (ok res err)
             (nd:wallet-request w1 id "transfer_lock"
                                (w:json-object "transfer_nonce" (u:bytes->hex nonce) "source_deposit_id" (u:bytes->hex d1) "destination_deposit_id" (u:bytes->hex d2)
@@ -1998,6 +1998,8 @@
            (d1 (nd:wallet-open-deposit w1 id)) (d2 (nd:wallet-open-deposit w2 id))
            (balance (lambda () (lg:deposit-balance (lg:find-deposit (nd:record-ledger la) d1)))))
       (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "c0ffee7")))
+      ;; An operator whose own validator would stop it: what is tested is its members.
+      (setf (getf (nd::node-adversary a) :sign-invalid) t)
       ;; 1. No witness at all.
       (let ((forged (list :type :transfer-lock :transfer-nonce (u:sha256 (hx "a1")) :source-deposit-id d1 :destination-deposit-id d2
                           :amount 50000 :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 100)
@@ -2025,6 +2027,7 @@
                           :transfer-id (u:sha256 (hx "b2")) :nonce 515151 :expiry (+ *height* 144) :witness '())))
         (let ((u (nd:append-operation a la forged)))
           (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) nil))
+          (setf (getf (nd::node-adversary a) :sign-invalid) nil)
           (check "the colluding majority committed it" (and u (= (up:update-seq u) (lg:ledger-sequence (nd:record-ledger la)))))
           (check "the honest replica disputes the ledger" (nd:find-fork d id (nd:node-pubkey d)))
           (check "a NonConformingUpdate proof of it verifies on the history before it"
@@ -2111,12 +2114,14 @@
     (let* ((w (nd:make-wallet :priv (tk 66666666666666666696) :bus bus)) (w2 (nd:make-wallet :priv (tk 77777777777777777797) :bus bus))
            (d1 (nd:wallet-open-deposit w id1)) (d2 (nd:wallet-open-deposit w2 id1)))
       (nd:credit-onchain a l1 d1 100000 :txid (u:sha256 (hx "c3")))
+      (setf (getf (nd::node-adversary a) :sign-invalid) t)
       (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) t))
       (let ((forged (list :type :transfer-lock :transfer-nonce (u:sha256 (hx "c4")) :source-deposit-id d1 :destination-deposit-id d2
                           :amount 90000 :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 100)
                           :transfer-id (u:sha256 (hx "c5")) :nonce 818181 :expiry (+ *height* 144) :witness '())))
         (let ((u (nd:append-operation a l1 forged)))
           (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) nil))
+          (setf (getf (nd::node-adversary a) :sign-invalid) nil)
           (check "B and C's cosignatures committed the forged lock on L1"
                  (and u (subsetp (list (nd:node-pubkey b) (nd:node-pubkey c)) (mapcar #'up:cosig-pubkey (up:update-cosignatures u)) :test #'equalp)))
           (check "the honest replica D disputes L1" (nd:find-fork d id1 (nd:node-pubkey d)))
@@ -2160,7 +2165,7 @@
       (nd:credit-onchain a l1 d1 100000 :txid (u:sha256 (hx "b3")))
       ;; B is blind to L1 on the relays from here on; B and C cosign blind, so A's forged lock commits
       ;; and D, the honest replica, disputes.
-      (setf (getf (nd::node-adversary b) :blind-relay) (subseq id1 0 16))
+      (setf (getf (nd::node-adversary b) :blind-relay) (subseq id1 0 16) (getf (nd::node-adversary a) :sign-invalid) t)
       (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) t))
       (let* ((forged (list :type :transfer-lock :transfer-nonce (u:sha256 (hx "b4")) :source-deposit-id d1 :destination-deposit-id d2
                            :amount 90000 :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 100)
