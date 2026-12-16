@@ -351,10 +351,24 @@
       (values nil "the original proof is not a punitive fraud proof")
       (verify-proof original :history chain :height-of-block height-of-block)))
 
-(defun operator-chain (updates operator33)
-  "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order."
-  (let ((by-seq (make-hash-table)))
-    (dolist (u updates) (when (and (equalp (up:update-operator-id u) operator33) (up:verify-operator-signature u))
+(defun acquired-ledger-p (updates operator33)
+  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
+  (some (lambda (u) (and (zerop (up:update-seq u)) (not (equalp (up:update-operator-id u) operator33)))) updates))
+
+(defun operator-chain (updates operator33 qb)
+  "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order.  One
+   that acquired the ledger signed only the end of it: up to QB, its QuorumBegin, the chain is what
+   QB's hash links reach, whoever signed it."
+  (let ((by-seq (make-hash-table)) (reached -1))
+    (when (acquired-ledger-p updates operator33)
+      (let ((by-hash (make-hash-table :test #'equalp)))
+        (dolist (u updates) (when (up:verify-operator-signature u) (setf (gethash (up:chain-hash u) by-hash) u)))
+        (loop for u = (gethash (up:chain-hash qb) by-hash) then (gethash (up:update-prev-hash u) by-hash)
+              for below = nil then seq
+              for seq = (and u (up:update-seq u))
+              while (and u (or (null below) (< seq below)))
+              do (setf (gethash seq by-seq) u reached (max reached seq)))))
+    (dolist (u updates) (when (and (equalp (up:update-operator-id u) operator33) (> (up:update-seq u) reached) (up:verify-operator-signature u))
                           (unless (gethash (up:update-seq u) by-seq) (setf (gethash (up:update-seq u) by-seq) u))))
     (sort (loop for u being the hash-values of by-seq collect u) #'< :key #'up:update-seq)))
 
@@ -388,11 +402,14 @@
              (mk (hex->bytes (getf proof :accused)))
              (d-id (hex->bytes (getf original :ledger-id)))
              (accused-op (hex->bytes (getf original :accused)))
-             (chain (operator-chain (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) d-id)) defrauded-updates) accused-op))
              (disc (up:decode-update (hex->bytes (e proof :disclosure-update))))
              (disc-op (op:decode-operation (up:update-message disc)))
              (qb (up:decode-update (hex->bytes (e proof :quorum-begin-update))))
              (qb-op (op:decode-operation (up:update-message qb)))
+             (ledgers (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) d-id)) defrauded-updates))
+             (chain (operator-chain ledgers accused-op qb))
+             ;; what the accused did in a dispute of an operator before this one is no answer
+             (since (if (acquired-ledger-p ledgers accused-op) (up:update-seq qb) -1))
              (vis (up:decode-update (hex->bytes (e proof :visibility-update))))
              (active (find (e proof :member-active-sequence) member-history :key #'up:update-seq))
              (anchor (up:update-block-height disc)))
@@ -437,7 +454,7 @@
                  (cond ((< (up:update-block-height active) deadline)
                         (values nil (format nil "member-active block only ~a past visibility; its window is ~a"
                                             (- (up:update-block-height active) start) required)))
-                       ((find-if (lambda (u) (and (acted-on-p u mk d-id) (<= (up:update-block-height u) deadline))) defrauded-updates)
+                       ((find-if (lambda (u) (and (acted-on-p u mk d-id) (> (up:update-seq u) since) (<= (up:update-block-height u) deadline))) defrauded-updates)
                         (values nil "the accused disputed within its window"))
                        (t (values t nil))))))))
     (error (c) (values nil (princ-to-string c)))))

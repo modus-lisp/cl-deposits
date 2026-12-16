@@ -9489,6 +9489,8 @@
          (lvs (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence))
          (qb (governing-quorum-begin rec lvs))
          (all nil)
+         ;; what a member did in a dispute the ledger has left behind is no answer to this one
+         (since (let ((a (record-latest rec :dispute-acquire :below (1+ lvs)))) (if a (up:update-seq a) -1)))
          ;; Who acted is read from the disputes alone, not from every transfer on the chain.
          (acts (append (loop for type in '(:dispute-enter :dispute-armed) append (record-updates-of rec type))
                        (loop for f in (forks-of node id)
@@ -9505,7 +9507,7 @@
                                (setf hit u)))
                            hit)))
                (required (and vis (fr::member-response-blocks (reverse (record-updates-of rec :quorum-add-member)) mk (up:update-seq qb)))))
-          (when (and vis (notany (lambda (u) (fr::acted-on-p u mk (hex->bytes id))) acts))
+          (when (and vis (notany (lambda (u) (and (> (up:update-seq u) since) (fr::acted-on-p u mk (hex->bytes id)))) acts))
             (dolist (target (ledgers-operated-by node mk))
               (let* ((mrec (find-record node target))
                      (key (format nil "~a:~a:~a" target (bytes->hex mk) id))

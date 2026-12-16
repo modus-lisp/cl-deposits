@@ -86,4 +86,17 @@
       (let ((answer (fr:rotation-answer *sd-all* (rot:anchor-of spend) (btx:tx-txid spend) reserves 0)))
         (check "its QuorumBegin answers the spend" (and answer (= (up:update-seq answer) (sdv "rotation" "quorum_begin"))))))))
 
+;;; inspect/vectors/custodian_dereliction.json (gen-second-dispute.lisp), shared with deposits-rust.
+(with-gate ("DEP-19 §6: a member of a custodian's quorum can be derelict")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "custodian_dereliction.json")))))
+    (check-equal "both cases" (length (gethash "cases" v)) 2)
+    (loop for c across (gethash "cases" v)
+          for proof = (fr:json->proof (gethash "proof" c))
+          do (check-equal (format nil "~a: its hash" (gethash "name" c)) (u:bytes->hex (fr:proof-hash proof)) (gethash "proof_hash" c))
+             (multiple-value-bind (ok why)
+                 (fr:verify-dispute-dereliction proof (map 'list #'sd-update (gethash "member_ledger" c)) (constantly nil)
+                                                :defrauded-updates (map 'list #'sd-update (gethash "defrauded_updates" c)))
+               (check (format nil "~a: ~a~@[ (~a)~]" (gethash "name" c) (gethash "expect" c) why)
+                      (eq (and ok t) (string= (gethash "expect" c) "ok")))))))
+
 (report)
