@@ -384,8 +384,8 @@
    and then those the relays advertise, shuffled.  Never us, nor an operator this ledger was taken from.
    A ledger we hold is one we replicate and have checked; an advertisement is a lead that costs its
    author nothing, and a devnet's relay carried 568 of them, nearly all from nodes long stopped: drawn
-   from one shuffle, eight a pass, the one live operator whose ledger the winner itself cosigned was
-   never reached before the rotation was due (regtest 1216-smoke2, quorum-freeze-outsider)."
+   from one shuffle of them all, the one live operator whose ledger the winner itself cosigned was
+   never asked before the rotation was due (regtest 1216-smoke2, quorum-freeze-outsider)."
   (let* ((qb (record-latest rec :quorum-begin)) (us (node-pubkey node))
          (deposed (cons (op:field (op:update-op (record-update-at rec 0)) :operator-id)
                         (loop for u in (record-updates-of rec :dispute-acquire) collect (op:field (op:update-op u) :new-custodian))))
@@ -501,15 +501,15 @@
           (ask (if (< (length (former-live)) 3) (missing former) new)))
         (unless (unasked (missing others))     ; all asked: round again
           (setf (gethash k *acquisition-asked*) (set-difference (gethash k *acquisition-asked*) others :test #'equalp)))
-        (loop with pool = (let ((p (unasked (missing others)))) (subseq p 0 (min (length p) *acquisition-outsiders-per-pass*)))
-              for need = (nth-value 1 (seats))
-              while (and pool (plusp need))
-              ;; One found short of the floor is done for this round like one that was asked: left in
-              ;; the pool it was drawn again and again, and the walk never got through the others.
-              do (let ((batch (loop while (and pool (< (length b) need)) for m = (pop pool)
-                                    if (worth m) collect m into b else do (done (list m))
-                                    finally (return b))))
-                   (ask batch)))
+        ;; One found short of the floor is done for this round like one that was asked: left in the
+        ;; pool it was drawn again and again.  Those that have the collateral are asked together: asked
+        ;; one after another, a single operator that never answers took +CONSENT-TIMEOUT+ (180 s) of
+        ;; the pass, and the next one as much (regtest 1216-smoke2: one pass ran past five minutes, and
+        ;; the rotation was overdue when it ended).
+        (let ((pool (let ((p (unasked (missing others)))) (subseq p 0 (min (length p) *acquisition-outsiders-per-pass*)))))
+          (when (plusp (nth-value 1 (seats)))
+            (done (remove-if #'worth pool))
+            (ask (remove-if-not #'worth pool))))
         (let ((seats (seats)))
           (unless seats
             (if (null (former-live))
