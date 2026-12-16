@@ -4234,6 +4234,80 @@
         (check-equal "N arrives: the held N+1 follows with no further event" (seq) (1+ n))
         (check "and is held no longer" (null (gethash id (nd::node-early d))))))))
 
+;;; Two updates the operator signed for one sequence prove equivocation whichever of them the
+;;; replica applied, and whichever way the two came in.
+(with-gate ("verified inbound: two the operator signed for one sequence are reported, whichever came first")
+  (flet ((reports (tag setup)
+           "Whether D publishes an equivocation proof when SETUP is called with A, its N, D, RD, N+1."
+           (multiple-value-bind (a d la id rd n) (%gap-setup tag)
+             (declare (ignore id))
+             (let ((proofs '()))
+               (sb-int:encapsulate 'nd::broadcast-fraud 'count
+                                   (lambda (f node proof) (declare (ignore f node)) (push proof proofs)))
+               (unwind-protect (funcall setup a (nd::record-update-at la n) d rd (nd::record-update-at la (1+ n)))
+                 (sb-int:unencapsulate 'nd::broadcast-fraud 'count))
+               (when proofs
+                 (check (format nil "~a: the proof verifies" tag)
+                        (fr:verify-equivocation (first proofs) (reverse (nd:record-history rd)))))
+               (and proofs t))))
+         (live (d a u) (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair a) u))))
+         (bare (a u) (second (%impostors a u)))
+         (bare2 (a u)                      ; another it signed alone
+           (let ((x (second (%impostors a u))))
+             (incf (up:update-block-height x))
+             (up:sign-operator x (nd::node-priv a))
+             x)))
+    (check-equal "N, then its rival" (reports "e1" (lambda (a u d rd next) (declare (ignore rd next))
+                                                      (live d a u) (live d a (bare a u)))) t)
+    (check-equal "the rival, refused for want of cosignatures, then N"
+                 (reports "e2" (lambda (a u d rd next) (declare (ignore rd next))
+                                  (live d a (bare a u)) (live d a u))) t)
+    (check-equal "two rivals, neither of which applies"
+                 (reports "e3" (lambda (a u d rd next) (declare (ignore rd next))
+                                  (live d a (bare a u)) (live d a (bare2 a u)))) t)
+    (check-equal "both early, until N arrives"
+                 (reports "e4" (lambda (a u d rd next) (declare (ignore rd))
+                                  (live d a next) (live d a (bare a next)) (live d a u))) t)
+    (check-equal "both off the relay"
+                 (reports "e5" (lambda (a u d rd next) (declare (ignore next))
+                                  (%relay-put d (list (bare a u) u)) (nd::catch-up d rd))) t)
+    (check-equal "both piggybacked on a cosign request"
+                 (reports "e6" (lambda (a u d rd next) (declare (ignore next))
+                                  (nd::apply-update-run d rd (list u (bare a u))))) t)
+    (check-equal "a stranger's is no one's"
+                 (reports "e7" (lambda (a u d rd next) (declare (ignore next))
+                                  (let ((forged (first (%impostors a u))))
+                                    (live d a forged) (live d a u) (live d a forged)
+                                    (nd::report-conflict d rd forged)))) nil)
+    (check-equal "nor is a copy with a cosignature's member_ledger_hash altered a second word of the operator's"
+                 (reports "e8" (lambda (a u d rd next) (declare (ignore next))
+                                  (let ((altered (%copy-update u)))
+                                    (setf (up:cosig-member-ledger-hash (first (up:update-cosignatures altered))) (u:sha256 (hx "00")))
+                                    (live d a u) (live d a altered)
+                                    (nd::report-conflict d rd altered)))) nil)))
+
+;;; update_acceptance.json (shared with deposits-rust, whose verified_inbound_tests.rs writes it, and
+;;; the spec): an update as it arrives from the relay, at a replica holding the chain before it.
+(with-gate ("verified inbound: the shared update_acceptance vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "update_acceptance.json")))) (n 0))
+    (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
+      (loop for c across (gethash "cases" v)
+            for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
+            for u = (up:decode-update (hx (gethash "update" c)))
+            for id = (u:bytes->hex (up:update-ledger-id u))
+            do (incf n)
+               (let* ((d (nd:make-node :priv (tk 77777777777777777777) :bus (bus:make-mock-bus) :height-fn (lambda () 100000)))
+                      (rec (nd::make-record :id-hex id :ledger (lg:make-ledger))))
+                 (setf (gethash id (nd:node-ledgers d)) rec)
+                 (let ((nd::*replaying* t)) (dolist (x chain) (nd::accept-update d rec x)))
+                 (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair d) u)))
+                 (check-equal (format nil "update_acceptance: ~a" (gethash "name" c))
+                              (or (= (lg:ledger-sequence (nd:record-ledger rec)) (up:update-seq u))
+                                  ;; a member's dispute opens a fork beside the base
+                                  (and (nd::find-fork d id (up:update-operator-id u)) t))
+                              (and (gethash "accepted" c) t))))
+      (check-equal "update_acceptance: every case read" n 17))))
+
 (with-gate ("C1: our own cosign requests carry previous_updates, as the reference's do")
   (multiple-value-bind (a d la id) (%gap-setup "c1b")
     (declare (ignore a d id))

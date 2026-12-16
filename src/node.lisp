@@ -2536,27 +2536,39 @@
       (when (eq r :applied) (apply-early node rec))
       r)))
 
+(defun report-conflict (node rec update)
+  "Same sequence, different content, both signed by the operator: equivocation, whether UPDATE's
+   rival is the one we applied or another we hold and could not apply (HOLD-EARLY)."
+  (when (and (not (record-fork-p rec))            ; a fork's is not the operator's
+             (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp))
+    (let* ((seq (up:update-seq update))
+           (applied (and (<= seq (lg:ledger-sequence (record-ledger rec))) (record-update-at rec seq)))
+           ;; By what the operator signed, not CONTENT-HASH, which also covers each cosignature's
+           ;; member_ledger_hash: anyone can alter that in a copy of an honest update.
+           (ours (find-if (lambda (u) (and (= (up:update-seq u) seq)
+                                           (not (equalp (up:operator-digest u) (up:operator-digest update)))
+                                           (fr:equivocation-pair-p u update)))
+                          (append (and applied (list applied)) (gethash (record-id-hex rec) (node-early node))))))
+      (when ours
+        ;; ...and only if both follow this ledger's chain.  ledger_id is unsigned and
+        ;; the operator signs its other ledgers with the same key: one of their
+        ;; updates, relabelled with this ledger's id, is not an equivocation.
+        (if (let ((bound (if (record-fork-base rec) (fr:bound-hashes (record-history rec)) (record-by-hash (ensure-indexed rec)))))
+              ;; our chain-hash index is exactly BOUND-HASHES of the history
+              (and (fr:update-binds-to-ledger-p update (up:update-ledger-id ours) bound)
+                   (fr:update-binds-to-ledger-p ours (up:update-ledger-id ours) bound)))
+            (progn (log! node "EQUIVOCATION on ~a at seq ~a" (subseq (record-id-hex rec) 0 8) seq)
+                   (broadcast-fraud node (fr:make-equivocation-proof (up:update-operator-id update) (up:update-ledger-id update) ours update)))
+            (log! node "ignored an update on ~a at seq ~a that is not on its chain (another ledger's, relabelled?)"
+                  (subseq (record-id-hex rec) 0 8) seq))))))
+
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
     (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
     (when (and (record-fork-p rec) (not (equalp (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
-      ;; Same sequence, different content, validly signed by the operator: equivocation.
-      (let ((ours (record-update-at rec (up:update-seq update))))
-        (when (and ours (not (record-fork-p rec))
-                   (fr:equivocation-pair-p ours update)   ; a fork's is not the operator's; both signed
-                   (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp))
-          ;; ...and only if it follows this ledger's chain.  ledger_id is unsigned and
-          ;; the operator signs its other ledgers with the same key: one of their
-          ;; updates, relabelled with this ledger's id, is not an equivocation.
-          (if (fr:update-binds-to-ledger-p update (up:update-ledger-id ours)
-                                          ;; our chain-hash index is exactly BOUND-HASHES of the history
-                                          (if (record-fork-base rec) (fr:bound-hashes (record-history rec)) (record-by-hash (ensure-indexed rec))))
-              (progn (log! node "EQUIVOCATION on ~a at seq ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq update))
-                     (broadcast-fraud node (fr:make-equivocation-proof (up:update-operator-id update) (up:update-ledger-id update) ours update)))
-              (log! node "ignored an update on ~a at seq ~a that is not on its chain (another ledger's, relabelled?)"
-                    (subseq (record-id-hex rec) 0 8) (up:update-seq update)))))
+      (report-conflict node rec update)
       (return-from %accept-update :echo))
     (multiple-value-bind (required signers tier operator-alone allowed)
         (lg:cosign-requirement ledger op (up:update-block-height update))
@@ -2568,7 +2580,13 @@
       (when (plusp required)
         (multiple-value-bind (ok why)
             (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
-          (unless ok (fail "seq ~a: ~a" (up:update-seq update) why)))))
+          (unless ok
+            ;; Still the operator's word, against another it signed for this sequence: one we hold
+            ;; already, or one yet to come.
+            (when (= (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
+              (report-conflict node rec update)
+              (hold-update node rec update))
+            (fail "seq ~a: ~a" (up:update-seq update) why)))))
     (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
@@ -2646,6 +2664,7 @@
              (updates (handler-case (ledger-updates-from-relays node (record-id-hex rec) :from lo :to hi)
                         (error (e) (log! node "catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex rec) 0 8) e) '()))))
         (dolist (u updates)
+          (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
                      (equalp (up:update-operator-id u) (lg:ledger-operator-key ledger))
                      ;; Not one that follows something else: a relabelled update here
@@ -2676,26 +2695,40 @@
 
 (defparameter *early-max* 16 "Updates held ahead of one replica, those nearest its tip.")
 
+(defun note-rival (node rec update)
+  "UPDATE, met in a run whose sequence REC is past: judged if it is not the one REC holds there."
+  (let ((ours (record-update-at rec (up:update-seq update))))
+    (when (and ours (not (equalp (up:content-hash ours) (up:content-hash update))) (up:authentic-p update))
+      (report-conflict node rec update))))
+
 (defun hold-early (node rec update)
   "Keep UPDATE, REC's operator's and authentic, until what it follows is here (APPLY-EARLY), and
    have the watch chase that (CHASE-COSIGNED-GAPS): its signature proves there is something to chase."
+  (hold-update node rec update)
+  (note-cosigned node rec (1- (up:update-seq update)))
+  :held)
+
+(defun hold-update (node rec update)
   (let ((key (record-id-hex rec)) (table (node-early node)))
-    (sb-ext:with-locked-hash-table (table)
-      (let ((held (gethash key table)))
-        (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
-          (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
-            (setf (gethash key table) (subseq l 0 (min *early-max* (length l))))))))
-    (note-cosigned node rec (1- (up:update-seq update)))
-    :held))
+    (unless (record-fork-p rec)
+      (sb-ext:with-locked-hash-table (table)
+        (let ((held (gethash key table)))
+          (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
+            (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
+              (setf (gethash key table) (subseq l 0 (min *early-max* (length l)))))))))))
 
 (defun apply-early (node rec)
-  "What was held for REC and now continues it, in order.  Each one applied comes back here."
+  "What was held for REC and now continues it, in order; what was held at the sequence now applied
+   is the operator's other word there (REPORT-CONFLICT).  Each one applied comes back here."
   (unless (or *replaying* (record-fork-p rec))
     (let* ((key (record-id-hex rec)) (table (node-early node)) (next (1+ (lg:ledger-sequence (record-ledger rec))))
+           ;; The ones beside the update just applied: dropped below, so judged now.
+           (past (remove next (gethash key table) :key #'up:update-seq :test #'<=))
            (now (sb-ext:with-locked-hash-table (table)
                   (let ((held (remove-if (lambda (u) (< (up:update-seq u) next)) (gethash key table))))
                     (if held (setf (gethash key table) held) (remhash key table))
                     (remove next held :key #'up:update-seq :test-not #'eql)))))
+      (dolist (u past) (report-conflict node rec u))
       (apply-update-run node rec now :source "held"))))
 
 (defun catch-up-fork (node fork &optional upto)
@@ -2826,7 +2859,8 @@
             (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
         (dolist (u updates)
           (let ((next (1+ (lg:ledger-sequence ledger))))
-            (cond ((< (up:update-seq u) next))                        ; held already
+            (cond ((< (up:update-seq u) next)                         ; held already, or its rival
+                   (unless (record-fork-p rec) (note-rival node rec u)))
                   ((or (> (up:update-seq u) next) (>= (up:update-seq u) below)) (return))
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
