@@ -95,3 +95,61 @@
             ;; (A failed lock costs its fee, a few msat: not the payment.)
             (check "a payment to our own invoice debits the payer only if the payee is credited"
                    (or (and (< paid 1000) (zerop got)) (and (>= paid 1000000) (= got 1000000))) (list r paid got (bal)))))))))
+
+;;; Inbound: an invoice we issued is credited when the Lightning node's record of the invoice
+;;; says the amount arrived, once, and is not forgotten: paid and uncredited convicts (DEP-06).
+;;; The reference read its node's payments list, which on LND and CLN holds only what the node
+;;; itself paid.  cl asks for the invoice; but it kept its invoices in memory only, so a restart
+;;; lost every one of them (2026-12).
+(with-gate ("lightning: a paid invoice is credited once, and an invoice outlives a restart")
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-ln-invoices-~a/" (scratch-id))))
+         (bus (bus:make-mock-bus)) (tip 1000) (hf (lambda () tip)) (mock-ln (ln:make-mock-ln))
+         (priv (tk 11111111111111111951))
+         (mk (lambda () (nd:make-node :priv priv :bus bus :height-fn hf :ln mock-ln :data-dir dir)))
+         (a (funcall mk))
+         (la (nd:open-ledger a :reserves-id "genesis:ln-invoices" :reserves 100000000 :collateral 150000000))
+         (id (nd:record-id-hex la))
+         (w (nd:make-wallet :priv (tk 55555555555555555955) :bus bus)) (dep (nd:wallet-open-deposit w id)))
+    (unwind-protect
+         (flet ((bal (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (nd::find-record n id)) dep)))
+                (hash-of (inv) (second inv)))
+           (let ((one (multiple-value-list (nd:wallet-make-invoice w id dep 4000000)))
+                 (short (multiple-value-list (nd:wallet-make-invoice w id dep 3000000)))
+                 (later (multiple-value-list (nd:wallet-make-invoice w id dep 2000000))))
+             (check-equal "an unpaid invoice credits nothing" (list (nd:credit-paid-invoices a) (bal a)) '(() 0))
+             (ln:mock-ln-settle mock-ln (hash-of one))
+             (ln:mock-ln-settle mock-ln (hash-of short) 2999999)
+             (check-equal "a paid invoice is credited" (list (nd:credit-paid-invoices a) (bal a)) (list (list (hash-of one)) 4000000))
+             (check-equal "once" (list (nd:credit-paid-invoices a) (bal a)) '(() 4000000))
+             (check "an invoice paid short is not credited, and is kept" (gethash (hash-of short) (nd:node-invoices a)))
+             ;; The Lightning node cannot be asked: nothing is credited, nothing is dropped.
+             (let ((real (nd::node-ln a)))
+               (setf (nd::node-ln a) (ln:make-clp-backend "127.0.0.1" 1))
+               (check-equal "an unreachable Lightning node credits nothing" (nd:credit-paid-invoices a) '())
+               (check "and drops no invoice" (gethash (hash-of later) (nd:node-invoices a)))
+               (setf (nd::node-ln a) real))
+             ;; Long expired, and the Lightning node says nothing was paid to it: dropped.  Never
+             ;; while it cannot be asked.
+             (let* ((old (multiple-value-list (nd:wallet-make-invoice w id dep 1000000)))
+                    (inv (gethash (hash-of old) (nd:node-invoices a))) (real (nd::node-ln a)))
+               (setf (getf inv :created) (- (get-universal-time) 7200) (gethash (hash-of old) (nd:node-invoices a)) inv)
+               (setf (nd::node-ln a) (ln:make-clp-backend "127.0.0.1" 1))
+               (nd:credit-paid-invoices a)
+               (check "an expired invoice is not dropped while the Lightning node cannot be asked" (gethash (hash-of old) (nd:node-invoices a)))
+               (setf (nd::node-ln a) real)
+               (nd:credit-paid-invoices a)
+               (check "an invoice long expired and unpaid is dropped" (not (gethash (hash-of old) (nd:node-invoices a))))
+               (check "one not yet expired is kept" (gethash (hash-of later) (nd:node-invoices a))))
+             ;; Restart.  The invoice still outstanding is paid while we are down.
+             (ln:mock-ln-settle mock-ln (hash-of later))
+             (nd:stop-node a)
+             (let ((b (funcall mk)))
+               (nd:load-data-dir b)
+               (check "the restarted operator still holds its outstanding invoices"
+                      (and (gethash (hash-of later) (nd:node-invoices b)) (gethash (hash-of short) (nd:node-invoices b))))
+               (check "and not the one it had credited" (not (gethash (hash-of one) (nd:node-invoices b))))
+               (check-equal "the payment that arrived meanwhile is credited"
+                            (list (nd:credit-paid-invoices b) (bal b)) (list (list (hash-of later)) 6000000))
+               (check-equal "once" (list (nd:credit-paid-invoices b) (bal b)) '(() 6000000))
+               (nd:stop-node b))))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))

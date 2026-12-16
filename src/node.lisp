@@ -4748,6 +4748,7 @@
       (setf (gethash hash (node-invoices node))
             (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time) :by-owner by-owner
                   :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
+      (save-invoices node)
       (let* ((operator-hash (tip-content-hash rec))
              (operator-sig (schnorr:schnorr-sign (node-priv node)
                                                  (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount operator-hash)
@@ -4807,18 +4808,67 @@
                                                            "cosigner_ledger_hash" (bytes->hex mlh)))))
         (error (e) (respond node event nil :error (princ-to-string e)))))))
 
+(defun invoices-file (node)
+  (and (node-data-dir node) (merge-pathnames "invoices.sexp" (node-data-dir node))))
+
+(defun save-invoices (node)
+  "Persist the invoices we issued and have not credited (write beside, rename).  They were kept
+   in memory only: a restart forgot every outstanding invoice, and one paid afterwards was never
+   credited.  Paid and uncredited convicts (DEP-06)."
+  (let ((f (invoices-file node)))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f))
+            (invoices (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                            collect (list :payment-hash (bytes->hex hash) :ledger (record-id-hex (getf inv :rec))
+                                          :deposit-id (bytes->hex (getf inv :deposit-id)) :amount (getf inv :amount)
+                                          :bolt11 (getf inv :bolt11) :created (getf inv :created)
+                                          :by-owner (getf inv :by-owner) :expiry (getf inv :expiry)))))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (let ((*print-readably* nil)) (prin1 invoices out))))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun load-invoices (node)
+  "Every invoice we issued and had not credited, back from disk, for the ledgers we still operate."
+  (let ((f (invoices-file node)))
+    (when (and f (probe-file f))
+      (dolist (i (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))
+        (ignore-errors
+         (let ((hash (hex->bytes (getf i :payment-hash))) (rec (find-record node (getf i :ledger))))
+           (when (and rec (record-owned-p rec) (not (record-fork-p rec)) (not (gethash hash (node-invoices node))))
+             (setf (gethash hash (node-invoices node))
+                   (list :rec rec :deposit-id (hex->bytes (getf i :deposit-id)) :amount (getf i :amount)
+                         :bolt11 (getf i :bolt11) :created (getf i :created) :by-owner (getf i :by-owner)
+                         :expiry (getf i :expiry))))))))))
+
 (defun credit-paid-invoices (node)
   "Ask the Lightning node about every outstanding invoice; credit the paid ones.
-   Returns the payment hashes credited."
-  (let ((credited '()))
+   Returns the payment hashes credited.  An invoice stays until it is credited: one the
+   Lightning node cannot be asked about, or will not vouch for, is asked about again."
+  (let ((credited '()) (changed nil))
     (when (node-ln node)
-      (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
-            when (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
-                   ;; Paid means at least the invoiced amount ARRIVED.  A status
-                   ;; without a received amount is not enough to credit on.
-                   (and (eq st :paid) received (>= received (getf inv :amount))))
+      (loop for (hash . inv) in (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                                      collect (cons hash inv))
+            when (gethash hash (lg:ledger-credited-payments (record-ledger (getf inv :rec))))
+              ;; Already on the ledger (credited before a restart that lost the note of it).
+              do (remhash hash (node-invoices node)) (setf changed t)
+            else when (handler-case
+                          (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
+                            ;; The Lightning node answers that nothing was paid to it, and it has
+                            ;; been expired for a while: it can no longer be paid.  Only then is
+                            ;; an invoice dropped; never because we could not ask.
+                            (when (and (member st '(:unpaid :unknown))
+                                       (> (get-universal-time)
+                                          (+ (or (getf inv :created) (get-universal-time)) (or (getf inv :expiry) 3600)
+                                             +invoice-grace-seconds+)))
+                              (remhash hash (node-invoices node)) (setf changed t))
+                            ;; Paid means at least the invoiced amount ARRIVED.  A status
+                            ;; without a received amount is not enough to credit on.
+                            (and (eq st :paid) received (>= received (getf inv :amount))))
+                        (error (e) (log! node "invoice ~a: ~a" (subseq (bytes->hex hash) 0 8) e) nil))
               do (handler-case
                      (let ((rec (getf inv :rec)))
+                       (setf changed t)
                        (append-operation node rec
                                          (list :type :invoice-credit :payment-hash hash :deposit-id (getf inv :deposit-id)
                                                :amount (getf inv :amount)
@@ -4827,6 +4877,7 @@
                        (push hash credited)
                        (remhash hash (node-invoices node)))
                    (error (e) (log! node "credit ~a: ~a" (subseq (bytes->hex hash) 0 8) e)))))
+    (when changed (save-invoices node))
     credited))
 
 (defun fail-expired-transfers (node &key (per-ledger 20))
@@ -12185,6 +12236,7 @@
         (when id (handler-case (load-rearms node id f) (error (e) (funcall log-fn "could not load ~a: ~a" f e))))))
     (handler-case (correct-rearm-heights node :log-fn log-fn) (error (e) (funcall log-fn "could not check re-arm heights: ~a" e)))
     (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
+    (handler-case (load-invoices node) (error (e) (funcall log-fn "could not load invoices: ~a" e)))
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))
