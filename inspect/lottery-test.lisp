@@ -517,6 +517,12 @@
 (with-gate ("DEP-06 authorised confiscation: a seated member's further entry naming a lower sequence")
   (authorised-confiscation-vector "confiscation_entries.txt"))
 
+;;; inspect/vectors/confiscation_respectful_spread.txt: entries naming different sequences, in the
+;;; respectful shape.  The lottery output is what is owed at the fork point: cl used to build and
+;;; excuse what its replica's tip owed, and deposits-rust called that spend theft (2026-12-16).
+(with-gate ("DEP-06 authorised confiscation: a respectful one pays what is owed at the fork point")
+  (authorised-confiscation-vector "confiscation_respectful_spread.txt"))
+
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
 

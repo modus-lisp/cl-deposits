@@ -8581,7 +8581,8 @@
                  ;; what its last QuorumBegin names is the vault the dispute before already spent
                  (if (custody-acquired-p r) (fail "~a's custodian has seated no quorum: there is no vault to confiscate" (subseq id-hex 0 8)) r)))
          (armers (sort (copy-list (or armers (lottery-armers node id-hex))) #'bytes< :key #'first))
-         (voters (recovery-voters base (dispute-last-valid-seq node id-hex)))   ; the vault's members, for the fee
+         (lvs (dispute-last-valid-seq node id-hex))
+         (voters (recovery-voters base lvs))   ; the vault's members, for the fee
          (participants (loop for (pk c target) in armers collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target)))
          (lottery (progn (when (null participants) (fail "no armer is a lottery participant"))
                          (multiple-value-bind (lvoters threshold) (lottery-voters node id-hex)
@@ -8594,7 +8595,9 @@
                                                :anchor (dispute-anchor node id-hex)
                                                :voters (1+ (length voters)) :locktime (rs:tier-locktime (nth tier-index (rs:reserves-tiers reserves)))
                                                :respectful respectful :fee fee
-                                               :obligations-sats (floor (lg:total-obligations (record-ledger base)) 1000)
+                                               ;; DEP-06: the state at the dispute's fork point, never the
+                                               ;; replica's tip (vector confiscation_respectful_spread.txt)
+                                               :obligations-sats (floor (lg:total-obligations (if lvs (fork-point-ledger base id-hex lvs) (record-ledger base))) 1000)
                                                :residue-sats residue :splice-outs splice-outs :operator-pubkey33 operator
                                                :collateral-msats collateral-msats :feerate feerate))
                (tx (first rungs)))
