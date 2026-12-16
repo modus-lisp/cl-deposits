@@ -3600,7 +3600,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :rotation-rebroadcast))
+                   '(:parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
@@ -4088,6 +4088,126 @@
       (check-equal "and the reservation stands" (gethash (nd:outpoint-key (first p) (second p)) (nd:node-pledges b)) id)
       (setf unknown nil)
       (check-equal "the scan back: the same pledge" (nd:pledge-collateral b id) p))))
+
+;;; C1 (signet 2026-12-12, ledger F 5effb9e8 at 722066): an update we cosigned, committed by the
+;;; operator, never reached us and the relay has no copy.  Every later request was refused
+;;; "expected seq N" for good.  The cure: the request's previous_updates (the reference attaches
+;;; them), the relay retried by ledger + sequence, and the operator itself (ledger_history).
+(defun %gap-setup (tag)
+  "Operator A, members B C D; two credits committed after the QuorumBegin, N and N+1.  D's replica
+   is rolled back by two (it lacks both) and the relay loses N.  Returns (values a d la id rec-d n)."
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id (format nil "genesis:gap-~a" tag) :reserves 15600000 :collateral 23400000))
+         (id (nd:record-id-hex la)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "6a90")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (let* ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (dw (nd:wallet-open-deposit w id)))
+      (nd:credit-onchain a la dw 1000 :txid (u:sha256 (hx (format nil "~a1" tag))))
+      (nd:credit-onchain a la dw 2000 :txid (u:sha256 (hx (format nil "~a2" tag)))))
+    (let* ((n (1- (lg:ledger-sequence (nd:record-ledger la))))     ; the one the relay loses
+           (full (nd::record-history (nd:find-record d id)))
+           (stale (nthcdr 2 full))
+           (rd (nd::make-record :id-hex id :ledger (lg:replay (reverse stale)) :history stale)))
+      (setf (gethash id (nd:node-ledgers d)) rd)
+      ;; the relay lost update N (an 18% drop window)
+      (setf (bus::mock-bus-events bus)
+            (remove-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                        (let ((u (ignore-errors (w:event->update e))))
+                                          (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (= (up:update-seq u) n)))))
+                       (bus:mock-bus-events bus)))
+      (values a d la id rd n))))
+
+(defun %cosign-answer (d a la id seq &key previous)
+  "D's answer to A's cosign_update for LA's committed update SEQ (its cosign_data), with PREVIOUS as
+   its previous_updates: (values success error)."
+  (let* ((u (nd::record-update-at la seq))
+         (params (w:json-object "sequence_number" seq "cosign_data_hex" (u:bytes->hex (up::cosign-data u))
+                                "content_hash_hex" (u:bytes->hex (up:content-hash u)) "message_type" 32769
+                                "previous_updates" previous))
+         (event (w:request-event (nd::node-keypair a) id "cosign_update" params))
+         (answer nil))
+    (sb-int:encapsulate 'nd::respond 'capture
+                        (lambda (f node request success &rest kw)
+                          (when (eq node d) (setf answer (list success (getf kw :error))))
+                          (apply f node request success kw)))
+    (unwind-protect (nd::handle-cosign d event (w:parse-json (w:json params)))
+      (sb-int:unencapsulate 'nd::respond 'capture))
+    (values-list answer)))
+
+(defun %b64s (updates) (coerce (mapcar (lambda (u) (u:base64-encode (up:encode-update u))) updates) 'vector))
+
+(with-gate ("C1: a cosigned update the relay lost is taken from previous_updates (ledger F, signet 2026-12-12)")
+  (multiple-value-bind (a d la id rd n) (%gap-setup "c1a")
+    (check-equal "d's replica lacks N and N+1" (lg:ledger-sequence (nd:record-ledger rd)) (1- n))
+    ;; d already holds N-1; the request for N+1 needs N, which the relay has lost.
+    (setf (gethash id (nd::node-cosign-catchups d)) nil)
+    (multiple-value-bind (ok err) (%cosign-answer d a la id (1+ n))
+      (check "negative control: without previous_updates the request is refused" (not ok))
+      (check "... 'expected seq N', as on signet" (and (stringp err) (search (format nil "expected seq ~a" n) err)) err))
+    (let ((good (list (nd::record-update-at la (1- n)) (nd::record-update-at la n))))
+      ;; tampered: N without its cosignatures (the threshold is checked, not assumed)
+      (let ((bare (up:decode-update (up:encode-update (second good)))))
+        (setf (up:update-cosignatures bare) '())
+        (multiple-value-bind (ok) (%cosign-answer d a la id (1+ n) :previous (%b64s (list (first good) bare)))
+          (check "an uncosigned N in previous_updates is not applied" (not ok))
+          (check-equal "and the replica did not move" (lg:ledger-sequence (nd:record-ledger rd)) (1- n))))
+      ;; tampered: N with a broken operator signature
+      (let ((forged (up:decode-update (up:encode-update (second good)))))
+        (setf (up:update-operator-sig forged) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7))
+        (multiple-value-bind (ok) (%cosign-answer d a la id (1+ n) :previous (%b64s (list forged)))
+          (check "an N whose operator signature fails is not applied" (not ok))
+          (check-equal "the replica still did not move" (lg:ledger-sequence (nd:record-ledger rd)) (1- n))))
+      ;; garbage entries are skipped, not fatal
+      (multiple-value-bind (ok err) (%cosign-answer d a la id (1+ n)
+                                                    :previous (concatenate 'vector #("not base64!" "AAAA") (%b64s good)))
+        (check "with the reference's previous_updates d applies N and cosigns N+1" ok err)
+        (check-equal "d's replica holds N" (lg:ledger-sequence (nd:record-ledger rd)) n)
+        (check "N applied is the operator's N" (equalp (up:content-hash (nd::record-update-at rd n))
+                                                       (up:content-hash (nd::record-update-at la n))))))))
+
+(with-gate ("C1: our own cosign requests carry previous_updates, as the reference's do")
+  (multiple-value-bind (a d la id) (%gap-setup "c1b")
+    (declare (ignore a d id))
+    (let* ((tipu (nd::tip la))
+           (pu (nd::previous-updates-param la tipu)))
+      (check-equal "the 20 before it (or all there are), oldest first"
+                   (length pu) (min 20 (up:update-seq tipu)))
+      (check "each the base64 TLV of the update at its sequence"
+             (loop for b64 across pu for s from (- (up:update-seq tipu) (length pu))
+                   always (equalp (up:content-hash (up:decode-update (u:base64-decode b64)))
+                                  (up:content-hash (nd::record-update-at la s)))))
+      (check "what we send, we accept" (equal (mapcar #'up:update-seq (nd::piggybacked-updates (w:json-object "previous_updates" pu)))
+                                              (loop for s from (- (up:update-seq tipu) (length pu)) below (up:update-seq tipu) collect s))))))
+
+(with-gate ("C1: a cosigned sequence that never arrives is chased: the relay, then the operator (ledger_history)")
+  (multiple-value-bind (a d la id rd n) (%gap-setup "c1c")
+    (nd::note-cosigned d rd (1+ n))
+    (check-equal "not chased before its wait" (nd::chase-cosigned-gaps d) '())
+    ;; Negative control: an operator that answers nothing (:mute) and a relay without N.
+    (setf (nd:node-adversary a) (list :mute t))
+    (check-equal "with the relay lacking N and the operator mute, it stays missing"
+                 (nd::chase-cosigned-gaps d :now (+ (get-universal-time) 3600)) (list id))
+    (check-equal "the replica did not move" (lg:ledger-sequence (nd:record-ledger rd)) (1- n))
+    (check "and the next chase is backed off" (> (getf (gethash id (nd::node-cosigned-ahead d)) :next) (+ (get-universal-time) 30)))
+    ;; The operator answers ledger_history.
+    (setf (nd:node-adversary a) '())
+    (check-equal "once the operator answers, the gap closes" (nd::chase-cosigned-gaps d :now (+ (get-universal-time) 7200)) '())
+    (check-equal "d's replica holds what it cosigned" (lg:ledger-sequence (nd:record-ledger rd)) (1+ n))
+    (check "and the chase is forgotten" (null (gethash id (nd::node-cosigned-ahead d))))
+    ;; ledger_history refuses nonsense and is capped
+    (let ((rs (nd::send-request d id "ledger_history" (w:json-object "from_sequence" "x") :want 1 :timeout 2
+                                :extra-tags (list (list "p" (nd::x-hex (nd:node-pubkey a)))))))
+      (check "a from_sequence that is not a sequence is refused" (and rs (not (w:jget (first rs) "success")))))
+    (let* ((rs (nd::send-request d id "ledger_history" (w:json-object "from_sequence" 0 "to_sequence" 100000) :want 1 :timeout 2
+                                 :extra-tags (list (list "p" (nd::x-hex (nd:node-pubkey a))))))
+           (items (and rs (w:jget (first rs) "result" "updates"))))
+      (check-equal "an answer carries at most *ledger-history-max*"
+                   (length items) (min nd::*ledger-history-max* (1+ (lg:ledger-sequence (nd:record-ledger la))))))))
 
 ;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
 ;; 2026-12-12, unexecuted).

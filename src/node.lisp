@@ -191,6 +191,9 @@
   ;; DEP-05 §Cosign Rounds, catching up to answer: replica key -> (inflight-p . start-ms) of the
   ;; last relay catch-up a cosign request started (CATCHUP-ADMIT-P; vector catchup_gate.json).
   (cosign-catchups (make-hash-table :test #'equal :synchronized t))
+  ;; replica key -> plist (:seq :since :next :tries): the highest sequence we cosigned that our
+  ;; replica does not hold yet (NOTE-COSIGNED, CHASE-COSIGNED-GAPS).
+  (cosigned-ahead (make-hash-table :test #'equal :synchronized t))
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
   (tx-confs-fn nil)                            ; (lambda (txid)) -> confirmations (0 in the mempool), or NIL when unknown
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
@@ -1527,6 +1530,9 @@
                                 "content_hash_hex" (bytes->hex (up:content-hash update))
                                 "message_type" 32769
                                 "fork_operator" (and (record-fork-p rec) (bytes->hex (record-fork-operator rec)))
+                                ;; the updates it chains onto, for a member the relay failed (the
+                                ;; reference's previous_updates; PIGGYBACKED-UPDATES)
+                                "previous_updates" (previous-updates-param rec update)
                                 ;; DEP-03 Rotation ordering: cosigners rebuild every rung, unsigned.
                                 "rotation_rungs_tx" (let ((r (record-rotation rec)))
                                                       (and r (getf r :rungs) (not (getf r :qb-seq))
@@ -2253,6 +2259,7 @@
           ((string= action "lottery_reveal") (handle-lottery-reveal-request node event params))
           ((string= action "consent_request") (handle-consent node event params))
           ((string= action "cosign_invoice") (handle-cosign-invoice node event params))
+          ((string= action "ledger_history") (handle-ledger-history node event params))
           (t (let ((rec (find-record node (w:event-ledger-id event))))
                (when (and rec (record-owned-p rec))
                  (handle-wallet-request node rec event action params)))))))
@@ -2678,6 +2685,185 @@
                  ((record-fork-p rec) (ignore-errors (catch-up-fork node rec)))
                  (t (ignore-errors (catch-up node rec))))))
 
+;;; A COSIGNED UPDATE WE NEVER RECEIVED (signet, 2026-12-12, ledger F).  ref4 committed seq 722066
+;;; of 5effb9e8 with our late cosignatures in an 18% relay-drop window; the committed update never
+;;; reached the four cl members, the relay had no copy for COSIGN-CATCH-UP to fetch, and every later
+;;; request was refused "expected seq 722066" until the quorum expired and the ledger was
+;;; confiscated (cld1 alone: 2779 refusals).  The same froze our replica of D at 794552.  Three ways
+;;; out, each of which would have healed it alone:
+;;;   1. previous_updates: the reference's operator attaches up to 20 of the updates before the one it
+;;;      asks about to every cosign_update (deposits-rust coordination.rs, "Piggyback previous
+;;;      updates"); 722066 rode along on every request we refused.  We apply them first, each through
+;;;      ACCEPT-UPDATE (operator signature, cosign threshold, chain link, the rules) exactly as a
+;;;      relayed one; and our own requests carry them too, for a reference member in our place.
+;;;   2. the relay, by ledger + sequence, retried from the watch (CHASE-COSIGNED-GAPS) rather than
+;;;      once per request on the cosign lane.
+;;;   3. the operator itself (ledger_history, DEP-04 / DEP-11 §History Service): a member that
+;;;      cosigned a sequence and still lacks it after the relay retries asks the one party that
+;;;      certainly holds it.
+;;; previous_updates is NOT in the specification (DEP-04 and DEP-05 name cosign_update's purpose
+;;; only), and ledger_history's parameters are not specified either: see docs/REPLICA-GAPS.md.
+
+(defparameter *piggyback-send-max* 20
+  "previous_updates we attach to a cosign request: the reference's MAX_PIGGYBACK.")
+(defparameter *piggyback-accept-max* 64
+  "previous_updates we look at in one request.  Each costs a signature check or more, and a cosign
+   request is unauthenticated until its update is checked (DEP-05 §Cosign Rounds).")
+
+(defun previous-updates-param (rec update)
+  "The previous_updates of a cosign request for UPDATE on REC: the up to *PIGGYBACK-SEND-MAX*
+   updates before it, oldest first, each the base64 of its TLV encoding (the reference's)."
+  (let* ((s (up:update-seq update)) (lo (max 0 (- s *piggyback-send-max*)))
+         (us (loop for q from lo below s for u = (record-update-at rec q) when u collect u)))
+    (and us (coerce (mapcar (lambda (u) (base64-encode (up:encode-update u))) us) 'vector))))
+
+(defun piggybacked-updates (params)
+  "PARAMS' previous_updates, decoded: at most *PIGGYBACK-ACCEPT-MAX*, ascending by sequence; an
+   entry that is not a base64 TLV update is skipped."
+  (let ((items (w:jget params "previous_updates")))
+    (when (and (typep items 'sequence) (not (stringp items)))
+      (sort (loop for b64 in (coerce items 'list) for i from 0 below *piggyback-accept-max*
+                  for u = (and (stringp b64) (ignore-errors (up:decode-update (base64-decode b64))))
+                  when u collect u)
+            #'< :key #'up:update-seq))))
+
+(defun apply-update-run (node rec updates &key (below most-positive-fixnum) (source "piggybacked"))
+  "Apply, in order, the run of UPDATES (ascending) that continues REC's chain, stopping at sequence
+   BELOW, at the first that does not chain, and at the first ACCEPT-UPDATE refuses.  Only the
+   ledger's operator's (a fork's: its operator's) and only for this ledger.  Returns how many."
+  (let ((n 0) (id (hex->bytes (record-id-hex rec))))
+    (when (or (record-owned-p rec) (lagging-p node (record-id-hex rec))) (return-from apply-update-run 0))
+    (sb-thread:with-recursive-lock ((record-apply-lock rec))
+      (let ((ledger (record-ledger rec))
+            (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
+        (dolist (u updates)
+          (let ((next (1+ (lg:ledger-sequence ledger))))
+            (cond ((< (up:update-seq u) next))                        ; held already
+                  ((or (> (up:update-seq u) next) (>= (up:update-seq u) below)) (return))
+                  ;; the rules already refused the operator's update at this sequence
+                  ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
+                  ((not (and (equalp (up:update-ledger-id u) id) (equalp (up:update-operator-id u) operator)
+                             (chains-on-p rec u)))
+                   (return))
+                  (t (handler-case (if (eq (accept-update node rec u) :applied) (incf n) (return))
+                       (error (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
+                                        (subseq (record-id-hex rec) 0 8) e)
+                         (return)))))))))
+    (when (plusp n)
+      (log! node "applied ~a ~a update(s) of ~a, now at seq ~a" n source (subseq (record-id-hex rec) 0 8)
+            (lg:ledger-sequence (record-ledger rec))))
+    n))
+
+;;; What we cosigned past our replica (the watch's CHASE-COSIGNED-GAPS).
+
+(defparameter *cosigned-gap-wait-seconds* 20
+  "How long a sequence we cosigned may be missing from our replica before the watch chases it: a
+   committed update normally arrives within a relay round trip of our cosignature.")
+(defparameter *cosigned-gap-max-backoff* 900 "Longest wait between two chases of one gap, in seconds.")
+(defparameter *ledger-history-max* 64 "Updates one ledger_history answer carries at most.")
+
+(defun cosign-key (rec)
+  (if (record-fork-p rec)
+      (concatenate 'string (record-id-hex rec) ":" (bytes->hex (record-fork-operator rec)))
+      (record-id-hex rec)))
+
+(defun cosigned-record (node key)
+  "The replica COSIGN-KEY named KEY: looked up afresh, never kept (a refollow or a reload replaces
+   the record object, and a kept one goes on answering for a replica we no longer hold)."
+  (let ((colon (position #\: key)))
+    (if colon
+        (find-fork node (subseq key 0 colon) (hex->bytes (subseq key (1+ colon))))
+        (let ((r (find-record node key))) (and r (not (record-fork-p r)) r)))))
+
+(defun note-cosigned (node rec seq)
+  "We cosigned SEQ of REC: until our replica holds it, the watch chases it.  Kept per replica, the
+   highest sequence only (every one below it is on the same chain)."
+  (let ((table (node-cosigned-ahead node)) (key (cosign-key rec)))
+    (sb-ext:with-locked-hash-table (table)
+      (let ((e (gethash key table)))
+        (when (or (null e) (> seq (getf e :seq)))
+          (setf (gethash key table)
+                (list :seq seq :since (get-universal-time)
+                      :next (+ (get-universal-time) *cosigned-gap-wait-seconds*) :tries 0)))))))
+
+(defun fetch-from-operator (node rec from to &key (timeout 10))
+  "Ask REC's operator (a fork: its operator) for sequences FROM..TO by ledger_history, addressed to
+   it.  The updates it answers with, decoded, ascending; NIL when it does not answer."
+  (let* ((operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec))))
+         (rs (ignore-errors
+              (send-request node (record-id-hex rec) "ledger_history"
+                            (w:json-object "from_sequence" from "to_sequence" to)
+                            :want 1 :timeout timeout :successes-only t
+                            :extra-tags (list (list "p" (x-hex operator)))))))
+    (loop for r in rs
+          for items = (and (hash-table-p r) (w:jget r "result" "updates"))
+          when items
+            return (sort (loop for b64 in (coerce items 'list)
+                               for u = (and (stringp b64) (ignore-errors (up:decode-update (base64-decode b64))))
+                               when u collect u)
+                         #'< :key #'up:update-seq))))
+
+(defun chase-cosigned-gap (node rec want)
+  "Bring REC to WANT, a sequence we cosigned: the relay by ledger + sequence, then the operator.
+   Returns how far it got (REC's sequence)."
+  (let ((have (lambda () (lg:ledger-sequence (record-ledger rec)))))
+    (when (< (funcall have) want)
+      (let ((got (handler-case (ledger-updates-from-relays node (record-id-hex rec) :from (1+ (funcall have)) :to want)
+                   (error (e) (log! node "gap chase on ~a: relay fetch failed: ~a" (subseq (record-id-hex rec) 0 8) e) '()))))
+        (apply-update-run node rec got :below (1+ want) :source "relayed")))
+    ;; a fork's updates are on its operator's own fork, which ledger_history does not name
+    (when (and (< (funcall have) want) (not (record-fork-p rec)))
+      (let ((got (fetch-from-operator node rec (1+ (funcall have)) want)))
+        (apply-update-run node rec got :below (1+ want) :source "operator-served")))
+    (funcall have)))
+
+(defun chase-cosigned-gaps (node &key (now (get-universal-time)))
+  "The watch's step: every replica that still lacks a sequence we cosigned, once its wait is up,
+   chased (CHASE-COSIGNED-GAP), backing off to *COSIGNED-GAP-MAX-BACKOFF* while it stays missing.
+   Returns the keys still missing."
+  (let ((table (node-cosigned-ahead node)) (due '()) (missing '()))
+    (sb-ext:with-locked-hash-table (table)
+      (maphash (lambda (k e)
+                 (let ((rec (cosigned-record node k)))
+                   (cond ((or (null rec) (>= (lg:ledger-sequence (record-ledger rec)) (getf e :seq))) (remhash k table))
+                         ((>= now (getf e :next)) (push (list* k rec e) due)))))
+               table))
+    (loop for (k rec . e) in due
+          for at = (ignore-errors (chase-cosigned-gap node rec (getf e :seq)))
+          do (sb-ext:with-locked-hash-table (table)
+               (let ((cur (gethash k table)))
+                 (when cur
+                   (if (and at (>= at (getf cur :seq)))
+                       (remhash k table)
+                       (let ((tries (1+ (getf cur :tries))))
+                         (setf (getf cur :tries) tries
+                               (getf cur :next) (+ now (min *cosigned-gap-max-backoff* (* *cosigned-gap-wait-seconds* (expt 2 tries)))))
+                         (setf (gethash k table) cur)
+                         (push k missing)
+                         (when (= tries 1)
+                           (log! node "we cosigned seq ~a of ~a and still hold only ~a: neither the relay nor its operator has sent it"
+                                 (getf cur :seq) (subseq (record-id-hex rec) 0 8) (or at "?")))))))))
+    missing))
+
+(defun handle-ledger-history (node event params)
+  "DEP-04 ledger_history / DEP-11 §History Service: sequences from_sequence..to_sequence (at most
+   *LEDGER-HISTORY-MAX*) of the ledger the request names, as base64 TLV updates.  Answered by its
+   operator always, and by a member only when the request is addressed to it (a \"p\" tag): an
+   unaddressed request goes to the whole quorum and the operator's answer is enough."
+  (let* ((rec (find-record node (w:event-ledger-id event)))
+         (from (w:jget params "from_sequence")) (to (w:jget params "to_sequence")))
+    (when (and rec (not (record-fork-p rec))
+               (or (record-owned-p rec) (ev:first-tag-value event "p")))
+      (if (not (and (integerp from) (>= from 0)))
+          (respond node event nil :error "from_sequence must be a sequence")
+          (let* ((tip (lg:ledger-sequence (record-ledger rec)))
+                 (hi (min tip (+ from *ledger-history-max* -1) (if (integerp to) to most-positive-fixnum))))
+            (respond node event t
+                     :result (w:json-object "updates" (coerce (loop for s from from to hi for u = (record-update-at rec s)
+                                                                    while u collect (base64-encode (up:encode-update u)))
+                                                              'vector)
+                                            "tip_sequence" tip)))))))
+
 (defun quorum-names-us-p (node id-hex)
   "Cheap membership pre-check from the relay: the newest QuorumBegin (update
    events carry the operation discriminant as their `t` tag) names the active
@@ -2808,6 +2994,9 @@
                      (fail "block_height ~a is more than ~a above our tip ~a" block-height *cosign-height-tolerance* ours))
                    (when (> (- ours block-height) *cosign-height-tolerance*)
                      (fail "block_height ~a is more than ~a below our tip ~a" block-height *cosign-height-tolerance* ours))))
+               ;; previous_updates first (no relay, no lane time beyond their checks), then the relay
+               (when (> seq (1+ (lg:ledger-sequence ledger)))
+                 (apply-update-run node rec (piggybacked-updates params) :below seq))
                (when (> seq (1+ (lg:ledger-sequence ledger)))
                  (cosign-catch-up node rec seq))
                (unless (= seq (1+ (lg:ledger-sequence ledger)))
@@ -2840,6 +3029,7 @@
                (let* ((mlh (member-ledger-hash node))
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
+                 (note-cosigned node rec seq)
                  (respond node event t
                           :result (w:json-object "cosign_signature_hex" (bytes->hex (up:cosig-signature c))
                                                  "cosigner_pubkey" (node-pubkey-hex node)
@@ -4833,6 +5023,8 @@
                (ignore-errors (funcall fn))
                (push (cons name (ms-since s0)) steps))))
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
+      ;; before the expiry judgement: a replica missing what we cosigned is not current
+      (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
       (wstep :drive-disputes (lambda () (drive-disputes node :parallel t :rearms nil)))
       (wstep :drive-rearms (lambda () (drive-rearms node)))
