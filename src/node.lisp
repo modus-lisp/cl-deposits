@@ -5851,7 +5851,7 @@
                      (note-dispute node id "our pledge no longer counts; waiting for collateral to re-arm"))))
               ((eq lstate :pending)
                ;; DEP-03 §Confiscation ladder: until a rung confirms, push the one the schedule names.
-               (let ((i (dstep :bump (bump-confiscation node id))))
+               (let ((i (dstep :bump (bump-confiscation node id conf))))
                  (when (and i (plusp i)) (note-dispute node id "confiscation unconfirmed; broadcast rung ~a" i)))
                (cond ((< (dstep :conf-depth (confiscation-depth node conf)) +reveal-depth+)
                       ;; DEP-06 Phase 3: reveal once a rung confirms, and deep enough that a reorg
@@ -8664,17 +8664,25 @@
   "DEP-03: the rung a holder broadcasts while none has confirmed, min(n - 1, (tip - h_c) / 6)."
   (max 0 (min (1- n) (floor (- height h-c) 6))))
 
-(defun bump-confiscation (node id-hex)
+(defun bump-confiscation (node id-hex &optional landed)
   "Broadcast the rung of our assembled confiscation of ID-HEX that the schedule names (a BIP-125
-   replacement of the one below), while no rung has confirmed.  Returns the rung index, or NIL."
-  (destructuring-bind (&optional rungs h-c) (gethash (cons (node-pubkey node) id-hex) *confiscation-ladders*)
-    (when (and rungs (node-chain-fn node) (not (confiscation-held-p node id-hex))
-               (notany (lambda (r) (let ((info (funcall (node-chain-fn node) (btx:tx-txid r) 0)))
-                                     (and info (plusp (or (getf info :confirmations) 0)))))
-                       rungs))
-      (let ((i (ladder-rung-due (length rungs) h-c (height node))))
-        (broadcast node (nth i rungs))
-        i))))
+   replacement of the one below), while no rung has confirmed.  Returns the rung index, or NIL.
+   LANDED is the confiscation on chain (FORK-LOTTERY's), ours or another disputant's.  In a block,
+   it has spent the vault and nothing is sent; with the confirmations a QuorumBegin's spend is asked
+   for, our ladder is let go; a reorganisation that takes it out before that lets ours in again."
+  (let ((key (cons (node-pubkey node) id-hex)))
+    (destructuring-bind (&optional rungs h-c) (gethash key *confiscation-ladders*)
+      (let ((deep (if (and rungs landed) (confiscation-depth node landed) 0)))
+        (cond ((plusp deep)
+               (when (>= deep (acquisition-min-confs node)) (remhash key *confiscation-ladders*))
+               nil)
+              ((and rungs (node-chain-fn node) (not (confiscation-held-p node id-hex))
+                    (notany (lambda (r) (let ((info (funcall (node-chain-fn node) (btx:tx-txid r) 0)))
+                                          (and info (plusp (or (getf info :confirmations) 0)))))
+                            rungs))
+               (let ((i (ladder-rung-due (length rungs) h-c (height node))))
+                 (broadcast node (nth i rungs))
+                 i)))))))
 
 (defun confiscate (node id-hex &key respectful fee)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
