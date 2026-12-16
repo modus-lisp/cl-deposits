@@ -95,6 +95,9 @@
                             :witness '() :preimage pre)))
            (signed (lambda (o) (lg::op-with o :witness (d17:sign-operation o (nd::wallet-priv w))))))
       (nd:credit-onchain a la dep 100000 :txid (u:sha256 (hx "ba7c01")))
+      ;; A, the operator, plays the adversary: it proposes whatever it is handed, skipping its own
+      ;; checks, so that the refusals below are its members'.
+      (setf (getf (nd::node-adversary a) :sign-invalid) t)
       ;; 1. Members refuse it.
       (check-signals "the theft gathers no cosignature" nd:node-error
         (nd:append-operation a la (%batch (funcall lock pre 1 80000) (funcall fulfill pre 80000))))
