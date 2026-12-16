@@ -192,7 +192,13 @@
             :note "the same with a Rust winner and cl members (the cl members withhold their reveals)")
    (make-sc :name "quorum-freeze-outsider" :script "check-quorum-freeze.sh" :args '("outsider") :ledger-var "REDTEAM_QF"
             :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
-            :note "the same with two former members left: one outsider with collateral on chain fills the third seat")))
+            :note "the same with two former members left: one outsider with collateral on chain fills the third seat")
+   (make-sc :name "quorum-freeze-cl-rust" :script "check-quorum-freeze.sh" :args '("cl-rust") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "a cl winner with two cl former members and one reference member: it needs, and must seat, the reference one")
+   (make-sc :name "quorum-freeze-rust-cl" :script "check-quorum-freeze.sh" :args '("rust-cl") :ledger-var "REDTEAM_QF"
+            :env '("WAIT=1800") :timeout 6000 :tags '(:disruptive :slow)
+            :note "a Rust winner with exactly three cl former members: it needs every one of them")))
 
 (defparameter *switches* '(:blind-relay :cosign-blind :hold-rearm-until :ignore-fraud :ignore-requests :lag-replica :late-rearm :mute :rearm-sign-only :sign-invalid :spend-pledge :theft-sign :withhold-acquisition-rotation :withhold-reveal))
 

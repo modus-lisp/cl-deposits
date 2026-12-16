@@ -43,10 +43,11 @@
 (defun hex (txid) (u:bytes->hex (reverse txid)))
 (defun type-of-update (u) (op:update-type u))
 
-(defun quorum-freeze-problems (updates &key tx-fn utxo-fn owed network deposit msats)
+(defun quorum-freeze-problems (updates &key tx-fn utxo-fn owed network deposit msats seated)
   "What is wrong with the rotation after the last DisputeAcquire of UPDATES (a ledger's chain from its
    open), as strings, and the vault's txid.  TX-FN: txid -> transaction; UTXO-FN: txid vout -> (:value-sats
-   :spk :confirmations) or NIL when spent; OWED: service_response_blocks; DEPOSIT must hold MSATS."
+   :spk :confirmations) or NIL when spent; OWED: service_response_blocks; DEPOSIT must hold MSATS;
+   SEATED, a key the new quorum must declare (a mode about seating that member)."
   (let* ((updates (sort (copy-list updates) #'< :key #'up:update-seq))
          (acquire (find :dispute-acquire updates :key #'type-of-update :from-end t))
          (after (and acquire (rest (member acquire updates))))
@@ -60,6 +61,8 @@
              (members (op:field o :quorum-members)) (need (1+ (floor (length members) 2))))
         (multiple-value-bind (ok why) (up:verify-cosignatures qb :quorum members :threshold need)
           (unless ok (bad "the QuorumBegin is not cosigned by a majority of the ~a it declares: ~a" (length members) why)))
+        (when (and seated (not (member seated members :test #'equalp)))
+          (bad "the QuorumBegin does not seat ~a" (subseq (hex seated) 0 16)))
         (let ((due (+ (up:update-block-height acquire) owed)))
           (when (> (up:update-block-height qb) due) (bad "recorded at block ~a, due by ~a" (up:update-block-height qb) due)))
         (dolist (x after)
@@ -93,12 +96,13 @@
               :spk (btx:txout-script (elt (btx:tx-outputs tx) vout)))))))
 
 (defun main ()
-  (let ((dep (uiop:getenv "QFV_DEPOSIT")))
+  (let ((dep (uiop:getenv "QFV_DEPOSIT")) (seated (uiop:getenv "QFV_SEATED")))
     (multiple-value-bind (problems vault members blocks)
         (quorum-freeze-problems (loop for e in (nd::read-ledger-file (uiop:getenv "QFV_LEDGER")) when (aref e 0) collect (aref e 0))
                                 :tx-fn #'bitcoind-tx :utxo-fn #'bitcoind-utxo :owed (parse-integer (or (uiop:getenv "QFV_OWED") "72"))
                                 :network (intern (string-upcase (or (uiop:getenv "QFV_NETWORK") "regtest")) :keyword)
                                 :deposit (and dep (plusp (length dep)) (u:hex->bytes dep))
+                                :seated (and seated (plusp (length seated)) (u:hex->bytes seated))
                                 :msats (parse-integer (or (uiop:getenv "QFV_MSAT") "0")))
       (dolist (p problems) (format t "FAIL ~a~%" p))
       (unless problems (format t "OK vault=~a:0 members=~a blocks=~a~%" vault members blocks)))))

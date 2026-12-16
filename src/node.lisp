@@ -10053,6 +10053,8 @@
   (let ((ledger (record-ledger rec)))
     (and (not (record-owned-p rec)) (not (record-fork-p rec))
          (lg:ledger-quorum-expiry ledger) (> h (+ (lg:ledger-quorum-expiry ledger) grace))
+         ;; never the expiry a custodian inherited and has not replaced (DEP-06 §Phase 4)
+         (lg:ledger-expiry-ground-p ledger)
          (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
          (not (live-fork node (record-id-hex rec) (node-pubkey node))))))
 

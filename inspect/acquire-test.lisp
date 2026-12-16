@@ -656,4 +656,56 @@
           (nd:append-operation b r (list :type :quorum-join :operator-id (nd:node-pubkey a) :ledger-id id :membership-expires 9000) :height 6000000)
           nil)))))
 
+(with-gate ("consent: a former member is asked at a ledger it operates, where a reference member answers")
+  ;; A reference member answers a consent request only when the l tag names a ledger it operates,
+  ;; and is silent otherwise.  We asked at the acquired ledger's own id, so a cl winner could never
+  ;; seat one (signet rehearsal 2026-12-16).  The members here answer as the reference does.
+  (flet ((as-reference (fn node event params)
+           (let ((r (nd:find-record node (w:event-ledger-id event))))
+             (when (and r (nd::record-owned-p r) (not (nd::record-fork-p r))) (funcall fn node event params)))))
+    (let* ((w (acquired-world "at-its-ledger")) (out (add-outsider w 50)) (win (winner w)) (f (winner-fork w win))
+           (formers (remove win (rest (w-nodes w)))) (asked '()))
+      (dolist (m formers)
+        (check-equal "the ledger recorded for it comes first" (first (nd::member-ledgers win f (nd:node-pubkey m))) (nd::node-member-ledger-hex m)))
+      (check "never the ledger it is asked into"
+             (notany (lambda (m) (member (w-id w) (nd::member-ledgers win f (nd:node-pubkey m)) :test #'string=)) formers))
+      (sb-int:encapsulate 'nd::handle-consent 'reference #'as-reference)
+      (sb-int:encapsulate 'nd:add-member 'seen (lambda (fn n rec k &rest r) (when (eq n win) (push (cons k (getf r :member-ledger-id)) asked)) (apply fn n rec k r)))
+      ;; a member that does not answer costs two seconds here, not three minutes
+      (unwind-protect (let ((nd::+consent-timeout+ 2)) (drive-all w 5))
+        (sb-int:unencapsulate 'nd:add-member 'seen) (sb-int:unencapsulate 'nd::handle-consent 'reference))
+      (check "each was asked at its own ledger"
+             (and asked (every (lambda (m) (equal (cdr (assoc (nd:node-pubkey m) asked :test #'equalp)) (nd::node-member-ledger-hex m))) formers)))
+      (check-equal "and both are seated, beside the outsider asked at its own"
+                   (and (settled-p w win) (list (strangers-in (seated w win) (mapcar #'nd:node-pubkey formers)) (strangers w (seated w win) (list out))))
+                   '(2 1)))
+    ;; the recorded ledger closed or lost since: the member's next known ledger is tried
+    (let* ((w (acquired-world "ledger-gone")) (out (add-outsider w 50)) (win (winner w))
+           (formers (remove win (rest (w-nodes w)))) (m (first formers)) (gone (u:bytes->hex (u:sha256 (hx "dead")))) (tried '()))
+      (sb-int:encapsulate 'nd::handle-consent 'reference #'as-reference)
+      (sb-int:encapsulate 'nd::member-ledgers 'gone
+                          (lambda (fn n rec k &rest r) (let ((ids (apply fn n rec k r))) (if (equalp k (nd:node-pubkey m)) (cons gone ids) ids))))
+      (sb-int:encapsulate 'nd:add-member 'seen (lambda (fn n rec k &rest r) (when (and (eq n win) (equalp k (nd:node-pubkey m))) (push (getf r :member-ledger-id) tried)) (apply fn n rec k r)))
+      (unwind-protect (let ((nd::+consent-timeout+ 2)) (drive-all w 5))
+        (sb-int:unencapsulate 'nd:add-member 'seen) (sb-int:unencapsulate 'nd::member-ledgers 'gone) (sb-int:unencapsulate 'nd::handle-consent 'reference))
+      (check-equal "asked where it was recorded, then at the ledger it still operates" (reverse tried) (list gone (nd::node-member-ledger-hex m)))
+      (check "and seated" (and out (settled-p w win) (member (nd:node-pubkey m) (lg:ledger-quorum-members (nd:record-ledger (base win w))) :key #'lg:member-pubkey :test #'equalp))))
+    ;; an outsider has no recorded ledger: the one we hold, or the one it advertises
+    (let* ((w (acquired-world "outsider-ledger")) (out (add-outsider w 50)) (win (winner w)) (f (winner-fork w win)))
+      (check-equal "an outsider is asked at the ledger it operates" (first (nd::member-ledgers win f (nd:node-pubkey out))) (nd::node-member-ledger-hex out)))))
+
+(with-gate ("a custodian yet to begin a quorum: the expiry it inherited is no ground for its former members")
+  ;; DEP-06 §Phase 4: the quorum that lapsed is the one the dispute ended.  A former member enters no
+  ;; quorum_expired dispute against the winner before the winner's own QuorumBegin, however long past
+  ;; the inherited expiry (the reference did: 30 such disputes in 24 minutes of a signet rehearsal).
+  (let* ((w (acquired-world "inherited")) (win (winner w)) (formers (remove win (rest (w-nodes w)))))
+    (incf *height* 3000)
+    (dolist (m formers)
+      (let ((before (length (nd::forks-of m (w-id w)))))
+        (check-equal "no dispute is entered" (nd:dispute-expired-quorums m :grace 3) nil)
+        (check-equal "and no fork made" (length (nd::forks-of m (w-id w))) before)))
+    (let ((l (nd:record-ledger (winner-fork w win))))
+      (check "the winner's chain has no quorum of its own, and still names the ended one's expiry"
+             (and (null (lg:ledger-quorum-members l)) (lg:ledger-quorum-at-fork l) (< (lg:ledger-quorum-expiry l) *height*))))))
+
 (report)

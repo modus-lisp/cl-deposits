@@ -458,6 +458,33 @@
         for until = (lg:member-membership-until m)
         when (and until (> until (+ h margin))) collect (lg:member-pubkey m)))
 
+(defparameter *member-ledgers-asked* 3
+  "At most this many of a member's ledgers are tried in one ask: each is a wait of its own when the
+   member's node is down.")
+
+(defun member-ledgers (node rec member &optional (advertised nil advertised-p))
+  "The ledgers to ask MEMBER at for a seat in REC's quorum, in order: the one recorded for it in the
+   quorum the dispute ended, then every other ledger we hold that it operates, then those the relays
+   advertise as its (ADVERTISED, ADVERTISED-LEDGERS when not given).  Never REC itself.  A reference
+   member answers a consent request only at a ledger it operates and records its QuorumJoin there:
+   asked at REC's id (as we asked until 2026-12-16) it stayed silent, so a cl winner could never seat
+   one (signet rehearsal that day: every Rust former member timed out)."
+  (let* ((l (record-ledger rec)) (own (record-id-hex rec)) (ids '())
+         (base (find-record node own)))
+    (flet ((take (id) (when (and (stringp id) (= (length id) 64) (string/= id own)) (pushnew id ids :test #'string=))))
+      (dolist (m (append (lg:ledger-quorum-at-fork l) (lg:ledger-quorum-members l)
+                         (and base (not (eq base rec)) (lg:ledger-disputing-quorum (record-ledger base)))))
+        (when (equalp (lg:member-pubkey m) member) (take (lg:member-ledger-id m))))
+      (dolist (id (sort (loop for r being the hash-values of (node-ledgers node)
+                              when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) member))
+                                collect (record-id-hex r))
+                        #'string<))
+        (take id))
+      (dolist (a (if advertised-p advertised (advertised-ledgers node)))
+        (when (equalp (car a) member) (take (cdr a)))))
+    (let ((ids (nreverse ids)))
+      (subseq ids 0 (min (length ids) *member-ledgers-asked*)))))
+
 (defun ask-consents (node rec keys)
   "Ask KEYS into REC's next quorum, all at once; each that consents is staged.  A member's silence
    costs its own wait only."
@@ -466,9 +493,17 @@
          ;; resets them to the defaults.
          (terms (append (let ((b (lg::ledger-dormancy-blocks l))) (and b (/= b 26280) (list :dormancy-blocks b)))
                         (let ((b (lg::ledger-dormancy-notice-blocks l))) (and b (/= b 2016) (list :dormancy-notice-blocks b)))))
+         (advertised (advertised-ledgers node))
          (ask (lambda (k)
-                (handler-case (apply #'add-member node rec k :membership-blocks *acquisition-membership-blocks* terms)
-                  (error (e) (log! node "~a: no consent from ~a: ~a" (subseq (record-id-hex rec) 0 8) (subseq (bytes->hex k) 0 8) e) nil)))))
+                ;; at each ledger of the member's we know, until it consents; with none known, at ours
+                ;; with the member's key in the p tag (a cl member answers that)
+                (loop for at in (or (member-ledgers node rec k advertised) (list nil))
+                        thereis (handler-case (apply #'add-member node rec k :membership-blocks *acquisition-membership-blocks*
+                                                     (if at (list* :member-ledger-id at terms) terms))
+                                  (error (e)
+                                    (log! node "~a: no consent from ~a~@[ at its ledger ~a~]: ~a" (subseq (record-id-hex rec) 0 8)
+                                          (subseq (bytes->hex k) 0 8) (and at (subseq at 0 8)) e)
+                                    nil))))))
     (if *acquisition-async*
         (mapc #'bt:join-thread (mapcar (lambda (k) (bt:make-thread (lambda () (funcall ask k)) :name "acquisition-consent")) keys))
         (mapc ask keys))))
