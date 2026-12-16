@@ -105,6 +105,26 @@
           (nd::dispatch-fraud m (migration-proof la a (forged-pair acc to (list (liar-entry 400000)) own 0) h1))
           (check "no member disputes on a stranger's" (not (disputing-p m w))))))))
 
+(defun unsourced (accept)
+  "ACCEPT without its source, signed again by its receiver."
+  (let ((o (op:update-op accept)))
+    (loop for (k v) on o by #'cddr unless (eq k :source-ledger-id) append (list k v))))
+
+(with-gate ("an accept that names no source is refused, and is evidence against nobody")
+  (multiple-value-bind (w a ms la) (offer-world "s3-unsourced")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (let* ((m (list (liar-entry 400000))) (id (lg:ledger-id (nd:record-ledger sl))) (hash (u:sha256 (hx "0f"))))
+        (check-signals "its receiver makes none" error (nd::dormancy-accept a la m hash 400000))
+        (let ((o (progn (nd::dormancy-accept a la m hash 400000 :source-ledger id) (unsourced (nd::record-latest la :dormancy-accept)))))
+          (multiple-value-bind (ok why) (handler-case (progn (nd::check-dormancy-accept a la o (w:json-object "migration_manifest" (u:bytes->hex (op:encode-manifest m)))) t)
+                                          (error (e) (values nil (princ-to-string e))))
+            (check (format nil "nor do its members cosign one (~a)" why) (and (not ok) (search "source ledger" why))))
+          (let ((u (by-key (nd::node-priv a) (hx (w-id w)) 9 hash o)))
+            (check-signals "the source takes none" error (nd::check-accept-source u id))
+            (check-signals "nor one that names another ledger" error (nd::check-accept-source (nd::record-latest la :dormancy-accept) hash))
+            (check "and takes one that names it" (null (nd::check-accept-source (nd::record-latest la :dormancy-accept) id)))))))))
+
 (with-gate ("members cosign a MigrationCredit only of the migration its source's chain records")
   (multiple-value-bind (w a ms la) (offer-world "s3-credit")
     (multiple-value-bind (s sl) (add-source w ms)

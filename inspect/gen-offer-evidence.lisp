@@ -143,7 +143,10 @@
    (list "an invoice, the ledger's chain not held from its start" "from 2 on" (invoice-case) nil :unknown)))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
-;;; offer, and the chain the rest.
+;;; offer, and the chain the rest.  And the same, signed again, over an accept that names no source.
+(let ((keep (uiop:read-file-string (vector-path "migration_proof.txt"))))
+  (load (asdf:system-relative-pathname "cl-deposits" "inspect/gen-migration-proof.lisp"))
+  (assert (string= keep (uiop:read-file-string (vector-path "migration_proof.txt")))))
 (defun migration-cases ()
   (let* ((ls (uiop:read-file-lines (vector-path "migration_proof.txt")))
          (get (lambda (pre) (subseq (find-if (lambda (l) (eql 0 (search pre l))) ls) (length pre))))
@@ -162,11 +165,16 @@
                     (c "and a block less" (paid :height 159 :spk spk :sats sats) :invalid)
                     (c "a migration, the chain silent" (w:json-object "answer" "unread") :unknown)
                     (c "a migration, its block unknown below the last height" (no-block 157) :unknown)
-                    (c "a migration, its block unknown at it" (no-block 158) :invalid))
-              (list "migration" history)))))
+                    (c "a migration, its block unknown at it" (no-block 158) :invalid)
+                    (multiple-value-bind (notice qb history) (migration-fixture :sourced nil)
+                      (list "a migration whose accept names no source" "migration, its source unnamed"
+                            (migration-fixture-proof notice qb history 11 :block (fr::e proof :confirmed-at-block-hash))
+                            (paid :height 150 :spk spk :sats sats) :invalid)))
+              (list (list "migration" history)
+                    (list "migration, its source unnamed" (nth-value 2 (migration-fixture :sourced nil))))))))
 
-(multiple-value-bind (migrations migration-history) (migration-cases)
-  (let ((hs (append (histories) (list migration-history))) (cs (append (cases) migrations)))
+(multiple-value-bind (migrations migration-histories) (migration-cases)
+  (let ((hs (append (histories) migration-histories)) (cs (append (cases) migrations)))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_evidence.json") :direction :output :if-exists :supersede)
       (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
               (mapcar (lambda (h) (format nil "~a: ~a" (w:json (first h)) (w:json (map 'vector (lambda (u) (oh (up:encode-update u))) (second h))))) hs)

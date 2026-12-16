@@ -3442,7 +3442,7 @@
                                              (and (op:field leaf :confiscation-tx) (lg:accept-taken-over (record-ledger rec))
                                                   (btx:parse-tx (bw:make-reader (op:field leaf :confiscation-tx)))))))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
-                   (check-migration-receiver node o)))
+                   (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
                (let* ((mlh (member-ledger-hash node))
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
@@ -4358,6 +4358,7 @@
 (defun dormancy-accept (node rec manifest offer-event-id total &key (expiry-blocks 288) premium-deposit source-ledger)
   "DEP-20 §8.3 receiver: accept a manifest.  Cosigners check its hash, our capacity and fee floors.
    Returns the signed update (its bytes go into the source's DormancyNotice)."
+  (unless source-ledger (fail "a DormancyAccept names its source ledger (DEP-20 §8.3)"))
   ;; the accept it took over may still wait for the credit of what the confiscation left (DEP-06 §Residue)
   (when (residue-pending-p node rec) (fail "the residue of its confiscation is not credited yet"))
   (let ((hash (sha256 (op:encode-manifest manifest))))
@@ -4376,6 +4377,7 @@
    schedule (DEP-20 §8.3)."
   (unless (equalp (op:field o :exit-address) (ignore-errors (rs:reserves-spk (named-reserves node rec))))
     (fail "the accept does not name our current vault script"))
+  (unless (op:field o :source-ledger-id) (fail "the accept does not name its source ledger"))
   (let* ((hex (or (w:jget params "migration_manifest") (fail "a DormancyAccept cosign must carry the manifest")))
          (m (op:decode-manifest (hex->bytes hex))))
     (unless (equalp (sha256 (hex->bytes hex)) (op:field o :manifest-hash)) (fail "manifest does not hash to the accept's"))
@@ -4461,10 +4463,17 @@
         (setf qb u)))
     (or qb (fail "the receiver's ledger has no QuorumBegin before the accept"))))
 
-(defun check-migration-receiver (node o)
+(defun check-accept-source (accept-update id)
+  "docs/RULINGS.md 15: the source ledger ID takes only an accept that names it as its source.  Asked at
+   the door and of the cosigners, not by the fold: a recorded notice replays whatever its accept says."
+  (unless (equalp (op:field (op:update-op accept-update) :source-ledger-id) id)
+    (fail "the accept does not name this ledger as its source")))
+
+(defun check-migration-receiver (node o id)
   "DEP-20 §8.3 (L4), a source cosigner: the accept is in the receiver's canonical history, the
    carried QuorumBegin is the receiver's latest (its quorum is current), and that vault is funded
    and unspent on chain."
+  (check-accept-source (up:decode-update (op:field o :dormancy-accept)) id)
   (let* ((au (up:decode-update (op:field o :dormancy-accept)))
          (qu (up:decode-update (or (op:field o :receiver-quorum-begin) (fail "no receiver_quorum_begin"))))
          (qb (op:decode-operation (up:update-message qu)))

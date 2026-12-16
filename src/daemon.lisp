@@ -179,7 +179,7 @@
          ;; :receiver "pubkey hex" :manifest "hex" :accept "signed update hex" [:premium msat].
          (let* ((rec (rec! node form))
                 (m (arg form :manifest))
-                (u (nd:append-operation node rec
+                (u (nd:append-operation node (progn (when (arg form :accept) (nd::check-accept-source (up:decode-update (hex->bytes (arg form :accept))) (lg:ledger-id (nd:record-ledger rec)))) rec)
                                         (nd::%strip-nil-fields
                                          (list :type :dormancy-notice :rotation-height (arg form :rotation-height)
                                                :migration-receiver (and (arg form :receiver) (hex->bytes (arg form :receiver)))

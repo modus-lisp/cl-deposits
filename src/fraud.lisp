@@ -942,6 +942,8 @@
               ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (equalp (up:update-operator-id au) accused)))
                (values nil "the notice carries no DormancyAccept of the accused's"))
               ((not (funcall ours au)) (values nil "the accept is not in the accused's history"))
+              ;; docs/RULINGS.md 15: any ledger could stand for its source
+              ((null (op:field accept :source-ledger-id)) (values nil "the accept names no source ledger: it is evidence against nobody"))
               ((not to-us) (values nil "the source QuorumBegin migrates nothing to the accused"))
               ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
                (values nil "the proof update is not the accused's signed update on its ledger"))
