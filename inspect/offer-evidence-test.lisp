@@ -53,10 +53,34 @@
       ;; what a restart forgets
       (clrhash (nd::node-obligation-proofs m))
       (let ((*chain-read* nil))
-        (check-signals "nor does a member arm on a payment it cannot read" nd:node-error (nd::hold-entered-payment m (fork-of-ours w m))))
+        (check "nor does a member arm on a payment it cannot read"
+               (search "not arming yet" (handler-case (princ-to-string (nd::arm-dispute m (fork-of-ours w m) :round 2)) (error (e) (princ-to-string e))))))
       (nd::hold-entered-payment m (fork-of-ours w m))
       (check-equal "and then it holds the payment again" (length (gethash id (nd::node-obligation-proofs m))) 1)
-      (let ((win (second-winner w ms))) (check "the members acquire the ledger" win)))))
+      (let ((win (second-winner w ms)))
+        (check "the members acquire the ledger" win)
+        ;; the winner's credits, its confiscation having paid nothing (and swept, or not, a migration)
+        (let ((accept (list :resolved nil :source (u:sha256 (hx "50")))) (nd::*residue-chain-tries* 1) (done '())
+              (qb (up:make-signed-update :operator-id (nd:node-pubkey win) :ledger-id (u:hex->bytes id) :seq 1 :prev-hash (u:sha256 (hx "51")) :block-height 1 :block-hash (u:sha256 (hx "52"))
+                                         :message (op:encode-operation (list :type :quorum-begin :reserves-id "x" :spending-txid (u:sha256 (hx "53")) :new-outpoint-txid (u:sha256 (hx "beef")) :new-outpoint-vout 0
+                                                                             :amount 0 :quorum-expiry 1 :ledger-hash (u:sha256 (hx "54")) :quorum-members '() :collateral-amount 0 :migration-vout 1
+                                                                             :migration-manifest (list (list :deposit-id (op:deposit-id "pk(x)") :amount 1000000 :descriptor "pk(x)" :fees (op:make-fees))))))))
+          (sb-int:encapsulate 'nd::ledger-at 'test (lambda (f &rest args) (let ((l (copy-structure (apply f args)))) (setf (lg:ledger-dormancy-accept l) accept) l)))
+          (sb-int:encapsulate 'nd::migration-source-updates 'test (lambda (f &rest args) (declare (ignore f args)) (values qb qb)))
+          (sb-int:encapsulate 'nd::commit-update 'test (lambda (f n rec u) (prog1 (funcall f n rec u) (push (op:operation-type (op:update-op u)) done))))
+          (flet ((credits (&rest swept)
+                   (setf done '())
+                   (ignore-errors (nd::credit-residue win (or (winner-fork w win) (fork-of-ours w win))
+                                                      (btx:make-tx :version 2 :locktime 0 :outputs '()
+                                                                   :inputs (mapcar (lambda (txid) (btx:make-txin :prev-hash txid :prev-index 1 :script (hx "") :sequence 0)) swept))))
+                   done))
+            (unwind-protect
+                 (progn (let ((*chain-read* nil)) (check-equal "nothing is credited on records alone" (credits) '()))
+                        (check-equal "each payment its chain shows is" (count :onchain-credit (credits)) 3)
+                        (check-equal "in the fold" (count :onchain-credit (mapcar #'op:update-type (nd::record-history (or (winner-fork w win) (fork-of-ours w win))))) 4)
+                        (sb-int:encapsulate 'nd::commit-update 'test (lambda (f n rec u) (declare (ignore f n rec)) (push (op:operation-type (op:update-op u)) done)))
+                        (check "and a migration the confiscation swept" (member :migration-credit (credits (u:sha256 (hx "beef"))))))
+              (dolist (f '(nd::ledger-at nd::migration-source-updates nd::commit-update)) (sb-int:unencapsulate f 'test)))))))))
 
 (with-gate ("a proof our chain cannot judge yet is kept, and judged again")
   (multiple-value-bind (w a ms la) (offer-world "silent")

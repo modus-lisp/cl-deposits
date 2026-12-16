@@ -759,11 +759,13 @@
          (setf operator (op:field (op:update-op u) :new-custodian) seats quorum))))
     (values operator seats)))
 
-(defun check-cosigner (history accused-hex cosigner33 pu &optional height)
-  "The offer or invoice is the accused's debt and one of its quorum vouched for it: the accused
-   operated the ledger at PU, which it signed, and COSIGNER33 is one of COSIGNERS-OF-OPERATOR."
+(defun check-cosigner (history proof cosigner33 pu &optional height)
+  "The offer or invoice is the accused's debt on this ledger and one of its quorum vouched for it: the
+   accused operated the ledger at PU, which it signed, and COSIGNER33 is one of COSIGNERS-OF-OPERATOR."
+  ;; The digest holds the id as text, so only the one spelling of it counts.
+  (unless (equal (getf proof :ledger-id) (bytes->hex (up:update-ledger-id pu))) (error "the proof names another ledger"))
   (multiple-value-bind (operator seats) (cosigners-of-operator history (up:update-seq pu) height)
-    (unless (and operator (string-equal accused-hex (bytes->hex operator)) (equalp (up:update-operator-id pu) operator))
+    (unless (and operator (string-equal (getf proof :accused) (bytes->hex operator)) (equalp (up:update-operator-id pu) operator))
       (error "the accused did not operate the ledger at proof_sequence"))
     (unless (member cosigner33 seats :test #'equalp)
       (error "the cosigner was in no quorum of the accused's on this ledger then"))))
@@ -910,7 +912,7 @@
         (unless (and (= (length txid) 32) (= (length block-hash) 32)) (error "txid and block hash are 32 bytes"))
         (unless pu (error "proof_sequence not in the accused's history"))
         ;; who cosigned, before anything is asked of the chain
-        (check-cosigner history (getf proof :accused) cosigner pu)
+        (check-cosigner history proof cosigner pu)
         (when (onchain-credited-p history seq txid vout) (error "the payment was credited: not fraud"))
         (let ((ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
               (srb (governing-service-response-blocks history seq)))
@@ -922,7 +924,7 @@
             (when (< (- ph confirmed) srb)
               (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment confirmed" srb))
             ;; seated by the time of the payment: no offer precedes its signer
-            (check-cosigner history (getf proof :accused) cosigner pu confirmed)
+            (check-cosigner history proof cosigner pu confirmed)
             (values sats nil))))
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
@@ -944,7 +946,7 @@
                                         (hex->bytes (e proof :cosign-signature)))
           (error "invoice cosignature does not verify"))
         (unless pu (error "proof_sequence not in the accused's history"))
-        (check-cosigner history (getf proof :accused) cosigner pu)
+        (check-cosigner history proof cosigner pu)
         (labels ((hit (o) (case (op:operation-type o)
                             (:invoice-credit (equalp (op:field o :payment-hash) hash))
                             (:invoice-fulfill (equalp (sha256 (op:field o :preimage)) hash))
@@ -995,7 +997,7 @@
   (let ((proof (json->proof (w:parse-json (bytes->ascii bytes)))))
     (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (not (e proof :source-qb-update)) (e proof :offer-id))
       (error "not an UncreditedOnchainPayment with offer evidence"))
-    (unless (string-equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))) (error "the proof is against another ledger"))
+    (unless (equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))) (error "the proof is against another ledger"))
     (let ((deposit (offer-deposit-id proof)) (cosigner (hex->bytes (e proof :cosigner-pubkey))))
       (unless (and (stringp (e proof :descriptor)) (equalp (op:deposit-id (e proof :descriptor)) deposit))
         (error "descriptor does not hash to the offer's deposit_id"))

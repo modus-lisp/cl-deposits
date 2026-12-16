@@ -47,6 +47,7 @@
           (list "from 2 on" (chain-of (list* '(:from 2) (list (o-quorum *a* 60 *m1*) (o-any *a* 100) (o-any *a* 200)))))
           (list "seats a second member at 150" (chain-of (append start (list (o-quorum *a* 150 *m1* *m2*) (o-any *a* 300)))))
           (list "replaced its member at 90" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200)))))
+          (list "ends in an update of another's" (chain-of (append start (list (o-any *b* 200)))))
           (list "credited" (chain-of (append start (list (o-credit *txid* 0) (o-any *a* 200)))))
           (list "credited, as displayed" (chain-of (append start (list (o-credit (reverse *txid*) 0) (o-any *a* 200)))))
           (list "credited in a batch" (chain-of (append start (list (o-batch *txid* 0) (o-any *a* 200)))))
@@ -55,10 +56,10 @@
           (list "changed hands at 200" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 190) (o-acquire 200) (o-any *b* 281) (o-quorum *b* 290 *m3*) (o-any *b* 480))))))))
 
 (defun offer-case (&key (operator *a*) (accused operator) (signer *m1*) (says signer) (address *address*) (deadline 500) (sats 9000) (seq 4) (desc *desc*) (signed-desc desc)
-                     (block (oblock 110)) (txid *txid*))
+                     (block (oblock 110)) (txid *txid*) (lid (oh *lid*)))
   (let* ((oid (u:sha256 (hx "0f"))) (mlh (u:sha256 (hx "3e")))
-         (sig (secp:schnorr-sign (okeyof signer) (lg:offer-cosign-digest (oh *lid*) oid (op:deposit-id signed-desc) (opub operator) address deadline mlh) *zero*)))
-    (list :type :uncredited-onchain-payment :accused (oh (opub accused)) :ledger-id (oh *lid*)
+         (sig (secp:schnorr-sign (okeyof signer) (lg:offer-cosign-digest lid oid (op:deposit-id signed-desc) (opub operator) address deadline mlh) *zero*)))
+    (list :type :uncredited-onchain-payment :accused (oh (opub accused)) :ledger-id lid
           :evidence (list :offer-id (oh oid) :deposit-id (oh (op:deposit-id signed-desc)) :descriptor desc :funding-address address
                           :accused-operator-pubkey (oh (opub operator)) :deadline-block deadline :cosigner-pubkey (oh (opub says)) :cosigner-ledger-hash (oh mlh)
                           :cosign-signature (oh sig) :txid (oh txid) :vout 0 :amount-sats sats :confirmed-at-block-hash block
@@ -96,7 +97,10 @@
    (list "the new operator's offer, by a member it seated" "changed hands at 200" (offer-case :operator *b* :signer *m3* :seq 8 :block (oblock 290)) (paid :height 290) 9000)
    (list "the new operator's offer, by that member before its seat" "changed hands at 200" (offer-case :operator *b* :signer *m3* :seq 8 :block (oblock 289)) (paid :height 289) :invalid)
    ;; the offer
+   (list "the proof update is not the operator's" "ends in an update of another's" (offer-case :seq 3) (paid) :invalid)
    (list "another's offer" "plain" (offer-case :operator *b* :accused *a*) (paid) :invalid)
+   (list "another ledger's offer" "plain" (offer-case :lid (oh (oblock 9))) (paid) :invalid)
+   (list "the ledger's id in capitals" "plain" (offer-case :lid (string-upcase (oh *lid*))) (paid) :invalid)
    (list "a descriptor not the deposit's" "plain" (offer-case :desc (format nil "pk(~a)" (oh (opub 122))) :signed-desc *desc*) (paid) :invalid)
    (list "an address in capitals" "plain" (offer-case :address (string-upcase *address*)) (paid) :invalid)
    (list "an address that is not one" "plain" (offer-case :address "tb1qnobody") (paid) :invalid)

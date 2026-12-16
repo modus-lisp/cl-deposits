@@ -8364,6 +8364,12 @@
                      ((and unknown (< try *residue-chain-tries*)) (sleep 3))
                      (t (error "~a" why)))))))
 
+(defun commit-with-balances (node fork op)
+  "Commit OP on FORK declaring the balances it leaves (DEP-02 §Balance Commitments): the fold refuses
+   a credit that declares none."
+  (let ((u (new-update node fork op)))
+    (commit-update node fork (new-update node fork (lg:fill-balance-commitments (record-ledger fork) op (up:update-block-height u) (up:update-seq u))))))
+
 (defun credit-residue (node fork conf)
   "DEP-06 §Residue, as the new operator after DisputeAcquire on FORK: credit every owed entry
    the confiscation CONF did not pay.  A migration dangling at the fork point: one MigrationCredit
@@ -8400,11 +8406,10 @@
                          (fr::unpaid-in-tx (list e) conf)
                          (not (fr::onchain-credited-p (reverse (record-history fork)) most-positive-fixnum txid vout)))
                 (unless (gethash (getf e :deposit-id) (lg:ledger-deposits (record-ledger fork)))
-                  (commit-update node fork (new-update node fork (list :type :deposit-open :deposit-id (getf e :deposit-id)
-                                                                       :descriptor (getf e :descriptor)))))
-                (commit-update node fork (new-update node fork (list :type :onchain-credit :txid txid :vout vout
-                                                                     :deposit-id (getf e :deposit-id) :amount (getf e :amount)
-                                                                     :funding-address (fr::e proof :funding-address))))
+                  (commit-with-balances node fork (list :type :deposit-open :deposit-id (getf e :deposit-id) :descriptor (getf e :descriptor))))
+                (commit-with-balances node fork (list :type :onchain-credit :txid txid :vout vout
+                                                      :deposit-id (getf e :deposit-id) :amount (getf e :amount)
+                                                      :funding-address (fr::e proof :funding-address)))
                 (log! node "residue of ~a: credited an uncredited payment (~a msat)" (subseq id 0 8) (getf e :amount))
                 (incf n)))
           (error (err) (log! node "residue of ~a: a payment not credited: ~a" (subseq id 0 8) err)))))
