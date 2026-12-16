@@ -621,12 +621,18 @@
               (unwind-protect
                    (progn
                      (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
-                     (check "manifest: without one, the judge does not excuse the spend after the backdated arm"
-                            (not (nd::rebuilt-confiscation-p judge id ctx :spend-height *height* :updates after)))
+                     ;; its signers published theirs on this bus: a judge that cannot read it
+                     (let ((read (fdefinition 'nd::refresh-spend-answers)))
+                       (setf (fdefinition 'nd::refresh-spend-answers) (constantly nil))
+                       (unwind-protect
+                            (progn (clrhash (nd::node-arm-manifests judge))
+                                   (check "manifest: without one, the judge does not excuse the spend after the backdated arm"
+                                          (not (nd::rebuilt-confiscation-p judge id ctx :spend-height *height* :updates after))))
+                         (setf (fdefinition 'nd::refresh-spend-answers) read)))
                      (let ((stranger (nd:make-node :priv (tk 77777777777777777771) :bus (bus:make-mock-bus))))
                        (nd::handle-challenge-answer
                         judge (w:challenge-answer-event (nd::node-keypair stranger) id (u:bytes->hex (btx:tx-txid ctx)) "" '()
-                                                        :arms (mapcar (lambda (a) (list (u:bytes->hex (first a)) (second a))) manifest))))
+                                                        :arms manifest)))
                      (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
                      (check "manifest: a non-signer's published manifest answers for it (permissionless)"
                             (nd::rebuilt-confiscation-p judge id ctx :spend-height *height* :updates after)))
