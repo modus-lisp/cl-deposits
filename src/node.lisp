@@ -1937,7 +1937,7 @@
                   (car (record-pinned rec))       ; prepared already (prepare-quorum)
                   (prepare-quorum node rec :ruleset ruleset :expiry-blocks expiry-blocks)))
          (expiry (cdr (record-pinned rec))))
-    (multiple-value-bind (cur txid vout sats) (disputed-reserves node rec)
+    (multiple-value-bind (cur txid vout sats) (named-reserves node rec)
       ;; The vault a confiscation (or another rotation) already spent cannot be rotated: every
       ;; member refuses its rungs ("vault outpoint is spent") and the attempt repeats for good.
       ;; ADVERSARY :rotate-spent-vault — an operator that asks its quorum to record a rotation of
@@ -3144,7 +3144,7 @@
    whose chain hash is ANCHOR) records, built from REC as it stood before O at TIER-INDEX.  The
    new vault is the reserves O's own fields give (members, ledger hash, expiry, ruleset), which
    must be O's reserves_id.  (values rungs prevouts reserves splice)."
-  (multiple-value-bind (cur txid vout sats operator) (disputed-reserves node rec)
+  (multiple-value-bind (cur txid vout sats operator) (named-reserves node rec)
     (let* ((sp (op:field o :splice-in-outpoint))
            (splice (when sp
                      (let ((stxid (subseq sp 0 32)) (svout (be->int sp :start 32)))
@@ -3183,7 +3183,7 @@
   (unless (and (equalp (btx:tx-txid (first proposed)) (op:field o :new-outpoint-txid)) (eql (op:field o :new-outpoint-vout) 0)
                (equalp (op:field o :spending-txid) (op:field o :new-outpoint-txid)))
     (fail "rung 0 is not the QuorumBegin's new outpoint"))
-  (multiple-value-bind (cur) (disputed-reserves node rec)
+  (multiple-value-bind (cur) (named-reserves node rec)
     (let ((tier-index (rung-tier-index cur (btx:tx-locktime (first proposed)) height)))
       (multiple-value-bind (ours prevouts cur2 splice)
           (expected-ladder node rec o height (lg:ledger-chain-tip (record-ledger rec)) tier-index)
@@ -3195,7 +3195,7 @@
           (fail "rotation_rungs is not the ladder's txids"))
         (dolist (tx proposed) (check-relayable tx))
         (let* ((ledger (record-ledger rec)) (tx (first proposed))
-               (vault-sats (nth-value 3 (disputed-reserves node rec)))
+               (vault-sats (nth-value 3 (named-reserves node rec)))
                (cutoff (or (op:field o :exit-cutoff-height) (- height lg:+exit-cutoff-margin+)))
                (extras (settlement ledger height cutoff))
                (exits-cost (nth-value 3 (settlement ledger height cutoff)))
@@ -3228,9 +3228,13 @@
   (when (and (has-quorum-begin-p rec) (not (record-fork-p rec)))
     (when (reserves-confiscated-p node rec)
       (fail "the vault's confiscation confirmed: no rotation of it can be spent"))
-    (multiple-value-bind (r txid vout) (ignore-errors (disputed-reserves node rec))
+    (multiple-value-bind (r txid vout) (ignore-errors (named-reserves node rec))
       (when (and r txid (vault-spent-confirmed-p node txid vout))
-        (fail "the vault was spent on chain (a confiscation confirmed): no rotation of it can be spent"))))
+        ;; Refused either way (P1 decides which vault such a ledger names), but a vault that never
+        ;; existed is not a confiscation (deposits-rust 2bd1eb5 says the same).
+        (if (eq (nth-value 7 (ignore-errors (disputed-reserves node rec))) :never-confirmed)
+            (fail "the vault the ledger names is not on chain (the rotation recorded to create it never executed): no rotation of it can be spent")
+            (fail "the vault was spent on chain (a confiscation confirmed): no rotation of it can be spent")))))
   (if (and (has-quorum-begin-p rec) (not (record-fork-p rec)))
       (let ((rungs (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
@@ -3432,7 +3436,7 @@
 (defun accept-address (node rec)
   "DEP-20 §8.3: the address a receiver's accept names — its current vault, so the migration sits
    under the quorum's tiers until spliced.  (values address spk)."
-  (let ((reserves (disputed-reserves node rec)))
+  (let ((reserves (named-reserves node rec)))
     (values (rs:reserves-address reserves) (rs:reserves-spk reserves))))
 
 (defun dormancy-accept (node rec manifest offer-event-id total &key (expiry-blocks 288) premium-deposit source-ledger)
@@ -3452,7 +3456,7 @@
   "A receiver's cosigner: the accept names our current vault script, the manifest the request
    carries hashes to the accept's, and our quorum's fee floors are at or below every deposit's
    schedule (DEP-20 §8.3)."
-  (unless (equalp (op:field o :exit-address) (ignore-errors (rs:reserves-spk (disputed-reserves node rec))))
+  (unless (equalp (op:field o :exit-address) (ignore-errors (rs:reserves-spk (named-reserves node rec))))
     (fail "the accept does not name our current vault script"))
   (let* ((hex (or (w:jget params "migration_manifest") (fail "a DormancyAccept cosign must carry the manifest")))
          (m (op:decode-manifest (hex->bytes hex))))
@@ -4758,8 +4762,17 @@
                                 (and expiry (<= h (+ expiry *expiry-grace-blocks*)) spent))))
                   (conclude reason "quorum re-established (expiry ~a); yielded" expiry)))))
           (let ((reserves-spent (dstep :reserves-spent
-                                (multiple-value-bind (r txid vout) (disputed-reserves node base)
-                                  (declare (ignore r))
+                                (multiple-value-bind (r txid vout sats operator collateral feerate status skipped)
+                                    (disputed-reserves node base)
+                                  (declare (ignore r sats operator collateral feerate))
+                                  ;; A QuorumBegin whose rungs never confirmed named a vault that never
+                                  ;; existed: never "spent".  The dispute targets the vault that is.
+                                  (when (eq status :never-confirmed)
+                                    (let ((line (format nil "the rungs of QuorumBegin~p ~{~a~^, ~} never confirmed: its vault never existed; the dispute targets ~a:~a, unspent (P1 open)"
+                                                        (length skipped) (mapcar #'up:update-seq skipped) (txid-hex txid) vout)))
+                                      (unless (equal line (gethash (cons :vault id) (node-dispute-notes node)))
+                                        (setf (gethash (cons :vault id) (node-dispute-notes node)) line)
+                                        (log! node "dispute ~a: ~a" (subseq id 0 8) line))))
                                   (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))))))
             (cond
               ;; Nothing left to confiscate (a stranded rotation spent it): arming
@@ -6887,27 +6900,65 @@
     (+ (ceiling (* obligations ratio)) claim-fee)))
 
 (defun disputed-reserves (node rec)
-  "From the latest QuorumBegin: (values reserves-struct txid vout sats operator33 collateral-msats
-   feerate), FEERATE its reference_feerate_sat_vb (2 when none): what its confiscation pays (DEP-03)."
+  "The vault that holds REC's reserves on chain (LIVE-VAULT-QUORUM-BEGIN): (values reserves-struct
+   txid vout sats operator33 collateral-msats feerate status skipped), FEERATE its QuorumBegin's
+   reference_feerate_sat_vb (2 when none): what its confiscation pays (DEP-03).  STATUS and
+   SKIPPED as LIVE-VAULT-QUORUM-BEGIN's.  What the dispute and confiscation code asks; the
+   rotation code asks NAMED-RESERVES."
   (let ((memo *disputed-reserves-memo*))
     (if memo
         (values-list (cdr (or (assoc rec (car memo) :test #'eq)
                               (car (push (cons rec (multiple-value-list (%disputed-reserves node rec))) (car memo))))))
         (%disputed-reserves node rec))))
 
-(defun %disputed-reserves (node rec)
+(defun named-reserves (node rec)
+  "DISPUTED-RESERVES of the latest QuorumBegin, whether or not its rotation ever confirmed: the vault
+   the ledger NAMES.  The rotation and DormancyAccept checks ask this (a rotation is built and
+   judged from the vault its predecessor names, by both implementations; which vault a ledger names
+   when a rotating QuorumBegin's rungs never confirm is open, P1 in docs/REPLICA-GAPS.md)."
+  (%disputed-reserves node rec :resolve nil))
+
+(defparameter *vault-walk-max* 4
+  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
+
+(defun vault-unspent-p (node txid vout)
+  "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it)."
+  (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid vout)) t))
+
+(defun live-vault-quorum-begin (node rec)
+  "DEP-03: the QuorumBegin whose vault holds REC's reserves on chain.  (values qbu status skipped):
+   :NAMED     the latest QuorumBegin's vault is unspent (or there is no chain view to ask);
+   :NEVER-CONFIRMED  the latest's vault does not exist: QBU, an earlier QuorumBegin, has an unspent
+              vault, and every rung of the QuorumBegin after it spends that vault, so no rung of it
+              (nor of any later one, SKIPPED, newest first) ever confirmed.  An outpoint that never
+              existed is not spent (signet B, H, J, D: \"reserves spent, but not by a confiscation we
+              can rebuild\", with the real vault unspent);
+   :SPENT     no vault among the newest *VAULT-WALK-MAX* is unspent: QBU is the latest, its vault
+              spent (a rotation, a confiscation, or theft)."
+  (let ((qbs (record-updates-of rec :quorum-begin)))   ; newest first
+    (cond ((null qbs) (values nil nil nil))
+          ((null (node-chain-fn node)) (values (first qbs) :named nil))
+          (t (loop for qbu in qbs for i from 0 below *vault-walk-max*
+                   for o = (op:update-op qbu)
+                   when (vault-unspent-p node (vault-rung node o) (op:field o :new-outpoint-vout))
+                     return (values qbu (if (zerop i) :named :never-confirmed) (subseq qbs 0 i))
+                   finally (return (values (first qbs) :spent nil)))))))
+
+(defun %disputed-reserves (node rec &key (resolve t))
   (let* ((open (record-latest rec :ledger-open))
          (operator (and open (op:field (op:update-op open) :operator-id)))
-         (qbu (record-latest rec :quorum-begin))
-         (qb (and qbu (op:update-op qbu))))
-    (unless qb (fail "no QuorumBegin"))
-    (multiple-value-bind (txid sats) (vault-rung node qb)
+         (latest (record-latest rec :quorum-begin)))
+    (unless latest (fail "no QuorumBegin"))
+    (multiple-value-bind (qbu status skipped) (if resolve (live-vault-quorum-begin node rec) (values latest :named nil))
+     (let ((qb (op:update-op qbu)))
+      (multiple-value-bind (txid sats) (vault-rung node qb)
       (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
                                  :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
                                  :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")
                                  :network (intern (string-upcase (node-network node)) :keyword))
               txid (op:field qb :new-outpoint-vout) sats operator (op:field qb :collateral-amount)
-              (let ((f (op:field qb :reference-feerate))) (if (and f (plusp f)) f lot:+confiscation-default-feerate+))))))
+              (let ((f (op:field qb :reference-feerate))) (if (and f (plusp f)) f lot:+confiscation-default-feerate+))
+              status skipped))))))
 
 (defvar *vault-rungs* (make-hash-table :test #'equalp :synchronized t)
   "rung-0 txid -> (txid sats): which rung of a fee ladder confirmed (DEP-03), once seen confirmed.")
@@ -7358,7 +7409,7 @@
             (let ((old-expiry (lg:ledger-quorum-expiry (record-ledger view))))
               (unless (rung-sign-policy-allows-p (up:update-block-height qu) old-expiry *cosign-post-expiry-establishment*)
                 (fail "member policy: we do not sign the rungs of a rotation past quorum_expiry ~a" old-expiry)))
-            (multiple-value-bind (cur) (disputed-reserves node view)
+            (multiple-value-bind (cur) (named-reserves node view)
               (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the spent vault"))
               (unless (eql tier-index (rung-tier-index cur (btx:tx-locktime (first proposed)) (up:update-block-height qu)))
                 (fail "tier_index is not the rungs' tier"))

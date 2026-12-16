@@ -4267,6 +4267,59 @@
       ;; positive control: the same d, the relays healthy
       (check-equal "positive control: shown current, d disputes the lapsed quorum" (nd:dispute-expired-quorums d :grace 3) (list id)))))
 
+;;; C3 (signet B, H, J, D): a rotating QuorumBegin whose rungs never confirmed named a vault that never
+;;; existed; read as "spent", the disputes stuck on "reserves spent, but not by a confiscation we can
+;;; rebuild" with the real vault unspent.  Which vault the ledger names then is open (P1); that an
+;;; outpoint that never existed is not spent is not.
+(with-gate ("C3: a QuorumBegin whose rungs never confirmed names no spent vault; the dispute targets the unspent one")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111181) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (b (nd:make-node :priv (tk 22222222222222222282) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333383) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444484) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:c3" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (unspent (make-hash-table :test #'equalp)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "c3f0")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+    (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:rotate-vault a la :timeout 20)
+    (nd:begin-quorum a la)
+    (let* ((rb (nd:find-record b id))
+           (qbs (nd::record-updates-of rb :quorum-begin))
+           (qb2 (op:update-op (first qbs))) (qb1 (op:update-op (second qbs)))
+           (rungs (fr:rotation-rungs qb2))
+           (old (list (op:field qb1 :new-outpoint-txid) (op:field qb1 :new-outpoint-vout))))
+      (check-equal "two QuorumBegins, the second rotating over four rungs" (list (length qbs) (length rungs)) '(2 4))
+      (setf (nd::node-chain-fn b) (lambda (txid vout &optional (mempool t)) (declare (ignore mempool))
+                                    (gethash (list txid vout) unspent)))
+      (flet ((resolved () (multiple-value-list (nd::disputed-reserves b rb))))
+        ;; never confirmed: the old vault is unspent, so no rung exists
+        (setf (gethash old unspent) (list :value-sats 39000 :confirmations 10))
+        (let ((r (resolved)))
+          (check-equal "status: the rungs never confirmed" (eighth r) :never-confirmed)
+          (check-equal "the QuorumBegin skipped is the rotating one" (mapcar #'up:update-seq (ninth r)) (list (up:update-seq (first qbs))))
+          (check-bytes "the vault is the one that exists: the previous QuorumBegin's" (second r) (first old))
+          (check-equal "at its vout" (third r) (second old))
+          (check-equal "and its script is the previous quorum's (members)" (rs:reserves-members (first r)) (op:field qb1 :quorum-members))
+          (check "which is not spent" (not (nd::vault-spent-p b (second r) (third r))))
+          (check-bytes "the ledger still NAMES rung 0 (named-reserves; P1 open)" (second (multiple-value-list (nd::named-reserves b rb))) (first rungs))
+          (check "negative control: the old reading of the named vault is 'spent'"
+                 (nd::vault-spent-p b (first rungs) 0)))
+        ;; positive control: rung 1 confirmed (the old vault is spent by it)
+        (remhash old unspent)
+        (setf (gethash (list (second rungs) 0) unspent) (list :value-sats 38500 :confirmations 3))
+        (let ((r (resolved)))
+          (check-equal "a confirmed rung: the named vault" (eighth r) :named)
+          (check-bytes "rung 1's output" (second r) (second rungs))
+          (check-equal "at the chain's amount" (fourth r) 38500))
+        ;; both gone: spent, as before
+        (clrhash unspent)
+        (clrhash nd::*vault-rungs*)
+        (let ((r (resolved)))
+          (check-equal "no vault unspent: spent" (eighth r) :spent)
+          (check-bytes "named: the latest's rung 0, as before" (second r) (first rungs)))))))
+
 ;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
 ;; 2026-12-12, unexecuted).
 (report)
