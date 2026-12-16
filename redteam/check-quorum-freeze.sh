@@ -42,6 +42,7 @@ RLOG="$CLD_ROOT/$R/node.log"
 cleanup() {
   cld_running $OP || start_cld $OP >/dev/null 2>&1
   [ $MODE = rust ] || return 0
+  "$CLD_SRC/devnet/regtest-net.sh" ticker start
   for n in "${CL[@]}"; do cld_ctl $n "(:adversary :set :withhold-reveal nil)" >/dev/null 2>&1; done
   stop_ref $R >/dev/null 2>&1; start_ref $R >/dev/null 2>&1
 }
@@ -75,8 +76,14 @@ for i in $(seq 1 $((WAIT / 5))); do
 done
 [ -n "$CONF" ] || invalid "proves nothing: the expired vault was not confiscated within ${WAIT}s"
 echo "== confiscation $CONF; waiting for a winner"
-# The lone revealer claims once the others' reveals are overdue (72 blocks).
-[ $MODE = rust ] && for i in $(seq 1 8); do mine 10 >/dev/null; sleep 5; done
+# The lone revealer claims once the others' reveals are overdue (72 blocks), with a subset claim the
+# recovery voters attest over several of its passes: minutes.  The ticker stands still meanwhile: with
+# it the chain reached round 2's arm window about 150 blocks on in ten minutes, the cl members revealed
+# there (the switch withholds round 1's), and one of them won (1216-smoke2: cld1887, INVALID).
+if [ $MODE = rust ]; then
+  "$CLD_SRC/devnet/regtest-net.sh" ticker stop
+  for i in $(seq 1 8); do mine 10 >/dev/null; sleep 5; done
+fi
 # acquired NODE KEY16 — the state of KEY16's fork of L, as NODE holds it: (:OPERATOR "key" :SEQ n :STATE :S
 acquired() { cld_ctl $1 "(:forks :ledger \"$L\")" 2>/dev/null | grep -oE "\(:OPERATOR \"$2\" :SEQ [0-9]+ :STATE :[A-Z]+" | head -1; }
 # verdict — quorum-freeze-verdict.lisp on M1's replica; "WAIT ..." while the rotation is not recorded there.
@@ -103,6 +110,7 @@ for i in $(seq 1 $((WAIT / 5))); do
   [ $((i % 6)) -eq 0 ] && mine 1 >/dev/null; sleep 5
 done
 [ -n "$WIN" ] || invalid "proves nothing: no member won $L's lottery within ${WAIT}s"
+[ $MODE = rust ] && "$CLD_SRC/devnet/regtest-net.sh" ticker start
 [ $MODE = rust ] && [ "$WIN" != "$R" ] && invalid "$WIN won the lottery, not $R: this mode is about a Rust winner"
 WK=$(pubkey_of $WIN)
 echo "== $WIN won by block $WON_AT; it owes a rotation $OWED blocks after its DisputeAcquire"
