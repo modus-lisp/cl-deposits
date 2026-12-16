@@ -1007,9 +1007,11 @@
             (note-acquisition node id "collecting consents for its new quorum (due by block ~a)" (acquisition-deadline fork)))
           (stage-quorum node fork *acquisition-consent-margin* sats)
           (setf plan (plan-acquisition node fork claim claim sats)))
-        (let ((p (settled-plan node plan)))
-          (unless (eq p plan) (setf plan (save-acquisition-plan node id p)))))
-    (let ((vault (plan-vault node plan)) (lapsed (<= (getf plan :expiry) (height node))) (want (acquisition-min-confs node)))
+        ;; Acted on, and not saved over the plans that outbid it: a reorganisation may yet confirm one
+        ;; of those in its place, and only its plan says whose vault that one funds.
+        (setf plan (settled-plan node plan)))
+    (let* ((vault (plan-vault node plan)) (want (acquisition-min-confs node))
+           (lapsed (and (<= (getf plan :expiry) (height node)) (or (null vault) (>= (third vault) want)))))
       (when lapsed
         ;; Its quorum lapsed before its QuorumBegin was recorded.  A vault that stands is moved through its
         ;; own tiers into a fresh quorum's; a spend that never confirmed is outbid by one into it.
