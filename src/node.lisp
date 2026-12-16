@@ -8891,12 +8891,39 @@
       ;; operator chain that carries on past it carries the fault itself (a colluding majority's
       ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
       ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
-      (let ((fork-points (loop for op being the hash-keys of by-operator using (hash-value mine)
-                               for e = (find :dispute-enter mine :key #'op:update-type)
-                               when (and op e) collect (op:field (op:update-op e) :last-valid-sequence))))
-        (when fork-points
-          (let ((last-fork (reduce #'max fork-points)))
-            (setf chain (or (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
+      ;; A seated member's entry names the fork point; a stranger's, only when no member entered.
+      (let* ((entries (loop for op being the hash-keys of by-operator using (hash-value mine)
+                            for e = (find :dispute-enter mine :key #'op:update-type)
+                            when (and op e) collect e))
+             (lvs-of (lambda (e) (op:field (op:update-op e) :last-valid-sequence)))
+             (deciding (or (remove-if-not (lambda (e) (custody-seated-p custody updates e (funcall lvs-of e))) entries) entries)))
+        (when deciding
+          (let* ((last-fork (reduce #'max deciding :key lvs-of))
+                 ;; The chain is the one the dispute forked from: back by hash links from the
+                 ;; update the entries at the last fork point chain to.  Walking forward from the
+                 ;; LedgerOpen stopped at the first sequence with two updates, so the accused
+                 ;; voided an honest confiscation after the fact by signing a second update below
+                 ;; the fork point (vector confiscation_sibling.txt).  With no entry naming a
+                 ;; chain update, or entries naming different ones, the forward walk stands.
+                 (named (remove-duplicates
+                         (loop for e in deciding
+                               for at = (and (= (funcall lvs-of e) last-fork)
+                                             (find (up:update-prev-hash e) (gethash last-fork at-seq) :test #'equalp :key #'up:chain-hash))
+                               when at collect at)
+                         :test #'equalp :key #'up:chain-hash))
+                 (back (and (= (length named) 1)
+                            (loop with tip = (first named) with out = (list (first named))
+                                  until (zerop (up:update-seq tip))
+                                  do (let ((prev (find (up:update-prev-hash tip) (gethash (1- (up:update-seq tip)) at-seq)
+                                                       :test #'equalp :key #'up:chain-hash)))
+                                       (unless prev (return nil))
+                                       (setf tip prev) (push prev out))
+                                  finally (return (and (equalp (up:chain-hash tip) (up:chain-hash open)) (reverse out)))))))
+            ;; DEP-06 §Authorised confiscation: the base ends at the dispute's last fork point.  An
+            ;; operator chain that carries on past it carries the fault itself (a colluding majority's
+            ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
+            ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
+            (setf chain (or back (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
       (setf base chain))                                  ; newest first
     (let* ((s (%make-node :pubkey (let ((k (make-array 33 :element-type '(unsigned-byte 8))))
                                     (setf (aref k 0) 2) (loop for i from 1 below 33 do (setf (aref k i) (random 256))) k)
