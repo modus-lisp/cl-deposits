@@ -4375,7 +4375,32 @@
         ;; three TransferLocks to us behind our hash sit under the ledger's tag, none on its chain
         (let ((wal (nd:make-wallet :priv (tk 5151515151515151) :bus (relay forged))))
           (check "the ledger verifies" (nd:wallet-ledger wal id))
-          (check "a forged lock is no lock to reveal against" (null (nd:wallet-verified-lock wal id hash us))))
+          (check "a forged lock is no lock to reveal against" (null (nd:wallet-verified-lock wal id hash us)))
+          ;; DEP-10: a funding address is taken only from an offer a seated member cosigned
+          (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
+                (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
+            (flet ((offer (by signed shown &optional (operator op33))
+                     (let ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
+                           (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6)))
+                       (w:json-object "offer_id" (u:bytes->hex offer-id) "operator_id" (u:bytes->hex operator)
+                                      "funding_address" shown "deadline_block" 400
+                                      "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey by))
+                                      "cosigner_ledger_hash" (u:bytes->hex mh)
+                                      "cosign_signature"
+                                      (u:bytes->hex
+                                       (secp:schnorr-sign by (lg:offer-cosign-digest id offer-id (op:deposit-id (nd::wallet-descriptor wal))
+                                                                                         op33 signed 400 mh)
+                                                             (nd::random-aux)))))))
+              (check "an offer a member cosigned is taken" (eq t (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund"))))
+              (check-signals "not with the address swapped after the member signed" error
+                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qthief")))
+              (check-signals "nor one a stranger cosigned" error
+                             (nd::wallet-check-offer wal id (offer (tk 6666666666666666) "bcrt1qthief" "bcrt1qthief")))
+              (check-signals "nor one that names another operator" error
+                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund" (up:compressed-pubkey (tk 6666666666666666)))))
+              (check-signals "nor one with no cosignature" error
+                             (nd::wallet-check-offer wal id (w:json-object "operator_id" (u:bytes->hex op33)
+                                                                           "funding_address" "bcrt1qthief" "deadline_block" 400))))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator
