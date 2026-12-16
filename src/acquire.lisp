@@ -578,7 +578,7 @@
   "What CONF left unpaid of the migration REC's unresolved DormancyAccept waits for: a residue item as
    RESIDUE-OWED gives, NIL for none; second value why when we cannot say yet: the source's updates are not
    found, or our chain is not read.  OWN-ONLY: from the ObligationRecords on REC's own chain, with no look at the relays."
-  (let* ((l (record-ledger rec)) (a (lg:ledger-dormancy-accept l)) (id (record-id-hex rec)))
+  (let* ((l (record-ledger rec)) (a (lg:accept-taken-over l)) (id (record-id-hex rec)))
     (when (and a (not (getf a :resolved)))
       (flet ((recorded (updates)
                (dolist (u updates)

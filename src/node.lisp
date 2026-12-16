@@ -11283,7 +11283,7 @@
                  (let* ((history nil)   ; the whole chain, built only when a candidate needs a proof
                         (au (record-latest rec :dispute-acquire))
                         (conf (and au (ignore-errors (residue-confiscation node rec au))))
-                        (a (lg:ledger-dormancy-accept l))
+                        (a (lg:accept-taken-over l))
                         (candidates '()))
                    (when (and au conf)
                      (when (and a (not (getf a :resolved)) (getf a :source))
