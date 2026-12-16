@@ -147,6 +147,8 @@
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (71 :transfer-complete
      (:transfer-id 220 :bytes32) (:script-witness 224 :witness)
+     ;; DEP-07 (yield-evidence-v9): what the operator collects of the fee the lock declares; absent = all of it
+     (:fee 12 :u64 :optional)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional)
      (:dest-balance-after 227 :u64 :optional) (:dest-locked-after 229 :u64 :optional))
     (72 :transfer-fail

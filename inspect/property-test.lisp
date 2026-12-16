@@ -160,6 +160,31 @@
       (check "a deposit closed and opened again remembers its live nonces"
              (and (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 10) (not (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 91)))))))
 
+(with-gate ("DEP-07: the operator collects a transfer's fee, up to what the sender declared (yield-evidence-v9)")
+  (flet ((after (ruleset fee &key fail)      ; a transfer of 600 declaring 50, from a deposit of 1000 whose fixed fee is 80
+           (let ((l (lg:make-ledger)) (d (op:deposit-id "q")) (e (op:deposit-id "r")) (pre (rbytes 32)) (tid (rbytes 32)) (lg::*block-height* 10)
+                 (lg::*check-balance-commitments* nil))
+             (flet ((ap (&rest o) (lg:apply-operation l o)))
+               (ap :type :ledger-open :operator-id (up:compressed-pubkey (tk 7)) :reserves-id "g" :genesis-block 0 :reserves-amount 2000 :collateral-amount 0)
+               (setf (lg::ledger-active-ruleset l) ruleset)
+               (dolist (x (list (cons d "q") (cons e "r")))
+                 (ap :type :deposit-open :deposit-id (car x) :descriptor (cdr x) :receive-requires-sig nil :transfer-fees (op:make-transfer-fees :fixed-msats 80 :rate-bps 0)))
+               (ap :type :onchain-credit :txid (rbytes 32) :vout 0 :deposit-id d :amount 1000 :funding-address "x")
+               (ap :type :transfer-lock :transfer-nonce (rbytes 32) :source-deposit-id d :destination-deposit-id e :amount 600 :fee 50
+                   :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 pre))) :timeout-height 5 :transfer-id tid :nonce 1 :expiry 90 :witness '())
+               (if fail
+                   (ap :type :transfer-fail :transfer-id tid :block-hash (rbytes 32) :reason 1)
+                   (apply #'ap :type :transfer-complete :transfer-id tid :script-witness (list pre) (when fee (list :fee fee))))
+               (list (lg:deposit-balance (lg:find-deposit l d)) (lg:deposit-locked-balance (lg:find-deposit l d))
+                     (lg:deposit-balance (lg:find-deposit l e)) (lg:ledger-fees-accumulated l))))))
+    (check-equal "none named: the whole declared fee leaves the sender" (after "yield-evidence-v9" nil) '(350 0 600 50))
+    (check-equal "less: the rest is released" (after "yield-evidence-v9" 20) '(380 0 600 20))
+    (check-equal "none" (after "yield-evidence-v9" 0) '(400 0 600 0))
+    (check-signals "more than declared is refused" lg:ledger-error (after "yield-evidence-v9" 51))
+    (check-equal "a failed transfer pays its fixed fee, up to the declared" (after "yield-evidence-v9" nil :fail t) '(950 0 0 50))
+    (check-equal "an earlier ruleset books it and leaves it with the sender, as recorded ledgers have it" (after "strict-lottery-v8" nil) '(400 0 600 50))
+    (check-signals "and knows no collected fee" lg:ledger-error (after "strict-lottery-v8" 20))))
+
 (with-gate ("property: replay is deterministic and errors leave state untouched")
   (let ((bad 0))
     (dotimes (run 20)

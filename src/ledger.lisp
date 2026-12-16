@@ -65,7 +65,7 @@
     ;; (DEP-06 "What a yield must say"; vector yield_evidence.json).
     ("yield-evidence-v9" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
      :grounded-arms :strict-lottery :fraud-survives-rotation :acquire-on-confirm
-     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence))
+     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence :transfer-fee-paid))
   "DEP-18: the gated rules each ruleset adds to the intrinsic ones.")
 
 (defun ruleset-rule-p (ruleset rule)
@@ -394,10 +394,12 @@
 (defun %fulfill (d amount)
   (%unlock d amount)
   (setf (deposit-balance d) (max 0 (- (deposit-balance d) amount))))
-(defun %charge-fixed (ledger d)
+(defun %charge-fixed (ledger d &optional declared)
   "On a failed lock the deposit pays its fixed transfer fee, capped at what it has available: what
-   its other locks reserve is promised to their recipients (DEP-07 §Fee on Failure)."
-  (let ((charged (min (op:transfer-fees-fixed-msats (deposit-transfer-fees d)) (deposit-available-balance d))))
+   its other locks reserve is promised to their recipients (DEP-07 §Fee on Failure).  DECLARED, the
+   fee a transfer's sender signed, caps it too."
+  (let ((charged (min (op:transfer-fees-fixed-msats (deposit-transfer-fees d)) (deposit-available-balance d)
+                      (or declared most-positive-fixnum))))
     (decf (deposit-balance d) charged)
     (incf (ledger-fees-accumulated ledger) charged)))
 (defvar *block-height* 0 "The block height of the update being applied (for descriptor snapshots).")
@@ -1402,14 +1404,21 @@
            (fail :transfer-complete "script_witness does not satisfy the lock's completion script"))
          (remhash (f :transfer-id) (ledger-pending-transfers ledger))
          (when p
-           (let ((src (gethash (getf p :source) (ledger-deposits ledger)))
-                 (dst (gethash (getf p :destination) (ledger-deposits ledger)))
-                 (total (+ (getf p :amount) (getf p :fee))))
+           ;; DEP-07 (a rule of yield-evidence-v9): the operator collects up to the fee the sender
+           ;; declared in its signed TransferLock, out of the sender's balance; the rest is released.
+           ;; Before it the whole fee was booked and left in the sender's balance.
+           (let* ((src (gethash (getf p :source) (ledger-deposits ledger)))
+                  (dst (gethash (getf p :destination) (ledger-deposits ledger)))
+                  (paid (ruleset-rule-p (ledger-active-ruleset ledger) :transfer-fee-paid))
+                  (fee (or (f :fee) (getf p :fee))))
+             (when (and (f :fee) (not paid)) (fail :transfer-complete "this ruleset has no collected fee"))
+             (when (> fee (getf p :fee))
+               (fail :transfer-complete (format nil "collects a fee of ~a, the sender declared ~a" fee (getf p :fee))))
              (when src
-               (%unlock src total)
-               (setf (deposit-balance src) (max 0 (- (deposit-balance src) (getf p :amount)))))
+               (%unlock src (+ (getf p :amount) (getf p :fee)))
+               (setf (deposit-balance src) (max 0 (- (deposit-balance src) (getf p :amount) (if paid fee 0)))))
              (when dst (%credit dst (getf p :amount)))
-             (incf (ledger-fees-accumulated ledger) (getf p :fee))))))
+             (incf (ledger-fees-accumulated ledger) fee)))))
       (:transfer-fail
        (let ((p (gethash (f :transfer-id) (ledger-pending-transfers ledger))))
          (unless p (fail :transfer-fail "no such pending transfer"))
@@ -1420,7 +1429,8 @@
            (let ((src (gethash (getf p :source) (ledger-deposits ledger))))
              (when src
                (%unlock src (+ (getf p :amount) (getf p :fee)))
-               (%charge-fixed ledger src))))))
+               (%charge-fixed ledger src (when (ruleset-rule-p (ledger-active-ruleset ledger) :transfer-fee-paid)
+                                           (getf p :fee))))))))
       (:delivery-embed nil)
       ;; DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
       (:quorum-challenge nil)

@@ -5692,6 +5692,8 @@
                              :script-witness (list (hex->bytes (or (w:jget params "preimage") (w:jget params "scalar") (fail "preimage required")))))))
                 (pending (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers (record-ledger rec)))))
            (unless pending (fail "no such transfer"))
+           ;; whoever holds the preimage sends this; what the operator collects is not theirs to say
+           (remf o :fee)
            (unless (lg:completion-satisfied-p (getf pending :completion-script) (op:field o :script-witness)
                                                :transfer-id (op:field o :transfer-id) :height (height node))
              (fail "completion script not satisfied"))
