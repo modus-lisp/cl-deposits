@@ -284,6 +284,20 @@
                (funcall mk (nd:node-pubkey op) (nd::node-priv op) 2 (up:update-prev-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)"))))
           (try "nor one at the fork point"
                (funcall mk (nd:node-pubkey op) (nd::node-priv op) lvs (up:update-prev-hash (nd::record-update-at rec lvs)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)"))))
+          ;; a node that holds no replica reads another ledger's chain, never the set under its tag
+          (setf (bus:mock-bus-events bus) (copy-list saved))
+          (let ((fresh (nd:make-node :priv (tk 424242424242424251) :bus bus))
+                (theirs (funcall mk me k 3 (up:chain-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(z)")))))
+            (funcall pub theirs)
+            (check "the relay holds the stranger's update under the ledger's tag"
+                   (find me (nd::ledger-updates-from-relays fresh id) :key #'up:update-operator-id :test #'equalp))
+            (check "a ledger not held is read as its chain: the stranger's update is no part of it"
+                   (let ((h (nd::receiver-history fresh id)))
+                     (and h (notany (lambda (u) (equalp (up:update-operator-id u) me)) h))))
+            ;; a junk-signed update naming the operator at a huge sequence is not the relay's tip
+            (let ((before (nd::relay-tip-seq fresh id (nd:node-pubkey op))))
+              (funcall pub (funcall mk (nd:node-pubkey op) nil 5000000 (u:sha256 (hx "cc")) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")) :junk t))
+              (check-equal "a junk-signed update at a huge sequence does not move the relay's tip" (nd::relay-tip-seq fresh id (nd:node-pubkey op)) before)))
           (setf (bus:mock-bus-events bus) saved)
           (check "the whole-ledger relay read returns no update whose signature does not verify"
                  (progn (funcall pub (funcall mk (nd:node-pubkey op) nil 2 (up:update-prev-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")) :junk t))
