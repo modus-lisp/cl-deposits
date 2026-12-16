@@ -181,7 +181,7 @@
                  "custodians" (map 'vector (lambda (u) (sd-hex (up:update-operator-id u))) (reverse (nd::record-updates-of (base next w) :dispute-acquire)))
                  "acquires" (map 'vector #'up:update-seq (reverse (nd::record-updates-of (base next w) :dispute-acquire)))
                  "quorum_begins" (vector (up:update-seq qb1) (up:update-seq qb))
-                 "dispute" (apply #'w:json-object facts)
+                 "dispute" (let ((d (apply #'w:json-object facts))) (setf (gethash "respectful" d) nil) d)   ; NIL is JSON false
                  "updates" (map 'vector (lambda (u) (sd-hex (up:encode-update u))) *sd-updates*)
                  "txs" (sd-txs w)))
       (format t "~&wrote ~a updates~%" (length *sd-updates*)))))
