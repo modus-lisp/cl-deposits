@@ -194,7 +194,9 @@
 
 (defun equivocation-pair-p (ours update)
   "OURS (an update we hold) and UPDATE are the operator double-signing one slot: same ledger,
-   sequence and operator, different content, and BOTH operator signatures verify.  An update whose
+   sequence and operator, different operator digests, and BOTH operator signatures verify.  Not
+   different content hashes: those cover each cosignature's member_ledger_hash and the operator's
+   signature does not, so anyone can alter one in a copy of an honest update.  An update whose
    signature fails is no one's, never one side of an equivocation (DEP-06, vector
    equivocation_detect.json): deposits-rust took a forged sibling under the operator's key for
    one, disputed an honest ledger and stopped cosigning it (regtest 1213-200635, invalid-branch).
@@ -202,14 +204,14 @@
   (and (equalp (up:update-ledger-id ours) (up:update-ledger-id update))
        (= (up:update-seq ours) (up:update-seq update))
        (equalp (up:update-operator-id ours) (up:update-operator-id update))
-       (not (equalp (up:content-hash ours) (up:content-hash update)))
+       (not (equalp (up:operator-digest ours) (up:operator-digest update)))
        (up:verify-operator-signature ours)
        (up:verify-operator-signature update)
        t))
 
 (defun verify-equivocation (proof history &key (prefix-ledger-fn #'lg:replay))
-  "Two updates, same ledger / sequence / operator, both validly signed, different
-   content, and both bound to the ledger through HISTORY (its chain): a pair of
+  "Two updates, same ledger / sequence / operator, both validly signed, two statements
+   (different operator digests: see EQUIVOCATION-PAIR-P), and both bound to the ledger through HISTORY (its chain): a pair of
    the operator's honest updates from two of its ledgers, one relabelled, is not
    an equivocation.  PREFIX-LEDGER-FN builds the ledger the operator is read from, as
    for VERIFY-NON-CONFORMING-UPDATE: a node passes its checkpointed one, so judging an
@@ -223,7 +225,8 @@
               ((not (equalp (up:update-operator-id a) (up:update-operator-id b))) (values nil "operators differ"))
               ((not (string= (bytes->hex (up:update-operator-id a)) (getf proof :accused))) (values nil "accused is not the signer"))
               ((not (string= (bytes->hex (up:update-ledger-id a)) (getf proof :ledger-id))) (values nil "ledger id mismatch"))
-              ((equalp (up:content-hash a) (up:content-hash b)) (values nil "same content: not an equivocation"))
+              ((equalp (up:operator-digest a) (up:operator-digest b))
+               (values nil "one operator digest: the operator signed one statement, not an equivocation"))
               ((not (and (up:verify-operator-signature a) (up:verify-operator-signature b))) (values nil "a signature does not verify"))
               ((not (accused-operates-p (getf proof :accused) history (up:update-seq a) prefix-ledger-fn))
                (values nil "the accused does not operate the ledger at that sequence"))
@@ -1324,7 +1327,8 @@
               ;; content hashes of the member's ledger at and after the embed
               (later (mapcar #'up:content-hash (remove-if (lambda (u) (< (up:update-seq u) (up:update-seq embed-update))) member-history)))
               (link (find-if (lambda (u) (some (lambda (c) (and (equalp (up:cosig-pubkey c) member)
-                                                               (member (up:cosig-member-ledger-hash c) later :test #'equalp)))
+                                                               (member (up:cosig-member-ledger-hash c) later :test #'equalp)
+                                                               (up:verify-cosignature u c)))
                                                (up:update-cosignatures u)))
                              operator-history))
               (deadline (+ embed-height service-response-blocks))
@@ -1362,27 +1366,36 @@
 
 ;;; DEP-03 §Lottery: the keys a dispute's grounds convict never win its lottery.
 
-(defun witness-signer-keys (tx)
-  "The x-only keys of TX's tapscript witnesses that carry a 64-byte signature, in each input's leaf
-   (keys in script order, signatures in reverse stack order, as a CHECKSIG/CHECKSIGADD leaf takes
-   them).  Used only on a spend whose proof has already verified, so the signatures are not
-   checked again here."
-  (loop for stack in (btx:tx-witnesses tx)
-        for n = (length stack)
-        when (>= n 3)
-          append (let* ((leaf (nth (- n 2) stack))
-                        (keys (loop with i = 0 while (< i (length leaf))
-                                    for op = (aref leaf i)
-                                    if (and (= op 32) (<= (+ i 33) (length leaf)))
-                                      collect (subseq leaf (1+ i) (+ i 33)) and do (incf i 33)
-                                    else do (incf i)))
-                        (sigs (reverse (subseq stack 0 (- n 2)))))
-                   (loop for k in keys for sig in sigs when (= (length sig) 64) collect k))))
+(defun witness-signer-keys (tx prevouts)
+  "The x-only keys whose signatures in TX's tapscript witnesses verify, in each input's leaf (keys in
+   script order, signatures in reverse stack order, as a CHECKSIG/CHECKSIGADD leaf takes them), over
+   the script-path sighash with PREVOUTS (PARSE-PREVOUTS of the evidence's).  A txid commits to no
+   witness: anyone can fill a key's empty slot in a copy of the spend, and only the signature says
+   the key signed it."
+  (when (= (length prevouts) (length (btx:tx-inputs tx)))
+    (loop for stack in (btx:tx-witnesses tx)
+          for idx from 0
+          for n = (length stack)
+          when (>= n 3)
+            append (let* ((leaf (nth (- n 2) stack))
+                          (keys (loop with i = 0 while (< i (length leaf))
+                                      for op = (aref leaf i)
+                                      if (and (= op 32) (<= (+ i 33) (length leaf)))
+                                        collect (subseq leaf (1+ i) (+ i 33)) and do (incf i 33)
+                                      else do (incf i)))
+                          (sigs (reverse (subseq stack 0 (- n 2))))
+                          (msg (rot:tier-sighash tx idx prevouts leaf)))
+                     ;; 64 bytes: the default hash type, the only one a vault's signers use
+                     (loop for k in keys for sig in sigs
+                           when (and (= (length sig) 64) (ignore-errors (schnorr:schnorr-verify k msg sig))) collect k)))))
 
 (defun update-signer-keys (update)
-  "The x-only keys that signed UPDATE: its operator and every cosigner."
+  "The x-only keys that signed UPDATE: its operator and every cosigner whose cosignature verifies.
+   The operator's signature does not cover the pubkey beside a cosignature: a copy could name an
+   honest armer there."
   (cons (up:x-only (up:update-operator-id update))
-        (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures update))))
+        (loop for c in (up:update-cosignatures update)
+              when (ignore-errors (up:verify-cosignature update c)) collect (up:x-only (up:cosig-pubkey c)))))
 
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence (DEP-03 §Lottery): its accused, plus the
@@ -1399,5 +1412,6 @@
                         (b (update-signer-keys (up:decode-update (hex->bytes (e proof :update-b-hex))))))
                     (intersection a b :test #'equalp)))
                  (:unauthorized-vault-spend
-                  (witness-signer-keys (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))))))))
+                  (witness-signer-keys (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))
+                                       (parse-prevouts (e proof :prevouts))))))))
     (remove-duplicates (remove nil (cons accused more)) :test #'equalp)))

@@ -201,6 +201,25 @@
              (proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u1 u2)))
         (check "equivocation proof verifies" (fr:verify-equivocation proof (reverse (nd:record-history la))))
         (check "a same-content pair is not an equivocation" (not (fr:verify-equivocation (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u1 u1) (reverse (nd:record-history la)))))
+        ;; The operator's signature covers the cosignatures' bytes, not the member_ledger_hash beside
+        ;; each: anyone can alter one in a copy of an honest update.
+        (let* ((ours (find-if #'up:update-cosignatures (nd:record-history la)))
+               (copy (up:decode-update (up:encode-update ours)))
+               (history (reverse (nd:record-history la)))
+               (accuse (lambda (u v) (fr:verify-equivocation (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) u v) history))))
+          (setf (up:cosig-member-ledger-hash (first (up:update-cosignatures copy))) (u:sha256 (hx "a1")))
+          (check "the copy's operator signature verifies and its content hash differs"
+                 (and (up:verify-operator-signature copy) (not (equalp (up:content-hash copy) (up:content-hash ours)))))
+          (check "an altered copy of an honest update is no equivocation"
+                 (not (or (funcall accuse ours copy) (funcall accuse copy ours))))
+          (check "nor a non-conforming update"
+                 (not (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) copy) history)))
+          (check "nor a non-conforming cosignature of its cosigner or its operator"
+                 (notany (lambda (who) (fr:verify-non-conforming-cosignature
+                                        (fr:make-non-conforming-cosignature-proof who (u:sha256 (hx "a2")) copy
+                                                                                  (up:update-seq (find :quorum-begin (nd:record-history la) :key (lambda (u) (op:update-type u)))))
+                                        history))
+                         (list (nd:node-pubkey a) (up:cosig-pubkey (first (up:update-cosignatures copy)))))))
         (check-bytes "proof hash survives the JSON round trip" (fr:proof-hash (fr:json->proof (fr:proof->json proof))) (fr:proof-hash proof))
         (check-equal "proof discriminant" (fr:proof-discriminant :equivocation) 8)
         ;; A non-conforming update: crediting beyond... (a DepositClose on a funded deposit)
