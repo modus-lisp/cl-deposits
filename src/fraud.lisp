@@ -13,7 +13,7 @@
                     (#:w #:cl-deposits.wire) (#:cf #:cl-deposits.conformance)
                     (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
-  (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
+  (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p #:effective-quorum-begin-seq #:effective-quorum-begin-update
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:latest-migration #:verify-censorship
@@ -234,15 +234,45 @@
               (t (values t nil))))
     (error (c) (values nil (princ-to-string c)))))
 
+(defun effective-quorum-begin-seq (history at-seq)
+  "DEP-05 §When a rotation takes effect: the sequence of the QuorumBegin in effect after AT-SEQ,
+   read from HISTORY (accepted updates, any order).  Under confirmed-vault-v10 a rotating
+   QuorumBegin is pending until a RotationConfirm names it, and a DisputeAcquire voids what is
+   pending; before it, the latest QuorumBegin.  Agrees with the fold's LEDGER-EFFECTIVE-QB-SEQ
+   (checked against rotation_effect.json); mirrors deposits-rust's effective_quorum_begin_seq."
+  (let ((us (remove-duplicates (sort (remove-if (lambda (u) (> (up:update-seq u) at-seq)) (copy-list history))
+                                     #'< :key #'up:update-seq)
+                               :key #'up:update-seq :from-end t))
+        (ruleset nil) (vault-current nil) (effective nil) (pending '()))
+    (dolist (u us effective)
+      (when (member (ignore-errors (op:update-type u))
+                    '(:ledger-open :quorum-begin :quorum-upgrade :rotation-confirm :dispute-acquire))
+        (let ((o (op:update-op u)))
+          (case (op:operation-type o)
+            (:ledger-open (setf ruleset (op:field o :protocol-version)))
+            (:quorum-begin
+             (if (and (lg:ruleset-rule-p ruleset :confirmed-rotation) vault-current)
+                 (push (list (up:content-hash u) (up:update-seq u) (op:field o :protocol-version)) pending)
+                 (setf effective (up:update-seq u) ruleset (op:field o :protocol-version) vault-current t)))
+            (:rotation-confirm
+             (let ((p (find (op:field o :confirmed-quorum-begin) pending :key #'first :test #'equalp)))
+               (when p (setf effective (second p) ruleset (third p) pending '()))))
+            (:quorum-upgrade (setf ruleset (op:field o :new-protocol-version)))
+            (:dispute-acquire (setf vault-current nil pending '()))))))))
+
+(defun effective-quorum-begin-update (history at-seq)
+  "The QuorumBegin update in effect after AT-SEQ (EFFECTIVE-QUORUM-BEGIN-SEQ), or NIL."
+  (let ((s (effective-quorum-begin-seq history at-seq)))
+    (and s (find s history :key #'up:update-seq))))
+
 (defun verify-quorum-expired (proof history height-of-block)
   "HEIGHT-OF-BLOCK maps a block hash to its confirmed height (or NIL)."
   (let* ((anchor (e proof :anchor-block-hash))
          (height (funcall height-of-block anchor))
          (claimed (e proof :quorum-expiry))
-         (actual (loop for u in history
-                       for o = (op:decode-operation (up:update-message u))
-                       when (eq (op:operation-type o) :quorum-begin) collect (op:field o :quorum-expiry) into xs
-                       finally (return (car (last xs))))))
+         ;; DEP-05: the QuorumBegin in effect (under confirmed-vault-v10 a pending rotation is not)
+         (qbu (effective-quorum-begin-update history (reduce #'max history :key #'up:update-seq :initial-value 0)))
+         (actual (and qbu (op:field (op:update-op qbu) :quorum-expiry))))
     (cond ((null height) (values nil "anchor block not in our chain"))
           ((<= height claimed) (values nil "anchor not past quorum_expiry"))
           ((null actual) (values nil "ledger has no QuorumBegin"))
@@ -433,9 +463,7 @@
                        (eq (op:operation-type qb-op) :quorum-begin)
                        (find-if (lambda (u) (equalp (up:encode-update u) (up:encode-update qb))) chain)
                        (<= (up:update-seq qb) (op:field disc-op :last-valid-sequence))
-                       (notany (lambda (u) (and (< (up:update-seq qb) (up:update-seq u) (1+ (op:field disc-op :last-valid-sequence)))
-                                                (eq (ignore-errors (op:update-type u)) :quorum-begin)))
-                               chain)))
+                       (eql (up:update-seq qb) (effective-quorum-begin-seq chain (op:field disc-op :last-valid-sequence)))))
              (values nil "the QuorumBegin is not the one governing the defrauded ledger at the fault"))
             ((not (member mk (op:field qb-op :quorum-members) :test #'equalp))
              (values nil "the accused held no seat on the defrauded ledger's quorum"))
@@ -693,6 +721,9 @@
              (when (op:field o :service-response-blocks)
                (setf (gethash (op:field o :quorum-member) declared) (op:field o :service-response-blocks))))
             (:quorum-begin (setf members (op:field o :quorum-members)))))))
+    ;; DEP-05: the QuorumBegin in effect at AT-SEQ (a pending rotation's members govern nothing)
+    (let ((eff (effective-quorum-begin-update history at-seq)))
+      (when eff (setf members (op:field (op:update-op eff) :quorum-members))))
     ;; (LOOP's MAXIMIZE over nothing is 0, not NIL: collect first, so none declared is the default.)
     (let ((vs (loop for m in members for v = (gethash m declared) when v collect v)))
       (if vs (reduce #'max vs) +default-service-response-blocks+))))
@@ -978,7 +1009,8 @@
                       (equalp (op:field ao :confiscation-txid) (btx:tx-txid tx))))
             (values nil "acquire_update is not the accused's custody change naming this confiscation")
             (multiple-value-bind (entries credited-p prefix) (obligation-owed history au ev height-of-block)
-              (let* ((vault-qb (find :quorum-begin (reverse prefix) :key (lambda (u) (op:update-type u))))
+              (let* ((vault-qb (or (effective-quorum-begin-update prefix (reduce #'max prefix :key #'up:update-seq :initial-value 0))
+                                   (find :quorum-begin (reverse prefix) :key (lambda (u) (op:update-type u)))))
                      (vo (and vault-qb (op:decode-operation (up:update-message vault-qb))))
                      (in0 (first (btx:tx-inputs tx)))
                      (ah (up:update-block-height au))        ; DEP-02: dated by signed heights

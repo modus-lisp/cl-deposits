@@ -182,7 +182,7 @@
     ;; Read back: the vector folds to what it says (a regenerated vector that drifted fails here).
     (let* ((j (w:parse-json (uiop:read-file-string (vector-path "rotation_effect.json")))) (n 0))
       (dolist (c (coerce (w:jget j "cases") 'list))
-        (let ((l (lg:make-ledger)))
+        (let ((l (lg:make-ledger)) (hist '()))
           (dolist (s (coerce (w:jget c "steps") 'list))
             (incf n)
             (let* ((u (up:decode-update (u:hex->bytes (w:jget s "update")))) (try (lg:copy-ledger l))
@@ -190,6 +190,9 @@
               (check-equal (format nil "vector ~a seq ~a verdict" (w:jget c "name") (up:update-seq u)) verdict (w:jget s "verdict"))
               (when (string= verdict "ok")
                 (setf l try)
+                (push u hist)
+                (check-equal (format nil "vector ~a seq ~a: the history's effective QuorumBegin is the fold's" (w:jget c "name") (up:update-seq u))
+                             (fr:effective-quorum-begin-seq hist (up:update-seq u)) (lg:ledger-effective-qb-seq l))
                 (let ((want (with-output-to-string (o) (re-json-value (re-state l) o)))
                       (got (w:json (w:jget s "state"))))
                   (check (format nil "vector ~a seq ~a state" (w:jget c "name") (up:update-seq u))
