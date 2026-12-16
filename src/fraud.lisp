@@ -297,8 +297,13 @@
    read from HISTORY (accepted updates, any order).  Under confirmed-vault-v10 a rotating
    QuorumBegin is pending until a RotationConfirm names it, and a DisputeAcquire voids what is
    pending; before it, the latest QuorumBegin.  Agrees with the fold's LEDGER-EFFECTIVE-QB-SEQ
-   (checked against rotation_effect.json); mirrors deposits-rust's effective_quorum_begin_seq."
-  (let ((us (remove-duplicates (sort (remove-if (lambda (u) (> (up:update-seq u) at-seq)) (copy-list history))
+   (checked against rotation_effect.json); mirrors deposits-rust's effective_quorum_begin_seq.
+   HISTORY is one chain: a disputant's fork reuses its sequences (CUSTODY-QUORUM-BEGIN-AT leaves
+   them out)."
+  (let ((us (remove-duplicates (sort (remove-if-not (lambda (u) (and (<= (up:update-seq u) at-seq)
+                                                                     (member (ignore-errors (op:update-type u))
+                                                                             '(:ledger-open :quorum-begin :quorum-upgrade :rotation-confirm :dispute-acquire))))
+                                                    (copy-list history))   ; REMOVE may share its tail, and SORT relinks it
                                      #'< :key #'up:update-seq)
                                :key #'up:update-seq :from-end t))
         (ruleset nil) (vault-current nil) (effective nil) (pending '()))

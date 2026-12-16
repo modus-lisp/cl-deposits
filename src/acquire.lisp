@@ -382,7 +382,7 @@
   "(values FORMER OTHERS): whom to ask into the quorum of REC, a ledger we took custody of.  FORMER is
    the quorum it had when the dispute began; OTHERS, shuffled, every other operator of a ledger we hold
    or that the relays advertise.  Never us, nor an operator this ledger was taken from."
-  (let* ((qb (record-latest rec :quorum-begin)) (us (node-pubkey node))
+  (let* ((qb (quorum-begin-in-effect rec (lg:ledger-sequence (record-ledger rec)))) (us (node-pubkey node))
          (deposed (cons (op:field (op:update-op (record-update-at rec 0)) :operator-id)
                         (loop for u in (record-updates-of rec :dispute-acquire) collect (op:field (op:update-op u) :new-custodian))))
          (barred (cons us deposed))
@@ -436,7 +436,7 @@
           for qu = (if held
                        (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin))
                        (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
-                                                   (ignore-errors (relay-updates-of-type node id :quorum-begin)))
+                                                   (copy-list (ignore-errors (relay-updates-of-type node id :quorum-begin))))
                                     #'> :key #'up:update-seq)))
           when qu sum (or (ignore-errors (vault-collateral node operator (op:update-op qu))) 0))))
 

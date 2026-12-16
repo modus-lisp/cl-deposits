@@ -70,7 +70,7 @@
    chain exactly when each, in sequence order, is on the next one's, so the first pair that fails is
    reported, whatever the order the updates came in."
   (let ((arms '()))
-    (dolist (u (sort (remove-if-not (lambda (u) (eq (%op-type u) :dispute-armed)) (ftree-updates tree)) #'%arm-order<))
+    (dolist (u (sort (remove-if-not (lambda (u) (eq (%op-type u) :dispute-armed)) (copy-list (ftree-updates tree))) #'%arm-order<))
       (unless (and arms (find-if (lambda (a) (one-statement-p a u)) arms)) (push u arms)))
     (loop for (b a) on arms
           with found = nil

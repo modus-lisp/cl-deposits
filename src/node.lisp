@@ -2544,10 +2544,10 @@
 
 (defun pool-counted (rec pool)
   "The counted entry among POOL (one disputant's updates of REC's ledger): its enters at or above
-   Q (REC's latest QuorumBegin at or below their highest fork point), COUNTED-ENTRY."
+   Q (REC's QuorumBegin in effect at their highest fork point), COUNTED-ENTRY."
   (let* ((enters (remove-if-not (lambda (u) (eq (%op-type u) :dispute-enter)) pool))
          (top (and enters (reduce #'max enters :key (lambda (u) (op:field (op:update-op u) :last-valid-sequence)))))
-         (q (and top (record-latest rec :quorum-begin :below (1+ top))))
+         (q (and top (quorum-begin-in-effect rec top)))
          (in (remove-if (lambda (u) (and q (< (op:field (op:update-op u) :last-valid-sequence) (up:update-seq q)))) enters)))
     (and in (counted-entry in (lambda (e) (fork-acquired-p pool e))))))
 
@@ -3890,6 +3890,14 @@
          (s (and l (lg:ledger-effective-qb-seq l))))
     (if s (record-update-at rec s) (record-latest rec :quorum-begin :below (1+ (or seq tip))))))
 
+(defun quorum-begin-in-effect (rec seq)
+  "EFFECTIVE-QUORUM-BEGIN, read off REC's own updates where no rotation can be pending (no replay):
+   on a ledger not under confirmed-vault-v10 the latest at or below SEQ is the one in effect."
+  (let ((latest (record-latest rec :quorum-begin :below (1+ seq))))
+    (if (and latest (lg:ruleset-rule-p (lg:ledger-active-ruleset (record-ledger rec)) :confirmed-rotation))
+        (or (effective-quorum-begin rec (min seq (lg:ledger-sequence (record-ledger rec)))) latest)
+        latest)))
+
 (defun pending-rotation-window-open-p (node rec)
   "DEP-05 supersession, member cosign policy: may a new rotating QuorumBegin supersede REC's
    pending ones?  Only once each has had its ladder's window (tip >= h + 6 x rungs), and never once
@@ -4072,27 +4080,21 @@
     (if (and r (not (record-fork-p r))) (reverse (record-history r)) (ledger-updates-from-relays node ledger-id-hex))))
 
 (defun receiver-governing-quorum-begin (node accept-update)
-  "DEP-20 §8.3: the receiver's latest QuorumBegin before ACCEPT-UPDATE, from its history."
-  (let ((qb nil))
-    (dolist (u (receiver-history node (bytes->hex (up:update-ledger-id accept-update))))
-      (when (and (< (up:update-seq u) (up:update-seq accept-update))
-                 (eq (ignore-errors (op:update-type u)) :quorum-begin))
-        (setf qb u)))
+  "DEP-20 §8.3: the receiver's QuorumBegin in effect before ACCEPT-UPDATE, from its history."
+  (let ((qb (fr:effective-quorum-begin-update (receiver-history node (bytes->hex (up:update-ledger-id accept-update)))
+                                              (1- (up:update-seq accept-update)))))
     (or qb (fail "the receiver's ledger has no QuorumBegin before the accept"))))
 
 (defun check-migration-receiver (node o)
   "DEP-20 §8.3 (L4), a source cosigner: the accept is in the receiver's canonical history, the
-   carried QuorumBegin is the receiver's latest (its quorum is current), and that vault is funded
-   and unspent on chain."
+   carried QuorumBegin is the receiver's in effect (its quorum is current; a pending rotation's is
+   not), and that vault is funded and unspent on chain."
   (let* ((au (up:decode-update (op:field o :dormancy-accept)))
          (qu (up:decode-update (or (op:field o :receiver-quorum-begin) (fail "no receiver_quorum_begin"))))
          (qb (op:decode-operation (up:update-message qu)))
          (hist (receiver-history node (bytes->hex (up:update-ledger-id au))))
          (ours (find (up:update-seq au) hist :key #'up:update-seq))
-         (latest-qb (let ((q nil))
-                      (dolist (u hist q)
-                        (when (eq (ignore-errors (op:update-type u)) :quorum-begin)
-                          (setf q u))))))
+         (latest-qb (fr:effective-quorum-begin-update hist (reduce #'max hist :key #'up:update-seq :initial-value 0))))
     (unless (and ours (equalp (up:chain-hash ours) (up:chain-hash au)))
       (fail "the accept is not in the receiver's history"))
     (unless (and latest-qb (equalp (up:chain-hash latest-qb) (up:chain-hash qu)))
@@ -6050,8 +6052,9 @@
         when (and (record-fork-p rec) (string= (record-fork-of rec) id-hex)) collect rec))
 
 (defun latest-quorum-begin-seq (rec)
-  "The sequence of REC's latest QuorumBegin, or 0."
-  (let ((u (record-latest rec :quorum-begin))) (if u (up:update-seq u) 0)))
+  "The sequence of REC's latest QuorumBegin in effect, or 0: a rotation still pending answers no dispute
+   and makes none history (DEP-05 §When a rotation takes effect)."
+  (let ((u (quorum-begin-in-effect rec (lg:ledger-sequence (record-ledger rec))))) (if u (up:update-seq u) 0)))
 
 (defun fork-live-p (node fork)
   "FORK still speaks for its ledger's current dispute: it has custody (ACQUIRE-BINDS-P: the
@@ -6161,7 +6164,7 @@
 (defun note-superseded (node fork)
   "Keep what our FORK, being superseded, still holds (SUPERSEDED-ENTRY), and save it."
   (let* ((enter (fork-op fork :dispute-enter))
-         (q (and enter (record-latest fork :quorum-begin :below (up:update-seq enter))))
+         (q (and enter (quorum-begin-in-effect fork (1- (up:update-seq enter)))))
          (y (nth-value 1 (fork-op fork :dispute-yield)))
          (e (superseded-entry (record-fork-of fork) (fork-pledge-events node fork)
                               :enter-seq (and enter (up:update-seq enter))
@@ -6464,11 +6467,11 @@
 
 (defun fork-acquire-vaults (fork u)
   "The vault the DisputeAcquire U on FORK is judged against: every rung's vault outpoint of the
-   latest QuorumBegin before it not authored by the acquirer (it rotates only after acquiring)."
+   latest QuorumBegin before it not authored by the acquirer (it rotates only after acquiring); while
+   that is a rotation still pending, of the one in effect there and of all pending (SPENDABLE-VAULTS)."
   (let ((q (record-latest fork :quorum-begin :below (up:update-seq u)
                           :test (lambda (q) (not (equalp (up:update-operator-id q) (up:update-operator-id u)))))))
-    (and q (let ((o (op:update-op q)))
-             (mapcar (lambda (r) (list r (op:field o :new-outpoint-vout))) (fr:rotation-rungs o))))))
+    (and q (spendable-vaults (record-updates-of fork :quorum-begin) (quorum-begin-in-effect fork (up:update-seq q)) (up:update-seq q)))))
 
 (defvar *acquire-verdicts* (make-hash-table :test #'equalp :synchronized t)
   "ACQUIRE-KEY -> a final verdict: never re-read.")
@@ -7015,11 +7018,10 @@
 ;;; Mirrors deposits-rust's rotation_order::dispute_scope; vector inspect/vectors/dispute_scope.txt.
 
 (defun dispute-scope-q (base-rec top-lvs)
-  "The sequence of BASE-REC's latest QuorumBegin at or below TOP-LVS, or 0.  Between a DisputeAcquire
+  "The sequence of BASE-REC's QuorumBegin in effect at TOP-LVS, or 0.  Between a DisputeAcquire
    and the custodian's first QuorumBegin, the acquire's: the disputes before it are over."
   (if (and base-rec top-lvs)
-      (loop for type in '(:quorum-begin :dispute-acquire)
-            for u = (record-latest base-rec type :below (1+ top-lvs))
+      (loop for u in (list (quorum-begin-in-effect base-rec top-lvs) (record-latest base-rec :dispute-acquire :below (1+ top-lvs)))
             maximize (if u (up:update-seq u) 0))
       0))
 
@@ -7464,7 +7466,7 @@
    participants sorted by key, EXCLUDED ((entry . reason) ...).  Once the confiscation has
    confirmed in block CONFISCATED-AT, an arm above it does not count (DEP-03 \"When the set
    is final\"): it neither moves E nor joins."
-  (let* ((armers (sort (remove-if (lambda (a) (and confiscated-at (> (fifth a) confiscated-at))) armers)
+  (let* ((armers (sort (remove-if (lambda (a) (and confiscated-at (> (fifth a) confiscated-at))) (copy-list armers))
                        #'bytes< :key #'first))
          (snapshot (reduce #'max armers :key #'fifth :initial-value 0))
          (in '()) (out '()))
@@ -9811,10 +9813,10 @@
 (defun others-binding-acquires (node fork)
   "The binding DisputeAcquires by OTHER participants of the dispute our FORK is in: on the other
    forks of its ledger we hold, after our DisputeEnter, not naming us, judged (ACQUIRE-CONFIRMED-P)
-   against the same vault as ours (the latest QuorumBegin before our DisputeEnter).  A list of
+   against the same vault as ours (the QuorumBegin in effect before our DisputeEnter).  A list of
    (acquirer round claim-txid)."
   (let* ((enter (fork-op fork :dispute-enter))
-         (q (and enter (record-latest fork :quorum-begin :below (up:update-seq enter))))
+         (q (and enter (quorum-begin-in-effect fork (1- (up:update-seq enter)))))
          (ours (and q (first (fr:rotation-rungs (op:update-op q))))))
     (%others-binding-acquires node (record-id-hex fork) (and enter (up:update-seq enter)) ours fork)))
 
@@ -10665,7 +10667,7 @@
           for a = (car (last (sort (remove-if-not (lambda (a) (and (equalp (up:x-only (first a)) (lot:participant-pubkey p))
                                                                   (equalp (second a) (lot:participant-commitment p))
                                                                   (equal (third a) (lot:participant-target p))))
-                                                  arms)
+                                                  (copy-list arms))
                                    #'< :key #'sixth)))
           unless a do (return nil)
           collect (list* (first a) (sixth a)
@@ -10725,13 +10727,14 @@
 
 (defun vault-watch-targets (node)
   "((rec qb-seq txid vout) ...): for every base ledger we hold, the vaults of its latest two
-   QuorumBegins."
+   QuorumBegins, and of any more down to the one in effect: several rotations can be pending above
+   it (confirmed-vault-v10), and it is its vault that holds the reserves."
   (let ((out '()))
     (loop for rec being the hash-values of (node-ledgers node)
           unless (record-fork-p rec)
             do (ignore-errors
                 (let ((qbs (mapcar #'up:update-seq (record-updates-of rec :quorum-begin))))
-                  (dolist (seq (subseq qbs 0 (min 2 (length qbs))))
+                  (dolist (seq (subseq qbs 0 (min (length qbs) (max 2 (1+ (count-if (lambda (s) (> s (latest-quorum-begin-seq rec))) qbs))))))
                     ;; DEP-03 §Fee ladder: output 0 of every rung (only one can confirm)
                     (multiple-value-bind (reserves rungs vout) (fr:spent-vault (spent-vault-updates rec) seq)
                       (when reserves (dolist (txid rungs) (push (list rec seq txid vout) out))))))))

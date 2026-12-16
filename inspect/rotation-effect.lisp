@@ -260,3 +260,91 @@
                    (w:jget c "tip") (w:jget c "depth"))))
         (check-equal (format nil "vector ~a" (w:jget c "name")) (string-downcase (symbol-name got)) (w:jget c "verdict"))))
     (check-equal "rotation_confirm_cosign cases" n 10)))
+
+;;; Who reads the QuorumBegin in effect over a whole ledger's updates, its disputants' forks included:
+;;; the dispute's scope (DEP-03 §"The dispute"), the governing QuorumBegin and the ruleset at a
+;;; sequence, and the vaults a confiscation forked there may spend (DEP-05 "Disputes").
+
+(defun re-ok-chain (name n)
+  "The first N updates of the rotation_effect case NAME (all applied)."
+  (destructuring-bind (name ruleset steps) (find name (re-cases) :key #'first :test #'string=)
+    (declare (ignore name))
+    (subseq (loop for (u verdict) in (re-fold ruleset steps) when (string= verdict "ok") collect u) 0 n)))
+
+(defun re-fork (chain i lvs &optional (length 1))
+  "Disputant I's fork off CHAIN after LVS: its DisputeEnter, then LENGTH - 1 ObligationRecords."
+  (let ((parent (nth lvs chain)))
+    (loop for k from 0 below length
+          for u = (let ((u (up:make-signed-update
+                            :operator-id (re-pub i) :ledger-id (re-lid) :seq (1+ (up:update-seq parent)) :prev-hash (up:chain-hash parent)
+                            :block-height 1400 :block-hash (re-txid "re block 1400")
+                            :message (op:encode-operation
+                                      (if (zerop k)
+                                          (list :type :dispute-enter :last-valid-sequence lvs :reason "fraud")
+                                          (list :type :dispute-yield :lost-to (re-txid (format nil "re fork ~a ~a" i k))))))))
+                    (up:sign-operator u (re-priv i)) u)
+          collect u do (setf parent u))))
+
+(defun re-reader-cases ()
+  (flet ((chain (name n) (re-ok-chain name n)))
+    (list
+     ;; the rotation (seq 13) is pending: Q is seq 4, so a dispute entered before it was recorded counts
+     (let ((c (chain "confirm" 15))) (list "pending" (append c (re-fork c 1 10 2) (re-fork c 2 14)) 14))
+     ;; the same under yield-evidence-v9, where it took effect when recorded: member 1's is an older dispute
+     (let ((c (chain "v9_contrast" 14))) (list "v9_contrast" (append c (re-fork c 1 10 2) (re-fork c 2 13)) 13))
+     ;; confirmed (seq 15) below the highest fork point
+     (let ((c (chain "confirm" 16))) (list "confirmed" (append c (re-fork c 1 10 2) (re-fork c 2 15)) 15))
+     ;; a disputant's fork reuses the sequences of the QuorumBegin and of its RotationConfirm: it hides neither
+     (let ((c (chain "confirm" 16))) (list "fork_over_the_confirm" (append (re-fork c 1 10 5) c (re-fork c 2 15)) 15))
+     ;; two rotations pending: a confiscation may have to follow either's rung
+     (let ((c (chain "supersede" 18))) (list "two_pending" (append (re-fork c 1 13 5) c (re-fork c 2 17)) 17)))))
+
+(defun re-read-ledger (updates seq)
+  "((kept (who . seq)) effective ruleset vaults): what UPDATES say at SEQ."
+  (let* ((custody (nd::custody-of updates)) (chain (remove-if-not (lambda (u) (nd::custody-on-chain-p custody u)) updates))
+         (qb (nd::custody-quorum-begin-at custody updates seq)))
+    (list (mapcar (lambda (u) (u:bytes->hex (up:chain-hash u))) (nd::dispute-scope updates))
+          (up:update-seq qb) (op:field (op:update-op qb) :protocol-version)
+          (mapcar (lambda (v) (format nil "~a:~d" (u:bytes->hex (first v)) (second v))) (nd::spendable-vaults chain qb seq)))))
+
+(with-gate ("DEP-05 §When a rotation takes effect: who reads the one in effect (shared pending_rotation_readers vector)")
+  (let ((cases (loop for (name updates seq) in (re-reader-cases) collect (list name updates seq (re-read-ledger updates seq)))))
+    (flet ((got (name) (fourth (find name cases :key #'first :test #'string=)))
+           (forks (name) (let ((c (find name cases :key #'first :test #'string=)))
+                           (loop for h in (first (fourth c))
+                                 for u = (find h (second c) :key (lambda (u) (u:bytes->hex (up:chain-hash u))) :test #'string=)
+                                 unless (equalp (up:update-operator-id u) (re-pub 0))
+                                   collect (cons (if (equalp (up:update-operator-id u) (re-pub 1)) 1 2) (up:update-seq u))))))
+      (check-equal "pending: seq 4 governs" (second (got "pending")) 4)
+      (check-equal "pending: the dispute entered before the rotation was recorded counts" (forks "pending") '((1 . 11) (1 . 12) (2 . 15)))
+      (check-equal "pending: its vault or either rung of the rotation" (length (fourth (got "pending"))) 3)
+      (check-equal "v9 (control): seq 13 governs" (second (got "v9_contrast")) 13)
+      (check-equal "v9 (control): the earlier dispute is another vault's" (forks "v9_contrast") '((2 . 14)))
+      (check-equal "v9 (control): the rotation's vault alone" (length (fourth (got "v9_contrast"))) 2)
+      (check-equal "confirmed: seq 13 governs" (second (got "confirmed")) 13)
+      (check-equal "confirmed: the earlier dispute is another vault's" (forks "confirmed") '((2 . 16)))
+      (check-equal "a fork over the RotationConfirm's sequence hides nothing" (second (got "fork_over_the_confirm")) 13)
+      (check-equal "and its dispute is another vault's" (forks "fork_over_the_confirm") '((2 . 16)))
+      (check-equal "two pending: seq 4 still governs" (second (got "two_pending")) 4)
+      (check-equal "two pending: five vaults, the one in effect first" (length (fourth (got "two_pending"))) 5))
+    (when (uiop:getenv "CL_DEPOSITS_WRITE_VECTORS")
+      (with-open-file (o (vector-path "pending_rotation_readers.json") :direction :output :if-exists :supersede)
+        (format o "{~%  \"description\": \"DEP-05 When a rotation takes effect (confirmed-vault-v10): what a ledger's updates, its disputants' forks among them and in any order, say while a rotation is pending. Shared by cl-deposits and deposits-rust, generated by cl-deposits (inspect/rotation-effect.lisp with CL_DEPOSITS_WRITE_VECTORS). scope: the chain hashes the current dispute keeps (DEP-03 The dispute), in the order of updates. At sequence at: governing, the QuorumBegin in effect; ruleset, the one it names; vaults, txid (internal byte order):vout, what a confiscation forked there may spend, the vault in effect first.\",~%  \"cases\": [~%")
+        (loop for ((name updates seq (scope governing ruleset vaults)) . more) on cases
+              do (write-string "    " o)
+                 (re-json-value (list (cons "name" name) (cons "at" seq) (cons "governing" governing) (cons "ruleset" ruleset)
+                                      (cons "vaults" (arr vaults)) (cons "scope" (arr scope))
+                                      (cons "updates" (arr (mapcar (lambda (u) (u:bytes->hex (up:encode-update u))) updates))))
+                                o)
+                 (format o "~:[~;,~]~%" more))
+        (format o "  ]~%}~%")))
+    (let ((n 0))
+      (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "pending_rotation_readers.json"))) "cases")
+            for updates = (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (w:jget c "updates"))
+            for want = (list (sort (coerce (w:jget c "scope") 'list) #'string<) (w:jget c "governing") (w:jget c "ruleset") (coerce (w:jget c "vaults") 'list))
+            do (incf n)
+               (loop for (label us) in (list (list "in order" updates) (list "reversed" (reverse updates)))
+                     for got = (re-read-ledger us (w:jget c "at"))
+                     do (setf (first got) (sort (copy-list (first got)) #'string<))
+                        (check-equal (format nil "the file's ~a, ~a" (w:jget c "name") label) got want)))
+      (check-equal "every case is in the file" n (length cases)))))

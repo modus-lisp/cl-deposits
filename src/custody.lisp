@@ -46,10 +46,12 @@
   "The QuorumBegin governing at SEQ: the chain's latest at or below it, never one from before the
    custodian of SEQ acquired the ledger (the confiscation spent that vault).  NIL between a
    DisputeAcquire and the custodian's first QuorumBegin: there is no quorum-gated vault, so nothing
-   to confiscate and no one to vote on it."
-  (let ((span (or (find-if (lambda (s) (<= (span-start s) seq)) custody :from-end t) (first custody))) (best nil))
+   to confiscate and no one to vote on it.  Never a rotation still pending at SEQ (DEP-05 §When a
+   rotation takes effect, confirmed-vault-v10)."
+  (let ((span (or (find-if (lambda (s) (<= (span-start s) seq)) custody :from-end t) (first custody))) (best nil)
+        (effective (fr:effective-quorum-begin-seq (remove-if-not (lambda (u) (custody-on-chain-p custody u)) updates) seq)))
     (dolist (u updates best)
-      (when (and (<= (up:update-seq u) seq) (or (null (span-acquired span)) (> (up:update-seq u) (span-acquired span)))
+      (when (and (<= (up:update-seq u) (min seq (or effective seq))) (or (null (span-acquired span)) (> (up:update-seq u) (span-acquired span)))
                  (eq (%op-type u) :quorum-begin) (span-holds-p span u)
                  (or (null best) (>= (up:update-seq u) (up:update-seq best))))
         (setf best u)))))
@@ -57,6 +59,18 @@
 (defun quorum-begin-vaults (qb)
   "The vault outpoint, (txid vout), of every rung of the QuorumBegin update QB (DEP-03 §Fee ladder)."
   (let ((o (op:update-op qb))) (mapcar (lambda (txid) (list txid (op:field o :new-outpoint-vout))) (fr:rotation-rungs o))))
+
+(defun spendable-vaults (chain qb seq)
+  "The vaults a confiscation of CHAIN forked at SEQ may spend, as QUORUM-BEGIN-VAULTS: those of QB (the
+   QuorumBegin in effect there), then of every rotation pending above it.  A pending rotation's rung
+   that confirmed spent the effective vault, and the dispute's vault is then that rung's output 0
+   (DEP-05 §When a rotation takes effect, \"Disputes\"); only one of them ever exists on chain."
+  (remove-duplicates
+   (append (quorum-begin-vaults qb)
+           (loop for u in (sort (remove-if-not (lambda (u) (and (< (up:update-seq qb) (up:update-seq u) (1+ seq)) (eq (%op-type u) :quorum-begin))) (copy-list chain))
+                                #'< :key #'up:update-seq)
+                 append (quorum-begin-vaults u)))
+   :test #'equalp :from-end t))
 
 (defun %fork-to-acquire (updates a)
   "(values updates lvs): the winner's fork up to its acquire A, oldest first, and its fork point:
@@ -110,7 +124,8 @@
                                (let ((qb (custody-quorum-begin-at custody updates lvs)) (o (op:update-op a)))
                                  (when (and qb (equalp (op:field o :new-custodian) (up:update-operator-id a))
                                             (some (lambda (u) (%completes-p updates a u)) updates)
-                                            (funcall binds a (quorum-begin-vaults qb) (op:field o :claim-txid)))
+                                            (funcall binds a (spendable-vaults (remove-if-not (lambda (u) (custody-on-chain-p custody u)) updates) qb lvs)
+                                                     (op:field o :claim-txid)))
                                    (return (list a fork lvs))))))))))
             (unless next (return custody))
             (destructuring-bind (a fork lvs) next
