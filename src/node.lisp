@@ -6308,6 +6308,12 @@
   "The sequence of REC's latest QuorumBegin, or 0."
   (let ((u (record-latest rec :quorum-begin))) (if u (up:update-seq u) 0)))
 
+(defun punitive-fork-carries-p (fork-lvs latest-quorum-begin-seq &optional new-lvs)
+  "Whether our punitive fork entered at FORK-LVS carries a punitive dispute (DEP-06 §Enter): any while no
+   QuorumBegin in effect is later than it, and after that one from a NEW-LVS below that QuorumBegin too.
+   Vector: expiry_dispute_ends.json, its punitive_fork_reuse cases."
+  (or (>= fork-lvs latest-quorum-begin-seq) (and new-lvs (< new-lvs latest-quorum-begin-seq))))
+
 (defun fork-live-p (node fork)
   "FORK still speaks for its ledger's current dispute: it has custody (ACQUIRE-BINDS-P: the
    base chain is dead; one that does not bind is absent), or it is unconcluded and its DisputeEnter is at or after the base's
@@ -6320,7 +6326,7 @@
             ((null enter) t)
             ((null base) t)
             (t (let ((lvs (or (op:field eo :last-valid-sequence) -1)) (qb (latest-quorum-begin-seq base)))
-                 (cond ((>= lvs qb) t)
+                 (cond ((punitive-fork-carries-p lvs qb) t)
                        ((not (expiry-reason-p (op:field eo :reason))) nil)
                        ;; strict-lottery-v8 (:expiry-ends-on-spend, judged at the fork point): a later
                        ;; QuorumBegin answers an expiry dispute only once its spend of the vault confirmed.
@@ -6902,6 +6908,19 @@
   (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
     (apply #'%enter-dispute node rec last-valid-seq args)))
 
+(defun punitive-fork-carries (rec fork new-lvs)
+  "FORK, ours of REC's ledger and perhaps history, when it carries a punitive dispute from NEW-LVS all the
+   same (DEP-06 §Enter): it entered at that fork point, or both lie below the QuorumBegin in effect; and no
+   custody change lies between.  It must have entered on a proof it carries: one that did not is entered
+   again when we have one (DEP-03 §Grounded arms)."
+  (multiple-value-bind (u o) (and fork (fork-op fork :dispute-enter))
+    (when (and u (not (expiry-reason-p (op:field o :reason))) (op:field o :fraud-proof) (not (fork-op fork :dispute-acquire)))
+      (let ((lvs (op:field o :last-valid-sequence)) (qb (latest-quorum-begin-seq rec))
+            (acquired (record-latest rec :dispute-acquire :below (1+ new-lvs))))
+        (and (or (null acquired) (<= (up:update-seq acquired) lvs))
+             (or (= lvs new-lvs) (and (< lvs qb) (punitive-fork-carries-p lvs qb new-lvs)))
+             fork)))))
+
 (defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "ENTER-DISPUTE, under its lock."
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
@@ -6921,6 +6940,13 @@
                     reason why)
       (return-from %enter-dispute nil)))
   (let ((stale (find-fork node (record-id-hex rec) (node-pubkey node))))
+    ;; The same proof again (anyone can send one), after a later QuorumBegin made our fork history: it
+    ;; signed another DisputeEnter and another arm at the same sequence for every copy (signet
+    ;; 5effb9e8, 2026-11-20: 7 to 9 entries by each of four members).
+    (when (and (null anchor-block-height) (not (expiry-reason-p reason)) (punitive-fork-carries rec stale last-valid-seq))
+      (note-dispute node (record-id-hex rec) "not entering again at ~a (~a): our fork from ~a carries it"
+                    last-valid-seq reason (dispute-fork-point-of stale))
+      (return-from %enter-dispute stale))
     ;; re-entry: our later DisputeEnter supersedes it, which ends none of its pledges
     (when (and stale (not (fork-live-p node stale))) (retire-fork node stale :superseded t)))
   ;; A punitive dispute is never absorbed by an un-armed expiry fork (BLOCKING-FORK), and one key
