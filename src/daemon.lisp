@@ -102,7 +102,7 @@
                          :source-deposit-id (hex->bytes (arg form :from)) :destination-deposit-id (hex->bytes (arg form :to))
                          :amount (arg form :msat) :fee 0 :completion-script "sha256(00)" :timeout-height (+ h 100)
                          :transfer-id (cl-deposits.node::random-aux) :nonce (get-universal-time) :expiry (+ h 144) :witness '()))
-                (u (nd:append-operation node rec o)))
+                (u (let ((nd::*forging* t)) (nd:append-operation node rec o))))
            (ok :seq (cl-deposits.update:update-seq u))))
         (:profile   ; (:profile :seconds N :top K) — statistical CPU profile of every thread, for finding hot spots
          (let ((secs (arg form :seconds 30)) (top (arg form :top 40)))

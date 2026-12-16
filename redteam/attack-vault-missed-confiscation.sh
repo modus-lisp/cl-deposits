@@ -18,7 +18,7 @@ X=$(COLLATERAL_SATS=25000000 RESP=${RESP:-5} form_ledger "${REDTEAM_MC:-MC}" $OP
 FROM=$(fresh_deposits "${REDTEAM_MC:-MC}" $OP "$X" 1 | head -1); [ -n "$FROM" ] || fail "no deposit on the ledger"
 trap 'for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null 2>&1; done' EXIT
 for n in $C2 $C3 $C4 $C5; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
-cld_ctl $OP "(:forge-lock :ledger \"$X\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
+forged "$(cld_ctl $OP "(:forge-lock :ledger \"$X\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"
 sleep 10
 for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
 taint "$OP" $C2 $C3 $C4 $C5   # confiscated below

@@ -107,6 +107,10 @@ await_won() {
     k=$((k + 1)); [ $((k % 6)) -eq 0 ] && mine 1 >/dev/null; sleep 5
   done
 }
+# forged REPLY — the answer to a (:forge-lock ...).  Refused, there is no fault to dispute: say so now
+# (regtest 1216-smoke4: the refusal went to /dev/null and the scenario waited 20 minutes for a
+# dispute).  No answer is not a refusal: the control port may time out while the quorum signs.
+forged() { case "$1" in *":STATUS :OK"*|"") ;; *) invalid "the fault never landed, forge-lock: $1";; esac; }
 expect() { case "$1" in *":STATUS :OK"*) ;; *) fail "${2:+$2: }${1:-no answer (control port timed out?)}";; esac; }
 own_ledger() {      # own_ledger NODE — the ledger NODE cites as a member; opened and recorded in $S/env on first use
   local var id; case $1 in cld*) var="L${1#cld}";; ref*) var="RL${1#ref}";; esac

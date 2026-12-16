@@ -35,7 +35,7 @@ FROM=$(fresh_deposits "$ROW" $OP "$L" 1 | head -1); [ -n "$FROM" ] || fail "no d
 trap '"$CLD_SRC/devnet/regtest-net.sh" ticker start; cld_running $H2 || start_cld $H2 >/dev/null 2>&1; for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null 2>&1; done; for n in $H $H2 $X; do cld_ctl $n "(:adversary :set :withhold-reveal nil :blind-relay nil :mute nil :rearm-sign-only nil)" >/dev/null 2>&1; done' EXIT
 for n in $H $H2 $X; do expect "$(cld_ctl $n "(:adversary :set :withhold-reveal t)")"; done
 for n in $C2 $C3 $C4 $C5; do expect "$(cld_ctl $n "(:adversary :set :cosign-blind t)")"; done
-cld_ctl $OP "(:forge-lock :ledger \"$L\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)" >/dev/null
+forged "$(cld_ctl $OP "(:forge-lock :ledger \"$L\" :from \"$FROM\" :to \"$FROM\" :msat 1000000)")"
 sleep 10
 for n in $C2 $C3 $C4 $C5; do cld_ctl $n "(:adversary :set :cosign-blind nil)" >/dev/null; done
 taint "$OP" $C2 $C3 $C4 $C5

@@ -1288,6 +1288,10 @@
             (delete-file f))
         (error (e) (log! node "pending ~a: ~a" (file-namestring f) e))))))
 
+;; Red team: true around one append that the control socket forges, so the operator's own check lets
+;; that operation through and no other (:SIGN-INVALID lets everything through while it is set).
+(defvar *forging* nil)
+
 (defun commit-update (node rec update)
   "Operator-sign, apply, record, persist, publish (WRITE-AHEAD: saved before any relay sees it).
    The update's cosignatures must already be in place."
@@ -1741,7 +1745,7 @@
     ;; Would it apply?  Check on a copy before asking anyone to cosign it.
     ;; ADVERSARY :sign-invalid — an operator that asks its quorum to cosign an
     ;; operation its own validator rejects (red team #1).
-    (unless (or (getf (node-adversary node) :sign-invalid) (getf (node-adversary node) :omit-commitments)
+    (unless (or *forging* (getf (node-adversary node) :sign-invalid) (getf (node-adversary node) :omit-commitments)
                 (getf (node-adversary node) :falsify-commitments))
       ;; The request was judged before we had the append lock: another one may since have taken its
       ;; nonce.  An operation that no longer conforms is never signed.
