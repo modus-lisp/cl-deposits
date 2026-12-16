@@ -332,4 +332,18 @@ No ledger advanced; every bot send failed. Two separate failures. Tip 20561.
 | **cl does not enforce the `max_transfer_timeout_blocks` bound** Rust enforces on `transfer_lock` | Dec 16 | **Open** (cl/Rust difference) |
 | **`previous_updates` is unspecified, and `ledger_history` has no specified parameters or answer** (DEP-04, DEP-05, DEP-11). cl now sends and applies the first and serves the second (at most 64 updates; one answer per member per 2 s, one per 10 s for all strangers together); Rust does not serve it, so cl's last resort gets no answer from a Rust operator | Dec 16 | **Open** (spec sentences, Rust server, vector) |
 | **A cl member whose relays never return the operator's update at its own tip never disputes an expiry** (unknown is not current) | Dec 16 | **Note:** deliberate; a member could republish the tip it holds |
+| **Regtest's bitcoind stopped answering for minutes** (gate 1216-smoke1: one block in 13 min; every node's passes ended at the same instants) | Dec 16 | **Fixed** (harness). Two fsync waits on a busy disk, not coin selection: the miner wallet's SQLite writes on bitcoind's one notification thread, which every `getrawtransaction` waits for (the txindex), until all 32 RPC threads were taken (`getblockcount` 37 s; now `-unsafesqlitesync`); and `scantxoutset`, which flushes the chainstate under cs_main first, called by the collateral pass for all 1,893 cl nodes in line in the block ticker (now the shim's index, running nodes only: 18 s a pass) |
 | **The offline suite scanned every worktree** (`(:tree "$ROOT/..")`), which slowed each gate and killed one when a Rust build removed a directory mid-scan | Dec 16 | **Fixed** (cl e7570b2; the property gate went from 93 s to 7 s) |
+
+### Protocol rulings, Dec 16 2026
+
+The user approved all four as recommended ("yes to all seems correct"). They ship together, under one new ruleset, after the current fixes have passed the regtest gate.
+
+| Ruling | Closes |
+|---|---|
+| **A depositor's signature names the ledger.** The DEP-17 operation preimage carries the ledger id | A payment signed on one ledger being collected again on another where the depositor uses the same key |
+| **Two arms at one fork sequence: every node counts the one with the lowest content hash, and signing two is punishable** | Honest nodes counting different siblings and refusing each other's re-arm spend (reproduced on regtest Dec 16, `arm-equivocate`, ledger 231894fc) |
+| **A rotation takes effect only once a rung of it confirms.** Until then the old vault, quorum and expiry stay in force and exits it records are not paid (P1 and P2 above) | A recorded, never-broadcast rotation shielding a vault from confiscation; ledgers stuck on a rotation that can never complete |
+| **A yield's `lost_to` is judged by the claim's own witness,** as an acquire now is, not by addresses the participants declared | A winner releasing its own pledge; a winner voiding a loser's honest yield |
+
+Ruled earlier the same day: a lottery winner rotates its claim into a new quorum. Not ruled: whether a winner that misses the rotation deadline is punishable.

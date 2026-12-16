@@ -49,7 +49,14 @@ case "$CLD_CHAIN" in
     BITCOIND="${BITCOIND:-$(_bin bitcoind)}"
     BITCOIN_RPC_PORT="${BITCOIN_RPC_PORT:-18543}"
     BCLI="$BITCOIN_CLI -regtest -datadir=$BITCOIN_DATADIR -rpcport=$BITCOIN_RPC_PORT"
-    mine_once() { $BCLI -rpcwallet="$MINER_WALLET" -generate "${1:-1}" >/dev/null; }
+    # Past height 4950 (33 halvings of 150 blocks) a regtest coinbase is worth only its fees, and one
+    # paid to the wallet makes every block a wallet transaction: 80,190 of the miner's 81,542 UTXOs
+    # were worth nothing by 2026-12-16.  From there on blocks pay an OP_RETURN, which no wallet
+    # writes and no UTXO set keeps.
+    mine_once() {
+      if [ "$($BCLI getblockcount 2>/dev/null || echo 0)" -lt 4950 ]; then $BCLI -rpcwallet="$MINER_WALLET" -generate "${1:-1}" >/dev/null
+      else $BCLI generatetodescriptor "${1:-1}" 'raw(6a)#4mhr9ur5' >/dev/null; fi
+    }
     ;;
   *) echo "CLD_CHAIN must be signet or regtest" >&2; exit 2;;
 esac
@@ -113,8 +120,14 @@ bitcoind_running() { $BCLI getblockcount >/dev/null 2>&1; }
 start_bitcoind() {   # regtest only: a private chain under CLD_ROOT with a funded miner wallet
   bitcoind_running && return 0
   mkdir -p "$BITCOIN_DATADIR"
+  # -unsafesqlitesync: no fsync in the miner wallet.  Each wallet write is several, and with the nodes,
+  # the relay and other builds syncing on the same spindle one took seconds.  The wallet writes a
+  # block's transactions on bitcoind's one notification thread; getrawtransaction waits for that
+  # thread (the txindex follows it), so the nodes' calls filled all 32 RPC threads and getblockcount
+  # itself waited 37 s; blocks and nodes stood still for minutes (gate 1216-smoke1).  What it gives
+  # up is the wallet's last seconds if the HOST dies, and these coins are worth nothing.
   $BITCOIND -regtest -datadir="$BITCOIN_DATADIR" -rpcport=$BITCOIN_RPC_PORT -port=$((BITCOIN_RPC_PORT+1)) \
-    -listen=0 -txindex=1 -fallbackfee=0.0001 -rpcthreads=32 -rpcworkqueue=512 -daemonwait >"$CLD_ROOT/bitcoind.log" 2>&1 || { echo "bitcoind did not start; see $CLD_ROOT/bitcoind.log" >&2; return 1; }
+    -listen=0 -txindex=1 -fallbackfee=0.0001 -rpcthreads=32 -rpcworkqueue=512 -unsafesqlitesync -daemonwait >"$CLD_ROOT/bitcoind.log" 2>&1 || { echo "bitcoind did not start; see $CLD_ROOT/bitcoind.log" >&2; return 1; }
   $BCLI -named createwallet wallet_name="$MINER_WALLET" load_on_startup=true >/dev/null 2>&1 || $BCLI loadwallet "$MINER_WALLET" >/dev/null
   [ "$(bcli getblockcount)" -ge 101 ] || mine 101
 }
@@ -281,6 +294,14 @@ start_esplora() {   # Esplora-compatible API over our bitcoind, for the referenc
   echo $! >"$CLD_ROOT/esplora.pid"
   for i in $(seq 1 120); do curl -sf "$ESPLORA_URL/blocks/tip/height" >/dev/null 2>&1 && return 0; sleep 1; done
   echo "esplora shim did not come up" >&2; return 1
+}
+stop_esplora() {   # the pid file, then whoever still listens on the port: started as `setsid nohup python3 &`,
+  # $! can be the setsid wrapper's pid, and the shim then outlived `down` (found 2026-12-16, seven hours
+  # after a down, still serving its old index to the next run).
+  local p; p=$(cat "$CLD_ROOT/esplora.pid" 2>/dev/null) && [ -n "$p" ] && kill "$p" 2>/dev/null; rm -f "$CLD_ROOT/esplora.pid"
+  for p in $(ss -ltnpH "sport = :$ESPLORA_PORT" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+    grep -qa 'esplora\.py' "/proc/$p/cmdline" 2>/dev/null && kill "$p" 2>/dev/null
+  done; return 0
 }
 relay_running() { (echo >/dev/tcp/127.0.0.1/$RELAY_PORT) 2>/dev/null; }
 relay_events() {   # stored events, for status lines

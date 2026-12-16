@@ -182,8 +182,17 @@ SOAK_COLLATERAL_COIN=${SOAK_COLLATERAL_COIN:-0.05}
 # transaction in the mempool, and a block from here confirms it (n9b: this pass, run by the ticker
 # loop, outlived the loop and its `mine 1` confirmed a rotation check-rotation-* was holding).
 ticker_paused() { [ -e "$CLD_ROOT/ticker.paused" ]; }
-# free_coins ADDR — the UTXOs at ADDR that this harness funded (a $MINER_WALLET transaction), from
-# scantxoutset output on stdin.  A reference's lottery claims pay their output 0 (a ledger's custody,
+# coins_at ADDR — one `"txid": "..."` line per unspent output at ADDR; 1 when nobody answered.  The
+# Esplora shim has it indexed.  bitcoind's scantxoutset is the fallback only: every call first flushes
+# the chainstate to disk under cs_main (0.7 s on the idle regtest devnet, 1.3 s on average and up to
+# 7 s with its nodes syncing on the same disk), and every other call to bitcoind waits for that.
+coins_at() {
+  local out; out=$(curl -sf -m 60 "$ESPLORA_URL/address/$1/utxo") \
+    || { out=$(bcli scantxoutset start "[\"addr($1)\"]" 2>/dev/null) && [ -n "$out" ]; } || return 1
+  grep -oE '"txid": *"[0-9a-f]{64}"' <<<"$out"; return 0
+}
+# free_coins — of the UTXOs on stdin (coins_at), those this harness funded (a $MINER_WALLET
+# transaction).  A reference's lottery claims pay their output 0 (a ledger's custody,
 # never pledged) to the same P2WPKH, and those come from claim transactions no wallet here made.
 # Pledged coins still count as free (only the node knows which it declared): the log trigger below
 # covers those.  One gettransaction per distinct funding txid, local RPC.
@@ -196,8 +205,14 @@ free_coins() {
 topup_collateral() {   # disputes pledge these coins and red-team runs leave disputes open: keep SOAK_COLLATERAL_MIN spare
   local n a scan have sent=0 min=${SOAK_COLLATERAL_MIN:-6}
   for n in $(cld_names) $(ref_names); do
+    # Running nodes only: a stopped pool node is funded again when a scenario wakes it (_lib.sh
+    # wake_cl).  Regtest had minted 1,869 by 2026-12-16; a pass scanned for and refilled them all,
+    # 3 minutes at best and most of an hour on a busy disk, in line in the ticker loop, which mined
+    # nothing meanwhile.
+    case $n in cld*) cld_running "$n";; *) ref_running "$n";; esac || continue
     a=$(collateral_addr "$n") || continue; [ -n "$a" ] || continue
-    scan=$(bcli scantxoutset start "[\"addr($a)\"]" 2>/dev/null); have=$(grep -c '"txid"' <<<"$scan")
+    scan=$(coins_at "$a") || { echo "$(date +%FT%T) collateral $n: neither the shim nor bitcoind lists $a; skipped"; continue; }
+    have=$(grep -c '"txid"' <<<"$scan")
     case $n in
       cld*) # pledged and declared coins still sit at the address: ask the node whether it ran short
         cld_ctl "$n" '(:log)' 2>/dev/null | tr '"' '\n' | grep "^collateral for" | tail -1 | grep -q "have 0 unpledged" || [ "$have" -lt "$min" ] || continue;;
