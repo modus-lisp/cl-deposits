@@ -255,7 +255,9 @@
       (check "the leftover fork is dropped at load; the ledger is the base" (and (settled-p w win) (nd:record-owned-p (base win w)) (null (probe-file fork-file)))))))
 
 (with-gate ("acquisition: long ago, its inherited expiry far past, and members whose own ledgers lapsed (signet, 2026-12)")
-  (let* ((w (acquired-world "longago")) (out (add-outsider w 50)) (win (winner w)) (f (winner-fork w win)))
+  (let* ((w (acquired-world "longago")) (out (add-outsider w 50)) (win (winner w)) (f (winner-fork w win))
+         ;; a deposits-rust member commits to 1000 blocks, whatever it is asked for
+         (nd::*acquisition-membership-blocks* 1000))
     (declare (ignorable out))
     ;; every member's own ledger takes no QuorumJoin any more: a lapsed quorum of its own
     (setf *height* (+ *height* 12000))
@@ -271,7 +273,7 @@
     (check "once they answer, it is" (settled-p w win))
     (let ((qu (nd::record-latest (base win w) :quorum-begin)))
       (check "cosigned by a majority of the new quorum" (>= (length (up:update-cosignatures qu)) 2))
-      (check "its expiry is fresh" (> (lg:ledger-quorum-expiry (nd:record-ledger (base win w))) (+ *height* 4000))))
+      (check "its expiry is fresh" (> (lg:ledger-quorum-expiry (nd:record-ledger (base win w))) (+ *height* 900))))
     (check "and everyone follows" (followers-agree-p w))
     (check-equal "the ledger serves" (nd:wallet-balance (w-wallet w) (w-id w) (w-dep w)) 3000000)))
 
