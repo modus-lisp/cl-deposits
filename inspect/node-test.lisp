@@ -4621,8 +4621,12 @@
     (setf (gethash id (nd:node-ledgers d)) rec)
     (let ((nd::*replaying* t)) (dolist (x (subseq us 0 9)) (nd::accept-update d rec x)))
     (check-equal "it holds the chain before it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
-    (check-signals "the update that breaks a rule is refused" lg:ledger-error
-                   (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+    (let ((before (lg:encode-state (nd:record-ledger rec))))
+      (check-signals "the update that breaks a rule is refused" lg:ledger-error
+                     (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 9 us))))
+      ;; its TransferLock is refused for its balance commitment, which is judged once the lock is
+      ;; folded: the pending transfer it made stayed behind (0 before, 1 after)
+      (check "and leaves no trace: the whole state is as before" (string= before (lg:encode-state (nd:record-ledger rec)))))
     (ignore-errors (nd::handle-update d (w:update-event (nd::node-keypair d) (nth 10 us))))
     (check-equal "the replica stays where it was, through what is built on it" (lg:ledger-sequence (nd:record-ledger rec)) 8)
     (check-equal "and its history with it" (length (nd::record-history rec)) 9)
