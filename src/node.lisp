@@ -1152,6 +1152,7 @@
 (defstruct waiter (lock (bt:make-lock)) (cv (bt:make-condition-variable)) (responses '()) (done nil) want (successes-only nil) (ids '()) (counts nil)
   (settled nil)                                ; (lambda (responses)): nothing more is coming
   (from nil)                                   ; a wallet's: the x-only keys whose response counts (a list), or anyone's
+  (about nil)                                  ; a wallet's: the ledger asked about, when its operator is asked
   (held '()))                                  ; and what others answered: (pubkey . response), newest first                               ; (lambda (responses)): nothing more is coming
 
 (defun waiter-count (wt)
@@ -6089,7 +6090,13 @@
                                         ;; another said is held, in case the ledger has changed hands
                                         ;; since we read it (WALLET-REQUEST reads it again, once).
                                         (if (and (listp (waiter-from wt))
-                                                 (not (member (ev:event-pubkey event) (waiter-from wt) :test #'string=)))
+                                                 (not (member (ev:event-pubkey event) (waiter-from wt) :test #'string=))
+                                                 ;; nor vouched for by the one asked, in the answer itself
+                                                 ;; (DEP-04 §Delegated responders)
+                                                 (not (and (waiter-about wt)
+                                                           (delegation-names-p
+                                                            (ignore-errors (w:jget (w:parse-json (ev:event-content event)) "delegation"))
+                                                            (first (waiter-from wt)) (waiter-about wt) (ev:event-pubkey event)))))
                                             (push (cons (ev:event-pubkey event) (ignore-errors (w:parse-json (ev:event-content event))))
                                                   (waiter-held wt))
                                             (push (w:parse-json (ev:event-content event)) (waiter-responses wt)))
@@ -6147,6 +6154,22 @@
   "The requests that change nothing and release nothing: an unverified ledger may still be asked
    these, and the answer is whoever's that sends one.")
 
+(defconstant +kind-responder-delegation+ 9113
+  "DEP-04 §Delegated responders: \"this key answers for my ledger\", a Nostr event signed by the
+   ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
+   delegate's responses (their \"delegation\"), never published.")
+
+(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x)
+  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement that DELEGATE-X answers
+   for LEDGER-ID-HEX."
+  (let ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation)))))
+    (and e (eql (ev:event-kind e) +kind-responder-delegation+)
+         (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
+         (ev:valid-event-p e)
+         (equal (ev:first-tag-value e "d") ledger-id-hex)
+         (stringp (ev:first-tag-value e "p")) (string-equal (ev:first-tag-value e "p") delegate-x)
+         t)))
+
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
   "Send a request; return (values success result error request-hash unverified-p).  The answer
    that counts is the ledger's operator's (WALLET-LEDGER), or, for a request addressed to an
@@ -6166,7 +6189,7 @@
                                                         (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why action)
                                         nil t)))))))
          (event (w:request-event (wallet-keypair wal) ledger-id-hex action params :extra-tags extra-tags))
-         (wt (make-waiter :want 1 :from from)))
+         (wt (make-waiter :want 1 :from from :about (and (not addressee) ledger-id-hex))))
     (setf (gethash (ev:event-id event) (wallet-pending wal)) wt)
     (bus:bus-publish (wallet-bus wal) event)
     (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
@@ -6182,7 +6205,11 @@
                (bt:with-lock-held ((waiter-lock wt))
                  (setf (waiter-from wt) (or now (waiter-from wt)))
                  (dolist (h (reverse (waiter-held wt)))
-                   (when (and (cdr h) (member (car h) (waiter-from wt) :test #'string=))
+                   (when (and (cdr h)
+                              (or (member (car h) (waiter-from wt) :test #'string=)
+                                  ;; DEP-04 §Delegated responders: the answer carries its
+                                  ;; operator's signed word for the key that signed it
+                                  (and now (delegation-names-p (w:jget (cdr h) "delegation") (first now) ledger-id-hex (car h)))))
                      (push (cdr h) (waiter-responses wt)))))))
     (remhash (ev:event-id event) (wallet-pending wal))
     ;; The FIRST response is the answer.  An operator that receives the request twice
@@ -6190,9 +6217,14 @@
     ;; already accepted": the signet soak (2026-10-21) took that one, since responses
     ;; are pushed newest first, and logged a committed lock as a failure.
     (let ((r (car (last (waiter-responses wt)))) (h (sha256 (ascii->bytes (ev:event-content event)))))
-      (if r
-          (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone))
-          (values nil nil "timeout" h (eq from :anyone))))))
+      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone)))
+            ;; Someone answered, and we did not take their word: say so, it is not a timeout.
+            ((waiter-held wt)
+             (values nil nil
+                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator (DEP-04).  Not taken."
+                             (car (first (waiter-held wt))))
+                     h (eq from :anyone)))
+            (t (values nil nil "timeout" h (eq from :anyone)))))))
 
 (defun wallet-request-hash (wal ledger-id-hex action params)
   "The request hash DEP-12 anchors: SHA256 of the signed request's content."
