@@ -352,10 +352,10 @@
 ;;; What redteam/check-quorum-freeze.sh says of the same chains, had the members signed them.
 
 (with-gate ("quorum-freeze check: it passes a rotation that is whole and fails every fake one, cosigned or not")
-  (labels ((judge (w n &key (updates (chain-updates (base n w))) (owed 72) (msats *credit*))
+  (labels ((judge (w n &key (updates (chain-updates (base n w))) (owed 72) (msats *credit*) seated)
              (values (cl-deposits.quorum-freeze:quorum-freeze-problems
                       updates :tx-fn (lambda (txid) (first (gethash txid (w-txs w)))) :utxo-fn (lambda (txid vout) (w-utxo w txid vout))
-                      :owed owed :network (intern (string-upcase (nd::node-network n)) :keyword) :deposit (w-dep w) :msats msats)))
+                      :owed owed :network (intern (string-upcase (nd::node-network n)) :keyword) :deposit (w-dep w) :msats msats :seated seated)))
            (chain-updates (rec) (loop for s from 0 to (lg:ledger-sequence (nd:record-ledger rec)) collect (nd::record-update-at rec s)))
            (says (text problems) (check (format nil "it says: ~a" text) (find-if (lambda (p) (search text p)) problems) problems)))
     (let* ((w (acquired-world "judged")) (out (add-outsider w 50)) (win (winner w)))
@@ -365,6 +365,9 @@
       (let ((all (chain-updates (base win w))))
         (check-equal "a real rotation is whole" (judge w win) nil)
         (says "due by" (judge w win :owed 0))
+        ;; the modes cl-rust and rust-cl: the member the winner could not do without is in the quorum
+        (check-equal "a member it seated is seated" (judge w win :seated (first (seated w win))) nil)
+        (says "does not seat" (judge w win :seated (nd:node-pubkey (first (w-nodes w)))))
         (says "the depositor holds" (judge w win :msats 4000000))
         (let* ((bare (mapcar #'copy-structure all)) (qb (find :quorum-begin bare :key #'op:update-type :from-end t)))
           (setf (up:update-cosignatures qb) (subseq (up:update-cosignatures qb) 0 1))
