@@ -194,6 +194,7 @@
   ;; replica key -> plist (:seq :since :next :tries): the highest sequence we cosigned that our
   ;; replica does not hold yet (NOTE-COSIGNED, CHASE-COSIGNED-GAPS).
   (cosigned-ahead (make-hash-table :test #'equal :synchronized t))
+  (early (make-hash-table :test #'equal :synchronized t))   ; see HOLD-EARLY
   ;; ledger_history budget key -> the time (ms) of the last answer under it (HANDLE-LEDGER-HISTORY)
   (history-answers (make-hash-table :test #'equal :synchronized t))
   (spender-fn nil)                             ; (lambda (from to outpoints)) -> spend plists (:txid :vout :tx :prevouts :block-hash :height)
@@ -2316,6 +2317,10 @@
          (id (bytes->hex (up:update-ledger-id update)))
          (rec (and (not (lagging-p node id)) (find-record node id)))
          (signer (up:update-operator-id update)))
+    ;; Before anything else is spent on it, a relay fetch above all: anyone can publish this.
+    (when (and rec (not (up:authentic-p update)))
+      (log! node "ignored an update on ~a at seq ~a that its author did not sign" (subseq id 0 8) (up:update-seq update))
+      (return-from handle-update nil))
     (when rec
       (cond
         ;; The operator's own chain.
@@ -2326,14 +2331,15 @@
              ;; NonConformingUpdate provable on sight, not a gap to backfill.
              ((and (not (record-fork-p rec))
                    (> (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
-                   (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger))
-                   (up:verify-operator-signature update))
+                   (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger)))
               (report-non-conforming node rec update
                                      (format nil "sequence skip: ~a follows ~a" (up:update-seq update) (lg:ledger-sequence ledger))))
              (t
               (when (and (not (record-fork-p rec)) (> (up:update-seq update) (1+ (lg:ledger-sequence ledger))))
                 (catch-up node rec))
-              (accept-update node rec update)))))
+              (if (and (not (record-fork-p rec)) (> (up:update-seq update) (1+ (lg:ledger-sequence ledger))))
+                  (hold-early node rec update)
+                  (accept-update node rec update))))))
         ;; FAULT :blind-relay: we follow the operator's chain but read none of the dispute's
         ;; updates (regtest 1121-next4c: confiscation-answer's blind judge saw every member's fork
         ;; and arm on the live subscription, confiscated itself, and had nothing to challenge).
@@ -2526,11 +2532,13 @@
 (defun accept-update (node rec update)
   "Validate an operator's update against our replica and apply it, one writer at a time."
   (sb-thread:with-recursive-lock ((record-apply-lock rec))
-    (%accept-update node rec update)))
+    (let ((r (%accept-update node rec update)))
+      (when (eq r :applied) (apply-early node rec))
+      r)))
 
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
-    (unless (up:verify-operator-signature update) (fail "bad operator signature at seq ~a" (up:update-seq update)))
+    (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
     (when (and (record-fork-p rec) (not (equalp (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
@@ -2583,7 +2591,9 @@
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
-   it took 3 s a time and put the replica lane into a spiral."
+   it took 3 s a time and put the replica lane into a spiral.
+   A window's are only the authentic ones: anyone can publish under the tag.  Who reads the
+   whole history judges each as it applies it."
   (let ((events (bus:bus-fetch (node-bus node)
                                (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
@@ -2602,7 +2612,8 @@
       (dolist (e events)
         (let* ((u (w:event->update e)) (k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
-                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only))))
+                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
+                     (or (null from) (up:authentic-p u)))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))
 
@@ -2652,11 +2663,40 @@
                 ;; verifies the proof by replay before publishing anything.
                 (ignore-errors (report-non-conforming node rec u e))
                 (return))
-              (error (e) (log! node "catch-up on ~a stopped at seq ~a: ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u) e)
-                (return)))))
+              ;; Not one we take (short of its cosignatures): the one that counts may be beside
+              ;; it at the same sequence.
+              (error (e) (log! node "catch-up on ~a: not seq ~a: ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u) e)))))
         (when (zerop applied) (return))))
     (when (plusp n) (log! node "caught up ~a from seq ~a to ~a" (subseq (record-id-hex rec) 0 8) from (lg:ledger-sequence ledger)))
     n))
+
+;;; AN UPDATE AHEAD OF OUR REPLICA whose predecessor the relays do not have yet.  The relay
+;;; delivers an event once: dropped, the replica stays behind until the next update shows the gap
+;;; again, and a quiet ledger has none (deposits-rust, regtest 2026-12-16, its early_updates.rs).
+
+(defparameter *early-max* 16 "Updates held ahead of one replica, those nearest its tip.")
+
+(defun hold-early (node rec update)
+  "Keep UPDATE, REC's operator's and authentic, until what it follows is here (APPLY-EARLY), and
+   have the watch chase that (CHASE-COSIGNED-GAPS): its signature proves there is something to chase."
+  (let ((key (record-id-hex rec)) (table (node-early node)))
+    (sb-ext:with-locked-hash-table (table)
+      (let ((held (gethash key table)))
+        (unless (find (up:chain-hash update) held :key #'up:chain-hash :test #'equalp)
+          (let ((l (merge 'list (list update) held #'< :key #'up:update-seq)))
+            (setf (gethash key table) (subseq l 0 (min *early-max* (length l))))))))
+    (note-cosigned node rec (1- (up:update-seq update)))
+    :held))
+
+(defun apply-early (node rec)
+  "What was held for REC and now continues it, in order.  Each one applied comes back here."
+  (unless (or *replaying* (record-fork-p rec))
+    (let* ((key (record-id-hex rec)) (table (node-early node)) (next (1+ (lg:ledger-sequence (record-ledger rec))))
+           (now (sb-ext:with-locked-hash-table (table)
+                  (let ((held (remove-if (lambda (u) (< (up:update-seq u) next)) (gethash key table))))
+                    (if held (setf (gethash key table) held) (remhash key table))
+                    (remove next held :key #'up:update-seq :test-not #'eql)))))
+      (apply-update-run node rec now :source "held"))))
 
 (defun catch-up-fork (node fork &optional upto)
   "Another member's dispute fork past whose tip an update arrived (or, at startup, any it
@@ -2673,10 +2713,13 @@
                  (equalp (up:update-operator-id u) (record-fork-operator fork))
                  (chains-on-p fork u))
         (handler-case (when (eq (accept-update node fork u) :applied) (incf n))
-          (error (e)
+          (lg:ledger-error (e)
             (log! node "fork catch-up on ~a by ~a stopped at seq ~a: ~a" (subseq (record-id-hex fork) 0 8)
                   (subseq (bytes->hex (record-fork-operator fork)) 0 8) (up:update-seq u) e)
-            (return n)))))))
+            (return n))
+          (error (e)
+            (log! node "fork catch-up on ~a by ~a: not seq ~a: ~a" (subseq (record-id-hex fork) 0 8)
+                  (subseq (bytes->hex (record-fork-operator fork)) 0 8) (up:update-seq u) e)))))))
 
 ;;; DEP-05 §Cosign Rounds, catching up to answer (red team catchup-amplify, 2026-12-12).  A cosign
 ;;; request is unauthenticated until its update is checked (its Nostr author may be a delegate's
@@ -2772,8 +2815,10 @@
 
 (defun apply-update-run (node rec updates &key (below most-positive-fixnum) (source "piggybacked"))
   "Apply, in order, the run of UPDATES (ascending) that continues REC's chain, stopping at sequence
-   BELOW, at the first that does not chain, and at the first ACCEPT-UPDATE refuses.  Only the
-   ledger's operator's (a fork's: its operator's) and only for this ledger.  Returns how many."
+   BELOW, at a gap, and at the first the rules refuse.  Only the ledger's operator's (a fork's: its
+   operator's) and only for this ledger: anything else, or what ACCEPT-UPDATE refuses for its
+   signatures, is passed over, for the genuine one may follow it at the same sequence.  Returns
+   how many."
   (let ((n 0) (id (hex->bytes (record-id-hex rec))))
     (when (or (record-owned-p rec) (lagging-p node (record-id-hex rec))) (return-from apply-update-run 0))
     (sb-thread:with-recursive-lock ((record-apply-lock rec))
@@ -2786,12 +2831,12 @@
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
                   ((not (and (equalp (up:update-ledger-id u) id) (equalp (up:update-operator-id u) operator)
-                             (chains-on-p rec u)))
-                   (return))
-                  (t (handler-case (if (eq (accept-update node rec u) :applied) (incf n) (return))
-                       (error (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
-                                        (subseq (record-id-hex rec) 0 8) e)
-                         (return)))))))))
+                             (chains-on-p rec u))))
+                  (t (flet ((note (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
+                                            (subseq (record-id-hex rec) 0 8) e)))
+                       (handler-case (when (eq (accept-update node rec u) :applied) (incf n))
+                         (lg:ledger-error (e) (note e) (return))
+                         (error (e) (note e))))))))))
     (when (plusp n)
       (log! node "applied ~a ~a update(s) of ~a, now at seq ~a" n source (subseq (record-id-hex rec) 0 8)
             (lg:ledger-sequence (record-ledger rec))))
@@ -2819,7 +2864,8 @@
         (let ((r (find-record node key))) (and r (not (record-fork-p r)) r)))))
 
 (defun note-cosigned (node rec seq)
-  "We cosigned SEQ of REC: until our replica holds it, the watch chases it.  Kept per replica, the
+  "SEQ of REC exists, for we cosigned it or hold what follows it (HOLD-EARLY): until our replica
+   has it, the watch chases it.  Kept per replica, the
    highest sequence only (every one below it is on the same chain)."
   (let ((table (node-cosigned-ahead node)) (key (cosign-key rec)))
     (sb-ext:with-locked-hash-table (table)
@@ -2884,7 +2930,7 @@
                          (setf (gethash k table) cur)
                          (push k missing)
                          (when (= tries 1)
-                           (log! node "we cosigned seq ~a of ~a and still hold only ~a: neither the relay nor its operator has sent it"
+                           (log! node "seq ~a of ~a exists and we still hold only ~a: neither the relay nor its operator has sent it"
                                  (getf cur :seq) (subseq (record-id-hex rec) 0 8) (or at "?")))))))))
     missing))
 
@@ -3000,8 +3046,11 @@
                      (or (zerop (up:update-seq u))
                          (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec))))
                      (chains-on-p rec u)
-                     (up:verify-operator-signature u))
-            (accept-update node rec u)))
+                     (up:authentic-p u))
+            ;; One short of its cosignatures is passed over: the genuine one may be beside it.
+            (handler-case (accept-update node rec u)
+              (lg:ledger-error (e) (error e))
+              (error (e) (log! node "following ~a: not seq ~a: ~a" (subseq id-hex 0 8) (up:update-seq u) e)))))
         (setf (gethash id-hex (node-ledgers node)) rec)
         ;; ...and on past a custody change: the winner's chain, once its DisputeAcquire binds.
         (ignore-errors (adopt-custodian node rec))

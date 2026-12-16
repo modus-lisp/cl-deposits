@@ -4171,6 +4171,69 @@
         (check "N applied is the operator's N" (equalp (up:content-hash (nd::record-update-at rd n))
                                                        (up:content-hash (nd::record-update-at la n))))))))
 
+;;; Anyone can publish under a ledger's tag.  A forged update that links to our tip, or the
+;;; operator's own short of its cosignatures, used to stop the catch-up that met it before the
+;;; genuine one at its sequence; and every early one, forged or not, cost a relay fetch.
+(defun %copy-update (u) (up:decode-update (up:encode-update u)))
+
+(defun %impostors (a u)
+  "Two updates that may sit beside U, A's: one A never signed, and one it signed without U's
+   cosignatures."
+  (let ((forged (%copy-update u)) (bare (%copy-update u)))
+    (setf (up:update-operator-sig forged) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)
+          (up:update-cosignatures bare) '())
+    (up:sign-operator bare (nd::node-priv a))
+    (list forged bare)))
+
+(defun %relay-put (d updates)
+  "The relay holds UPDATES, before anything else, and has delivered none of them."
+  (let ((bus (nd::node-bus d)))
+    (setf (bus::mock-bus-events bus)
+          (append (mapcar (lambda (u) (w:update-event (nd::node-keypair d) u)) updates) (bus::mock-bus-events bus)))))
+
+(with-gate ("verified inbound: what the operator did not sign, or its quorum did not cosign, blocks nothing")
+  (multiple-value-bind (a d la id rd n) (%gap-setup "f1a")
+    (let* ((good (nd::record-update-at la n)) (bad (%impostors a good)))
+      (check "the impostors link to d's tip"
+             (every (lambda (u) (nd::chains-on-p rd u)) bad))
+      (%relay-put d (append bad (list good)))
+      (nd::catch-up d rd)
+      (check-equal "catch-up passes them over and reaches the operator's tip" (lg:ledger-sequence (nd:record-ledger rd)) (1+ n))
+      (check-bytes "on the genuine N" (up:chain-hash (nd::record-update-at rd n)) (up:chain-hash good))
+      (check "no one is accused" (null (gethash id (nd::node-refused d))))))
+  (multiple-value-bind (a d la id rd n) (%gap-setup "f1b")
+    (declare (ignore id))
+    (let ((good (nd::record-update-at la n)))
+      (check-equal "nor do they stop a run of piggybacked ones"
+                   (nd::apply-update-run d rd (append (%impostors a good) (list good))) 1)))
+  (multiple-value-bind (a d la id rd n) (%gap-setup "f1c")
+    (declare (ignore a id))
+    (let* ((altered (%copy-update (nd::record-update-at la n))) (c (first (up:update-cosignatures altered))))
+      (setf (up:cosig-member-ledger-hash c) (u:sha256 (hx "00")))
+      (check "the operator's signature does not cover a cosignature's member_ledger_hash" (up:verify-operator-signature altered))
+      (check-signals "a copy altered there is refused" nd:node-error (nd::accept-update d rd altered)))))
+
+(with-gate ("verified inbound: an early update costs a relay fetch only if the operator signed it, and is not lost")
+  (multiple-value-bind (a d la id rd n) (%gap-setup "f2")
+    (let ((next (nd::record-update-at la (1+ n))) (fetches 0))
+      (clrhash (nd::node-cosigned-ahead d))     ; it cosigned both: forget that it did
+      (flet ((live (u) (nd::handle-update d (w:update-event (nd::node-keypair a) u)))
+             (seq () (lg:ledger-sequence (nd:record-ledger rd))))
+        (sb-int:encapsulate 'nd::ledger-updates-from-relays 'count (lambda (f &rest args) (incf fetches) (apply f args)))
+        (unwind-protect
+             (progn
+               (live (first (%impostors a next)))
+               (check-equal "a forged one: no fetch" fetches 0)
+               (check "and nothing held" (null (gethash id (nd::node-early d))))
+               (live next)
+               (check "the operator's: we ask the relay, which lacks N" (plusp fetches)))
+          (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'count))
+        (check-equal "the replica waits" (seq) (1- n))
+        (check-equal "the watch will chase N" (getf (gethash id (nd::node-cosigned-ahead d)) :seq) n)
+        (live (nd::record-update-at la n))
+        (check-equal "N arrives: the held N+1 follows with no further event" (seq) (1+ n))
+        (check "and is held no longer" (null (gethash id (nd::node-early d))))))))
+
 (with-gate ("C1: our own cosign requests carry previous_updates, as the reference's do")
   (multiple-value-bind (a d la id) (%gap-setup "c1b")
     (declare (ignore a d id))
