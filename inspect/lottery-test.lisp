@@ -434,7 +434,7 @@
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
 (defun authorised-confiscation-vector (file)
-  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()))
+  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()))
     (with-open-file (in (vector-path file))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
@@ -443,6 +443,8 @@
                          ((string= (first w) "pledge")
                           (setf (gethash (u:hex->bytes (second w)) pledges) (list (parse-integer (fifth w)) (parse-integer (fourth w)))))
                          ((string= (first w) "case") (push (rest w) cases))
+                         ;; an update the accused signed beside its chain: every case again with it added
+                         ((string= (first w) "sibling") (push (cons (second w) (up:decode-update (u:hex->bytes (third w)))) siblings))
                          (t (setf (gethash (first w) kv) (second w)))))))
     (let* ((proto (nd:make-node :priv (tk 424242) :bus (bus:make-mock-bus) :network (gethash "network" kv)
                                 :height-fn (let ((h (parse-integer (gethash "spend_height" kv)))) (lambda () h))
@@ -450,11 +452,14 @@
                                              (declare (ignore vout scan-from))
                                              (let ((f (gethash txid pledges)))
                                                (and f (list :created (first f) :value-sats (second f) :spend :unspent))))))
-           (id (gethash "ledger" kv))
-           (view (nd::dispute-view proto id (reverse updates) :confiscated-at (parse-integer (gethash "spend_height" kv)))))
+           (id (gethash "ledger" kv)))
+     (dolist (sib (cons nil (reverse siblings)))
+      (let ((view (nd::dispute-view proto id (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))
+                                    :confiscated-at (parse-integer (gethash "spend_height" kv)))))
       (dolist (c (reverse cases))
-        (destructuring-bind (name verdict hex) c
-          (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
+        (destructuring-bind (name0 verdict hex) c
+         (let* ((name (if sib (format nil "~a, with the sibling ~a" name0 (car sib)) name0))
+                (tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
                  ;; DEP-03 §Fee ladder: the judge reads the vault rung from the spend's input and its
                  ;; value from that output, as its chain reports it (a pledge line in the vector)
                  (in0 (first (btx:tx-inputs tx)))
@@ -463,9 +468,17 @@
             (check-equal (format nil "~a: ~:[not excused~;excused~]" name (string= verdict "1"))
                          (and (nd::rebuild-matches-p view id tx) t)
                          (string= verdict "1"))))))))
+    (length siblings)))
 
 (with-gate ("DEP-06 authorised confiscation: the rebuild from public state, against the shared vector")
   (authorised-confiscation-vector "authorised_confiscation.txt"))
+
+;;; inspect/vectors/confiscation_sibling.txt: authorised_confiscation.txt's dispute, and updates the
+;;; accused operator signed beside its chain (below, at and above the fork point; dated before the
+;;; dispute, between the arms and the confiscation, and after it).  None changes a verdict: the
+;;; chain judged is the one the dispute forked from (written by inspect/reader-poison-test.lisp).
+(with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
+  (check-equal "nine siblings" (authorised-confiscation-vector "confiscation_sibling.txt") 9))
 
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with

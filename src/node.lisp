@@ -2811,8 +2811,10 @@
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
    it took 3 s a time and put the replica lane into a spiral.
-   A window's are only the authentic ones: anyone can publish under the tag.  Who reads the
-   whole history judges each as it applies it."
+   Only the authentic ones (remembered, AUTHENTIC-MEMO-P): anyone can publish under the tag, and
+   an update with a junk signature naming an honest key as its signer changed a confiscation
+   judge's verdict (reader-poison gate, \"a junk-signed update on the relay\").  As deposits-rust's
+   fetchers (decode_authentic)."
   (let ((events (bus:bus-fetch (node-bus node)
                                (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
@@ -2832,7 +2834,7 @@
         (let* ((u (w:event->update e)) (k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
-                     (or (null from) (up:authentic-p u)))
+                     (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))
 
@@ -3731,14 +3733,19 @@
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
-                    (confirmed (loop for b in rungs
-                                     thereis (and b (let ((info (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))))
-                                                      (and info (>= (or (getf info :confirmations) 0) 1)))))))
-               (if confirmed
-                   (remhash rung0 (node-inflight-rotations node))
+                    (confs (loop for b in rungs
+                                 maximize (or (and b (getf (ignore-errors (funcall (node-chain-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader b))) 0))
+                                                           :confirmations))
+                                              0))))
+               ;; The rungs are let go of only once one is settled: one that a reorganisation
+               ;; unconfirms is sent again, and so is the rung the schedule names by then.
+               (cond
+                 ((>= confs (acquisition-min-confs node)) (remhash rung0 (node-inflight-rotations node)))
+                 ((plusp confs))
+                 (t
                    (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
-                     (when b (ignore-errors (funcall (node-broadcast-fn node) b)))))))))
+                     (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
 
 (defvar *require-chain-view* t
   "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
@@ -4759,6 +4766,7 @@
       (setf (gethash hash (node-invoices node))
             (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time) :by-owner by-owner
                   :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
+      (save-invoices node)
       (let* ((operator-hash (tip-content-hash rec))
              (operator-sig (schnorr:schnorr-sign (node-priv node)
                                                  (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount operator-hash)
@@ -4818,18 +4826,67 @@
                                                            "cosigner_ledger_hash" (bytes->hex mlh)))))
         (error (e) (respond node event nil :error (princ-to-string e)))))))
 
+(defun invoices-file (node)
+  (and (node-data-dir node) (merge-pathnames "invoices.sexp" (node-data-dir node))))
+
+(defun save-invoices (node)
+  "Persist the invoices we issued and have not credited (write beside, rename).  They were kept
+   in memory only: a restart forgot every outstanding invoice, and one paid afterwards was never
+   credited.  Paid and uncredited convicts (DEP-06)."
+  (let ((f (invoices-file node)))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f))
+            (invoices (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                            collect (list :payment-hash (bytes->hex hash) :ledger (record-id-hex (getf inv :rec))
+                                          :deposit-id (bytes->hex (getf inv :deposit-id)) :amount (getf inv :amount)
+                                          :bolt11 (getf inv :bolt11) :created (getf inv :created)
+                                          :by-owner (getf inv :by-owner) :expiry (getf inv :expiry)))))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (let ((*print-readably* nil)) (prin1 invoices out))))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun load-invoices (node)
+  "Every invoice we issued and had not credited, back from disk, for the ledgers we still operate."
+  (let ((f (invoices-file node)))
+    (when (and f (probe-file f))
+      (dolist (i (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))
+        (ignore-errors
+         (let ((hash (hex->bytes (getf i :payment-hash))) (rec (find-record node (getf i :ledger))))
+           (when (and rec (record-owned-p rec) (not (record-fork-p rec)) (not (gethash hash (node-invoices node))))
+             (setf (gethash hash (node-invoices node))
+                   (list :rec rec :deposit-id (hex->bytes (getf i :deposit-id)) :amount (getf i :amount)
+                         :bolt11 (getf i :bolt11) :created (getf i :created) :by-owner (getf i :by-owner)
+                         :expiry (getf i :expiry))))))))))
+
 (defun credit-paid-invoices (node)
   "Ask the Lightning node about every outstanding invoice; credit the paid ones.
-   Returns the payment hashes credited."
-  (let ((credited '()))
+   Returns the payment hashes credited.  An invoice stays until it is credited: one the
+   Lightning node cannot be asked about, or will not vouch for, is asked about again."
+  (let ((credited '()) (changed nil))
     (when (node-ln node)
-      (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
-            when (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
-                   ;; Paid means at least the invoiced amount ARRIVED.  A status
-                   ;; without a received amount is not enough to credit on.
-                   (and (eq st :paid) received (>= received (getf inv :amount))))
+      (loop for (hash . inv) in (loop for hash being the hash-keys of (node-invoices node) using (hash-value inv)
+                                      collect (cons hash inv))
+            when (gethash hash (lg:ledger-credited-payments (record-ledger (getf inv :rec))))
+              ;; Already on the ledger (credited before a restart that lost the note of it).
+              do (remhash hash (node-invoices node)) (setf changed t)
+            else when (handler-case
+                          (multiple-value-bind (st received) (ln:ln-invoice-status (node-ln node) hash)
+                            ;; The Lightning node answers that nothing was paid to it, and it has
+                            ;; been expired for a while: it can no longer be paid.  Only then is
+                            ;; an invoice dropped; never because we could not ask.
+                            (when (and (member st '(:unpaid :unknown))
+                                       (> (get-universal-time)
+                                          (+ (or (getf inv :created) (get-universal-time)) (or (getf inv :expiry) 3600)
+                                             +invoice-grace-seconds+)))
+                              (remhash hash (node-invoices node)) (setf changed t))
+                            ;; Paid means at least the invoiced amount ARRIVED.  A status
+                            ;; without a received amount is not enough to credit on.
+                            (and (eq st :paid) received (>= received (getf inv :amount))))
+                        (error (e) (log! node "invoice ~a: ~a" (subseq (bytes->hex hash) 0 8) e) nil))
               do (handler-case
                      (let ((rec (getf inv :rec)))
+                       (setf changed t)
                        (append-operation node rec
                                          (list :type :invoice-credit :payment-hash hash :deposit-id (getf inv :deposit-id)
                                                :amount (getf inv :amount)
@@ -4838,6 +4895,7 @@
                        (push hash credited)
                        (remhash hash (node-invoices node)))
                    (error (e) (log! node "credit ~a: ~a" (subseq (bytes->hex hash) 0 8) e)))))
+    (when changed (save-invoices node))
     credited))
 
 (defun fail-expired-transfers (node &key (per-ledger 20))
@@ -5411,7 +5469,7 @@
     (or (null rungs) (null (node-tx-confs-fn node))
         (some (lambda (txid) (rung-confirmed-p node txid)) rungs))))
 
-(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed (a confirmation is final enough here).")
+(defvar *confirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txids seen confirmed ACQUISITION-MIN-CONFS deep: not asked of again.")
 (defvar *unconfirmed-rungs* (make-hash-table :test #'equalp :synchronized t) "Rung txid -> when last seen unconfirmed: asked again after 60 s.")
 
 (defun rung-confirmed-p (node txid)
@@ -5419,9 +5477,12 @@
       (let ((seen (gethash txid *unconfirmed-rungs*)))
         (unless (and seen (< (- (get-universal-time) seen) 60))
           (let ((c (ignore-errors (funcall (node-tx-confs-fn node) txid))))
-            (if (and c (plusp c))
-                (progn (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
-                (progn (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
+            ;; DEP-05/06 judge "confirmed" in our best chain as it is now: one confirmation answers,
+            ;; and only a settled one is remembered, so a reorganisation takes the answer back.
+            (cond ((and c (>= c (acquisition-min-confs node)))
+                   (remhash txid *unconfirmed-rungs*) (setf (gethash txid *confirmed-rungs*) t))
+                  ((and c (plusp c)) (remhash txid *unconfirmed-rungs*) t)
+                  (t (setf (gethash txid *unconfirmed-rungs*) (get-universal-time)) nil)))))))
 
 (defun reestablishing-quorum-begin (node rec last-valid-seq &key (on-spend t))
   "The newest QuorumBegin of REC after LAST-VALID-SEQ (a re-establishment of the quorum after
@@ -6279,15 +6340,24 @@
    ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
    delegate's responses (their \"delegation\"), never published.")
 
-(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x)
-  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement that DELEGATE-X answers
-   for LEDGER-ID-HEX."
-  (let ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation)))))
+(defparameter *delegation-max-validity* 86400 "The longest a responder delegation may say it is valid (seconds).")
+(defparameter *delegation-clock-tolerance* 300 "Clock difference allowed either way (seconds).")
+
+(defun delegation-names-p (delegation operator-x ledger-id-hex delegate-x &optional (now (- (get-universal-time) 2208988800)))
+  "DELEGATION (a response's, parsed JSON) is OPERATOR-X's signed statement, valid at NOW (unix
+   seconds), that DELEGATE-X answers for LEDGER-ID-HEX.  It is valid from its created_at to its
+   expiration tag, which it must carry: a delegate key that leaked answers for the operator no
+   longer than that after the operator's node stops reissuing it."
+  (let* ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation))))
+         (from (and e (ev:event-created-at e)))
+         (until (and e (ignore-errors (parse-integer (ev:first-tag-value e "expiration"))))))
     (and e (eql (ev:event-kind e) +kind-responder-delegation+)
          (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
          (ev:valid-event-p e)
          (equal (ev:first-tag-value e "d") ledger-id-hex)
          (stringp (ev:first-tag-value e "p")) (string-equal (ev:first-tag-value e "p") delegate-x)
+         (integerp from) (integerp until) (> until from) (<= (- until from) *delegation-max-validity*)
+         (<= from (+ now *delegation-clock-tolerance*)) (<= now (+ until *delegation-clock-tolerance*))
          t)))
 
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
@@ -6341,7 +6411,7 @@
             ;; Someone answered, and we did not take their word: say so, it is not a timeout.
             ((waiter-held wt)
              (values nil nil
-                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator (DEP-04).  Not taken."
+                     (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now (DEP-04).  Not taken."
                              (car (first (waiter-held wt))))
                      h (eq from :anyone)))
             (t (values nil nil "timeout" h (eq from :anyone)))))))
@@ -8330,7 +8400,9 @@
                    when info
                      ;; rung 0 holds the recorded amounts; a higher rung, what the chain says
                      do (let ((sats (if (zerop i) recorded (getf info :value-sats))))
-                          (when (>= (or (getf info :confirmations) 0) 1)
+                          ;; kept only once no reorganisation is expected to put another rung in
+                          ;; its place: until then the chain is asked each time
+                          (when (>= (or (getf info :confirmations) 0) (acquisition-min-confs node))
                             (setf (gethash (first rungs) *vault-rungs*) (list txid sats)))
                           (return (values txid sats)))
                    finally (return (values (first rungs) recorded)))))))
@@ -8865,6 +8937,12 @@
 ;;; lottery over a set the cut yields for some subset of the arms.  Never "one we know of": a
 ;;; member that missed the dispute rebuilds it from the relay like anyone else.
 
+(defun judged-updates (updates)
+  "UPDATES without those whose signatures do not verify.  A judge reads nothing else, whoever
+   handed it the set (a relay read, a peer's challenge answers, a caller yet to be written): an
+   update naming an honest key as its signer under a junk signature convicted that key's owner."
+  (if (every #'authentic-memo-p updates) updates (remove-if-not #'authentic-memo-p updates)))
+
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
    operator's) give them: its own chain (every custodian's part of it, CUSTODY-OF), and for each
@@ -8873,8 +8951,9 @@
    Linear in UPDATES: the chain is walked by a sequence table (a search of every operator update
    per link was quadratic, 38% of a soaked node's CPU), and when our own replica holds the same
    chain its state is taken from a checkpoint instead of replayed."
-  (let* ((sorted (sort (copy-list updates) #'< :key #'up:update-seq))
-         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)) (up:authentic-p u))) sorted)
+  (let* ((updates (judged-updates updates))
+         (sorted (sort (copy-list updates) #'< :key #'up:update-seq))
+         (open (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (hex->bytes id-hex)))) sorted)
                    (fail "no LedgerOpen for ~a" (subseq id-hex 0 8))))
          (custody (custody-of updates))
          (chain-updates (remove-if-not (lambda (u) (custody-on-chain-p custody u)) sorted))
@@ -8906,12 +8985,39 @@
       ;; operator chain that carries on past it carries the fault itself (a colluding majority's
       ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
       ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
-      (let ((fork-points (loop for op being the hash-keys of by-operator using (hash-value mine)
-                               for e = (find :dispute-enter mine :key #'op:update-type)
-                               when (and op e) collect (op:field (op:update-op e) :last-valid-sequence))))
-        (when fork-points
-          (let ((last-fork (reduce #'max fork-points)))
-            (setf chain (or (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
+      ;; A seated member's entry names the fork point; a stranger's, only when no member entered.
+      (let* ((entries (loop for op being the hash-keys of by-operator using (hash-value mine)
+                            for e = (find :dispute-enter mine :key #'op:update-type)
+                            when (and op e) collect e))
+             (lvs-of (lambda (e) (op:field (op:update-op e) :last-valid-sequence)))
+             (deciding (or (remove-if-not (lambda (e) (custody-seated-p custody updates e (funcall lvs-of e))) entries) entries)))
+        (when deciding
+          (let* ((last-fork (reduce #'max deciding :key lvs-of))
+                 ;; The chain is the one the dispute forked from: back by hash links from the
+                 ;; update the entries at the last fork point chain to.  Walking forward from the
+                 ;; LedgerOpen stopped at the first sequence with two updates, so the accused
+                 ;; voided an honest confiscation after the fact by signing a second update below
+                 ;; the fork point (vector confiscation_sibling.txt).  With no entry naming a
+                 ;; chain update, or entries naming different ones, the forward walk stands.
+                 (named (remove-duplicates
+                         (loop for e in deciding
+                               for at = (and (= (funcall lvs-of e) last-fork)
+                                             (find (up:update-prev-hash e) (gethash last-fork at-seq) :test #'equalp :key #'up:chain-hash))
+                               when at collect at)
+                         :test #'equalp :key #'up:chain-hash))
+                 (back (and (= (length named) 1)
+                            (loop with tip = (first named) with out = (list (first named))
+                                  until (zerop (up:update-seq tip))
+                                  do (let ((prev (find (up:update-prev-hash tip) (gethash (1- (up:update-seq tip)) at-seq)
+                                                       :test #'equalp :key #'up:chain-hash)))
+                                       (unless prev (return nil))
+                                       (setf tip prev) (push prev out))
+                                  finally (return (and (equalp (up:chain-hash tip) (up:chain-hash open)) (reverse out)))))))
+            ;; DEP-06 §Authorised confiscation: the base ends at the dispute's last fork point.  An
+            ;; operator chain that carries on past it carries the fault itself (a colluding majority's
+            ;; invalid credit), and replaying that refused (OVER-OBLIGATION), so the rebuild silently
+            ;; failed and a judge challenged an honest rung (soak, 6056fb38 rung 1, Nov 4).
+            (setf chain (or back (member-if (lambda (u) (<= (up:update-seq u) last-fork)) chain) (last chain))))))
       (setf base chain))                                  ; newest first
     (let* ((s (%make-node :pubkey (let ((k (make-array 33 :element-type '(unsigned-byte 8))))
                                     (setf (aref k 0) 2) (loop for i from 1 below 33 do (setf (aref k i) (random 256))) k)
@@ -9010,7 +9116,7 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p nil)))
-    (let* ((updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex)))
+    (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
            (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
@@ -12109,6 +12215,7 @@
         (when id (handler-case (load-rearms node id f) (error (e) (funcall log-fn "could not load ~a: ~a" f e))))))
     (handler-case (correct-rearm-heights node :log-fn log-fn) (error (e) (funcall log-fn "could not check re-arm heights: ~a" e)))
     (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
+    (handler-case (load-invoices node) (error (e) (funcall log-fn "could not load invoices: ~a" e)))
     (handler-case (load-pledges node) (error (e) (funcall log-fn "could not load pledges: ~a" e)))
     (handler-case (load-superseded node) (error (e) (funcall log-fn "could not load superseded forks: ~a" e)))
     (handler-case (load-rebuild-misses node) (error (e) (funcall log-fn "could not load rebuild misses: ~a" e)))
