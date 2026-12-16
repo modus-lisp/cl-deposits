@@ -139,6 +139,8 @@
          (hash (sha256 preimage)))
     (setf (gethash hash *mock-external*) preimage)
     (values (format nil "lnmock1~a~a" amount-msat (bytes->hex hash)) hash preimage)))
+(defvar *mock-held* (make-hash-table :test #'equalp)
+  "payment hash -> :pending, or (:succeeded . preimage) / :failed once resolved.")
 (defvar *mock-sent* (make-hash-table :test #'equalp) "payment hash -> T once a pay call for it was taken.")
 (defvar *mock-pay-errors* (make-hash-table :test #'equalp)
   "payment hash -> :dropped (no reply to the pay call: the payment may be out), :refused,
@@ -151,17 +153,16 @@
       (:dropped (setf (gethash hash *mock-sent*) t) (error "no reply from the Lightning node to :pay"))
       (:refused (error 'ln-refused :reason "refused"))
       ;; An error answered after the payment went out.
-      (:refused-sent (setf (gethash hash *mock-sent*) t) (mock-ln-hold hash) (error 'ln-refused :reason "error after sending")))
+      (:refused-sent (setf (gethash hash *mock-sent*) t (gethash hash *mock-held*) :pending)
+       (error 'ln-refused :reason "error after sending")))
     (setf (gethash hash *mock-sent*) t)
     hash))
 (defmethod ln-payment-record ((b mock-ln) payment-hash)
   (let ((held (gethash payment-hash *mock-held*)))
-    (cond ((member held '(:pending :failed)) held)
-          ((not (gethash payment-hash *mock-sent*)) :unknown)
+    (cond ((not (gethash payment-hash *mock-sent*)) :unknown)   ; held or not: nothing was sent yet
+          ((member held '(:pending :failed)) held)
           ((gethash payment-hash *mock-external*) :succeeded)
           (t :failed))))
-(defvar *mock-held* (make-hash-table :test #'equalp)
-  "payment hash -> :pending, or (:succeeded . preimage) / :failed once resolved.")
 (defun mock-ln-hold (payment-hash) (setf (gethash payment-hash *mock-held*) :pending))
 (defun mock-ln-resolve (payment-hash outcome)
   "OUTCOME is :failed, or :succeeded (the preimage comes from *mock-external*)."
