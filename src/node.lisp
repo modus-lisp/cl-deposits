@@ -3974,10 +3974,11 @@
       (:accept nil))))
 
 (defun invoice-fulfill-preimage (rec payment-id)
-  (loop for u in (record-updates-of rec :invoice-fulfill)
+  (loop for u in (append (record-updates-of rec :invoice-fulfill) (record-updates-of rec :batch))
         for a = (ignore-errors (op:update-op u))
-        when (and a (equalp (op:field a :payment-id) payment-id))
-          return (op:field a :preimage)))
+        do (dolist (leaf (and a (op:leaves a)))
+             (when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
+               (return-from invoice-fulfill-preimage (op:field leaf :preimage))))))
 
 (defun handle-pay-invoice (node rec event params)
   (unless (node-ln node) (fail "no lightning node"))

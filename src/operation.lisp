@@ -17,6 +17,7 @@
   (:local-nicknames (#:tlv #:cl-deposits.tlv) (#:up #:cl-deposits.update))
   (:export #:message-type #:update-type #:update-op #:decode-operation #:encode-operation #:operation-type #:field
            #:op-error #:discriminant #:type-of-discriminant
+           #:leaves #:batchable-p #:batch-refusal #:+max-batch-ops+
            #:deposit-id #:compute-ledger-id #:*operations*
            #:fees #:transfer-fees #:make-fees #:make-transfer-fees
            #:fees-annualized-msats #:fees-annualized-bps #:fees-frequency-blocks
@@ -147,7 +148,8 @@
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (80 :delivery-embed
      (:request-hash 270 :bytes32) (:target-ledger-id 272 :bytes32) (:target-operator 274 :pubkey))
-    (90 :batch (:ops 298 :bytes))
+    ;; DEP-02 §Batch: the inner operations, decoded (a list of operations)
+    (90 :batch (:ops 298 :batch-ops))
     (100 :exit-request
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:exit-address 300 :bytes)
      (:expires-at-height 302 :u32 :optional) (:nonce 288 :u64) (:expiry 290 :u32) (:witness 204 :witness))
@@ -287,8 +289,51 @@
                                     (int->be (fees-annualized-msats f) 8) (int->be (fees-annualized-bps f) 2)
                                     (int->be (fees-frequency-blocks f) 4) (int->be (length d) 2) d)))))
 
+;;; DEP-02 §Batch (type 298): u16 count, then per inner operation u32 length and its TLV.  Bounded,
+;;; non-empty and flat, as the reference decodes it (deposits-protocol tlv_codec): anything else is
+;;; not an operation at all.
+
+(defconstant +max-batch-ops+ 64)
+
+(defun decode-batch-ops (bytes)
+  (when (< (length bytes) 2) (error 'op-error :detail "batch: too short for its count"))
+  (let ((count (be->int bytes :start 0 :end 2)) (pos 2) (ops '()))
+    (when (> count +max-batch-ops+)
+      (error 'op-error :detail (format nil "batch: ~a operations, at most ~a" count +max-batch-ops+)))
+    (dotimes (i count)
+      (when (> (+ pos 4) (length bytes)) (error 'op-error :detail "batch: truncated length"))
+      (let ((len (be->int bytes :start pos :end (+ pos 4))))
+        (incf pos 4)
+        (when (> (+ pos len) (length bytes)) (error 'op-error :detail "batch: truncated operation"))
+        (let ((inner (decode-operation (subseq bytes pos (+ pos len)))))
+          (when (eq (operation-type inner) :batch) (error 'op-error :detail "batch: a batch inside a batch"))
+          (push inner ops))
+        (incf pos len)))
+    (unless (= pos (length bytes)) (error 'op-error :detail "batch: trailing bytes"))
+    (when (null ops) (error 'op-error :detail "batch: empty"))
+    (nreverse ops)))
+
+(defun encode-batch-ops (ops)
+  (apply #'cat (int->be (length ops) 2)
+         (loop for o in ops collect (let ((b (encode-operation o))) (cat (int->be (length b) 4) b)))))
+
+(defun batchable-p (o) "A Batch may carry anything but a Batch." (not (eq (operation-type o) :batch)))
+
+(defun leaves (o)
+  "The operations O stands for: a Batch's inner operations, else O itself.  What a check keyed on
+   an operation's type iterates, so that a batch hides nothing from it."
+  (if (eq (operation-type o) :batch) (field o :ops) (list o)))
+
+(defun batch-refusal (ops)
+  "NIL, or why OPS may not be a Batch's contents: non-empty, bounded, and only what a batch may carry."
+  (cond ((null ops) "a Batch carries at least one operation")
+        ((> (length ops) +max-batch-ops+) (format nil "a Batch carries at most ~a operations" +max-batch-ops+))
+        (t (let ((bad (find-if-not #'batchable-p ops)))
+             (when bad (format nil "operation ~a may not be carried in a Batch" (discriminant (operation-type bad))))))))
+
 (defun decode-kind (kind bytes name)
   (ecase kind
+    (:batch-ops (decode-batch-ops bytes))
     (:u8 (%int bytes 1 name)) (:u16 (%int bytes 2 name)) (:u32 (%int bytes 4 name)) (:u64 (%int bytes 8 name))
     (:bool (let ((b (%int bytes 1 name))) (unless (<= b 1) (error 'op-error :detail "bool not 0/1")) (= b 1)))
     (:bytes bytes) (:bytes20 (%fixed bytes 20 name)) (:bytes32 (%fixed bytes 32 name)) (:bytes64 (%fixed bytes 64 name))
@@ -300,6 +345,7 @@
 
 (defun encode-kind (kind value)
   (ecase kind
+    (:batch-ops (encode-batch-ops value))
     (:u8 (int->be value 1)) (:u16 (int->be value 2)) (:u32 (int->be value 4)) (:u64 (int->be value 8))
     (:bool (octets (if value 1 0)))
     ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id) value)

@@ -93,7 +93,9 @@ string is the key file's content)."
 (defun ledger-tag (ledger-id) (subseq (bytes->hex ledger-id) 0 16))
 
 (defun affected-deposit-ids (o)
-  (remove nil (list (op:field o :deposit-id) (op:field o :source-deposit-id) (op:field o :destination-deposit-id))))
+  (if (eq (op:operation-type o) :batch)
+      (remove-duplicates (mapcan #'affected-deposit-ids (op:field o :ops)) :test #'equalp :from-end t)
+      (remove nil (list (op:field o :deposit-id) (op:field o :source-deposit-id) (op:field o :destination-deposit-id)))))
 
 (defun update-event (keypair update &key created-at)
   (let* ((o (op:decode-operation (up:update-message update)))
@@ -101,8 +103,10 @@ string is the key file's content)."
                              (list "n" (princ-to-string (up:update-seq update)))
                              (list "t" (princ-to-string (op:discriminant (op:operation-type o)))))
                        (mapcar (lambda (id) (list "i" (bytes->hex id))) (affected-deposit-ids o))
-                       (when (eq (op:operation-type o) :invoice-credit)
-                         (list (list "payment_hash" (bytes->hex (op:field o :payment-hash))))))))
+                       ;; (a Batch: one tag per credit it carries)
+                       (loop for leaf in (op:leaves o)
+                             when (eq (op:operation-type leaf) :invoice-credit)
+                               collect (list "payment_hash" (bytes->hex (op:field leaf :payment-hash)))))))
     (ev:build-event keypair +kind-update+ (base64-encode (up:encode-update update))
                     :tags tags :created-at (or created-at (ev::now)))))
 

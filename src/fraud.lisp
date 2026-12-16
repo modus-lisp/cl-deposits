@@ -829,7 +829,7 @@
                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                  (labels ((hit (o) (case (op:operation-type o)
                                      (:onchain-credit (and (equalp (op:field o :txid) txid) (eql (op:field o :vout) vout)))
-                                     (:batch (some #'hit (op:field o :operations))))))
+                                     (:batch (some #'hit (op:field o :ops))))))
                    (and o (hit o))))))
         history))
 
