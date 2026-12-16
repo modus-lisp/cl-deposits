@@ -429,7 +429,11 @@
                  (:own-claim (setf sats (getf (w-utxo w claim 0) :value-sats)) claim)
                  (:tiny (setf sats 1000) (w-fund w (hx "0b0c") 1000 ours))
                  ;; the right script, from another coin: the claim itself stays in the winner's hands
-                 (:not-the-claim (w-fund w (hx "0b0d") sats (rs:reserves-spk res)))
+                 (:not-the-claim
+                  (flet ((spend (txid vout &rest outputs)
+                           (let ((tx (nd::unsigned-spend (list (list txid vout)) outputs 0))) (w-broadcast w (btx:serialize-tx tx)) (btx:tx-txid tx))))
+                    (let ((split (spend (w-fund w (hx "0b0d") 50000 ours) 0 (cons 1000 ours) (cons 48500 ours))))
+                      (prog1 (spend split 1 (cons sats (rs:reserves-spk res))) (mine w 1)))))
                  ;; the claim, less half of it
                  ((:short :kept)
                   (let* ((in (getf (w-utxo w claim 0) :value-sats)) (_ (setf sats (if (eq kind :short) (floor in 2) (- in 300))))
@@ -456,7 +460,7 @@
                               (check (format nil "~(~a~): ~a" kind text) (and log (search text log)) log))))
       (why :own-claim "is not the vault of the quorum")
       (why :tiny "is not the vault of the quorum")
-      (why :not-the-claim "between the claim and the vault")
+      (why :not-the-claim "not funded by output 0 of the claim")
       (why :short "less than the claim output")
       (why :kept "below the"))))
 
