@@ -6154,7 +6154,7 @@
   "The requests that change nothing and release nothing: an unverified ledger may still be asked
    these, and the answer is whoever's that sends one.")
 
-(defconstant +kind-responder-delegation+ 9113
+(defconstant +kind-responder-delegation+ 9115
   "DEP-04 §Delegated responders: \"this key answers for my ledger\", a Nostr event signed by the
    ledger's operator, tags d (the ledger id) and p (the delegate's x-only key).  Carried in the
    delegate's responses (their \"delegation\"), never published.")
