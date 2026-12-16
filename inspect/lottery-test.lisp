@@ -434,7 +434,7 @@
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
 (defun authorised-confiscation-vector (file)
-  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()))
+  (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()) (arms (make-hash-table :test #'equal)))
     (with-open-file (in (vector-path file))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
@@ -445,9 +445,21 @@
                          ((string= (first w) "case") (push (rest w) cases))
                          ;; an update the accused signed beside its chain: every case again with it added
                          ((string= (first w) "sibling") (push (cons (second w) (up:decode-update (u:hex->bytes (third w)))) siblings))
-                         ;; a seated member's further DisputeEnter, and the fork point with it added
-                         ((string= (first w) "entry")
-                          (push (list (second w) (parse-integer (third w)) (up:decode-update (u:hex->bytes (fourth w)))) entries))
+                         ;; the manifest a case was built from
+                         ((string= (first w) "arms")
+                          (setf (gethash (second w) arms)
+                                (loop for a in (uiop:split-string (third w) :separator ",")
+                                      collect (destructuring-bind (k q d) (uiop:split-string a :separator ":")
+                                                (list (u:hex->bytes k) (parse-integer q) (u:hex->bytes d))))))
+                         ;; what a member signs after the spend: the fork point of the manifest's
+                         ;; dispute, the one every entry gives, and the updates
+                         ((member (first w) '("entry" "open") :test #'string=)
+                          (let ((open (string= (first w) "open")))
+                            (push (list (second w) (if open :open (parse-integer (third w)))
+                                        (if open nil (parse-integer (fourth w) :junk-allowed t))
+                                        (mapcar (lambda (u) (up:decode-update (u:hex->bytes u)))
+                                                (uiop:split-string (if open (third w) (fifth w)) :separator ",")))
+                                  entries)))
                          (t (setf (gethash (first w) kv) (second w)))))))
     (let* ((proto (nd:make-node :priv (tk 424242) :bus (bus:make-mock-bus) :network (gethash "network" kv)
                                 :height-fn (let ((h (parse-integer (gethash "spend_height" kv)))) (lambda () h))
@@ -472,21 +484,31 @@
                                          :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence (1- fork) :reason "quorum_expired")))))
            (up:sign-operator u k)
            (push (cons "a stranger's DisputeEnter one below the fork point" u) siblings))))
-     (let ((base-fork (nd::dispute-last-valid-seq
-                       (nd::dispute-view proto id (reverse updates) :confiscated-at (parse-integer (gethash "spend_height" kv))) id)))
-       (dolist (e (reverse entries))
-         (destructuring-bind (which fork u) e
-           (let ((view (nd::dispute-view proto id (append (reverse updates) (list u)) :confiscated-at (parse-integer (gethash "spend_height" kv)))))
-             (check-equal (format nil "the fork point with the entry ~a" which) (nd::dispute-last-valid-seq view id) fork)
-             (dolist (c (reverse cases))
-               (destructuring-bind (name verdict hex) c
-                 (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
-                        (in0 (first (btx:tx-inputs tx)))
-                        (known (gethash (btx:txin-prev-hash in0) pledges))
-                        (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
-                   (check-equal (format nil "~a, with the entry ~a" name which)
-                                (and (nd::rebuild-matches-p view id tx) t)
-                                (and (string= verdict "1") (= fork base-fork))))))))))
+     (let* ((held (reverse updates)) (h (parse-integer (gethash "spend_height" kv)))
+            (judge (lambda (c fn)
+                     (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third c)))))
+                            (known (gethash (btx:txin-prev-hash (first (btx:tx-inputs tx))) pledges))
+                            (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
+                       (and (funcall fn tx) t)))))
+       (when (plusp (hash-table-count arms))
+         (dolist (e (cons (list "nothing" nil nil '()) (reverse entries)))
+           (destructuring-bind (which fork every late) e
+             ;; whichever copy a judge reads first
+             (dolist (with (if late (list (append held late) (append late held)) (list held)))
+               (when (integerp every)
+                 (let ((view (nd::dispute-view proto id (nd::dispute-scope with) :confiscated-at h)))
+                   (check-equal (format nil "the fork point every entry gives, with ~a" which) (nd::dispute-last-valid-seq view id) every)
+                   (dolist (c (reverse cases))
+                     (check-equal (format nil "~a, without a manifest, with ~a" (first c) which)
+                                  (funcall judge c (lambda (tx) (nd::rebuild-matches-p view id tx)))
+                                  (and (string= (second c) "1") (= fork every))))))
+               (dolist (c (reverse cases))
+                 (let* ((m (or (gethash (first c) arms) (gethash "exact" arms))) (view (nd::named-view proto id with m :closes h)))
+                   (when (integerp fork)
+                     (check-equal (format nil "the fork point of the manifest's dispute, with ~a" which) (nd::dispute-last-valid-seq view id) fork))
+                   (check-equal (format nil "~a, by its manifest, with ~a" (first c) which)
+                                (funcall judge c (lambda (tx) (nd::rebuild-matches-p view id tx :manifest m)))
+                                (and (string= (second c) "1") (not (eq fork :open)))))))))))
      (dolist (sib (cons nil (reverse siblings)))
       (let ((view (nd::dispute-view proto id (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))
                                     :confiscated-at (parse-integer (gethash "spend_height" kv)))))
@@ -511,11 +533,14 @@
 ;;; accused operator signed beside its chain (below, at and above the fork point; dated before the
 ;;; dispute, between the arms and the confiscation, and after it).  None changes a verdict: the
 ;;; chain judged is the one the dispute forked from (written by inspect/reader-poison-test.lisp).
-;;; inspect/vectors/confiscation_entries.txt: two seated entries naming different sequences; the
-;;; fork point (the lowest a counted entry names) and every verdict, as deposits-rust reads them.
-;;; Its second case pins the present reading of an open hole (docs/ADVERSARIAL.md).
-(with-gate ("DEP-06 authorised confiscation: a seated member's further entry naming a lower sequence")
+;;; inspect/vectors/confiscation_entries.txt, confiscation_newcomer.txt: what a member signs after the
+;;; confiscation confirmed, dated before it (a lower entry, an arm on it, another arm at the sequence
+;;; the manifest names, four below it), one that had entered and one that had not.  By the manifest of
+;;; the arms it was built from, every verdict holds; `open` pins a hole (docs/ADVERSARIAL.md).
+(with-gate ("DEP-03 arm manifests: what a member signs after the confiscation moves nothing")
   (authorised-confiscation-vector "confiscation_entries.txt"))
+(with-gate ("DEP-03 arm manifests: nor does one that had not entered")
+  (authorised-confiscation-vector "confiscation_newcomer.txt"))
 
 ;;; inspect/vectors/confiscation_respectful_spread.txt: entries naming different sequences, in the
 ;;; respectful shape.  The lottery output is what is owed at the fork point: cl used to build and
