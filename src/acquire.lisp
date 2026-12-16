@@ -283,6 +283,7 @@
   "A consent counts toward an acquisition's quorum while its commitment runs at least this many blocks
    past our tip: the vault is funded before its QuorumBegin can be cosigned, and one funded for a
    quorum that then lapses is reachable only through its post-expiry tiers.")
+(defparameter *acquisition-outsiders-per-pass* 8 "Operators outside the old quorum asked for consent in one pass.")
 (defparameter *acquisition-membership-blocks* 4320 "The membership an acquisition asks its members for.")
 (defparameter *acquisition-min-feerate* 2 "sat/vB, the least the spend of a claim output pays.")
 (defparameter *acquisition-async* nil "Drive each acquisition on its own thread (the daemon sets it; tests drive inline).")
@@ -343,7 +344,8 @@
 (defun acquisition-candidates (node rec)
   "(values FIRST OTHERS): whom to ask into the quorum of REC, a ledger we took custody of.  FIRST is
    the quorum it had when the dispute began; OTHERS every other operator or member of a ledger we
-   hold.  Never us, nor an operator this ledger was taken from."
+   hold, or that the relays advertise (a quorum of three leaves the winner two: its third is always
+   an outsider).  Never us, nor an operator this ledger was taken from."
   (let* ((qb (record-latest rec :quorum-begin)) (us (node-pubkey node))
          (deposed (cons (op:field (op:update-op (record-update-at rec 0)) :operator-id)
                         (loop for u in (record-updates-of rec :dispute-acquire) collect (op:field (op:update-op u) :new-custodian))))
@@ -354,10 +356,22 @@
           do (let ((l (record-ledger r)))
                (dolist (k (cons (lg:ledger-operator-key l) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))))
                  (when k (pushnew k others :test #'equalp)))))
+    (dolist (k (advertised-operators node)) (pushnew k others :test #'equalp))
     (flet ((ok (k) (not (member k barred :test #'equalp))))
       (values (remove-if-not #'ok first)
               (sort (remove-if-not (lambda (k) (and (ok k) (not (member k first :test #'equalp)))) others)
                     #'string< :key #'bytes->hex)))))
+
+(defun advertised-operators (node)
+  "The operators whose ledgers the relays advertise on our network (Kind 39100, tag o).  A lead only:
+   the event proves nothing, and a seat takes the key's own consent signature."
+  (remove-duplicates
+   (loop for e in (ignore-errors (bus:bus-fetch (node-bus node) (flt:make-filter :kinds (list w:+kind-advertisement+)
+                                                                                  :tags (list (cons "n" (list (node-network node)))))))
+         for o = (ev:first-tag-value e "o")
+         for k = (and (stringp o) (= (length o) 66) (ignore-errors (hex->bytes o)))
+         when k collect k)
+   :test #'equalp))
 
 (defun live-consents (node rec margin)
   (loop with h = (height node)
@@ -371,8 +385,8 @@
   (let* ((l (record-ledger rec))
          ;; The depositors' dormancy terms are the members' declarations; a quorum that declares none
          ;; resets them to the defaults.
-         (terms (append (let ((b (lg:ledger-dormancy-blocks l))) (and b (/= b 26280) (list :dormancy-blocks b)))
-                        (let ((b (lg:ledger-dormancy-notice-blocks l))) (and b (/= b 2016) (list :dormancy-notice-blocks b)))))
+         (terms (append (let ((b (lg::ledger-dormancy-blocks l))) (and b (/= b 26280) (list :dormancy-blocks b)))
+                        (let ((b (lg::ledger-dormancy-notice-blocks l))) (and b (/= b 2016) (list :dormancy-notice-blocks b)))))
          (ask (lambda (k)
                 (handler-case (apply #'add-member node rec k :membership-blocks *acquisition-membership-blocks* terms)
                   (error (e) (log! node "~a: no consent from ~a: ~a" (subseq (record-id-hex rec) 0 8) (subseq (bytes->hex k) 0 8) e) nil)))))
@@ -394,7 +408,11 @@
                              (setf (gethash k *acquisition-asked*) (union keys (gethash k *acquisition-asked*) :test #'equalp)))))
         (let ((new (unasked (missing first))))
           (ask (if (< (length (live)) 3) (missing first) new)))
-        (when (< (length (live)) 3) (ask (missing others)))
+        ;; outsiders a few at a time, the ones not yet asked first, then everyone again
+        (when (< (length (live)) 3)
+          (unless (unasked (missing others))
+            (setf (gethash k *acquisition-asked*) (set-difference (gethash k *acquisition-asked*) others :test #'equalp)))
+          (let ((next (unasked (missing others)))) (ask (subseq next 0 (min (length next) *acquisition-outsiders-per-pass*)))))
         (when (< (length (live)) 3)
           (fail "only ~a members consent to its new quorum (3 needed)" (length (live))))
         ;; consents inside the margin go with the rest TRIM-STAGED drops
@@ -519,7 +537,8 @@
                  (if (and p (not (equalp (hex->bytes (getf p :claim)) claim))) (progn (clear-acquisition-plan node id) nil) p))))
     (unless (node-chain-fn node) (fail "no chain view"))
     (unless plan
-      (note-acquisition node id "collecting consents for its new quorum (due by block ~a)" (acquisition-deadline fork))
+      (unless (gethash (acquisition-key node id) *acquisition-notes*)
+        (note-acquisition node id "collecting consents for its new quorum (due by block ~a)" (acquisition-deadline fork)))
       ;; nothing asked of anyone for a claim output that is not there to spend
       (unless (funcall (node-chain-fn node) claim 0)
         (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim)))
