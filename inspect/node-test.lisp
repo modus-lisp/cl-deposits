@@ -4676,7 +4676,7 @@
           ;; DEP-10: a funding address is taken only from an offer a seated member cosigned
           (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
                 (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
-            (labels ((offer (by signed shown &key (operator op33) (key (make-array 32 :element-type '(unsigned-byte 8) :initial-element 1)) (min 1) (max 5000) (deadline 400000000)
+            (labels ((offer (by signed shown &key (operator op33) (key (tk #x0101010101010101010101010101010101010101010101010101010101010101)) (min 1) (max 5000) (deadline 400000000)
                                                   (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal))))
                        ;; KEY the operator's (the vector's); SIGNED the address both signed, SHOWN the one the answer gives
                        (let* ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))

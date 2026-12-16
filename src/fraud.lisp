@@ -926,7 +926,8 @@
          (offer-id (hex->bytes (e proof :offer-id))) (deposit (offer-deposit-id proof)) (hash (hex->bytes (e proof :cosigner-ledger-hash)))
          (sane (or (and (= (length operator) 33) (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
                         (typep (e proof :deadline-block) '(unsigned-byte 32))
-                        (or (null signature) (and (typep (e proof :min-sats) '(unsigned-byte 64)) (typep (e proof :max-sats) '(unsigned-byte 64)))))
+                        (every (lambda (k) (typep (e proof k) (if signature '(unsigned-byte 64) '(or null (unsigned-byte 64))))) '(:min-sats :max-sats))
+                        (typep signature '(or null string)))
                    (error "malformed offer")))
          (legacy (and sane (null signature)
                       (lg:offer-cosign-digest (getf proof :ledger-id) offer-id deposit operator (e proof :funding-address)
@@ -1159,14 +1160,6 @@
                  (eq (ignore-errors (op:update-type u)) :quorum-begin))
         (setf best u)))))
 
-(defun record-names-payment-p (json txid vout)
-  "JSON, an ObligationRecord's uncredited_proof, is about the payment TXID:VOUT, under an offer the
-   operator signed: a record of an unsigned one showed its reader nothing it owed."
-  (ignore-errors
-   (let ((p (json->proof (w:parse-json json))))
-     (check-offer-signatures p)
-     (and (equalp (hex->bytes (e p :txid)) txid) (eql (e p :vout) vout)))))
-
 (defun custody-vault-seq (history aseq)
   "The sequence of the QuorumBegin in HISTORY whose vault was confiscated before the DisputeAcquire at
    ASEQ: the last one below it; -1 with none."
@@ -1211,10 +1204,11 @@
       updates)))))
 
 (defun payment-recorded-p (history aseq uncredited-proof records)
-  "The payment UNCREDITED-PROOF (JSON) proves is on record: on the custodian's own chain, or in
-   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue)."
-  (let* ((p (json->proof (w:parse-json uncredited-proof))) (txid (hex->bytes (e p :txid))) (vout (e p :vout)))
-    (some (lambda (json) (record-names-payment-p json txid vout)) (append records (recorded-payments history aseq)))))
+  "UNCREDITED-PROOF (a JSON text) is on record, byte for byte: on the custodian's own chain, or in
+   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue).  The record is what the custodian
+   had to judge: one of the same payment under an offer nobody signed, or with another amount, showed it
+   nothing owed, and would convict it on a proof that was kept from it."
+  (and (member uncredited-proof (append records (recorded-payments history aseq)) :test #'string=) t))
 
 (defun unhonoured-obligation-proof (history acquire-update confiscation-tx &key notice-update qb-update uncredited-proof records)
   "DEP-06 producer: an UnhonouredObligation against the new operator (ACQUIRE-UPDATE's custodian)
@@ -1349,7 +1343,9 @@
     (when (hash-table-p fields)
       (loop for k being the hash-keys of fields using (hash-value v)
             do (let ((kk (snake->kebab k)))
-                 (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))   ; optional: null is absent
+                 ;; optional, and null is absent; FALSE, which parses as NIL, is not (the reference refuses the proof)
+                 (when (and (null v) (member kk '(:min-sats :max-sats :operator-signature))) (error "~a is false" k))
+                 (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))
                  (setf ev (append ev (list kk (cond ((eq kk :original-proof) (json->proof v))
                                                      ((and (member kk +hex-fields+) (stringp v)) (hex->bytes v))
                                                      ;; the earlier JSON form: an array of byte values

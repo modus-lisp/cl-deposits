@@ -267,21 +267,30 @@
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
     (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
 
-(defun owed-world (name)
+(defun owed-world (name &key lie)
   "An operator that left three payments uncredited, two of them to one deposit, and the member that
-   proved them: (values world members proofs), every member having entered, armed, and its arms closed."
+   proved them: (values world members proofs), every member having entered, armed, and its arms closed.
+   With LIE, the second member has one more on its record, and in PROOFS last: 9000 sats between strangers,
+   under an offer it cosigned and the operator never made."
   (multiple-value-bind (w a ms la) (offer-world name)
     (let* ((other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
-           (owed (list (owe w 3000 "a1") (owe w 2000 "a2") (owe w 1500 "a3" :wallet other))))
+           (owed (list (owe w 3000 "a1") (owe w 2000 "a2") (owe w 1500 "a3" :wallet other)))
+           (strangers (when lie
+                        (let ((offer (made-up-offer w a (nd::node-priv (second ms)) (cl-consensus.encoding:segwit-encode "bcrt" 1 (up:x-only (up:compressed-pubkey (tk 777777)))) :wallet other)))
+                          (multiple-value-bind (txid block) (pay-offer w offer 9000 :seed "a4") (list offer txid block))))))
       (mine w 80)
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
       (let ((proofs (mapcar (lambda (o) (apply #'offer-proof w o)) owed)))
+        (when lie
+          (destructuring-bind (offer txid block) strangers
+            (setf lie (offer-proof w offer (nd::wallet-descriptor other) txid block 9000))
+            (push (w:json (fr:proof->json lie)) (gethash (w-id w) (nd::node-obligation-proofs (second ms))))))
         ;; all of them out before any member can judge one: entering arms, and records what the relays hold
         (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
         (dolist (p proofs) (dolist (m ms) (nd::dispatch-fraud m p)))
         (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
         (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
-        (values w ms proofs)))))
+        (values w ms (if lie (append proofs (list lie)) proofs))))))
 
 (defun fork-of-ours (w m) (nd:find-fork m (w-id w) (nd:node-pubkey m)))
 (defun send-proof (ms p) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
