@@ -458,8 +458,9 @@
                             (push (list (second w) (if open :open (parse-integer (third w)))
                                         (if open nil (parse-integer (fourth w) :junk-allowed t))
                                         (mapcar (lambda (u) (up:decode-update (u:hex->bytes u)))
-                                                (uiop:split-string (if open (third w) (sixth w)) :separator ","))
-                                        (and (not open) (string= (fifth w) "1")))
+                                                (uiop:split-string (if open (third w) (first (last w))) :separator ","))
+                                        ;; `<w>` is written only where some entry's case is not excused
+                                        (and (not open) (or (= (length w) 5) (string= (fifth w) "1"))))
                                   entries)))
                          (t (setf (gethash (first w) kv) (second w)))))))
     (let* ((proto (nd:make-node :priv (tk 424242) :bus (bus:make-mock-bus) :network (gethash "network" kv)
