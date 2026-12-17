@@ -264,6 +264,7 @@
   ;; (accused spent-ledger spend-tx governing-seq) -> (universal-time ok why): one theft yields a proof
   ;; per signer, key parity and operated ledger, and verifying fetches the spent ledger's history
   (vault-spend-verdicts (make-hash-table :test (quote equal) :synchronized t))
+  (judge-chains (make-hash-table :test #'equal :synchronized t))   ; ledger id -> (last asked for, updates, gaps), read so far (UPDATES-FOR-JUDGE)
   (view-read-passes (make-hash-table :test (quote equalp) :synchronized t))   ; entry -> its unfinished passes (CALL-WITH-VIEW-READS)
   (derelict-watch (make-hash-table :test (quote equal) :synchronized t))
   (answered-challenges (make-hash-table :test (quote equal) :synchronized t))   ; what we answered, and when: ANSWER-CHALLENGE

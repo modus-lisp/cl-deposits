@@ -161,8 +161,8 @@
 (defparameter *judge-chains-kept* 4 "Ledgers whose chain is kept between calls, the last judged.")
 (defparameter *judge-updates-kept* 400000 "And how many updates of them together.")
 (defparameter *gap-read* 600 "Seconds a gap in a fork is not asked for again once the relays have given what they have there.")
-(defvar *judge-chains* (make-hash-table :test #'equal :synchronized t)
-  "(node key . ledger id) -> (last asked for, updates, gaps), read so far; GAPS is (update above . first lacking) -> when read.")
+;; NODE-JUDGE-CHAINS: ledger id -> (last asked for, updates, gaps); GAPS is (update above . first lacking) -> when read.
+;; In memory only: a node that restarts begins again, and has no verdict until it has read it all.
 
 (defun chain-lacks (updates)
   "What UPDATES lack of the ledger's chain, from its start up to the fork point of its dispute: (values sequences
@@ -218,8 +218,8 @@
 (defun updates-for-judge (node id-hex &key (budget *judge-budget*))
   "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no
    verdict (a match still excuses), and the next call reads on."
-  (let* ((whole t) (start (get-internal-real-time)) (read (make-hash-table)) (based (make-hash-table)) (nothing-from nil) (quick nil) (key (cons (node-pubkey-hex node) id-hex))
-         (kept (gethash key *judge-chains*)) (gaps (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
+  (let* ((whole t) (start (get-internal-real-time)) (read (make-hash-table)) (based (make-hash-table)) (nothing-from nil) (quick nil) (key id-hex)
+         (kept (gethash key (node-judge-chains node))) (gaps (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
          (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
     (when kept (maphash (lambda (k at) (when (< (- start at) (* *gap-read* internal-time-units-per-second)) (setf (gethash k gaps) at))) (third kept)))
     (labels ((take (us)
@@ -315,16 +315,16 @@
           (when custody
             ;; what is off the chain is kept only of who disputes it
             (dolist (u relay) (when (eq (%op-type u) :dispute-enter) (setf (gethash (up:update-operator-id u) disputes) t)))
-            (setf (gethash key *judge-chains*)
+            (setf (gethash key (node-judge-chains node))
                   (list (get-internal-real-time)
                         (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
                         gaps))
-            (loop for n = (hash-table-count *judge-chains*)
+            (loop for n = (hash-table-count (node-judge-chains node))
                   while (and (> n 1) (or (> n *judge-chains-kept*)
-                                         (> (loop for c being the hash-values of *judge-chains* sum (length (second c))) *judge-updates-kept*)))
+                                         (> (loop for c being the hash-values of (node-judge-chains node) sum (length (second c))) *judge-updates-kept*)))
                   do (let ((oldest nil))
-                       (maphash (lambda (k v) (when (or (null oldest) (< (first v) (cdr oldest))) (setf oldest (cons k (first v))))) *judge-chains*)
-                       (remhash (car oldest) *judge-chains*))))))
+                       (maphash (lambda (k v) (when (or (null oldest) (< (first v) (cdr oldest))) (setf oldest (cons k (first v))))) (node-judge-chains node))
+                       (remhash (car oldest) (node-judge-chains node)))))))
       (unless whole (setf *cut-read* t))
       (sort all #'< :key #'up:update-seq))))
 
