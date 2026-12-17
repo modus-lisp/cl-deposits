@@ -154,6 +154,7 @@
   (log '()) (log-dropped 0)   ; newest first, and how many older ones LOG! let go
   data-dir
   (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
+  (readings (make-hash-table :test #'equalp))   ; under INBOX-LOCK: ledgers read for who asked (SOURCE-CHAINS-SOON)
   (slow-proofs '()) (slow-now nil)   ; under INBOX-LOCK too: the proofs whose source's ledger is to be read beside the worker (READ-ASIDE), and the one whose is
   (judging-rest 0) (rejudging 0)   ; under INBOX-LOCK too: the internal real time before which the worker judges no proof; parked proofs it has yet to judge again
   (fraud-unread nil)   ; (since . until): what of those REREAD-DROPPED-PROOFS has yet to read
@@ -4868,7 +4869,61 @@
 (defun receiver-history (node ledger-id-hex)
   "A receiver ledger's history, ascending: our replica if we hold one, else the relays'."
   (let ((r (find-record node ledger-id-hex)))
-    (if (and r (not (record-fork-p r))) (reverse (record-history r)) (relay-chain node ledger-id-hex))))
+    (if (and r (not (record-fork-p r))) (reverse (record-history r)) (first (source-chains-soon node ledger-id-hex '())))))
+
+;;; Ledgers we hold no replica of, read for whoever asks and kept.  To read one on the relays and fold it takes
+;;; some seconds for every thousand updates, and who asks is the lane that answers cosign requests, or the watch.
+(defparameter *reading-wait* 5 "Seconds whoever has a ledger read waits for it.  A reading not done by then goes on, and the next that asks has it.")
+(defparameter *reading-rest* 3 "After reading for a time, the answer stands so many times that long: a short ledger is read again at once.")
+(defparameter *reading-stands* 7200
+  "Past that it is read again, and what was read before serves meanwhile if it is no older than this: longer than
+   from one block to the next, when an accused receiver asks its members again.")
+(defparameter *readings-at-once* 4)
+(defparameter *readings-kept* 16)
+(defstruct reading under-way done took chains)   ; DONE, TOOK: internal real time
+
+(defun source-chains-soon (node id-hex carried)
+  "SOURCE-CHAINS, or a \"not yet\" (CHAIN-UNREAD) while they are being read in a thread of their own."
+  (let* ((key (list* id-hex (mapcar #'up:chain-hash carried))) (h (node-readings node)) (second internal-time-units-per-second) (mine nil))
+    (labels ((locked (fn) (bt:with-lock-held ((node-inbox-lock node)) (funcall fn)))
+             (age (r) (- (get-internal-real-time) (reading-done r)))
+             (fresh () (locked (lambda () (let ((r (gethash key h))) (and r (reading-done r) (< (age r) (* *reading-rest* (reading-took r))) r)))))
+             (begin ()
+               (locked (lambda ()
+                         (let ((r (gethash key h)))
+                           (unless (or (and r (reading-under-way r))
+                                       (>= (loop for x being the hash-values of h count (reading-under-way x)) *readings-at-once*))
+                             (when (and (null r) (>= (hash-table-count h) *readings-kept*))
+                               (let ((old nil))
+                                 (maphash (lambda (k x) (unless (or (reading-under-way x) (and old (>= (or (reading-done x) 0) (cdr old))))
+                                                          (setf old (cons k (or (reading-done x) 0)))))
+                                          h)
+                                 (when old (remhash (car old) h))))
+                             (unless r (setf r (setf (gethash key h) (make-reading))))
+                             (setf (reading-under-way r) t)
+                             r)))))
+             (read-it (r)
+               (let ((from (get-internal-real-time)) (chains '()) (ok nil))
+                 (unwind-protect
+                      (handler-case (setf chains (source-chains node id-hex carried) ok t)
+                        (error (e) (log! node "ledger ~a was not read: ~a" (subseq id-hex 0 8) e)))
+                   (locked (lambda ()
+                             (when ok
+                               (let ((now (get-internal-real-time)))
+                                 (setf (reading-chains r) chains (reading-took r) (- now from) (reading-done r) now)))
+                             (setf (reading-under-way r) nil)))))))
+      (let ((r (fresh)))
+        (when r (return-from source-chains-soon (reading-chains r))))
+      (when (setf mine (begin))
+        (let ((asked (get-internal-real-time)))
+          (bt:make-thread (lambda () (read-it mine)) :name "cld-source-reading")
+          (loop while (and (reading-under-way mine) (< (- (get-internal-real-time) asked) (* *reading-wait* second))) do (sleep 0.01))
+          (when (and (not (reading-under-way mine)) (reading-done mine) (>= (reading-done mine) asked))
+            (return-from source-chains-soon (reading-chains mine)))))
+      (let ((r (locked (lambda () (gethash key h)))))
+        (if (and r (reading-done r) (< (age r) (* *reading-stands* second)))
+            (reading-chains r)
+            (chain-unread "ledger ~a is being read; ask again" (subseq id-hex 0 8)))))))
 
 (defun relay-chain (node id-hex)
   "ID-HEX's own chain as the relays give it, ascending, for a ledger we hold no replica of.  Never
@@ -4909,7 +4964,7 @@
     (let ((key (list* id (mapcar #'up:chain-hash carried))))
       (cond ((and *chains-read* (equalp key (car *chains-read*))) (cdr *chains-read*))
             ((and *on-the-worker* *judged-proof*) (read-aside node key *judged-proof* carried) '())
-            (t (source-chains node (bytes->hex id) carried))))))
+            (t (handler-case (source-chains-soon node (bytes->hex id) carried) (chain-unread () '())))))))
 
 (defun read-aside (node key proof carried)
   "Read the source's chains that PROOF rests on in a thread of their own, one proof's at a time, those that a seated
@@ -4960,7 +5015,7 @@
                   ;; an accept that names no source: its migration rests on the chain alone
                   (and to-us (null (getf a :source)) (< (up:update-block-height qu) (getf a :expires))))
         (unless (equalp (getf a :source) (up:update-ledger-id qu)) (fail "the evidence is not of the source ledger the accept names"))
-        (ecase (fr:on-source-chain (source-chains node (bytes->hex (getf a :source)) nil)
+        (ecase (fr:on-source-chain (source-chains-soon node (bytes->hex (getf a :source)) nil)
                                    (list (up:decode-update (op:field o :source-notice-update)) qu))
           (:on t)
           (:off (fail "the evidence is not on the source ledger's chain"))
@@ -6898,7 +6953,8 @@
 (defun best-chain (updates banned genesis-operator)
   "The chain from genesis over UPDATES less those whose chain hash is in BANNED (a hash table): at
    a fork the branch that carries a DisputeAcquire, else the deeper."
-  (let ((by-prev (make-hash-table :test #'equalp)) (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+  (let ((by-prev (make-hash-table :test #'equalp)) (reached (make-hash-table :test #'eq))
+        (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
     (dolist (u updates)
       (unless (gethash (up:chain-hash u) banned) (push u (gethash (up:update-prev-hash u) by-prev))))
     (maphash (lambda (k v) (setf (gethash k by-prev) (reverse v))) by-prev)
@@ -6908,10 +6964,15 @@
              (acquire-p (u) (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                               (and o (eq (op:operation-type o) :dispute-acquire))))
              (reach (child)             ; (values has-acquire depth) down its first children
-               (loop with acq = (acquire-p child) with depth = 1
-                     for cur = child then next for next = (first (children cur))
-                     while next do (when (acquire-p next) (setf acq t)) (incf depth)
-                     finally (return (values acq depth)))))
+               ;; Kept, or a walk past F forks of N updates takes F * N steps, and anybody makes a fork of
+               ;; every update: a copy with a cosigner's parity byte flipped has its hash.
+               (let ((walked '()) (acq nil) (depth 0))
+                 (loop for cur = child then (first (children cur))
+                       while cur do (let ((known (gethash cur reached)))
+                                      (when known (setf acq (car known) depth (cdr known)) (return)))
+                                    (push cur walked))
+                 (dolist (u walked (values acq depth))
+                   (setf acq (or (acquire-p u) acq) (gethash u reached) (cons acq (incf depth)))))))
       (loop with chain = '()
             for kids = (children (first chain))
             while kids
