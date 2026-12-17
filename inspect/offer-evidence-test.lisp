@@ -243,6 +243,50 @@
                             (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05)))
           (check "and no more once it was" (zerop (+ (hash-table-count (nd::node-crowded-unread m)) (hash-table-count (nd::node-crowded-proofs m))))))))))
 
+;; Whoever sends them, and however long one takes.
+(with-gate ("judging proofs takes a quarter of the worker's time, and what came after them goes first in the rest")
+  (multiple-value-bind (w a ms la) (offer-world "share")
+    (declare (ignore w a la))
+    (let ((m (first ms)) (done '()) (from (get-internal-real-time)))
+      (setf (nd::node-inbox m) '())
+      (dotimes (i 3) (nd::enqueue-proof m (lambda () (sleep 0.2) (push :proof done))))
+      (nd::enqueue m (lambda () (push :other done)))
+      (nd::enqueue-proof m (lambda () (push :of-a-member done)) :first t)
+      (let ((worker (bt:make-thread (lambda () (nd::worker-loop m)))))
+        (unwind-protect
+             (progn
+               (loop repeat 200 until (= (length done) 5) do (sleep 0.05))
+               (check-equal "in turn" (reverse done) '(:of-a-member :proof :other :proof :proof))
+               (check "with three times as long between as each took" (>= (- (get-internal-real-time) from) (* 1.75 internal-time-units-per-second))))
+          (bt:destroy-thread worker))))))
+
+;; Copies of a true proof take every place a proof of its hash has, before it comes, and more of them come all the time.
+(with-gate ("a stream of spoiled copies holds off no true proof")
+  (multiple-value-bind (w a ms la) (offer-world "stream")
+    (let ((owed (owe w 3000 "a1")) (m (first ms)) (relay (make-instance 'capped-bus)) (sent 0) (nd::*chain-rejudge-seconds* 2))
+      (mine w 80)
+      (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+      (let ((p (apply #'offer-proof w owed)))
+        (labels ((event (proof) (cl-nostr.event:build-event (nd::node-keypair a) w:+kind-fraud-proof+ (w:json (fr:broadcast->json proof))
+                                                            :tags (list (list "d" (subseq (w-id w) 0 16))) :created-at (+ 1800000000 sent)))
+                 (comes (proof)
+                   (incf sent)
+                   (let ((e (event proof))) (push e (bus:mock-bus-events relay)) (nd::handle-fraud m e)))
+                 (spoiled ()           ; of the same hash, and waiting for an update that never comes
+                   (let ((c (copy-tree p))) (setf (getf (getf c :evidence) :proof-sequence) (+ 1000000 sent)) c)))
+          (check-equal "a copy has its hash" (fr:proof-hash (spoiled)) (fr:proof-hash p))
+          (nd::note-newly-cosigned m t)
+          (setf (nd::node-bus m) relay)
+          (let ((*chain-read* nil))
+            (loop repeat nd::*parked-proof-variants* do (comes (spoiled)))
+            (comes p))
+          (check-equal "the true one found no room" (length (gethash (w-id w) (nd::node-parked-proofs m))) nd::*parked-proof-variants*)
+          (loop repeat 60 until (fork-of-ours w m)
+                do (comes (spoiled))
+                   (nd::rejudge-parked-proofs m)
+                   (sleep 0.2))
+          (check "it is read again and judged all the same" (fork-of-ours w m) sent))))))
+
 ;; Anybody can make a key, a ledger, and a proof that names it.
 (with-gate ("proofs that come faster than they are judged take bounded room, and a true one among them is found")
   (multiple-value-bind (w a ms la) (offer-world "queue")
