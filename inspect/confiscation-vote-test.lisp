@@ -323,6 +323,28 @@
                               (sort (mapcar (lambda (e) (u:bytes->hex (up:chain-hash (cdr e)))) (gethash id (nd::node-spend-answers judge))) #'string<)
                               (sort (map 'list hash (gethash "found" c)) #'string<)))))))
 
+(with-gate ("challenge answers: whom a judge asks for, with a replica and without (answer_parties.json)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "answer_parties.json")))) (id (gethash "ledger" v)) (spend (gethash "spend" v))
+         (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v))))
+    (loop for c across (coerce (gethash "cases" v) 'vector)
+          do (let* ((bus (bus:make-mock-bus)) (judge (nd:make-node :priv (tk 5151) :bus bus :network "regtest"))
+                    (member (nd:make-node :priv (tk (parse-integer (gethash "member_secret" v) :radix 16)) :bus bus :network "regtest"))
+                    (stranger (nd:make-node :priv (tk 9191919191) :bus bus :network "regtest")) (held (subseq ups 0 (gethash "held" c))))
+               (flet ((say (n at) (bus:bus-publish bus (cl-nostr.event:build-event (nd::node-keypair n) w:+kind-challenge-answer+ (format nil "{\"challenged_ledger_id\":\"~a\",\"txid\":\"~a\",\"updates\":[],\"at\":~a}" id spend at)
+                                                                                 :tags (list (list "d" (subseq id 0 16)) (list "l" id) (list "x" spend)) :created-at at))))
+                 (say member 1000)
+                 (dotimes (i (gethash "strangers" c)) (say stranger (+ 5000 i))))
+               (when held
+                 (setf (gethash id (nd:node-ledgers judge)) (nd::make-record :id-hex id :ledger (lg:replay held) :history (reverse held))))
+               (let* ((nd::*cut-read* nil) (parties (nd::ledger-parties judge id (subseq ups 0 (gethash "read" c)))) (heard '()))
+                 (check-equal (format nil "~a: whom" (gethash "name" c)) (sort (copy-list parties) #'string<) (coerce (gethash "parties" c) 'list))
+                 (sb-int:encapsulate 'nd::handle-challenge-answer 'heard (lambda (f n e &rest r) (push (cl-nostr.event:event-pubkey e) heard) (apply f n e r)))
+                 (unwind-protect
+                      (check-equal (format nil "~a: finished" (gethash "name" c)) (and (nd::refresh-spend-answers judge id :parties parties :spend spend) t) (and (gethash "finished" c) t))
+                   (sb-int:unencapsulate 'nd::handle-challenge-answer 'heard))
+                 (when (gethash "finished" c)
+                   (check (format nil "~a: the member's is found" (gethash "name" c)) (member (nd::node-author member) heard :test #'string=))))))))
+
 (with-gate ("what we signed at a sequence is found below a flood, and a cut read is not \"nothing there\"")
   (let* ((bus (make-instance 'slow-bus)) (n (nd:make-node :priv (tk 8181818181) :bus bus :network "regtest"))
          (stranger (nd:make-node :priv (tk 9191919191) :bus bus :network "regtest"))

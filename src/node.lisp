@@ -13513,7 +13513,11 @@
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
-                  (when lapsed (refresh-spend-answers node spent-id :spend (and tx (bytes->hex (btx:tx-txid tx)))))
+                  ;; Who sat on it is read from its chain, not only from a replica of ours: judged without
+                  ;; one we knew nobody to ask for by name, and the thief's 32 answers, or anyone's, kept
+                  ;; us from ever saying that nobody had answered (recorded spend 3f0e3cf8, 2026-12-17).
+                  (when lapsed (refresh-spend-answers node spent-id :parties (ledger-parties node spent-id history)
+                                                                    :spend (and tx (bytes->hex (btx:tx-txid tx)))))
                   ;; A chain that stops short of the QuorumBegin the proof names says nothing of it: not
                   ;; "no such QuorumBegin", which refused a true proof for good wherever a relay withheld
                   ;; the spent ledger, and took the grounds of the disputes entered on it.
