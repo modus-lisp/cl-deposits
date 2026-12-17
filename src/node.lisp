@@ -9096,10 +9096,21 @@
   "Why nobody builds or signs ID-HEX's confiscation yet, or NIL.  The block a spend confirms in lies above
    our tip, and a judge counts every entry dated up to it: while an entry dated within *ENTRIES-AHEAD*
    blocks would move the fork point, the shape or who is accused, the spend we would build now is not the one
-   a judge rebuilds.  It ends: once the chain reaches that entry both readings have it, and only so many can
-   change anything."
-  (let* ((updates (judged-updates (dispute-updates-held node id-hex))) (tip (height node)) (to (+ tip *entries-ahead*)))
-    (when (some (lambda (u) (and (< tip (up:update-block-height u) (1+ to)) (eq (%op-type u) :dispute-enter))) updates)
+   a judge rebuilds.  Only a member's first entry of the dispute is waited for: its latest is the one that counts,
+   so it could enter high, then low, then high again, each time a few blocks ahead, and hold everybody up
+   until one signature is enough."
+  (let* ((updates (judged-updates (dispute-updates-held node id-hex))) (tip (height node)) (to (+ tip *entries-ahead*))
+         (custody (custody-of updates)) (entered (make-hash-table :test #'equalp)))
+    (labels ((ahead-p (u) (> (up:update-block-height u) tip))
+             (entry (u)                 ; who entered, and the quorum whose dispute it is
+               (and (eq (%op-type u) :dispute-enter)
+                    (let ((q (custody-quorum-begin-at custody updates (op:field (op:update-op u) :last-valid-sequence))))
+                      (list (up:x-only (up:update-operator-id u)) (and q (up:update-seq q))))))
+             (first-p (u) (let ((e (entry u))) (and e (not (gethash e entered))))))
+      (dolist (u updates) (unless (ahead-p u) (let ((e (entry u))) (when e (setf (gethash e entered) t)))))
+      (unless (some (lambda (u) (and (ahead-p u) (<= (up:update-block-height u) to) (first-p u))) updates)
+        (return-from entry-ahead nil))
+      (setf updates (remove-if (lambda (u) (and (ahead-p u) (entry u) (not (first-p u)))) updates))
       (flet ((read-at (closes)
                (let ((r (first (dispute-readings updates :closes closes :held (%held-chain node id-hex)))))
                  (and r (let ((view (reading-view node id-hex r :closes closes)))
@@ -10891,9 +10902,13 @@
 (defun dispute-updates-held (node id-hex)
   "Every update we hold of ID-HEX, its chain and each fork's own, its custody settled on our chain view as
    a judge's is (SETTLED-UPDATES): a member that signs an acquisition whose claim never landed, and a
-   QuorumBegin past it, took the ledger in every other member's reading, and none of them could confiscate."
+   QuorumBegin past it, took the ledger in every other member's reading, and none of them could confiscate.
+   With what a member signed on its other forks (NODE-SIDE-FORKS), as a judge reads them all: without, a
+   later entry dated ahead of the chain hid the one that counts, and its arm."
   (settled-updates (append (record-history (find-record node id-hex))
-                           (loop for f in (forks-of node id-hex) append (fork-own-segment f)))
+                           (loop for f in (forks-of node id-hex)
+                                 append (fork-own-segment f)
+                                 append (gethash (side-key id-hex (record-fork-operator f)) (node-side-forks node))))
                    (acquire-judge node)))
 
 (defvar *named-views* (make-hash-table :test #'equalp :synchronized t)
