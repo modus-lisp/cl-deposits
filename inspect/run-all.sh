@@ -48,12 +48,9 @@ lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
-<<<<<<< HEAD
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp
-=======
 lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
->>>>>>> sweep-3-rulings
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
