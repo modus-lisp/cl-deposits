@@ -236,6 +236,7 @@
   (rung-answers (make-hash-table :test 'equal :synchronized t))
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
   (dispute-reads (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> READ-DISPUTE's state
+  (arms-exchange (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> what ATTACH-ASKED and TAKE-ATTACHED note
   (missed-mark nil) (missed-whole-p nil)       ; READ-MISSED: read through then; whether its last pass finished
   (ingest-lock (bt:make-recursive-lock "ingest"))   ; members' forks are taken in by the replica lane and by what reads what it missed
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
@@ -10355,7 +10356,25 @@
                      (broadcast node (nth i rungs))
                      i)))))))))
 
+(defparameter *proposals-at-once* 12 "How often in two minutes a refusal has us propose again at once.")
+
 (defun confiscate (node id-hex &key (respectful :as-the-dispute) fee)
+  "CONFISCATE-ONCE, and again at once while a voter's refusal says what it lacks or holds besides (DEP-03
+   §Arm manifests): waiting for the next pass, every round of it cost two minutes."
+  (let ((asked '()))
+    (loop
+      (handler-case (return (confiscate-once node id-hex :respectful respectful :fee fee :asked asked))
+        (voter-holds-other-arms (c)
+          (setf asked (lacked-arms c))
+          (let* ((now (unix-now)) (recent (remove-if (lambda (at) (> (- now at) 120)) (exchange-note node id-hex :again))))
+            (when (>= (length recent) *proposals-at-once*) (fail "its voters hold other arms"))
+            (let ((held (gethash id-hex (node-arms-exchange node))))
+              (setf (gethash id-hex (node-arms-exchange node)) (acons :again (cons now recent) (remove :again held :key #'car)))))
+          (log! node "confiscation of ~a: a voter holds other arms, proposing again" (subseq id-hex 0 8)))))))
+
+(define-condition voter-holds-other-arms (error) ((lacked :initarg :lacked :initform nil :reader lacked-arms)))
+
+(defun confiscate-once (node id-hex &key (respectful :as-the-dispute) fee asked)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
    the relay (confiscation_sign), assemble each rung that reaches the tier's threshold, and
    broadcast the one the schedule names (DEP-03 §Confiscation ladder).  Returns (values tx
@@ -10372,11 +10391,23 @@
            ;; per rung, one sighash per input (input 0 the vault, then the swept outputs, same tier)
            (hashes (mapcar (lambda (r) (loop for i below (length prevouts) collect (rot:tier-sighash r i prevouts leaf))) rungs))
            (tier (nth tier-index (rs:reserves-tiers reserves)))
-           (keys (rs:tier-keys tier))
+           (keys (rs:tier-keys tier)) (before (getf (node-adversary node) :before-exchange))
            ;; signer x-only -> per rung, a list of per-input signatures (NIL for a rung it did not sign)
            (sigs (list (cons (up:x-only (node-pubkey node))
                              (mapcar (lambda (hs) (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hs)) hashes))))
-           (responses (send-request node id-hex "confiscation_sign"
+           (held (dispute-updates-held node id-hex)) (entries (entries-counted node id-hex held)) (attached nil) (sent '())
+           (heeded '()) (lacked '()) (news nil) (th (rs:tier-threshold tier))
+           (heed (lambda (responses)
+                   ;; each voter once for each proposal
+                   (dolist (r responses news)
+                     (let ((by (w:jget r "responder")))
+                       (unless (or (w:jget r "success") (member by heeded :test #'equal))
+                         (multiple-value-bind (again lacks) (heed-refusal node id-hex r manifest sent keys)
+                           (when again (push by heeded) (setf news t lacked (union lacks lacked :test #'equalp)))))))))
+           (responses (progn
+                       (multiple-value-setq (attached sent) (attach-asked node id-hex held manifest entries asked))
+                       (publish-named-chains node id-hex held manifest sent)
+                       (send-request node id-hex "confiscation_sign"
                                     ;; The reference's field names: sighash, unsigned_tx, last_valid_sequence;
                                     ;; unsigned_rungs / rung_signatures for the ladder.
                                     (w:json-object "sighash" (bytes->hex (first (first hashes))) "respectful" (and respectful t) "fee_sats" fee
@@ -10386,8 +10417,11 @@
                                                    "unsigned_rungs" (coerce (mapcar #'unsigned-tx-hex rungs) 'vector)
                                                    ;; DEP-03 §Arm manifests: the arm set it was built from, for the voter to check
                                                    "arms" (w:manifest-json manifest)
+                                                   ;; and the entries its shape was read from
+                                                   "entries" (and (not before) (w:manifest-json entries))
+                                                   "attached" (and (not before) attached)
                                                    "last_valid_sequence" (dispute-last-valid-seq view id-hex))
-                                    :want (1- (rs:tier-threshold tier)) :timeout 20 :successes-only t)))
+                                    :want (1- th) :timeout 20 :successes-only t :settled heed))))
       (dolist (r responses)
         (let ((res (w:jget r "result")))
           (unless (w:jget r "success") (log! node "confiscation_sign refused: ~a" (w:jget r "error")))
@@ -10420,6 +10454,7 @@
                                                                                             (and e (nth in (nth i (cdr e))))))
                                                                               keys))))))))
         (unless assembled
+          (when (funcall heed responses) (error 'voter-holds-other-arms :lacked lacked))
           (fail "only ~a of ~a confiscation signatures" (count-if (lambda (e) (first (cdr e))) sigs) (rs:tier-threshold tier)))
         (dolist (signed assembled)
           (dotimes (i (length prevouts))
@@ -11164,10 +11199,198 @@
   "The manifest of the cut we take of ID-HEX's armers (LOTTERY-ARMERS)."
   (sort (mapcar (lambda (a) (list (first a) (sixth a) (eighth a))) (lottery-armers node id-hex)) #'bytes< :key #'first))
 
+;;; DEP-03 §Arm manifests, "When builder and voter hold different arms": a confiscation_sign request
+;;; names the arms it was built from, and attaches those a voter said it lacks; a refusal says which
+;;; arms the voter lacks, or attaches one that was left out.  Only an arm that STANDS is insisted on: one
+;;; whose author can still make it drop out of the cut would give it a veto over every proposal.  Mirrors
+;;; deposits-rust's arms_exchange; vector inspect/vectors/arms_exchange.json.
+
+(defparameter *most-attached* 40000 "The most one message attaches: bytes of updates, before base64.")
+(defparameter *tips-differ* 2 "By so many blocks two honest tips may differ when a voter asks whether the window is over.")
+
+(define-condition proposal-refused (error)
+  ((why :initarg :why :reader refused-why) (says :initarg :says :initform nil :reader refused-says))
+  (:report (lambda (c s) (write-string (refused-why c) s)))
+  (:documentation "We don't sign a proposal, and SAYS (JSON) is what its builder can do about it."))
+
+(defun refuse-proposal (says control &rest args) (error 'proposal-refused :says says :why (apply #'format nil control args)))
+
+(defun same-arm-p (held named)
+  "HELD, (armer seq digest), is the arm NAMED, whose digest may be missing."
+  (and (equalp (first held) (first named)) (eql (second held) (second named))
+       (or (null (third named)) (equalp (third held) (third named)))))
+
+(defun arm-stands-p (h tip)
+  "Whether every builder that holds H has it in its cut, whatever else it holds and whatever its author
+   does: the coin confirmed by the arm's own height (the snapshot is no lower), and unspent by now."
+  (destructuring-bind (&key height taken coin bytes &allow-other-keys) h
+    (and taken (<= height tip) coin (<= (first coin) height) (not (second coin)) bytes (<= bytes *most-attached*))))
+
+(defun arms-answer (held named tip closes)
+  "What a voter answers to the set NAMED: (:sign), (:not-yet why), (:lacks arms), (:attach arm) or
+   (:refuse arm).  HELD: plists :arm (armer seq digest) :height, :taken (our cut takes it) :coin (the block
+   its pledge confirmed in, whether it is spent by now) :bytes (its chain's size, NIL when not held whole)."
+  (flet ((ours (n) (find-if (lambda (h) (same-arm-p (getf h :arm) n)) held))
+         (key< (a b) (let ((a (getf a :arm)) (b (getf b :arm)))
+                       (if (equalp (first a) (first b)) (> (second a) (second b))
+                           (if (stringp (first a)) (string< (first a) (first b)) (bytes< (first a) (first b)))))))
+    (let ((lacks (remove-if #'ours named)) (mine (remove nil (mapcar #'ours named))))
+      (cond ((and closes (< (+ tip *tips-differ*) closes)) (list :not-yet :window))
+            (lacks (list :lacks lacks))
+            ((some (lambda (h) (> (getf h :height) tip)) mine) (list :not-yet :height))
+            ((find nil mine :key (lambda (h) (getf h :taken))) (list :refuse (getf (find nil mine :key (lambda (h) (getf h :taken))) :arm)))
+            (t (let ((out (sort (remove-if-not (lambda (h) (and (arm-stands-p h tip)
+                                                                (not (find (first (getf h :arm)) named :key #'first :test #'equalp))))
+                                               held)
+                                #'key<)))
+                 (if out (list :attach (getf (first out) :arm)) (list :sign))))))))
+
+(defun arms-that-fit (chains asked)
+  "Of a set's CHAINS, ((arm . its chain's size) ...), those ASKED for that fit in one message."
+  (let ((left *most-attached*))
+    (loop for (arm . n) in chains
+          when (and (find arm asked :test #'equalp) (<= n left)) collect arm and do (decf left n))))
+
+(defun chain-bytes (chain) (reduce #'+ chain :key (lambda (u) (length (up:encode-update u)))))
+(defun chain-json (chain) (coerce (mapcar (lambda (u) (base64-encode (up:encode-update u))) chain) 'vector))
+
+(defun named-chain (updates arm)
+  "The chain of ARM, (armer seq digest), from its entry, among UPDATES, or NIL."
+  (let ((u (named-arm updates arm))) (and u (values (arm-chain updates u)))))
+
+(defun read-attached (v id-hex)
+  "The updates an `attached` list holds, once it is known to be small enough: each of ID-HEX, and signed by
+   the key it names."
+  (let ((list (and (vectorp v) (not (stringp v)) (remove-if-not #'stringp (coerce v 'list)))))
+    (when (and list (<= (length list) 128)
+               (<= (reduce #'+ list :key #'length) (+ (* 4 (ceiling *most-attached* 3)) (* 4 (length list)))))
+      (loop for s in list for u = (ignore-errors (up:decode-update (base64-decode s)))
+            when (and u (string-equal (bytes->hex (up:update-ledger-id u)) id-hex) (ignore-errors (up:authentic-p u))) collect u))))
+
+(defun entries-counted (node id-hex &optional (updates (dispute-updates-held node id-hex)))
+  "The entries whose proofs count in ID-HEX's dispute, as a request names them."
+  (sort (loop for u in (dispute-scope (without-enters-above updates (height node)))
+              when (eq (%op-type u) :dispute-enter) collect (list (up:update-operator-id u) (up:update-seq u) (up:operator-digest u)))
+        #'bytes< :key #'first))
+
+(defun take-attached (node id-hex updates)
+  "Take in what came attached as if a relay had given it; what our fork of its author does not take is held
+   aside (DISPUTE-UPDATES-HELD reads both)."
+  (let ((rec (find-record node id-hex)))
+    (dolist (u (sort (copy-list updates) #'< :key #'up:update-seq))
+      (let ((signer (up:update-operator-id u)))
+        (unless (or (null rec) (equalp signer (node-pubkey node)))
+          (ignore-errors (ingest-member-update node rec id-hex signer u))
+          (unless (find (up:chain-hash u) (dispute-updates-held node id-hex) :key #'up:chain-hash :test #'equalp)
+            (hold-aside node (side-key id-hex signer) u)))))
+    (push (cons :chains (remove-duplicates (mapcar #'up:update-operator-id updates) :test #'equalp)) (gethash id-hex (node-arms-exchange node)))))
+
+(defun take-request-attachments (node id-hex params)
+  "What a request attaches, where it brings an arm or an entry the request names."
+  (let* ((got (read-attached (w:jget params "attached") id-hex))
+         (named (append (w:manifest-arms-of (w:jget params "arms")) (w:manifest-arms-of (w:jget params "entries"))))
+         (signers (loop for u in got when (find (up:operator-digest u) named :key #'third :test #'equalp) collect (up:update-operator-id u)))
+         (got (remove-if-not (lambda (u) (member (up:update-operator-id u) signers :test #'equalp)) got)))
+    (when (and got (not (getf (node-adversary node) :before-exchange))) (take-attached node id-hex got))))
+
+(defun left-out-arm (node updates a)
+  "The facts of A, an armer of our own cut that a proposal leaves out, for ARMS-ANSWER."
+  (destructuring-bind (txid vout sats) (fourth a)
+    (declare (ignore sats))
+    (let* ((arm (list (first a) (sixth a) (eighth a))) (chain (named-chain updates arm))
+           (facts (and (node-pledge-fn node) (funcall (node-pledge-fn node) txid vout (1+ (height node))))))
+      (list :arm arm :height (fifth a) :taken t
+            :coin (cond ((null (node-pledge-fn node)) (list 0 nil))
+                        ((getf facts :created) (list (getf facts :created) (not (eq (getf facts :spend) :unspent)))))
+            :bytes (and chain (chain-bytes chain))))))
+
+(defun weigh-proposed-arms (node id-hex updates manifest &optional (cuts nil cuts-p))
+  "Refuse the proposal that names MANIFEST, or return: CUTS is (what our cut takes of it . our own
+   participants, LOTTERY-ARMERS rows); without, only whether the window is over and we hold the arms."
+  (let* ((tip (height node)) (closes (dispute-arm-closes node (find-record node id-hex)))
+         (held (append (loop for n in manifest for u = (named-arm updates n)
+                             when u collect (let ((arm (list (first n) (second n) (up:operator-digest u))))
+                                              (list :arm arm :height (up:update-block-height u)
+                                                    :taken (or (not cuts-p) (and (find arm (car cuts) :test #'equalp) t)))))
+                       (loop for a in (cdr cuts) unless (find (first a) manifest :key #'first :test #'equalp)
+                             collect (left-out-arm node updates a)))))
+    (flet ((say (a) (format nil "~a/~a" (subseq (bytes->hex (first a)) 0 8) (second a))))
+      (destructuring-bind (answer &optional what) (arms-answer held manifest tip closes)
+        (ecase answer
+          (:sign t)
+          (:not-yet (if (eq what :window)
+                        (fail "not yet: the arm window closes at ~a, we are at ~a" closes tip)
+                        (fail "not yet: the proposal names an arm above our tip ~a" tip)))
+          (:lacks (refuse-proposal (w:json-object "lacks" (w:manifest-json what))
+                                   "the proposal's arm manifest names an arm we do not hold:~{ ~a~}" (mapcar #'say what)))
+          (:refuse (fail "the proposal names ~a arms; ~a is no participant" (length manifest) (say what)))
+          (:attach (let ((chain (named-chain updates what)))
+                     (refuse-proposal (and chain (w:json-object "attached" (chain-json chain)))
+                                      "the proposal leaves out the armer ~a" (say what)))))))))
+
+(defun differing-entries (node id-hex theirs)
+  "Our rebuild is not the spend proposed, over arms we agree on: THEIRS, the entries its builder counts, that
+   we do not hold; else one we count and it does not.  The refusal's result, or NIL."
+  (when theirs
+    (let* ((updates (dispute-updates-held node id-hex))
+           (held (loop for u in updates when (eq (%op-type u) :dispute-enter) collect (up:operator-digest u)))
+           (lacks (remove-if (lambda (n) (or (null (third n)) (member (third n) held :test #'equalp))) theirs))
+           (more (remove-if (lambda (n) (find (third n) theirs :key #'third :test #'equalp)) (entries-counted node id-hex updates)))
+           (u (loop for n in more
+                    for u = (find-if (lambda (u) (and (eq (%op-type u) :dispute-enter) (equalp (up:operator-digest u) (third n)))) updates)
+                    when (and u (<= (chain-bytes (list u)) *most-attached*)) return u)))
+      (cond (lacks (w:json-object "lacks" (w:manifest-json lacks)))
+            (u (w:json-object "attached" (chain-json (list u))))))))
+
+(defun exchange-note (node id-hex key) (cdr (assoc key (gethash id-hex (node-arms-exchange node)))))
+
+(defun attach-asked (node id-hex updates manifest entries asked)
+  "For a request over MANIFEST and ENTRIES: of what its voters lacked last time, ASKED, what fits.  (values json
+   arms).  One that fits in no message is out of our next sets."
+  (when asked
+    (let* ((chains (append (loop for m in manifest for c = (named-chain updates m) when c collect (cons m c))
+                           (loop for n in entries
+                                 for u = (find-if (lambda (u) (and (eq (%op-type u) :dispute-enter) (equalp (up:operator-digest u) (third n)))) updates)
+                                 when u collect (list n u))))
+           (sizes (loop for (n . c) in chains collect (cons n (chain-bytes c)))) (out (arms-that-fit sizes asked)))
+      (loop for (n . b) in sizes when (and (> b *most-attached*) (find n asked :test #'equalp))
+            do (push (list* :too-long n) (gethash id-hex (node-arms-exchange node))))
+      (values (and out (chain-json (loop for (n . c) in chains when (find n out :test #'equalp) append c))) out))))
+
+(defun publish-named-chains (node id-hex updates manifest sent)
+  "Publish, once, the chains of MANIFEST's arms that a judge may not find under their author's key: what came
+   attached or is SENT to a voter that lacks it, and a flooder's (FLOODER-P)."
+  (let ((attached (loop for (k . v) in (gethash id-hex (node-arms-exchange node)) when (eq k :chains) append v)))
+    (dolist (m manifest)
+      (when (and (not (equalp (first m) (node-pubkey node)))
+                 (or (flooder-p node id-hex (first m)) (member (first m) attached :test #'equalp) (find m sent :test #'equalp)))
+        (dolist (u (named-chain updates m))
+          (let ((h (up:chain-hash u)))
+            (unless (find h (gethash id-hex (node-arms-exchange node)) :test (lambda (h x) (and (eq (car x) :published) (equalp h (cdr x)))))
+              (push (cons :published h) (gethash id-hex (node-arms-exchange node)))
+              (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))))))))))
+
+(defun heed-refusal (node id-hex response manifest sent voters)
+  "What a refusal of our proposal over MANIFEST, to which we had attached SENT, has us do: (values again lacks),
+   AGAIN when a proposal at once may fare better.  Only a voter is heard (its key, or one it names)."
+  (let* ((by (w:jget response "responder")) (said (w:jget response "result"))
+         (voter (and (stringp by) (hash-table-p said) (not (w:jget response "success"))
+                     (find-if (lambda (k) (let ((x (bytes->hex (if (= (length k) 33) (up:x-only k) k))))
+                                            (or (string-equal by x) (delegation-names-p (w:jget response "delegation") x id-hex by))))
+                              voters))))
+    (when (and voter (not (getf (node-adversary node) :before-exchange)))
+      (let* ((lacks (remove-if (lambda (n) (find n sent :test #'equalp)) (w:manifest-arms-of (w:jget said "lacks"))))
+             (got (read-attached (w:jget said "attached") id-hex)) (who (and got (up:update-operator-id (first got))))
+             (news (and got (every (lambda (u) (equalp who (up:update-operator-id u))) got)
+                        (or (not (find who manifest :key #'first :test #'equalp))
+                            (eq (%op-type (car (last got))) :dispute-enter)))))
+        (when news (take-attached node id-hex got))
+        (values (and (or lacks news) t) (subseq lacks 0 (min 64 (length lacks))))))))
+
 (defun proposed-cut (node view id-hex)
-  "CUT-MANIFEST of VIEW without who floods NODE's reads (FLOODER-P): builder and voters stop at different points
-   of a flood, so neither counts its arm.  Its entry still gives the dispute its shape."
-  (remove-if (lambda (a) (flooder-p node id-hex (first a))) (cut-manifest view id-hex)))
+  "CUT-MANIFEST of VIEW, without an arm some voter lacks and no message holds (ATTACH-ASKED)."
+  (remove-if (lambda (a) (find a (gethash id-hex (node-arms-exchange node)) :test (lambda (a x) (and (eq (car x) :too-long) (equalp a (cdr x))))))
+             (cut-manifest view id-hex)))
 
 (defun dispute-to-confiscate (node id-hex)
   "The dispute we would confiscate now, (values view manifest): the arms our cut takes, in the
@@ -11189,7 +11412,12 @@
    Refused too when it forks from anywhere but the highest entry we hold whose chain the quorum
    stands behind, or below a deposit that one who named it cosigned."
   (let ((why (entry-ahead node id-hex))) (when why (fail "~a" why)))
-  (let* ((view (manifest-view node id-hex manifest)) (reading (gethash :reading (node-dispute-notes view))))
+  (let* ((updates (dispute-updates-held node id-hex))
+         ;; an arm on a chain our fork of its author is not on
+         (updates (if (every (lambda (m) (named-arm updates m)) manifest) updates
+                      (append updates (ignore-errors (settled-updates (ledger-updates-from-relays node id-hex) (acquire-judge node))))))
+         (view (progn (weigh-proposed-arms node id-hex updates manifest) (manifest-view node id-hex manifest)))
+         (reading (gethash :reading (node-dispute-notes view))))
     (multiple-value-bind (ours rule) (dispute-in-force node id-hex)
       (when (and rule (reading-supported-p rule)
                  (not (and (= (reading-seq rule) (reading-seq reading)) (equalp (reading-hash rule) (reading-hash reading)))))
@@ -11198,11 +11426,8 @@
       (let ((why (outrun-hold node id-hex rule))) (when why (fail "~a" why)))
       (let ((why (named-below-own-promise (dispute-updates-held node id-hex) reading :held (%held-chain node id-hex) :tip (height node))))
         (when why (fail "~a" why)))
-    (unless (= (length (cut-manifest view id-hex)) (length manifest))
-      (fail "the proposal names ~a arms; ~a are participants" (length manifest) (length (cut-manifest view id-hex))))
-    (dolist (a (proposed-cut node ours id-hex) view)
-      (unless (find (first a) manifest :key #'first :test #'equalp)
-        (fail "the proposal leaves out the armer ~a" (subseq (bytes->hex (first a)) 0 8)))))))
+    (weigh-proposed-arms node id-hex updates manifest (cons (cut-manifest view id-hex) (lottery-armers ours id-hex)))
+    view)))
 
 (defun handle-confiscation-sign (node event params)
   "A recovery-quorum member: rebuild the confiscation from public state and sign
@@ -11217,6 +11442,7 @@
                            ;; ADVERSARY :hold-arm — holding our arm, we sign no confiscation either.
                            (when (getf (node-adversary node) :hold-arm) (fail "holding our arm (:hold-arm)"))
                            (let ((held (confiscation-refusal node id))) (when held (fail "~a" held)))
+                           (take-request-attachments node id params)
                            (need-dispute-read node id :age *dispute-read-age*)   ; an arm we never received is one we refuse
                            (btx:parse-tx (bw:make-reader (hex->bytes (or (w:jget params "unsigned_tx") (w:jget params "tx_hex") (fail "no unsigned_tx")))))))
                ;; DEP-03: the fee is the rule's and the shape our own dispute's reason, never the proposer's.
@@ -11256,7 +11482,8 @@
                   (fail "tier ~a opens at ~a, we are at ~a" ti (rs:tier-locktime (nth ti tiers)) (height node)))
                 (build-confiscation view id :respectful respectful :fee fee :tier-index ti))
             (unless (and (equalp (btx:tx-txid tx) (btx:tx-txid proposed)) (equalp (unsigned-bytes tx) (unsigned-bytes proposed)))
-              (fail "~a confiscation is not the one we rebuild (ours: sats ~a, base seq ~a, outputs ~a)"
+              (refuse-proposal (differing-entries node id (w:manifest-arms-of (w:jget params "entries")))
+                    "~a confiscation is not the one we rebuild (ours: sats ~a, base seq ~a, outputs ~a)"
                     (if (eq match :subset) "a subset-lottery" "the proposed")
                     (car (aref prevouts 0)) (lg:ledger-sequence (record-ledger (find-record node id)))
                     (mapcar (lambda (o) (cons (btx:txout-value o) (subseq (bytes->hex (btx:txout-script o)) 0 12))) (btx:tx-outputs tx))))
@@ -11304,7 +11531,9 @@
                                                                                                     collect (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash r i prevouts leaf) (random-aux))))
                                                                                               'vector))
                                                                         'vector)))))))
-      (error (e) (log! node "refused confiscation_sign: ~a" e) (respond node event nil :error (princ-to-string e))))))
+      (error (e) (log! node "refused confiscation_sign: ~a" e)
+        (respond node event nil :error (princ-to-string e)
+                                :result (and (typep e 'proposal-refused) (not (getf (node-adversary node) :before-exchange)) (refused-says e)))))))
 
 (defun publish-reveal (node id-hex)
   "Our preimage, both ways it travels: the durable Kind 9106 event, and the

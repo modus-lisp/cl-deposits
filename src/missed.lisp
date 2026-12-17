@@ -140,7 +140,7 @@
                ;; READER of everyone; when that takes more pages than we read, of each party by name
                (case (funcall reader everyone)
                  ((t) t)
-                 ;; a party's own crowd hides only its own, and one past its limit has no arm here
+                 ;; a party's own crowd hides only its own; of one past its limit we hold what we did read
                  ((:more :crowded)
                   (every (lambda (p)
                            (let ((end (funcall reader (list :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*))))
@@ -156,7 +156,7 @@
           (unless (read-all (lambda (keys) (apply #'read-missed-rest node bus d ids keys))) (setf whole nil))
           (when *cut-read* (setf whole nil))))
       (when (and whole (set-exclusive-or flooders (getf state :flooders) :test #'string=))
-        (log! node "dispute ~a: more than we read published by ~:[nobody now~;~:*~{~a~^, ~}, whose arms count for nothing~]"
+        (log! node "dispute ~a: more than we read published by ~:[nobody now~;~:*~{~a~^, ~}~]"
               (subseq id-hex 0 8) (mapcar (lambda (p) (subseq p 0 8)) flooders)))
       (when whole (setf (getf state :flooders) flooders))
       (cond (whole (when (getf state :waiting-since)
