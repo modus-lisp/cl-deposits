@@ -226,9 +226,22 @@
           (check-equal "the set is full of false ones" (length (funcall parked)) 4)
           (check-equal "and no more are said to wait for a verdict" (length (nd:awaited m)) 4)
           (check "and the true one is not in it" (notany (lambda (e) (equalp (fr:proof-hash (getf e :proof)) (fr:proof-hash p))) (funcall parked))))
-        (nd::rejudge-parked-proofs m (+ now 90))
-        (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05))
-        (check "the chain back, it is read again, and the member disputes" (fork-of-ours w m))))))
+        ;; the true one is the oldest of 25, at ten a page: three pages, of which a pass reads one, and one is cut short
+        (let ((pages (sb-ext:symbol-global-value 'nd::*fraud-event-pages*)) (at (+ now 90)) (ends '()))
+          (unwind-protect
+               (progn
+                 (setf (sb-ext:symbol-global-value 'nd::*fraud-event-pages*) 2 (short-in relay) 4)
+                 (loop repeat 9 until (fork-of-ours w m)
+                       do (nd::rejudge-parked-proofs m (incf at 60))
+                          (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05))
+                          (push (car (gethash (w-id w) (nd::node-crowded-unread m))) ends)))
+            (setf (sb-ext:symbol-global-value 'nd::*fraud-event-pages*) pages))
+          (check "the chain back, it is read again to the end, and the member disputes" (fork-of-ours w m))
+          (format t "    read down to: ~s~%" (reverse ends))
+          (check "from where the last pass had come" (and (cdr ends) (apply #'<= (mapcar (lambda (e) (or e 0)) ends))))
+          (loop repeat 4 do (nd::rejudge-parked-proofs m (incf at 60))
+                            (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05)))
+          (check "and no more once it was" (zerop (+ (hash-table-count (nd::node-crowded-unread m)) (hash-table-count (nd::node-crowded-proofs m))))))))))
 
 ;; Anybody can make a key, a ledger, and a proof that names it.
 (with-gate ("proofs that come faster than they are judged take bounded room, and a true one among them is found")
@@ -246,6 +259,7 @@
                                        (when (plusp pad) (setf (gethash "padding" j) (make-string pad :initial-element #\x)))
                                        (cl-nostr.event:build-event (nd::node-keypair a) w:+kind-fraud-proof+ (w:json j)
                                                                    :tags (list (list "d" (subseq id 0 16))) :created-at (+ 1800000000 i)))))))
+        (nd::note-newly-cosigned m t)         ; it has cosigned this ledger all along
         (setf (nd::node-worker m) stuck)      ; busy with something long
         (dolist (e events) (funcall comes e))
         (check-equal "of 401 proofs 128 wait" (list (length (nd::node-inbox m)) (nd::node-fraud-queued m)) '(128 128))
@@ -260,18 +274,18 @@
         (loop repeat 600 while (or (nd::node-inbox m) (nd::node-busy m)) do (sleep 0.05))
         (check-equal "the queue is worked off, and the true one was not in it" (list (nd::node-fraud-queued m) (nd::node-fraud-queued-bytes m) (and (fork-of-ours w m) t)) '(0 0 nil))
         ;; three pages at a time, and the eighth answer is cut short
-        (let ((pages nd::*fraud-event-pages*)
+        (let ((pages (sb-ext:symbol-global-value 'nd::*fraud-event-pages*))
               (reread (lambda ()
                         (nd::rejudge-parked-proofs m (get-universal-time))
                         (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05)))))
           (unwind-protect
                (progn
-                 (setf nd::*fraud-event-pages* 3 (short-in relay) 8)
+                 (setf (sb-ext:symbol-global-value 'nd::*fraud-event-pages*) 3 (short-in relay) 8)
                  (funcall reread)
                  (check "cut short, the rest is yet to be read" (and (nd::node-fraud-unread m) (not (fork-of-ours w m))))
                  (check "from where it was cut, not from the newest" (< 1800000300 (cdr (nd::node-fraud-unread m)) 1800000399))
                  (funcall reread))
-            (setf nd::*fraud-event-pages* pages)))
+            (setf (sb-ext:symbol-global-value 'nd::*fraud-event-pages*) pages)))
         (check "read on the relays, the member disputes on it" (fork-of-ours w m))
         (check "nothing is missed any more" (not (or (nd::node-fraud-missed m) (nd::node-fraud-unread m))))
         (bt:destroy-thread (nd::node-worker m))

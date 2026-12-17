@@ -228,6 +228,7 @@
   ;; rest on (JUDGE-LATER-P).  Each a plist (:key :hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
   (crowded-proofs (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> when its parked proofs last had no room
+  (crowded-unread (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> (until . when): how far the reading of those has come
   (cosigned-seen (make-hash-table :test (quote equal) :synchronized t))   ; the ledgers we cosign, when last looked (NOTE-NEWLY-COSIGNED)
   (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
@@ -13044,25 +13045,31 @@
   "Anyone can fill a ledger's set of parked proofs with false ones that cannot be judged yet either, and a true
    one then finds no room in it, or loses its place.  So the relays keep what we do not: of every ledger we hold
    whose set was full, or that we have come to cosign, the broadcasts are read again a *CHAIN-REJUDGE-SECONDS*
-   later, off the worker and one ledger at a time, and judged.  While we still cannot judge, the set fills
-   again and this repeats; once we can, each gets its verdict and none is parked."
-  (let ((due (loop for id in (alexandria:hash-table-keys (node-crowded-proofs node))
-                   for at = (gethash id (node-crowded-proofs node))
-                   when (not (find-record node id)) do (remhash id (node-crowded-proofs node))
-                   else when (and at (>= (- now at) *chain-rejudge-seconds*) (not (relay-blind-p node id))) collect id))
-        (key "fraud proofs"))
+   later, off the worker, and judged: all of them, however many there are, but *FRAUD-EVENT-PAGES* of each ledger
+   in a pass, so that a crowd at one holds up no other.  While we still cannot judge, the set fills again and this
+   repeats; once we can, each gets its verdict and none is parked."
+  (let* ((crowded (node-crowded-proofs node)) (unread (node-crowded-unread node)) (key "fraud proofs")
+         (due (loop for id in (union (alexandria:hash-table-keys crowded) (alexandria:hash-table-keys unread) :test #'string=)
+                    for at = (if (gethash id unread) (cdr (gethash id unread)) (gethash id crowded))
+                    when (not (find-record node id)) do (remhash id crowded) (remhash id unread)
+                    else when (and at (>= (- now at) *chain-rejudge-seconds*) (not (relay-blind-p node id))) collect id)))
     (when (and due (not (gethash key (node-proof-catch-ups node))))
-      (dolist (id due) (remhash id (node-crowded-proofs node)))
+      ;; What has no room from here on is read after this reading is done: its mark stays.
+      (dolist (id due) (unless (gethash id unread) (remhash id crowded) (setf (gethash id unread) (cons nil 0))))
       (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
         (setf (gethash key (node-proof-catch-ups node))
               (bt:make-thread
                (lambda ()
                  (unwind-protect
                       (dolist (id due)
-                        (log! node "reading the fraud proofs of ~a on the relays" (subseq id 0 8))
-                        (when (eq :short (handler-case (map-fraud-events node id (lambda (page) (judge-page node page)))
-                                           (error () :short)))
-                          (setf (gethash id (node-crowded-proofs node)) now)))
+                        (let ((until (car (gethash id unread))))
+                          (log! node "reading the fraud proofs of ~a on the relays~@[ from ~a back~]" (subseq id 0 8) until)
+                          (multiple-value-bind (cut from)
+                              (handler-case (map-fraud-events node id (lambda (page) (judge-page node page)) :until until)
+                                (error () (values :short nil)))
+                            (if cut
+                                (setf (gethash id unread) (cons (or from until) (if (eq cut :cut) 0 now)))
+                                (remhash id unread)))))
                    (remhash key (node-proof-catch-ups node))))
                :name "cld-fraud-proofs"))))))
 
