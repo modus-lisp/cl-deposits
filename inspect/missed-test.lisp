@@ -234,6 +234,41 @@
           (check-equal "every arm is in it" (length arms) 3)
           (check "and a voter signs it" (handler-case (nd::dispute-proposed o id arms) (error (e) (print e) nil))))))))
 
+;;; Past quorum_expiry + 720 one member's cosignature is enough to change the quorum, so the operator and one
+;;; member date such a change there while the chain is short of it, and that member enters on it.  Built one
+;;; block before and confirmed at that height, the spend is still the one a judge rebuilds: the arms it names
+;;; chain to the entries it was built from.  As deposits-rust's a_quorum_change_dated_ahead_moves_no_spend.
+(with-gate ("DEP-03 a quorum change dated ahead moves no spend")
+  ;; the entry on it dated as it was signed, which a replica refuses (heights fall) and a judge does not, or as the change is
+  (dolist (as-the-change '(nil t))
+   (deaf-world (format nil "change~a" as-the-change)
+    (lambda (w m o)
+      (let* ((id (w-id w)) (last (+ (w-expiry w) 720)) (op (first (w-nodes w))) (rec (nd:find-record op id))
+             (c (find-if-not (lambda (n) (or (eq n m) (eq n o))) (rest (w-nodes w))))
+             (tip (nd::record-update-at rec (lg:ledger-sequence (nd::record-ledger rec))))
+             (entry (op:update-op (nd::record-latest (nd:find-fork o id (nd:node-pubkey c)) :dispute-enter)))
+             (make (lambda (by prev at op) (up:make-signed-update :operator-id (nd:node-pubkey by) :ledger-id (u:hex->bytes id) :seq (1+ (up:update-seq prev)) :prev-hash (up:chain-hash prev)
+                                                                   :block-height at :block-hash (w-block at) :message (op:encode-operation op))))
+             (change (funcall make op tip last (list :type :quorum-remove-member :quorum-member (nd:node-pubkey o)
+                                                     :operator-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))))
+             (enter (let ((e (copy-list entry))) (setf (getf e :last-valid-sequence) (up:update-seq change)) e)))
+        (setf (up:update-cosignatures change) (list (up:sign-cosignature change (nd::node-priv c) (nd:node-pubkey c) (u:hex->bytes (nd::node-member-ledger-hex c)))))
+        (up:sign-operator change (nd::node-priv op))
+        (setf enter (funcall make c change (if as-the-change last *height*) enter))
+        (up:sign-operator enter (nd::node-priv c))
+        (dolist (u (list change enter)) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair (if (eq u change) op c)) u)))
+        (setf *height* (1- last))
+        (dolist (n (list m o c)) (check "the dispute is read whole" (nd:read-dispute n id)))
+        (flet ((fork (closes) (nd::reading-seq (first (nd::dispute-readings (nd::judged-updates (nd::ledger-updates-from-relays o id)) :closes closes)))))
+          (check-equal "the judge's own reading moves with the height" (list (fork (1- last)) (fork last)) (list (up:update-seq tip) (up:update-seq change))))
+        (loop repeat 3 do (dolist (n (list o m)) (nd:drive-disputes n)))
+        (mine w 1)
+        (let ((tx (loop for n in (list o m) thereis (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations n)))))))
+          (check "built at + 719 it confirms at + 720" (and tx (= *height* last)))
+          (when tx
+            (check-equal "by its majority" (btx:tx-locktime tx) 0)
+            (check "and a judge excuses it" (eq t (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) id tx :spend-height *height*))))))))))
+
 ;;; The limit on one member's events counts what that key published, not who signed the update inside.
 (with-gate ("missed: copies of a member's arm that a stranger publishes count against nobody")
   (deaf-world "copies"
