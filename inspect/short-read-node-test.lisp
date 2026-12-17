@@ -4,10 +4,17 @@
 (in-package #:cl-deposits.test)
 
 (defclass part-bus (bus:mock-bus) ((cut-p :initform (constantly nil) :accessor cut-p)   ; which filters' reads are cut
-   (keep :initform 1 :accessor keep-n)))                ; how many events, the newest, such a read still returns
+   (keep :initform 1 :accessor keep-n)                  ; how many events, the newest, such a read still returns
+   (cap :initform nil :accessor cap-n)))                ; how many, the newest, a filter gets whatever it asks for
 (defmethod bus:bus-fetch ((b part-bus) filter)
   (let ((all (call-next-method)))
-    (if (funcall (cut-p b) filter) (values (last all (keep-n b)) :cut) all)))
+    (case (funcall (cut-p b) filter)
+      ((nil) (if (cap-n b)
+                 (last (stable-sort (copy-list all) #'< :key #'cl-nostr.event:event-created-at)
+                       (min (cap-n b) (or (cl-nostr.filter::filter-limit filter) (cap-n b))))
+                 all))
+      (:error (error "the relay is gone"))
+      (t (values (last all (keep-n b)) :cut)))))
 (defun kind-p (filter kind) (member kind (cl-nostr.filter::filter-kinds filter)))
 (defun one-p (filter)
   "FILTER asks for one update by number: a read short enough to finish when no other does."
@@ -97,6 +104,68 @@
           (check-equal "a proof of it received meanwhile: not judged yet" (nth-value 2 (nd::vault-spend-proof-verdict j proof)) :unknown))
         (clrhash nd::*rebuilt-misses*)
         (check-equal "read whole: refuted" (multiple-value-list (nd::vault-spend-proof-verdict j proof)) '(nil "the spend is answered"))))))
+
+(defun numbered-p (filter) (and (cdr (assoc "n" (cl-nostr.filter::filter-tags filter) :test #'string=)) t))
+
+(with-gate ("whatever ends a judge's read short, without a replica it is no verdict, and the next reads on")
+  ;; A judge that stopped before the relay had finished said "no confiscation" of an honest one, and its signers were
+  ;; accused: six of ten on regtest's record, read 500 events at a time (2026-12-17).  As deposits-rust's judge_read_tests.rs.
+  (multiple-value-bind (w conf prevouts) (spent-world "short-judge")
+    (declare (ignore prevouts))
+    (let* ((id (w-id w)) (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (other (first (gethash (claim-txid w) (w-txs w)))) (n 80)
+           (bus (w-bus w)) (base (bus:mock-bus-events bus)) (stranger (w:nostr-keypair (tk 828282828282)))
+           (chain (nd::updates-for-judge (w-node w (gen-priv w 79)) id)) (liar (w-node w (gen-priv w 83))))
+      (labels ((judge () (w-node w (gen-priv w (incf n))))
+               (verdict (j tx)
+                 (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                 (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p j id tx :spend-height h) (cond (ok :yes) (unknown :unknown) (t :no))))
+               (both (j) (list (verdict j conf) (verdict j other)))
+               (publish (u at) (bus:bus-publish bus (w:update-event stranger u :created-at at))))
+        (setf (cap-n bus) 500)
+        (check-equal "read whole: the confiscation, and what is none" (both (judge)) '(:yes :no))
+        (dolist (how '(:cut :error))
+          (with-cut (w (lambda (f) (declare (ignore f)) how))
+            (check-equal (format nil "every read ~(~a~)" how) (both (judge)) '(:unknown :unknown)))
+          (let ((j (judge)))
+            (with-cut (w (lambda (f) (and (numbered-p f) how)))
+              (check-equal (format nil "the dispute read, the chain below it ~(~a~)" how) (both j) '(:unknown :unknown)))
+            (check-equal "and whole again" (both j) '(:yes :no))))
+        ;; pages of copies: what was published last, again and again
+        (let ((again (last chain 3)))
+          (dotimes (i 3000) (publish (elt again (mod i 3)) (+ (nd::unix-now) 60 i))))
+        (check-equal "behind pages of copies" (both (judge)) '(:yes :no))
+        (setf (bus:mock-bus-events bus) base)
+        ;; no time: each call reads one window and goes on from there
+        (let ((nd::*judge-budget* 0) (nd::*judge-window* 3) (j (judge)) (had 0))
+          (loop for calls from 1
+                for part = (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge j id))) (cons (length us) nd::*cut-read*))
+                do (when (cdr part) (check (format nil "call ~a got further" calls) (> (car part) had)))
+                   (setf had (car part))
+                   (when (or (not (cdr part)) (> calls 40))
+                     (check (format nil "and to the end, after ~a" calls) (and (not (cdr part)) (> calls 2)))
+                     (return)))
+          (check-equal "then judged" (both j) '(:yes :no)))
+        ;; an update the relay lost
+        (let* ((gone (princ-to-string 1)) (lost-p (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                                                  (equal (second (assoc "n" (cl-nostr.event:event-tags e) :test #'string=)) gone))))
+               (j (judge)))
+          (setf (bus:mock-bus-events bus) (remove-if lost-p base))
+          (check-equal "one update of the chain lost" (both j) '(:unknown :unknown))
+          (check "which it says" (search "no relay has its update 1 " (format nil "~{~a~%~}" (nd::node-log j))))
+          (setf (bus:mock-bus-events bus) base)
+          (check-equal "and found" (both j) '(:yes :no)))
+        ;; strangers' numbers: thousands at one sequence, one at each and past the end, entries that name a far one
+        (flet ((false-one (seq message)
+                 (let ((u (up:make-signed-update :operator-id (nd:node-pubkey liar) :ledger-id (u:hex->bytes id) :seq seq :prev-hash (u:sha256 (hx "7e"))
+                                                 :block-height h :block-hash (w-block h) :message message)))
+                   (up:sign-operator u (nd::node-priv liar)) u)))
+          (dotimes (i 60) (publish (false-one i (up:update-message (second chain))) (+ (nd::unix-now) 60 i)))
+          (dotimes (i 2600) (let ((u (false-one 2 (up:update-message (second chain)))))
+                              (setf (up:update-block-height u) (+ h i)) (up:sign-operator u (nd::node-priv liar))
+                              (publish u (+ (nd::unix-now) 200))))
+          (dolist (lvs '(1 40 1000000000))
+            (publish (false-one (1+ lvs) (op:encode-operation (list :type :dispute-enter :last-valid-sequence lvs :reason "quorum_expired"))) (+ (nd::unix-now) 300))))
+        (check-equal "among strangers' numbers" (both (judge)) '(:yes :no))))))
 
 (with-gate ("what is read in part is not the chain, nor its end, nor somebody else's")
   (let* ((w (acquired-world "part-chain")) (id (w-id w)) (m (second (w-nodes w))) (j (w-node w (gen-priv w 78))))
