@@ -4314,6 +4314,12 @@
   "Whether EVENT was sent by a key of DESCRIPTOR (or by one attested for it)."
   (and event descriptor (some (lambda (k) (descriptor-names-key-p descriptor k)) (requester-keys event)) t))
 
+(defstruct (offer-watch (:conc-name ow-))
+  scanned        ; the last height whose block the watch has read, NIL before the first
+  hashes         ; ((height . hash) ...) of the blocks it read, newest first
+  owed           ; ((offer-id txid vout sats height) ...): payments read from a block and not credited yet
+  tried-at)      ; the tip OWED was last tried at (not persisted)
+
 (defun offer-open-p (node offer)
   "Whether OFFER may still be owed a payment we have not read.  Only its deadline ends an offer
    (DEP-10 §Completion), whatever we hold it as: it is open until the tip is +OFFER-GRACE-BLOCKS+
@@ -4700,12 +4706,6 @@
   "The most blocks one pass reads: a restart, or a watch that fell behind, catches up over passes.")
 (defparameter *offer-watch-kept-hashes* 288
   "How many scanned blocks' hashes are kept, to find where a reorganisation left our scan.")
-
-(defstruct (offer-watch (:conc-name ow-))
-  scanned        ; the last height whose block the watch has read, NIL before the first
-  hashes         ; ((height . hash) ...) of the blocks it read, newest first
-  owed           ; ((offer-id txid vout sats height) ...): payments read from a block and not credited yet
-  tried-at)      ; the tip OWED was last tried at (not persisted)
 
 (defun offer-watch-file (node)
   (and (node-data-dir node) (merge-pathnames "offer-watch.sexp" (node-data-dir node))))
@@ -5210,6 +5210,7 @@
 ;;; a DEP-16 descriptor evaluated against the deposit's state snapshot.
 
 (defun deposit-snapshot (node ledger d)
+  (declare (ignore ledger))
   (let ((h (height node)))
     (d16:make-snapshot :balance (lg:deposit-balance d)
                        :blocks-since-activity (max 0 (- h (lg:deposit-last-activity-block d)))
@@ -8196,6 +8197,8 @@
          (let ((begun (record-latest rec :quorum-begin :below (1+ seq))))
            (or (null begun) (< (up:update-seq begun) (up:update-seq acquired)))))))
 
+(defvar *entering-again* nil "ENTER-AGAIN is entering: our live fork is judged by where it starts, not what it names.")
+
 (defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "ENTER-DISPUTE, under its lock."
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
@@ -8284,6 +8287,15 @@
                                                                       fraud-proof-hash fraud-proof)))
     (drive-dispute-now node fork)
     fork))
+
+(defstruct reading
+  "One reading of a dispute: what a confiscation is built or judged from.  UPDATES: the ledger's
+   chain up to the fork point, where it ends, and the forks of the disputants that may win.
+   COUNTED: the dispute as every entry gives it, which the shape and the accused are read from.
+   SEQ, HASH: the fork point and the chain hash of the update there.  SUPPORTED-P: its quorum stands
+   behind it; NIL for the reading before the rule, which only excuses (DEP-18).  GOVERNING: the chain
+   hash of the QuorumBegin that governs a supported one."
+  updates counted seq hash supported-p governing)
 
 (defun entry-outrun (node id-hex)
   "The READING our own entry in ID-HEX's dispute cannot win under, the dispute forking past it or
@@ -8716,7 +8728,6 @@
                      (dispute-scope-q (and r (not (record-fork-p r)) r)
                                       (loop for f in (forks-of node id-hex) maximize (dispute-fork-point node id-hex f))))))))
 
-(defvar *entering-again* nil "ENTER-AGAIN is entering: our live fork is judged by where it starts, not what it names.")
 (defun fork-starts-at (fork)
   "The sequence FORK starts from: what its ledger owes is what was owed there.  The one its
    DisputeEnter names, unless that was appended to the fork (as we did until 2026-12-16)."
@@ -8954,15 +8965,6 @@
 ;;; member naming an old sequence, or an operator signing an uncosigned sibling of an old update,
 ;;; took every deposit cosigned since out of the ledger.  Mirrors deposits-rust's fork_support;
 ;;; vector inspect/vectors/fork_support.json.
-
-(defstruct reading
-  "One reading of a dispute: what a confiscation is built or judged from.  UPDATES: the ledger's
-   chain up to the fork point, where it ends, and the forks of the disputants that may win.
-   COUNTED: the dispute as every entry gives it, which the shape and the accused are read from.
-   SEQ, HASH: the fork point and the chain hash of the update there.  SUPPORTED-P: its quorum stands
-   behind it; NIL for the reading before the rule, which only excuses (DEP-18).  GOVERNING: the chain
-   hash of the QuorumBegin that governs a supported one."
-  updates counted seq hash supported-p governing)
 
 (defvar *stands-through* (make-hash-table :test #'equalp :synchronized t)
   "(chain hash . governing seq) -> how far that chain stands.  A chain hash covers the cosignatures
@@ -14421,6 +14423,7 @@
    from the on-disk checkpoint: the entries are seqs 0..n-1 in order, the cold ones a prefix, and
    the checkpoint verified (digest), on this file's chain and at or past the last cold entry.
    Else NIL (the caller decodes every entry and loads as before)."
+  (declare (ignore path))
   (let ((ncold (or (position-if (lambda (e) (svref e 0)) entries) (length entries))))
     (when (and (plusp ncold) (< ncold (length entries))
                (loop for e in entries for i from 0 always (eql (svref e 1) i))
