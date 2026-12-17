@@ -132,4 +132,29 @@
           (setf (w-la w) (base a w))
           (check "so the payment convicts nobody" (search "credited" (judged m w (offer-proof w offer (nd::wallet-descriptor wallet) txid block 3000)))))))))
 
+;; Offers made before 2026-12-16 and open at the upgrade: stored with no signature, cosigned by a member
+;; under the old digest.  The operator still credits what they are paid; if it does not, they prove nothing.
+(with-gate ("an unsigned offer open at the upgrade is credited, and convicts nobody")
+  (multiple-value-bind (w a ms la) (offer-world "upgrade" :dirs t)
+    (declare (ignore la))
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (dep (op:deposit-id desc)) (m (first ms))
+           (real (nd:wallet-make-offer wallet (w-id w) 4000)) (rec (base a w)) (file (nd::offers-file a rec))
+           (old (made-up-offer w a (nd::node-priv m) (w:jget real "funding_address") :deadline (w:jget real "deadline_block"))))
+      ;; the store as the old build wrote it
+      (let ((stored (with-open-file (in file) (read in))))
+        (with-open-file (out file :direction :output :if-exists :supersede)
+          (prin1 (loop for o in stored collect (loop for (k v) on o by #'cddr
+                                                     unless (eq k :signature) append (list k (if (eq k :offer-id) (w:jget old "offer_id") v))))
+                 out)))
+      (let* ((a (w-restart w a (gen-priv w 0))) (held (gethash (u:hex->bytes (w:jget old "offer_id")) (nd::record-offers (base a w)))))
+        (check "the operator still holds it, unsigned" (and held (null (getf held :signature)) (eq (getf held :status) :pending)))
+        (check "a wallet that asks again takes no such offer" (handler-case (progn (nd::wallet-check-offer wallet (w-id w) old) nil) (nd:node-error (e) (search "operator_signature" (princ-to-string e)))))
+        (multiple-value-bind (txid block) (pay-offer w old 3000 :seed "b2")
+          (mine w 80)
+          (setf (w-la w) (base a w))
+          (nd:credit-onchain a (w-la w) dep 1000 :txid (u:sha256 (hx "f1")))
+          (check "left uncredited, it is evidence of nothing" (search "did not sign" (judged m w (offer-proof w old desc txid block 3000))))
+          (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
+          (check-equal "and the operator credits it" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)) 3001000))))))
+
 (report)

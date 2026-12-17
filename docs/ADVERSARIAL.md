@@ -521,8 +521,12 @@ no member, verifier or wallet checked; cl's carried none.
   depend on the list; it adds nothing to what is owed. (3) The signed minimum narrows what convicts already; the maximum
   does not (ruling 7, v10).
 - *Offers open at the upgrade.* Unsigned ones are evidence of nothing from then on, so none can convict an honest
-  operator. The operator still keeps them, credits what is paid to them and holds room for them. A depositor paid on one
-  has the operator's word only, until it runs out (144 blocks by default). Between an upgraded node and one that is not,
+  operator. Both operators still keep them, credit what is paid to them and hold room for them (tests "an unsigned offer
+  open at the upgrade", `an_unsigned_offer_open_at_the_upgrade_is_credited`). **A depositor can lose by it:** if the
+  operator does not credit a payment to such an offer, made before the upgrade or after, nothing convicts it, and a
+  confiscation for another cause does not pay it. The exposure is each unsigned offer until its deadline (144 blocks by
+  default, at most 1008 where the operator keeps the default limit) and whatever was paid to one and is uncredited when
+  the members upgrade. Letting the offers run out first removes it. Between an upgraded node and one that is not,
   `cosign_offer` fails: no new offers until both are.
 - *Left open.* A regtest scenario run before the deploy makes new unsigned evidence that is not on the list: scan again
   before deploying. The web wallet takes the ledger's opener for its operator (it reads no chain), so it refuses every
