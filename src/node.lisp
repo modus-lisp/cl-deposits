@@ -7462,7 +7462,7 @@
   ;; One DisputeEnter per dispute: a live fork that already entered keeps the grounds it entered
   ;; on (a second, groundless one would be its latest and lose them, DEP-03 §Grounded arms).
   (let ((live (find-fork node (record-id-hex rec) (node-pubkey node))))
-    (when (and live (>= (dispute-fork-point-of live) last-valid-seq)
+    (when (and live (>= (if *entering-again* (fork-starts-at live) (dispute-fork-point-of live)) last-valid-seq)
                (multiple-value-bind (u o) (fork-op live :dispute-enter)
                  (and u (or (null (dispute-grounds-json fraud-proof-hash fraud-proof))
                             (op:field o :fraud-proof)
@@ -7471,7 +7471,7 @@
   ;; One from a later sequence forks from there: appended to the fork we hold, it would name an update
   ;; it does not chain to, which counts for nothing (DEP-03 §"Where a dispute starts").
   (let ((live (find-fork node (record-id-hex rec) (node-pubkey node))))
-    (when (and live (fork-op live :dispute-enter) (> last-valid-seq (dispute-fork-point-of live)))
+    (when (and live (fork-op live :dispute-enter) (> last-valid-seq (if *entering-again* (fork-starts-at live) (dispute-fork-point-of live))))
       (retire-fork node live :superseded t)))
   (let ((fork (or (find-fork node (record-id-hex rec) (node-pubkey node))
                   (make-fork node rec last-valid-seq (node-pubkey node)))))
@@ -7491,11 +7491,11 @@
 
 (defun enter-again (node rec fork)
   "DEP-03 §\"Where a dispute starts\": our FORK owes less than the ledger does at the dispute's fork
-   point, so it cannot win.  Once we hold the chain up to there, enter again from it on the grounds
+   point, so it cannot win (also by an entry appended to it that names that fork point).  Once we hold the chain up to there, enter again from it on the grounds
    we entered on, and arm.  The new fork, or NIL."
   (let ((r (entry-outrun node (record-id-hex rec))))
-    (when (and r (> (reading-seq r) (dispute-fork-point-of fork)))
-      (let ((held (and (<= (reading-seq r) (lg:ledger-sequence (record-ledger rec))) (record-update-at rec (reading-seq r)))))
+    (when (and r (> (reading-seq r) (fork-starts-at fork)))
+      (let ((*entering-again* t) (held (and (<= (reading-seq r) (lg:ledger-sequence (record-ledger rec))) (record-update-at rec (reading-seq r)))))
         (if (not (and held (equalp (up:chain-hash held) (reading-hash r))))
             (progn (log! node "dispute on ~a forks from ~a, past our entry at ~a; waiting for the chain up to there"
                          (subseq (record-id-hex rec) 0 8) (reading-seq r) (dispute-fork-point-of fork))
@@ -7906,6 +7906,12 @@
                      (dispute-scope-q (and r (not (record-fork-p r)) r)
                                       (loop for f in (forks-of node id-hex) maximize (dispute-fork-point node id-hex f))))))))
 
+(defvar *entering-again* nil "ENTER-AGAIN is entering: our live fork is judged by where it starts, not what it names.")
+(defun fork-starts-at (fork)
+  "The sequence FORK starts from: what its ledger owes is what was owed there.  The one its
+   DisputeEnter names, unless that was appended to the fork (as we did until 2026-12-16)."
+  (if (record-fork-base fork) (min (record-fork-seq fork) (dispute-fork-point-of fork)) (dispute-fork-point-of fork)))
+
 (defun dispute-fork-point-of (fork)
   "The last_valid_sequence of FORK's latest DisputeEnter, -1 with none.  Our own next DisputeEnter
    is judged against this (ENTER-DISPUTE); what FORK takes part in is DISPUTE-FORK-POINT's."
@@ -8211,21 +8217,40 @@
   "U moves somebody's money: anything but seating, unseating or beginning a quorum (DEP-05)."
   (let ((op (ignore-errors (op:update-op u)))) (not (and op (lg:establishment-p op)))))
 
+(defun fork-roots (custody updates)
+  "A function of a disputant's update: the operator's update its fork starts from, by hash links back
+   through the disputant's own, or NIL.  What its ledger owes is what was owed there.  For an entry
+   that opens its fork that is the update it names; one appended to the fork (as both implementations
+   did until 2026-12-16) may name a later sequence."
+  (let ((by-hash (make-hash-table :test #'equalp)))
+    (dolist (u updates) (setf (gethash (up:chain-hash u) by-hash) u))
+    (lambda (u)
+      (loop with who = (up:update-operator-id u)
+            for p = (gethash (up:update-prev-hash u) by-hash) then (gethash (up:update-prev-hash p) by-hash)
+            while p
+            when (custody-on-chain-p custody p) return p
+            while (equalp (up:update-operator-id p) who)))))
+
 (defun supported-forks (custody updates entered &key held)
   "The highest sequence an entry of ENTERED names on each branch its quorum stands behind, highest
    first, then by chain hash: a list of (chain seq hash governing), CHAIN a list ending there.
    Seated members' entries name it, others' only when no member has entered."
   (let ((at (%updates-by-seq custody updates)) (branches '()) (forks '())
-        (entries (sort (loop for u in entered for lvs = (%enter-lvs u)
-                             when (and lvs (custody-disputant-p custody u) (>= lvs (custody-start custody)))
-                               collect (list lvs (up:update-prev-hash u) (up:update-operator-id u)))
+        (entries (sort (loop with root-of = (fork-roots custody updates)
+                             for u in entered for lvs = (%enter-lvs u)
+                             for root = (and lvs (custody-disputant-p custody u) (funcall root-of u))
+                             when (and root (>= lvs (custody-start custody)) (<= (up:update-seq root) lvs))
+                               ;; an appended entry gives the sequence and not which update: any there, past its root
+                               append (loop for c in (if (< (up:update-seq root) lvs) (gethash lvs at) (list root))
+                                            collect (list lvs (up:chain-hash c) (up:update-operator-id u) root)))
                        (lambda (a b) (or (> (first a) (first b)) (and (= (first a) (first b)) (bytes< (second a) (second b))))))))
-    (loop for (lvs hash who) in entries
+    (loop for (lvs hash who root) in entries
           for b = (or (find-if (lambda (b) (and (< lvs (length (first b))) (equalp (up:chain-hash (aref (first b) lvs)) hash))) branches)
                       (multiple-value-bind (chain governing good) (branch-to custody at lvs hash :held held)
                         (when chain (let ((b (list chain governing good))) (push b branches) b))))
           ;; below the branch's governing QuorumBegin the entry is an older quorum's
-          when (and b (<= (second b) lvs (third b)))
+          when (and b (<= (second b) lvs (third b))
+                    (equalp (up:chain-hash (aref (first b) (up:update-seq root))) (up:chain-hash root)))
             do (push (list (and (member who (op:field (op:update-op (aref (first b) (second b))) :quorum-members) :test #'equalp) t)
                            b lvs hash)
                      forks))
@@ -8276,13 +8301,15 @@
                       (by-seq (coerce chain 'vector))
                       ;; an entry wins only where its author's fork owes what the ledger owes there
                       (moved (or (position-if #'value-moving-p by-seq :from-end t) 0))
-                      (winning (remove-if-not (lambda (u)
-                                                (let ((lvs (%enter-lvs u)))
-                                                  (and lvs (custody-disputant-p custody u) (<= moved lvs seq)
-                                                       (equalp (up:chain-hash (aref by-seq lvs)) (up:update-prev-hash u)))))
-                                              mine)))
+                      (entries (loop with root-of = (fork-roots custody updates)
+                                     for u in mine for lvs = (%enter-lvs u)
+                                     for root = (and lvs (custody-disputant-p custody u) (funcall root-of u))
+                                     when (and root (<= (up:update-seq root) seq)
+                                               (equalp (up:chain-hash (aref by-seq (up:update-seq root))) (up:chain-hash root)))
+                                       collect (list u lvs (up:update-seq root))))
+                      (winning (loop for (u lvs from) in entries when (and (<= lvs seq) (<= moved from)) collect u)))
                  ;; none: the entry that named it has been superseded
-                 (when (find seq winning :key #'%enter-lvs)
+                 (when (find seq entries :key #'second)
                    (let ((under (entries-under mine)))
                      (push (make-reading :updates (remove-if-not (lambda (u)
                                                                    (or (custody-on-chain-p custody u)
