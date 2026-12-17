@@ -522,7 +522,9 @@
                  (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
             (check-equal (format nil "~a: ~:[not excused~;excused~]" name (string= verdict "1"))
                          ;; as a judge reads them (REBUILT-CONFISCATION-P): from the vault TX spends
-                         (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault (append (reverse updates) (cdr sib) (cdr sib)) tx h) h) t)
+                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault ups tx h) h) t))
+                                             (list (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))))))
+                           (if (eq (first each) (second each)) (first each) :by-the-order))
                          (string= verdict "1")))))))
     (length siblings)))
 
@@ -552,7 +554,7 @@
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
 
 (with-gate ("DEP-06 authorised confiscation: a QuorumBegin the accused signs beside its chain governs nothing")
-  (check-equal "seventeen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 18)
+  (check-equal "nineteen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 20)
   ;; the governing QuorumBegin itself, with no spend to read: of every update, and of one branch walked
   ;; back from an entry.  Only a second whole chain, entered on by as many, needs the spend or a replica.
   (let* ((ls (uiop:read-file-lines (vector-path "confiscation_strange_quorum.txt"))) (dec (lambda (h) (up:decode-update (hx h))))
@@ -570,7 +572,7 @@
                   (check-equal (format nil "~a: past it" name) (governs with 9) (up:chain-hash real))))
               (check-equal (format nil "~a: by our replica" name) (governs (nd::updates-of-held-vault (append ups late) (nd::make-record :history (reverse chain)) 1010) 9) (up:chain-hash real))
               (check-equal (format nil "~a: of the entry's own branch" name) (governs chain 6) (up:chain-hash real))))))
-      (check-equal "every one" n 17))))
+      (check-equal "every one" n 19))))
 
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with

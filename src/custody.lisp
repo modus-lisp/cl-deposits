@@ -50,7 +50,10 @@
 ;;; custodian's, if the members it seats did.  As deposits-rust's custody.rs; vector
 ;;; confiscation_strange_quorum.txt.
 
-(defun %members (qb) (op:field (op:update-op qb) :quorum-members))
+(defun %members (qb)
+  "The x-only keys QB seats: the parity byte of a key on an update is under no signature, so a copy of one
+   with it flipped verifies, and has its hashes."
+  (mapcar #'up:x-only (op:field (op:update-op qb) :quorum-members)))
 
 (defun %cosigned-by (u qb)
   "How many of the members the QuorumBegin QB seats cosigned U.  AUTHENTIC-MEMO-P has verified every
@@ -58,7 +61,7 @@
   (if (authentic-memo-p u)
       (let ((members (%members qb)))
         (count-if (lambda (k) (member k members :test #'equalp))
-                  (remove-duplicates (mapcar #'up:cosig-pubkey (up:update-cosignatures u)) :test #'equalp)))
+                  (remove-duplicates (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures u)) :test #'equalp)))
       0))
 
 (defun %follows-p (u qb &optional tip)
@@ -86,7 +89,9 @@
                         finally (return (list* (up:update-operator-id e) lvs floor passed)))))
 
 (defun %members-in (qb paths pred)
-  (length (remove-duplicates (loop for path in paths when (and (member (first path) (%members qb) :test #'equalp) (funcall pred path)) collect (first path))
+  (length (remove-duplicates (loop with members = (%members qb)
+                                   for path in paths for key = (up:x-only (first path))
+                                   when (and (member key members :test #'equalp) (funcall pred path)) collect key)
                              :test #'equalp)))
 
 (defun %entered-onto (qb paths) "How many members of QB's quorum entered on a chain that holds QB."
