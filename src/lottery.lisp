@@ -21,7 +21,7 @@
            #:subset-leaf-index #:subset-witness #:subset-winner #:attest-voters
            #:lottery #:lottery-leaves #:lottery-root #:lottery-spk #:lottery-address #:lottery-participants
            #:lottery-recovery-voters #:lottery-recovery-threshold #:lottery-control-block
-           #:calculate-winner #:claim-claimant #:derive-preimage #:commitment-of #:claim-witness
+           #:calculate-winner #:claim-claimant #:claim-members #:derive-preimage #:commitment-of #:claim-witness
            #:recovery-witness #:build-armer-share #:armer-share #:armer-share-spk #:armer-share-address
            #:armer-share-leaves #:armer-share-control-block #:forfeit-sweep-outputs
            #:confiscation-outputs #:confiscation-tx #:revealers-from-witness #:tapbuilder-tree #:p2tr-spk #:key-path-spk
@@ -257,7 +257,8 @@
   (let ((end (+ start (length expected)))) (and (<= 0 start) (<= end (length bytes)) (equalp (subseq bytes start end) expected))))
 
 (defun %claim-body-keys (body)
-  "The members' keys of BODY, in order, when it is byte for byte a CLAIM-BODY, else NIL."
+  "The members' keys of BODY, in order, and as second value their commitments, when it is byte for byte a
+   CLAIM-BODY, else NIL."
   (loop for m from 1 to +max-disputants+
         do (let ((end (length body)) (commitments '()) (keys '()))
              (when (loop for i below m always (and (>= end (* 40 (1+ i))) (%bytes-at-p body (* 40 i) (octets +op-dup+ +op-hash160+ 20))))
@@ -268,7 +269,7 @@
                    (when (and (plusp at) (<= (+ at 32) end)) (push (subseq body at (+ at 32)) keys))))
                (when (and (= (length keys) m)
                           (equalp body (claim-body (mapcar (lambda (k c) (make-participant :pubkey k :commitment c)) (reverse keys) (reverse commitments)))))
-                 (return (nreverse keys)))))))
+                 (return (values (nreverse keys) (nreverse commitments))))))))
 
 (defun %after-attestation (leaf)
   "LEAF past a subset leaf's CSV and voters' attestation (ATTEST-VOTERS); LEAF itself without one."
@@ -284,21 +285,31 @@
                 when (%bytes-at-p leaf (+ at skip) (octets +op-greaterthanorequal+ +op-verify+))
                   return (subseq leaf (+ at skip 2)))))))
 
+(defun %claim-leaf (witness)
+  "The leaf WITNESS (input 0's stack) reveals, and as second value what stands before it, or NIL."
+  (let* ((w (mapcar (lambda (x) (coerce x 'octets)) (coerce witness 'list)))
+         ;; BIP-341: a last element starting #x50 is the annex
+         (w (if (and (>= (length w) 2) (plusp (length (car (last w)))) (= #x50 (aref (car (last w)) 0))) (butlast w) w)))
+    (when (>= (length w) 3) (values (car (last w 2)) (butlast w 2)))))
+
+(defun claim-members (witness)
+  "The members the claim leaf WITNESS reveals names, as (x-only key . commitment), in order: the arms its
+   lottery drew among, as the chain fixes them.  NIL for a sole participant's leaf, which holds a key and no
+   commitment, and for any other script.  Vector: unhonoured_obligation.txt."
+  (let* ((leaf (%claim-leaf witness)) (body (and leaf (%after-attestation leaf))))
+    (when body (multiple-value-bind (keys commitments) (%claim-body-keys body) (mapcar #'cons keys commitments)))))
+
 (defun claim-claimant (witness)
   "The x-only key that claimed a lottery with WITNESS (input 0's stack): the sole participant's, or the
    winner of the draw over the members the revealed leaf names.  NIL when it spent through no claim
    leaf: a recovery leaf pays whom the voters choose, and any other script is no lottery's."
-  (let* ((w (mapcar (lambda (x) (coerce x 'octets)) (coerce witness 'list)))
-         ;; BIP-341: a last element starting #x50 is the annex
-         (w (if (and (>= (length w) 2) (plusp (length (car (last w)))) (= #x50 (aref (car (last w)) 0))) (butlast w) w)))
-    (when (>= (length w) 3)
-      (let ((leaf (car (last w 2))) (stack (butlast w 2)))
-        (if (and (= (length leaf) 34) (= (aref leaf 0) 32) (= (aref leaf 33) +op-checksig+))
-            (subseq leaf 1 33)
-            (let* ((body (%after-attestation leaf)) (keys (and body (%claim-body-keys body))) (m (length keys)))
-              ;; [sig, preimage_{m-1} .. preimage_0, ...]
-              (when (and keys (> (length stack) m))
-                (ignore-errors (nth (calculate-winner (subseq stack 1 (1+ m))) keys)))))))))
+  (multiple-value-bind (leaf stack) (%claim-leaf witness)
+    (cond ((null leaf) nil)
+          ((and (= (length leaf) 34) (= (aref leaf 0) 32) (= (aref leaf 33) +op-checksig+)) (subseq leaf 1 33))
+          (t (let* ((body (%after-attestation leaf)) (keys (and body (%claim-body-keys body))) (m (length keys)))
+               ;; [sig, preimage_{m-1} .. preimage_0, ...]
+               (when (and keys (> (length stack) m))
+                 (ignore-errors (nth (calculate-winner (subseq stack 1 (1+ m))) keys))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Armer shares (punitive confiscations): reveal-or-sweep

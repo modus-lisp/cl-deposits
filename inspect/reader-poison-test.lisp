@@ -312,8 +312,10 @@
                   (when lone                ; a second one enters on it too: what the two armers of cb8c96d5 did
                     (funcall sign (second ms) (funcall sign (second ms) acquire (list :type :dispute-enter :last-valid-sequence (up:update-seq acquire) :reason "quorum_expired")) arm-op))
                   (check-equal "no member's replica follows it" (lg:ledger-sequence (nd:record-ledger (nd:find-record (second ms) id))) base-seq)))))
-         (id (w-id w)) (win (winner w))
-         (claim (op:field (op:update-op (nd::record-latest (winner-fork w win) :dispute-acquire)) :claim-txid))
+         (id (w-id w))
+         ;; the claim that landed, on its author's own fork: WINNER-FORK may be the dead one's
+         (claim (loop for n in (rest (w-nodes w)) for f = (nd:find-fork n id (nd:node-pubkey n)) for u = (and f (nd::record-latest f :dispute-acquire))
+                      for c = (and u (op:field (op:update-op u) :claim-txid)) when (and c (gethash c (w-txs w))) return c))
          (conf (first (gethash (btx:txin-prev-hash (elt (btx:tx-inputs (first (gethash claim (w-txs w)))) 0)) (w-txs w))))
          (h (second (gethash (btx:tx-txid conf) (w-txs w))))
          (judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
