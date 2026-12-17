@@ -537,14 +537,27 @@ authorizer takes the descriptor (RUN, not on a node).
 
 *Repeat:* the reviewer's `d17-run*.lisp` (cl) and `d17_review_tests.rs` (Rust), in `/mnt/lisp/wt/scratch-review/wal`.
 
-**`wallet_authorization` on an `InvoiceCredit` (TLV 296): not needed as it is.** Rust's comment on the field calls it "a hard
-validity rule". A credit carrying 64 bytes of junk there was cosigned and applied in both, and cl's judge finds it conforming
-(RUN). No wallet, operator, member or judge makes one or reads one, and only unit tests call the function that builds its
-digest, which names no ledger (READ). The DEPs do not mention the field; the "Tiered receive" of DEP-07 that the code
-cites is not there (READ, spec `97c4c0b`). A credit only adds to a deposit, so a depositor risks nothing by its absence. A builder for
-an advertisement that promises it exists in Rust, uncalled; used, it would promise what nobody enforces. Proposed: drop the
-claim, that builder and the digest, and keep decoding the tag so that recorded bytes still read. If a wallet's consent to a
-credit is ever wanted, it is an operation to sign by DEP-17, with the ledger id.
+**`wallet_authorization` on an `InvoiceCredit` (TLV 296): to be dropped in v10.** It proves nothing, and nothing reads it. A
+credit carrying 64 bytes of junk there was cosigned and applied in both, and cl's judge finds it conforming (RUN). No
+wallet, operator, member or judge makes one or reads one; only unit tests call the function that builds its digest, which
+names no ledger (READ). Rust's comment on the field tells whoever reads it that the depositor consented to the credit, "a
+hard validity rule", and cites a "Tiered receive" in DEP-07 that is not there; the DEPs do not mention the field (READ, spec
+`97c4c0b`). A builder for an advertisement that promises such consent exists in Rust, uncalled. A credit only adds to a
+deposit, so nothing is lost without it. Under earlier rulesets the tag is still decoded, so that recorded bytes read. If
+consent to a credit is ever wanted, it is an operation signed by DEP-17, with the ledger id.
+
+### Past the wallet's fee limit (2026-12-17; found by review; being fixed)
+
+The limit itself holds: the real Rust wallet (`wallet-tip` `eef74c4`) against live operators with quorums refused 1 msat past
+5% in `route`, `bridge-pay`, `swap-request` and `pay_invoice`, all fees counted together (RUN). Two ways went around it.
+
+| Attack | Run | Not run |
+|---|---|---|
+| **One invoice paid twice.** A bridge says nothing; the wallet gives up ("invoice may be unpaid"); the user tries again, and the wallet signs a second lock on the same payment hash. One preimage opens both | `bridge-pay`, end to end: 2,080,000 msats for an invoice of 1,000,000. `pay_invoice`: the operator answers "temporary failure, please try again" and has two signed locks; on whole Rust nodes a quorum took and paid a second `InvoiceLock` on one hash | `pay_invoice` as one piece, the wallet's two locks through a quorum |
+| **`route --ptlc` gives the scalar away for nothing.** A Rust operator's `transfer_complete` takes only a `preimage`, yet every Rust node advertises `pointlock`. The courier locks leg 2 on a Rust ledger, the wallet sends the scalar, readable on the relay, and is told "Missing preimage". The courier adds its blinding and opens leg 1; leg 2 goes back to it at the timeout. The capability was also believed of an advertisement by anyone | The first half, real wallet and live Rust operators: the scalar was read off the relay and, with the blinding, is the secret of leg 1's point. The second half, on cl nodes: operator and quorum pay a point lock to whoever sends the scalar | **The two halves as one route** from a cl ledger to a Rust one; leg 2's return at the timeout (READ). With leg 1 on a Rust ledger its operator refuses the scalar too (RUN), so both legs stay locked until the timeout, unless it colludes |
+
+The wallet is to sign no second lock on a payment hash while the first can still be paid, and operators are to refuse one.
+`--ptlc` and the `pointlock` advertisement go until the scalar is taken.
 
 ## Evidence made by others (2026-12)
 
