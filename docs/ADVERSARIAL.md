@@ -898,3 +898,31 @@ the daemon and the signer have to be upgraded together.
 It still couldn't judge what needs the chain or other ledgers: whether an update's balances are right, whether a
 confiscation is the one the rules rebuild, whether a payment came in. For those a hijacked daemon can still have
 it sign one wrong thing at each sequence, though never two.
+
+## Updates a relay refused or lost (2026-12-17)
+
+Signet's relay lacked seq 794553 and 794558 of ledger D (217f620a), and five of its 264 ledgers had such
+gaps. Whoever read D without a replica stopped at 794552, with no word of why. Read in signet's logs: from
+05:52:25 UTC on 2026-12-12 the soak's network chaos had the relay refuse 17% of ref3's events for 809 s;
+ref3 committed 794553 at 05:55:12 and logged it as published. The relay's refusal was not looked at.
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A relay refuses an update, or the connection goes before it is through: it was counted as published and never sent again (both) | **fixed (both)**. Kept until each relay confirms it and sent again, the same event, after 5 s, 10 s ... 1 h; at most 2,000 and 16 MB for a relay | `outbox` gate, `outbox.rs`; a relay that loses a sixth of the events and refuses a sixth: 120 updates, 40 to 45 not taken, all there 5 s after it stops, each once. cl also over a websocket against `devnet/relay.py` with a drop rule (by hand, not in the gate) |
+| What was lost before that, or while the node was down | **fixed (both)**. The operator asks each relay by sequence, 100 at a time, at the start and every 5 minutes, remembers on disk how far it is whole, and sends what is missing to that relay alone | `relay-gaps` gate, `heal.rs` `gap_tests`: the two of D go out once, nothing else does, and what was found whole is not read again |
+| Rust's hourly heal read back the newest 500 pages. Of D, 249,000 updates: it took the 545,000 older ones for missing and published the oldest 500 of them again every hour, for good. It never came to the two that were missing | **removed** | `only_what_is_missing_goes_out_and_once`. What it published is still on signet's relay |
+| A read that was cut short taken for "the relay has nothing": a slow relay has the node publish everything again | **closed (both)**. Nothing is sent that was not missing from two finished reads. cl: a subscription the relay CLOSED is not a finished one. Rust: the library can end a read early without saying so, when its queue overflows | a read cut at each of 12 places: no copy goes out |
+| A stranger, or the old heal's copies, fill a relay's answer, and what is behind them seems missing | **closed (both)**, at the cost of one copy for an update somebody else published under a heap of events: asked by sequence alone and by our own key, then published once | `a_full_answer_is_not_the_whole` |
+| A relay that says yes and keeps nothing, or refuses for good | **bounded (both)**: 100 updates a pass, 500 unsettled at a time, each again after 10 minutes, doubling to 6 hours | 3 days against such a relay |
+| A relay that lets go of old events, or was wiped | **kept as it was (Rust), new (cl)**: the first 100 sequences are asked for every hour; one missing there has all of the ledger checked. A loss in the middle of a part already found whole, with the beginning still there, is **not** found | `a_relay_that_lets_go_of_the_oldest_gets_them_back` |
+
+Open:
+
+- Only ledger updates are kept until confirmed. Proofs, challenges, answers, manifests and rotation rungs are
+  still sent once and forgotten where nothing else repeats them (read, not tried).
+- A member's dispute fork has no gap search: it is kept until confirmed while the node runs, and a start
+  publishes a live fork's tail again as before.
+- The gap search is the operator's. One that is gone, or wants its ledger unread, leaves the gap; a member that is
+  asked to cosign past it asks for it, a wallet can only say so.
+- `deposits-node archive`'s backfill still compares with a whole read of the relay and takes a cut one for an answer
+  (read, not tried). It runs by hand only.
