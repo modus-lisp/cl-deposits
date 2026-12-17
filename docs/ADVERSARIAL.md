@@ -1139,7 +1139,8 @@ cl (`sha256(` or `pointlock(` anywhere), so `pk(bob)` could never release a tran
 Gate `vectors` (inspect/witness-binding-test.lisp): the vector, and on whole nodes one spend by two keys and one
 release by a key. On the old code three members of three dispute the ledger. Beside the vector, 36,000 random
 descriptors with random witnesses were judged by both without a difference; what Rust couldn't read then
-(heights, balances and the like) was left out of those.
+(heights, balances and the like) was left out of those. `inspect/compare-witness.sh RUST-TREE [SEED]`
+runs 4,500 of them again.
 
 What changed in each program, and whether an update that its nodes took becomes invalid:
 
