@@ -13754,13 +13754,18 @@
 
 (defun answer-key (spent-id tx) (format nil "~(~a~):~a" spent-id (bytes->hex (btx:tx-txid tx))))
 
+(defun answer-by-height (kept tip w)
+  "The height until which a judge at TIP has no verdict on a lapsed proof that is otherwise valid, and whether it
+   waits: KEPT is what it keeps for the spend, W the signers' window.  Vector answer_by.json."
+  (let ((until (or kept (+ tip w)))) (values until (< tip until))))
+
 (defun may-still-answer (node proof tx w)
   "The height until which the signers of TX, whom the lapsed PROOF accuses, may still answer, W blocks their
    window; NIL once it has passed.  It runs from our own challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else
    from when we published the one PROOF carries: now, the first time."
   (let* ((ev (getf proof :evidence)) (key (answer-key (getf ev :spent-ledger-id) tx))
          (until (or (gethash key (answer-by node))
-                    (let ((until (+ (height node) w)) (txid (bytes->hex (btx:tx-txid tx))))
+                    (let ((until (answer-by-height nil (height node) w)) (txid (bytes->hex (btx:tx-txid tx))))
                       (handler-case
                           (progn (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf ev :spent-ledger-id) txid (bytes->hex (rot:anchor-of tx))
                                                                                            (base64-encode (hex->bytes (getf ev :challenge-update)))))
@@ -13769,7 +13774,7 @@
                                  (note-answer-by node key until))
                         ;; nobody was asked: no window has begun
                         (error (e) (log! node "could not publish the challenge a proof carries: ~a" e) until))))))
-    (and (< (height node) until) until)))
+    (and (nth-value 1 (answer-by-height until (height node) w)) until)))
 
 (defun %vault-spend-proof-verdict (node proof)
   "Whether the UnauthorizedVaultSpend PROOF verifies as a received proof does: (values ok why),

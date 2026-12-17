@@ -112,3 +112,13 @@
            (loop repeat 6 until (hc-vault-spent h) do (hc-drive h) (mine w 1))
            (check "and the vault is confiscated" (hc-vault-spent h)))
       (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
+
+(with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
+  (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
+        for kept = nil
+        do (loop for s across (w:jget c "steps")
+                 do (multiple-value-bind (until waits)
+                        (if (w:jget s "challenged") (w:jget s "challenged") (nd::answer-by-height kept (w:jget s "proof") (w:jget s "w")))
+                      (unless (or kept (eq t (w:jget s "unpublished"))) (setf kept until))
+                      (check-equal (w:jget c "name") (list kept waits)
+                                   (list (let ((u (w:jget s "until"))) (and (integerp u) u)) (eq t (w:jget s "waits"))))))))
