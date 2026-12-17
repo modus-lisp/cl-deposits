@@ -2051,7 +2051,17 @@
   (let ((v (json-simple:parse (uiop:read-file-string (vector-path "fork_support.json")))))
     (loop for c across (gethash "cases" v)
           do (let ((name (gethash "name" c)) (us (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" c))))
-               (dolist (us (list us (reverse us)))
+               ;; anyone can publish an update again with a cosigner's key under its other parity: it verifies and
+               ;; has the same chain hash, and takes no honest copy's place whichever is read first
+               ;; (the order of the cosigners' keys is signed, and a flip may change it)
+               (dolist (us (let ((copies (loop for u in us
+                                               append (loop for i below (length (up:update-cosignatures u))
+                                                            for c = (up:decode-update (up:encode-update u))
+                                                            do (let ((k (copy-seq (up:cosig-pubkey (nth i (up:update-cosignatures c))))))
+                                                                 (setf (aref k 0) (logxor 1 (aref k 0)) (up:cosig-pubkey (nth i (up:update-cosignatures c))) k))
+                                                            when (and (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash u))) collect c))))
+                             (check "some parity copies verify" copies)
+                             (list us (reverse us) (append copies us) (append us copies))))
                  (let* ((tip (gethash "tip" c)) (got (nd::dispute-readings us :tip tip)) (low (car (last got))))
                    (check-equal (format nil "~a: fork points, who may win, what is owed" name)
                                 (loop for r in got when (nd::reading-supported-p r)
