@@ -5,7 +5,7 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:mock-bus #:make-mock-bus
+  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:bus-each #:mock-bus #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
 
@@ -20,6 +20,10 @@
 (defgeneric bus-fetch (bus filter)
   (:documentation "Stored events matching FILTER, oldest first; second value :CUT when time ran out
    before every relay had finished, so that what is returned may be a part, or nothing, of what is there."))
+(defgeneric bus-each (bus)
+  (:documentation "A bus for each connected relay of BUS.  A read that pages walks each by itself: the
+   oldest event of one relay's page says nothing of how far another's reached.")
+  (:method ((bus t)) (list bus)))
 (defgeneric bus-unsubscribe (bus fn) (:documentation "Stop delivering to the handler FN.")
   (:method ((bus t) fn) (declare (ignore fn)) nil))
 (defgeneric bus-async-p (bus)

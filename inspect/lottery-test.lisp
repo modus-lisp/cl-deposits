@@ -458,7 +458,9 @@
                             (push (list (second w) (if open :open (parse-integer (third w)))
                                         (if open nil (parse-integer (fourth w) :junk-allowed t))
                                         (mapcar (lambda (u) (up:decode-update (u:hex->bytes u)))
-                                                (uiop:split-string (if open (third w) (fifth w)) :separator ",")))
+                                                (uiop:split-string (if open (third w) (first (last w))) :separator ","))
+                                        ;; `<w>` is written only where some entry's case is not excused
+                                        (and (not open) (or (= (length w) 5) (string= (fifth w) "1"))))
                                   entries)))
                          (t (setf (gethash (first w) kv) (second w)))))))
     (let* ((proto (nd:make-node :priv (tk 424242) :bus (bus:make-mock-bus) :network (gethash "network" kv)
@@ -489,25 +491,27 @@
                      (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third c)))))
                             (known (gethash (btx:txin-prev-hash (first (btx:tx-inputs tx))) pledges))
                             (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
-                       (and (funcall fn tx) t)))))
+                       (eq t (funcall fn tx))))))             ; :UNKNOWN, while outcomes are tried, excuses nothing
        (when (plusp (hash-table-count arms))
-         (dolist (e (cons (list "nothing" nil nil '()) (reverse entries)))
-           (destructuring-bind (which fork every late) e
+         (dolist (e (cons (list "nothing" nil nil '() nil) (reverse entries)))
+           (destructuring-bind (which fork every late bare) e
              ;; whichever copy a judge reads first
              (dolist (with (if late (list (append held late) (append late held)) (list held)))
                (when (integerp every)
-                 (let ((view (nd::dispute-view proto id (nd::dispute-scope with) :confiscated-at h)))
-                   (check-equal (format nil "the fork point every entry gives, with ~a" which) (nd::dispute-last-valid-seq view id) every)
+                 (let ((readings (nd::dispute-readings with :closes h)))
+                   (check-equal (format nil "the fork point every entry gives, with ~a" which)
+                                (nd::dispute-last-valid-seq (nd::reading-view proto id (first readings) :closes h) id) every)
                    (dolist (c (reverse cases))
                      (check-equal (format nil "~a, without a manifest, with ~a" (first c) which)
-                                  (funcall judge c (lambda (tx) (nd::rebuild-matches-p view id tx)))
-                                  (and (string= (second c) "1") (= fork every))))))
+                                  (funcall judge c (lambda (tx) (nd::read-confiscation-p proto id tx with h)))
+                                  (and (string= (second c) "1") bare)))))
                (dolist (c (reverse cases))
-                 (let* ((m (or (gethash (first c) arms) (gethash "exact" arms))) (view (nd::named-view proto id with m :closes h)))
+                 (let* ((m (or (gethash (first c) arms) (gethash "exact" arms)))
+                        (views (nd::named-views proto id with m :closes h)) (view (first views)))
                    (when (integerp fork)
                      (check-equal (format nil "the fork point of the manifest's dispute, with ~a" which) (nd::dispute-last-valid-seq view id) fork))
                    (check-equal (format nil "~a, by its manifest, with ~a" (first c) which)
-                                (funcall judge c (lambda (tx) (nd::rebuild-matches-p view id tx :manifest m)))
+                                (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
                                 (and (string= (second c) "1") (not (eq fork :open)))))))))))
      (dolist (sib (cons nil (reverse siblings)))
       (dolist (c (reverse cases))
@@ -2052,5 +2056,89 @@
                                       (string= arm "final"))))))))
              (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))
     (check-equal "every late_enter case ran" n 3)))
+
+;;; inspect/vectors/fork_support.json: the fork point is the highest sequence an entry names on a
+;;; chain its quorum stands behind; shared with deposits-rust, which writes it.
+(with-gate ("DEP-03 where a dispute starts: the highest supported entry (shared vector)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "fork_support.json")))))
+    (loop for c across (gethash "cases" v)
+          do (let ((name (gethash "name" c)) (us (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" c))))
+               ;; anyone can publish an update again with a cosigner's key under its other parity: it verifies and
+               ;; has the same chain hash, and takes no honest copy's place whichever is read first
+               ;; (the order of the cosigners' keys is signed, and a flip may change it)
+               (dolist (us (let ((copies (loop for u in us
+                                               append (loop for i below (length (up:update-cosignatures u))
+                                                            for c = (up:decode-update (up:encode-update u))
+                                                            do (let ((k (copy-seq (up:cosig-pubkey (nth i (up:update-cosignatures c))))))
+                                                                 (setf (aref k 0) (logxor 1 (aref k 0)) (up:cosig-pubkey (nth i (up:update-cosignatures c))) k))
+                                                            when (and (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash u))) collect c))))
+                             (check "some parity copies verify" copies)
+                             (list us (reverse us) (append copies us) (append us copies))))
+                 (let* ((tip (gethash "tip" c)) (got (nd::dispute-readings us :tip tip)) (low (car (last got))))
+                   (check-equal (format nil "~a: fork points, who may win, what is owed" name)
+                                (loop for r in got when (nd::reading-supported-p r)
+                                      collect (list (nd::reading-seq r)
+                                                    (sort (loop for u in (nd::reading-updates r)
+                                                                when (eq (op:update-type u) :dispute-armed) collect (u:bytes->hex (up:update-operator-id u)) into by
+                                                                finally (return (remove-duplicates by :test #'string=)))   ; an appended entry leaves two arms
+                                                          #'string<)
+                                                    (let ((op (up:update-operator-id (find 0 us :key #'up:update-seq))))
+                                                      (floor (lg:total-obligations (lg:replay (remove op (nd::reading-updates r) :key #'up:update-operator-id :test-not #'equalp)))
+                                                             1000))))
+                                (loop for r across (gethash "supported" c)
+                                      collect (list (gethash "fork_point" r) (sort (coerce (gethash "may_win" r) 'list) #'string<) (gethash "owed_sats" r))))
+                   (flet ((enters (us) (count :dispute-enter us :key #'op:update-type)))
+                     (check-equal (format nil "~a: how many entries count" name) (enters (nd::reading-counted (first got))) (gethash "counted" c))
+                     (let* ((arms (loop for u in (remove-duplicates (sort (remove :dispute-armed (nd::reading-updates (first got)) :key #'op:update-type :test-not #'eq)
+                                                                                 #'< :key #'up:update-seq)
+                                                                           :key #'up:update-operator-id :test #'equalp)
+                                        collect (list (up:update-operator-id u) (up:update-seq u) (up:operator-digest u))))
+                            (named (and arms (first (nd::dispute-readings us :manifest arms :tip tip)))))
+                       (when arms
+                         (check-equal (format nil "~a: the same by a manifest of those who may win" name)
+                                      (list (nd::reading-supported-p named) (nd::reading-seq named) (u:bytes->hex (nd::reading-hash named))
+                                            (enters (nd::reading-counted named)) (enters (nd::reading-updates named)))
+                                      (list (nd::reading-supported-p (first got)) (nd::reading-seq (first got)) (u:bytes->hex (nd::reading-hash (first got)))
+                                            (gethash "counted" c) (length arms))))))
+                   (check-equal (format nil "~a: the reading before the rule comes last, at the lowest named" name)
+                                (list (nd::reading-supported-p low) (nd::reading-seq low)) (list nil (gethash "lowest" c)))
+                   (check-equal (format nil "~a: entered below its own promise" name)
+                                (and (nd::named-below-own-promise us (first got) :tip tip) t) (eq t (gethash "below_own_promise" c)))))))))
+
+;;; inspect/vectors/cosigned.json: what a quorum cosigned is what DEP-05 asks for that operation at that
+;;; height, whether a judge asks (by the QuorumBegin) or a replica (by its state); shared with
+;;; deposits-rust, which writes it.
+(with-gate ("DEP-05 what a quorum cosigned: every operation, tier and count (shared vector)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "cosigned.json"))))
+         (qb (up:decode-update (u:hex->bytes (gethash "quorum_begin" v)))) (o (op:update-op qb)) (n 0))
+    (loop for c across (gethash "cases" v)
+          do (let* ((u (up:decode-update (u:hex->bytes (gethash "update" c)))) (tip (gethash "tip" c)) (want (eq t (gethash "cosigned" c))))
+               (incf n)
+               (check-equal (format nil "a judge: ~a" (gethash "name" c)) (and (nd::cosigned-on-p u qb (and (integerp tip) tip)) t) want)
+               (unless (integerp tip)     ; a replica reads an update's height at its own tip
+                 (let ((ledger (lg:make-ledger)))
+                   (setf (lg:ledger-quorum-members ledger) (mapcar (lambda (k) (lg::make-quorum-member :pubkey k)) (op:field o :quorum-members))
+                         (lg:ledger-active-ruleset ledger) (op:field o :protocol-version) (lg:ledger-quorum-expiry ledger) (op:field o :quorum-expiry))
+                   (check-equal (format nil "a replica: ~a" (gethash "name" c)) (and (nd::cosigned-p ledger (op:update-op u) u) t) want)))))
+    ;; before any quorum nobody's is one of them
+    (let ((early (find-if (lambda (u) (and u (up:update-cosignatures u)))
+                          (map 'list (lambda (c) (and (search "value" (gethash "name" c)) (up:decode-update (u:hex->bytes (gethash "update" c))))) (gethash "cases" v)))))
+      (check "a judge: cosigned before there is a quorum" (not (nd::cosigned-on-p early nil)))
+      (check "a replica: the same" (not (nd::cosigned-p (lg:make-ledger) (op:update-op early) early))))
+    (check "every row judged" (> n 180))))
+
+;;; A custodian's first QuorumBegin is cosigned by those it seats, not by the quorum of the operator it won
+;;; the ledger from: second_dispute.json's chain, at its second dispute.
+(with-gate ("a custodian's first quorum is judged by its own members (shared vector)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "second_dispute.json"))))
+         (us (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v)))
+         (hash (up:update-prev-hash (find 17 us :key #'nd::%enter-lvs)))
+         (chain (coerce (loop with out = '() for h = hash then (up:update-prev-hash u)
+                              for u = (find h us :key #'up:chain-hash :test #'equalp)
+                              do (push u out) until (zerop (up:update-seq u)) finally (return out))
+                        'vector))
+         (begins (loop for u across chain when (eq (op:update-type u) :quorum-begin) collect (up:update-seq u))))
+    (check-equal "its QuorumBegins" begins (list 4 13 17))
+    (dolist (from (rest begins)) (check-equal (format nil "stands from ~a to the fork point" from) (nd::stands-through chain hash from) 17))))
 
 (report)

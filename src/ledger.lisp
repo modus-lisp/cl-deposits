@@ -30,7 +30,7 @@
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
-           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
+           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:cosignatures-asked #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
            #:speculate #:fill-balance-commitments #:commitment-targets))
 (in-package #:cl-deposits.ledger)
 
@@ -1445,6 +1445,14 @@
    rotation\"; vector acquisition_quorum.json, expiry_ground)."
   (not (and (null (ledger-quorum-members ledger)) (ledger-quorum-at-fork ledger))))
 
+(defun cosignatures-asked (op n ruleset expiry height)
+  "DEP-05 §Lifecycle: the cosignatures OP needs at HEIGHT of a quorum of N begun under RULESET to last
+   until EXPIRY; NIL when none can be enough (a value-moving operation past expiry).  Whoever asks what
+   a quorum cosigned asks this: a replica by its state, a judge by the QuorumBegin (custody.lisp)."
+  (let ((tier (if (member ruleset +rulesets+ :test #'equal) (lifecycle-tier-at expiry height) :tier0)))
+    (cond ((eq tier :tier0) (majority-threshold n))
+          ((establishment-p op) (establishment-requirement n tier)))))
+
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the
    member list the signatures must come from: the active quorum, or for the
@@ -1458,10 +1466,9 @@
       (return-from cosign-requirement (values 0 '() :tier0 nil t)))
     (let ((tier (if (member (ledger-active-ruleset ledger) +rulesets+ :test #'string=)
                     (lifecycle-tier ledger height)
-                    :tier0)))
-      (cond ((eq tier :tier0) (values (majority-threshold (length signers)) signers tier nil t))
-            ((not (establishment-p op)) (values 0 signers tier nil nil))
-            (t (values (establishment-requirement (length signers) tier) signers tier (eq tier :tier3) t))))))
+                    :tier0))
+          (asked (cosignatures-asked op (length signers) (ledger-active-ruleset ledger) (ledger-quorum-expiry ledger) height)))
+      (values (or asked 0) signers tier (and asked (eq tier :tier3)) (and asked t)))))
 
 (defun establishment-requirement (n tier)
   "DEP-05: the cosignatures, of a quorum of N, an establishment (a QuorumBegin among them)

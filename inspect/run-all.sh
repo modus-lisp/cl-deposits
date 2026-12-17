@@ -53,6 +53,8 @@ lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate short-read-node inspect/acquire-world.lisp inspect/short-read-node-test.lisp
+lisp_gate missed inspect/missed-test.lisp
+lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
 lisp_gate decoder-fuzz inspect/acquire-world.lisp inspect/decoder-fuzz-test.lisp
 # disputes, acquisitions and proofs over a relay where every cosigned update has altered copies about it
@@ -74,5 +76,6 @@ lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
 lisp_gate confiscation-vote inspect/confiscation-vote-test.lisp
+lisp_gate fork-point inspect/fork-point-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

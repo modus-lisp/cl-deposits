@@ -46,6 +46,12 @@
         (values events :cut)
         events)))
 
+(defmethod bus:bus-each ((bus nostr-bus))
+  ;; with none connected, BUS itself, whose reads are cut
+  (or (loop for r in (pool::%members (nostr-bus-pool bus)) when (cl-nostr.relay:relay-connected-p r)
+              collect (make-instance 'nostr-bus :pool (pool::%make-pool :members (list r))))
+      (list bus)))
+
 (defun bus-ready-p (bus)
   "T once at least one relay of the pool is connected."
   (some #'cl-nostr.relay:relay-connected-p (cl-nostr.pool::%relays (nostr-bus-pool bus))))
