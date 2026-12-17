@@ -2675,8 +2675,24 @@
         ;; A quorum member's dispute fork (or its continuation).
         ((not (equalp signer (node-pubkey node)))
          (ingest-member-update node rec id signer update)
+         (judge-carried-proof node rec signer update)
          ;; the new custodian's QuorumBegin makes its fork the ledger's base
          (when (eq (%op-type update) :quorum-begin) (promote-acquired node id)))))))
+
+(defun judge-carried-proof (node rec signer update)
+  "The proof a member's DisputeEnter entered on (DEP-02 TLV 345), judged as if it had come by itself (DEP-06
+   §Enter).  Anyone can bury a proof on the relays under false ones; what a member signed on its own fork is not
+   buried so, and tells whoever missed the proof what it is."
+  (let ((json (and (eq (%op-type update) :dispute-enter) (cosigned-by-us-p node rec)
+                   (member signer (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
+                   (op:field (op:update-op update) :fraud-proof))))
+    (when (and json (not (getf (node-adversary node) :ignore-fraud)))
+      (flet ((judge ()
+               (handler-case (let ((*received-broadcast* json) (proof (fr:json->broadcast (w:parse-json-strict json))))
+                               (unless (equal (getf proof :ledger-id) (record-id-hex rec)) (fail "it is about another ledger"))
+                               (dispatch-fraud node proof))
+                 (error (e) (log! node "the proof ~a entered on is not judged: ~a" (subseq (bytes->hex signer) 0 8) e)))))
+        (if (node-worker node) (enqueue node #'judge) (judge))))))
 
 ;;; DEP-03 "The dispute": a disputant's counted DisputeEnter is a function of the SET of its
 ;;; updates, never of their order (two honest nodes receive them in different orders).

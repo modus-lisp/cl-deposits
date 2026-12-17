@@ -264,6 +264,18 @@
         (bt:destroy-thread (nd::node-worker m))
         (setf (nd::node-worker m) nil)))))
 
+(with-gate ("a proof one member heard is judged by all, off its DisputeEnter")
+  (multiple-value-bind (w a ms la) (offer-world "carried")
+    (let ((owed (owe w 3000 "a1")) (m (first ms)))
+      (mine w 80)
+      (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+      ;; nobody else is sent it, and the relays have no event of it
+      (nd::handle-fraud m (w:fraud-event (nd::node-keypair a) (w-id w) (u:bytes->hex (nd:node-pubkey a)) (fr:broadcast->json (apply #'offer-proof w owed))))
+      (check "it enters" (fork-of-ours w m))
+      (check-equal "there is no event of the proof" (count w:+kind-fraud-proof+ (bus:mock-bus-events (nd::node-bus m)) :key #'cl-nostr.event:event-kind) 0)
+      (check "and so do the rest" (every (lambda (x) (fork-of-ours w x)) ms))
+      (check "each once" (every (lambda (x) (= 1 (count-if (lambda (u) (eq (op:update-type u) :dispute-enter)) (nd::fork-own-pool (fork-of-ours w x) (nd:node-pubkey x))))) ms)))))
+
 (with-gate ("proofs about ledgers we do not hold take no more room than one ledger's")
   (multiple-value-bind (w a ms la) (offer-world "strange")
     (let* ((owed (owe w 3000 "a1")) (m (first ms)) (id (w-id w)) (now (get-universal-time)) (nd::*fraud-event-pages* 200)
