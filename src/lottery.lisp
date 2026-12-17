@@ -22,10 +22,9 @@
            #:lottery #:lottery-leaves #:lottery-root #:lottery-spk #:lottery-address #:lottery-participants
            #:lottery-recovery-voters #:lottery-recovery-threshold #:lottery-control-block
            #:calculate-winner #:claim-claimant #:claim-members #:derive-preimage #:commitment-of #:claim-witness
-           #:recovery-witness #:build-armer-share #:armer-share #:armer-share-spk #:armer-share-address
-           #:armer-share-leaves #:armer-share-control-block #:forfeit-sweep-outputs
-           #:confiscation-outputs #:confiscation-tx #:revealers-from-witness #:tapbuilder-tree #:p2tr-spk #:key-path-spk
-           #:+reveal-csv+ #:+armer-sweep-csv+ #:+max-disputants+ #:+timeout-recovery-csv+
+           #:recovery-witness
+           #:confiscation-outputs #:confiscation-tx #:tapbuilder-tree #:p2tr-spk #:key-path-spk
+           #:+reveal-csv+ #:+max-disputants+ #:+timeout-recovery-csv+
            #:+contribution-range+ #:+max-preimage-len+ #:confiscation-fee #:+confiscation-default-feerate+ #:confiscation-ladder #:+confiscation-rungs+ #:claim-tx #:+claim-fee-floor+
            #:rearm-spend-vsize #:rearm-spend #:strict-voters
            #:rearm-period #:rearm-window-nth #:rearm-round-window #:rearm-open-window #:rearm-next-window))
@@ -35,7 +34,6 @@
 (defconstant +reveal-csv+ 72 "The reveal deadline: subset leaves open this many blocks after the confiscation.")
 (defconstant +contribution-range+ 60 "Contributions 1..60: uniform mod every m in 1..6 (60 = lcm(1..6)).")
 (defconstant +max-preimage-len+ (+ 16 +contribution-range+) "76 bytes, within the 80-byte standard tapscript stack item.")
-(defconstant +armer-sweep-csv+ 144)
 (defconstant +timeout-recovery-csv+ 8064)
 (defconstant +p2wsh-dust+ 330)
 (defconstant +p2wpkh-dust+ 294)
@@ -310,37 +308,6 @@
                ;; [sig, preimage_{m-1} .. preimage_0, ...]
                (when (and keys (> (length stack) m))
                  (ignore-errors (nth (calculate-winner (subseq stack 1 (1+ m))) keys))))))))
-
-;;; ---------------------------------------------------------------------------
-;;; Armer shares (punitive confiscations): reveal-or-sweep
-
-(defstruct (armer-share (:constructor %make-armer-share)) leaves paths root spk parity address)
-
-(defun build-armer-share (armer-xonly commitment recovery-voters recovery-threshold &key (network :signet))
-  (let* ((reveal (cat (octets +op-hash160+) (pushb commitment) (octets +op-equalverify+) (pushb armer-xonly) (octets +op-checksig+)))
-         (sweep (recovery-script recovery-voters recovery-threshold +armer-sweep-csv+))
-         (leaves (list reveal sweep)))
-    (multiple-value-bind (root paths) (tapbuilder-tree (mapcar #'tr::tapleaf-hash leaves) '(1 1))
-      (multiple-value-bind (spk parity) (p2tr-spk rs:+nums-point+ root)
-        (%make-armer-share :leaves leaves :paths paths :root root :spk spk :parity parity
-                           :address (enc:segwit-encode (rs:hrp-for network) 1 (subseq spk 2)))))))
-
-(defun armer-share-control-block (a leaf-index)
-  (apply #'cat (octets (logior #xc0 (armer-share-parity a))) rs:+nums-point+ (nth leaf-index (armer-share-paths a))))
-
-(defun revealers-from-witness (witness armers)
-  "ARMERS: alist (xonly . commitment).  Which of them revealed in this witness?"
-  (sorted-keys (loop for item in witness
-                     when (<= 17 (length item) +max-preimage-len+)
-                       append (loop for (pk . c) in armers when (equalp c (hash160 item)) collect pk))))
-
-(defun forfeit-sweep-outputs (slice-sats revealers fee-sats)
-  "DEP-06: pro-rata to revealers (sorted), one P2TR per revealer; dust to fee.
-   With no revealers the slice waits for the re-arm round: never the operator."
-  (when (>= fee-sats slice-sats) (error "sweep uneconomical"))
-  (when (null revealers) (error "no revealers: the slice goes to the re-arm round"))
-  (let ((each (floor (- slice-sats fee-sats) (length revealers))))
-    (loop for r in (sorted-keys revealers) collect (cons (key-path-spk r) each))))
 
 (defun key-path-spk (xonly)
   "P2TR with no script tree: tweak by tagged_hash(TapTweak, key)."

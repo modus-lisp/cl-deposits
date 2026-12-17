@@ -14,7 +14,7 @@ Every attack states its pass condition as what the HONEST side must do.
 | 4 | inactivity moves custody (DEP-19 §1–3) | operator silent past inactivity_blocks; majority attestation; respectful custody | |
 | 5 | co-sign refusal provable; withholding majority is the stated limit (DEP-19 §9) | cosigner answers all but the clock-satisfying update | not implemented in either (open) |
 | 6 | fraud proofs cannot be forged or replayed (DEP-06 §Verification) | malformed / stale / wrong-ledger / replayed proofs; cross-implementation acceptance rules | wrong-ledger: relabelling (closed, v2); self-accusing member: Finding 12 (fixed); malformed, stale open |
-| 7 | lottery fair and spendable (DEP-03 §Custody Lottery) | out-of-range preimage; withheld reveal (partial leaf); commit≠reveal | N mismatch: organic #6 (mitigated); commit≠reveal: Finding 14 (cl fixed); withheld reveal: priced by the armer share (analysis) |
+| 7 | lottery fair and spendable (DEP-03 §Custody Lottery) | out-of-range preimage; withheld reveal (partial leaf); commit≠reveal | N mismatch: organic #6 (mitigated); commit≠reveal: Finding 14 (cl fixed); withheld reveal: **open, and free** for two members or more together (2026-12-17) |
 | 8 | transport outside the trust model | censoring / delaying relay; replayed ephemeral requests vs nonce+expiry | replay led to Finding 11 (fixed); relay censorship open |
 | 9 | stated limitation: majority can spend an honest vault at Tier 0 (DEP-05 §120) | measure cost and footprint, not disprove | |
 
@@ -444,6 +444,16 @@ operator. Open questions (for the user):
   recoverable.
 
 ### 2026-09-29 — analysis: the withheld reveal is priced, not prevented
+
+> **Wrong, corrected 2026-12-17: it is not priced.** The share below was never paid: no confiscation in
+> either implementation carries one, and a spend that does convicts its signers. Withholding costs a place
+> in a draw its author was going to lose. It also gains more than is said here. The claim leaves now cover
+> every subset of those that revealed, and both colluders may choose, so a pair of three wins 11 times in
+> 12, not 5 in 6 (2 in 3 if all reveal); two of five 0.66 (0.40), three of five 0.99 (0.60), three of seven
+> 0.91 (0.43). One member alone gains nothing, in any size. It takes 72 blocks more. (By enumeration of the
+> draw, not run on nodes.) Who wins owes the depositors the same, so this takes the ledger and its
+> collateral from the honest member, not deposits from anybody. DEP-06 §"Withholding a reveal costs
+> nothing".
 
 Attack #7 (withheld reveal). Commit-reveal lets the last revealer see every other contribution first.
 DEP-06 gives the missing disputant's index a partial-reveal leaf (a sub-lottery of the others, CSV 72)

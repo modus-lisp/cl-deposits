@@ -128,47 +128,15 @@
     (check-equal "sum 420 mod 7 = 0" w 0)
     (check "the winner of an all-maximum draw claims" (spend-lottery l 500000 (lambda (tx pv) (lot:claim-witness l (sig-for l tx pv (first (lot:lottery-leaves l)) (nth w opriv)) opre))))))
 
-(with-gate ("lottery: armer shares and forfeit sweep")
-  (let* ((armer 55555) (pre (random-preimage)) (voters (mapcar #'xonly-of (lot-keys 3))) (vprivs (lot-keys 3))
-         (a (lot:build-armer-share (xonly-of armer) (lot:commitment-of pre) voters 2))
-         (amount 50000)
-         (prevouts (vector (cons amount (lot:armer-share-spk a)))))
-    (flet ((spend (witness-fn sequence)
-             (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader
-                                       (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :segwit-p t
-                                                                      :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx "a5")) :prev-index 0 :script (u:octets) :sequence sequence))
-                                                                      :outputs (list (btx:make-txout :value (- amount 500) :script (lot:key-path-spk (xonly-of armer)))) :witnesses (list nil))))))
-                    (stack (funcall witness-fn tx))
-                    (signed (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :segwit-p t :inputs (btx:tx-inputs tx) :outputs (btx:tx-outputs tx) :witnesses (list stack)))))))
-               (rot:verify-spend signed 0 prevouts))))
-      (check "armer reveals and claims their share"
-             (spend (lambda (tx) (list (sig-for nil tx prevouts (first (lot:armer-share-leaves a)) armer) pre (first (lot:armer-share-leaves a)) (lot:armer-share-control-block a 0))) #xfffffffd))
-      (check "wrong preimage fails"
-             (not (spend (lambda (tx) (list (sig-for nil tx prevouts (first (lot:armer-share-leaves a)) armer) (random-preimage) (first (lot:armer-share-leaves a)) (lot:armer-share-control-block a 0))) #xfffffffd)))
-      (check "recovery voters sweep after 144"
-             (spend (lambda (tx) (let* ((leaf (second (lot:armer-share-leaves a))) (sorted (lot::sorted-keys voters))
-                                        (sigs (mapcar (lambda (k) (let ((p (find k vprivs :key #'xonly-of :test #'equalp))) (and (member p (list (first vprivs) (second vprivs))) (sig-for nil tx prevouts leaf p)))) sorted)))
-                                   (append (mapcar (lambda (s) (or s (u:octets))) (reverse sigs)) (list leaf (lot:armer-share-control-block a 1)))))
-                    144))
-      (check "sweep before 144 fails"
-             (not (spend (lambda (tx) (let* ((leaf (second (lot:armer-share-leaves a))) (sorted (lot::sorted-keys voters))
-                                             (sigs (mapcar (lambda (k) (let ((p (find k vprivs :key #'xonly-of :test #'equalp))) (and (member p (list (first vprivs) (second vprivs))) (sig-for nil tx prevouts leaf p)))) sorted)))
-                                        (append (mapcar (lambda (s) (or s (u:octets))) (reverse sigs)) (list leaf (lot:armer-share-control-block a 1)))))
-                         10))))
-    (let ((outs (lot:forfeit-sweep-outputs 10000 (list (xonly-of 1) (xonly-of 2) (xonly-of 3)) 400)))
-      (check-equal "sweep pays revealers pro rata (dust to fee)" (mapcar #'cdr outs) '(3200 3200 3200)))
-    (check-signals "no revealers: no sweep (the slice waits for the re-arm round)" error (lot:forfeit-sweep-outputs 10000 nil 400))
-    (check-equal "revealers are read back from a claim witness"
-                 (lot:revealers-from-witness (list (u:octets 1 2) pre (make-array 40)) (list (cons (xonly-of armer) (lot:commitment-of pre))))
-                 (list (xonly-of armer)))
-    (check-equal "confiscation: punitive = everything to the lottery"
-                 (lot:confiscation-outputs (hx "5120aa") 100000 500) (list (cons (hx "5120aa") 99500)))
-    (check-equal "confiscation: respectful = obligations to lottery, change to operator p2wpkh"
-                 (mapcar #'cdr (lot:confiscation-outputs (hx "5120aa") 100000 500 :respectful t :obligations-sats 40000 :operator-pubkey33 (up:compressed-pubkey (tk 9))))
-                 '(40000 59500))
-    (check-equal "confiscation: respectful with dust change collapses to punitive"
-                 (length (lot:confiscation-outputs (hx "5120aa") 40700 500 :respectful t :obligations-sats 40000 :operator-pubkey33 (up:compressed-pubkey (tk 9))))
-                 1)))
+(with-gate ("lottery: what a confiscation pays")
+  (check-equal "confiscation: punitive = everything to the lottery"
+               (lot:confiscation-outputs (hx "5120aa") 100000 500) (list (cons (hx "5120aa") 99500)))
+  (check-equal "confiscation: respectful = obligations to lottery, change to operator p2wpkh"
+               (mapcar #'cdr (lot:confiscation-outputs (hx "5120aa") 100000 500 :respectful t :obligations-sats 40000 :operator-pubkey33 (up:compressed-pubkey (tk 9))))
+               '(40000 59500))
+  (check-equal "confiscation: respectful with dust change collapses to punitive"
+               (length (lot:confiscation-outputs (hx "5120aa") 40700 500 :respectful t :obligations-sats 40000 :operator-pubkey33 (up:compressed-pubkey (tk 9))))
+               1))
 
 (with-gate ("reserves: the reference's pinned cltv-offset-v2 seven-voter script")
   ;; deposits-core CLTV_OFFSET_V2_SEVEN_VOTERS_HEX: operator key [1;32], members [2..7;32],
@@ -220,9 +188,6 @@
                      (funcall vec (format nil "winner[~a](~a)" (funcall name idx) (funcall name lens))))))
     (dotimes (i 4)
       (check-equal (format nil "derived preimage ~a" i) (u:bytes->hex (lot:derive-preimage (u:sha256 (u:int->be i 4)))) (funcall vec (format nil "preimage[~a]" i))))
-    (check-equal "armer share address"
-                 (lot:armer-share-address (lot:build-armer-share (xonly-of (funcall seed-priv 1)) (make-array 20 :element-type '(unsigned-byte 8) :initial-element 1) voters 2 :network :signet))
-                 (funcall vec "armer_share"))
     ;; The unsigned claim (DEP-03), legacy serialization as the reference pins it.
     (let ((fill (lambda (b) (make-array 32 :element-type '(unsigned-byte 8) :initial-element b)))
           (dest (u:cat (u:octets #x51 #x20) (xonly-of (funcall seed-priv 1)))))
