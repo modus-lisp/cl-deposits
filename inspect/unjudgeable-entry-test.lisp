@@ -168,6 +168,34 @@
                  (check-equal "a verdict on a theft" (spend-verdict w (if manifest 53 55) (one-less (first e)) (second e)) '(nil nil)))
             (unless manifest (sb-int:unencapsulate 'nd::arm-manifests-of 'none))))))))
 
+;; Entries go on arriving while the outcomes of the earlier ones are tried: the verdict is of what was published
+;; when the judge first asked.  Judged afresh each time, one message a minute from anybody kept a theft without a
+;; verdict for good (found 2026-12-16).
+(with-gate ("new entries do not put off a verdict on a theft")
+  (let ((w nil))
+    (ignore-errors (acquired-world "late" :before-confiscation (lambda (world ms) (declare (ignore ms)) (setf w world))))
+    (let* ((e (spent-vault-of w)) (node (add-outsider w 57)) (m (second (w-nodes w))) (loser (nd::node-priv (a-loser w))) (n 0))
+      (clrhash nd::*open-questions*)   ; the gates above ask once and go
+      (dolist (asker '(:watch :lapse :proof))
+        (let ((answer '(nil :unknown)))
+          (loop repeat 4 until (equal answer '(nil nil))
+                do ;; one more before each time it asks, of a member's and of a stranger's
+                   (incf n)
+                   (unjudgeable-entry w m loser :past n) (unjudgeable-entry w m (tk (+ 7000000007 n)))
+                   (clrhash nd::*rebuilt-misses*)
+                   (setf answer (let ((nd::*asking* asker)) (multiple-value-list (nd::rebuilt-confiscation-p node (w-id w) (one-less (first e)) :spend-height (second e)))))
+                   (loop repeat 600 while nd::*outcome-jobs* do (sleep 0.1)))
+          (check-equal (format nil "a theft, to ~(~a~)" asker) answer '(nil nil))))
+      (check-equal "the confiscation itself, under those entries" (spend-verdict w 58 (first e) (second e)) '(nil :unknown))
+      (check-equal "no question is left open" (hash-table-count nd::*open-questions*) 0)
+      (flet ((ask () (clrhash nd::*rebuilt-misses*) (nd::rebuilt-confiscation-p node (w-id w) (one-less (first e)) :spend-height (second e)))
+             (asked-on () (length (second (gethash (list :watch (btx:tx-txid (one-less (first e)))) nd::*open-questions*)))))
+        (incf n) (unjudgeable-entry w m loser :past n) (ask)
+        (let ((then (asked-on)))
+          (decf (first (gethash (list :watch (btx:tx-txid (one-less (first e)))) nd::*open-questions*)) 700)
+          (incf n) (unjudgeable-entry w m loser :past n) (ask)
+          (check "one given up is asked anew, on what is published now" (> (asked-on) then)))))))
+
 ;; A bitcoind that does not answer for a pledge says nothing of it.  It read as "not found", kept for good
 ;; once the snapshot was six deep: the arm did not count, and the honest confiscation was none.
 (defun a-bitcoind (answers)

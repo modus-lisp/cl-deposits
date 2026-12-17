@@ -1610,10 +1610,10 @@
                                (sb-thread:signal-semaphore done)))
         (unwind-protect
              (progn
-               ;; No re-arms, as in the watch pass: that step takes each fork's drive lock for a moment, and a
-               ;; slot that finds it held leaves the fork to the next pass.  One time in twelve it did, no slot
-               ;; drove the fork, and no wait was long enough (taken for a loaded machine, 2026-12-16).
-               (nd::drive-disputes b :parallel t :rearms nil)
+               (nd::drive-disputes b :parallel t)
+               ;; These two waits are for a thread to get there, not a bound on anything: on a loaded
+               ;; machine a drive slot took over 20 s to start and the gate failed (2026-12-16, twice).
+               ;; What the gate times is the entry, below, and that bound stands.
                (check "a slot drives b's expiry fork" (sb-thread:wait-on-semaphore driving :timeout 300))
                (let* ((tip (first (nd:record-history la)))
                       (mk (lambda (tag)

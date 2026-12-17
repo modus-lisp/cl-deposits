@@ -93,9 +93,11 @@
       (loop for (what got want) in (list (list "at the tip" (fault 0 nil :blocks 900 :headers 900 :tip-time (- now 1200)) '(nil nil))
                                          (list "one header ahead" (fault 0 nil :blocks 900 :headers 901 :tip-time (- now 30)) '(nil nil))
                                          (list "two headers ahead" (fault 0 nil :blocks 900 :headers 902 :tip-time (- now 30)) '(t t))
-                                         (list "in its first sync" (fault 0 nil :blocks 900 :headers 900 :ibd t :tip-time (- now 30)) '(t t))
+                                         (list "in its first sync" (fault 0 nil :blocks 900 :headers 900 :ibd t :tip-time (- now 30)) '(t nil))
                                          (list "stuck two hours" (fault 0 nil :blocks 900 :headers 900 :tip-time (- now 7200)) '(nil nil))
                                          (list "stuck four hours" (fault 0 nil :blocks 900 :headers 900 :tip-time (- now 14400)) '(t nil))
+                                         (list "one hour ahead" (fault 0 nil :blocks 900 :headers 900 :tip-time (+ now 3600)) '(nil nil))
+                                         (list "a day ahead" (fault 0 nil :blocks 900 :headers 900 :tip-time (+ now 86400)) '(t nil))
                                          (list "a regtest nobody mines" (fault 0 t :blocks 900 :headers 900 :ibd t :tip-time (- now 999999)) '(nil nil))
                                          (list "a regtest behind its headers" (fault 0 t :blocks 900 :headers 1400) '(t t))
                                          (list "silent a minute" (fault 60 nil :blocks 900 :headers 900 :tip-time now) '(nil nil))
@@ -105,7 +107,9 @@
     (ignore-errors (acquired-world "behind" :before-confiscation
                                    (lambda (world ms)
                                      (setf w world)
-                                     (dolist (m ms) (setf (nd::node-chain-state-fn m) (lambda () (list :blocks *height* :headers (+ *height* ahead) :chain "regtest"))))
+                                     (dolist (m ms) (setf (nd::node-chain-state-fn m) (lambda () (list :blocks *height* :headers (+ *height* ahead) :chain "regtest"
+                                                                                                          ;; and days old, as between two scenarios: that holds back nothing
+                                                                                                          :tip-time (- (get-universal-time) 2208988800 (* 3 86400))))))
                                      (flet ((asked-again () (dolist (m ms) (setf (getf (nd::node-chain-state m) :at) 0))))
                                        (setf ahead 50) (asked-again)
                                        (dolist (m ms) (nd:drive-disputes m))
