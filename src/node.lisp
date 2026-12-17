@@ -154,6 +154,7 @@
   (log '()) (log-dropped 0)   ; newest first, and how many older ones LOG! let go
   data-dir
   (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
+  (judging-rest 0) (rejudging 0)   ; under INBOX-LOCK too: the internal real time before which the worker judges no proof; parked proofs it has yet to judge again
   (fraud-unread nil)   ; (since . until): what of those REREAD-DROPPED-PROOFS has yet to read
   (inbox '()) (inbox-lock (bt:make-lock "inbox")) (inbox-cv (bt:make-condition-variable)) (worker nil) (busy nil)
   ;; The replica lane: other operators' updates and their cosign requests, in
@@ -359,6 +360,35 @@
     (setf (node-inbox node) (append (node-inbox node) (list event)))
     (bt:condition-notify (node-inbox-cv node))))
 
+(defstruct (proof-work (:constructor proof-work (fn))) "A fraud proof to judge, in INBOX." fn)
+
+(defun enqueue-proof (node fn &key first)
+  "FN judges a fraud proof, on the worker.  FIRST: before any other that waits."
+  (bt:with-lock-held ((node-inbox-lock node))
+    (setf (node-inbox node) (if first (cons (proof-work fn) (node-inbox node)) (append (node-inbox node) (list (proof-work fn)))))
+    (bt:condition-notify (node-inbox-cv node))))
+
+(defparameter *judging-rest* 3 "After judging a fraud proof the worker judges none for so many times as long as that took.")
+
+(defun next-work (node)
+  "What the worker does next, under INBOX-LOCK; NIL: look again.  Anyone can send any number of fraud proofs, under as
+   many keys as it likes, and some take seconds to judge.  They have a quarter of the worker's time; in the rest
+   what came after them goes first."
+  (let ((left (- (node-judging-rest node) (get-internal-real-time))) (next (first (node-inbox node))))
+    (cond ((null next) (bt:condition-wait (node-inbox-cv node) (node-inbox-lock node)) nil)
+          ((or (not (proof-work-p next)) (<= left 0)) (pop (node-inbox node)))
+          ((setf next (find-if-not #'proof-work-p (node-inbox node)))
+           (setf (node-inbox node) (remove next (node-inbox node) :test #'eq :count 1))
+           next)
+          (t (bt:condition-wait (node-inbox-cv node) (node-inbox-lock node) :timeout (/ left internal-time-units-per-second)) nil))))
+
+(defun do-proof-work (node work)
+  (let ((from (get-internal-real-time)))
+    (unwind-protect (ignore-errors (funcall (proof-work-fn work)))
+      (let ((now (get-internal-real-time)))
+        (bt:with-lock-held ((node-inbox-lock node))
+          (setf (node-judging-rest node) (+ now (* *judging-rest* (- now from)))))))))
+
 (defparameter *fraud-queue* 128 "How many fraud proofs that came wait for the worker.")
 (defparameter *fraud-queue-bytes* (* 8 1024 1024) "The same, in bytes of their content.")
 
@@ -372,21 +402,24 @@
              (setf (node-fraud-missed node) (min (ev:event-created-at event) (or (node-fraud-missed node) most-positive-fixnum))))
             (t (incf (node-fraud-queued node)) (incf (node-fraud-queued-bytes node) size)
                (setf (node-inbox node) (append (node-inbox node)
-                                               (list (lambda ()
-                                                       (bt:with-lock-held ((node-inbox-lock node))
-                                                         (decf (node-fraud-queued node)) (decf (node-fraud-queued-bytes node) size))
-                                                       (handle-event node event)))))
+                                               (list (proof-work
+                                                      (lambda ()
+                                                        (bt:with-lock-held ((node-inbox-lock node))
+                                                          (decf (node-fraud-queued node)) (decf (node-fraud-queued-bytes node) size))
+                                                        (handle-event node event))))))
                (bt:condition-notify (node-inbox-cv node)))))))
 
 (defun worker-loop (node)
   (loop while (node-loading node) do (sleep 0.1))   ; see make-node
   (loop
     (let ((event (bt:with-lock-held ((node-inbox-lock node))
-                   (loop until (node-inbox node) do (bt:condition-wait (node-inbox-cv node) (node-inbox-lock node)))
-                   (setf (node-busy node) t)
-                   (pop (node-inbox node)))))
+                   (let ((next (loop thereis (next-work node))))
+                     (setf (node-busy node) t)
+                     next))))
       ;; A function is work queued for this lane (KICK-PROOF-CATCH-UP's re-judge).
-      (unwind-protect (if (functionp event) (ignore-errors (funcall event)) (handle-event node event))
+      (unwind-protect (cond ((proof-work-p event) (do-proof-work node event))
+                            ((functionp event) (ignore-errors (funcall event)))
+                            (t (handle-event node event)))
         (setf (node-busy node) nil)))))
 
 (defun cosign-request-event-p (event)
@@ -2798,7 +2831,7 @@
                                (unless (equal (getf proof :ledger-id) (record-id-hex rec)) (fail "it is about another ledger"))
                                (dispatch-fraud node proof))
                  (error (e) (log! node "the proof ~a entered on is not judged: ~a" (subseq (bytes->hex signer) 0 8) e)))))
-        (if (node-worker node) (enqueue node #'judge) (judge))))))
+        (if (node-worker node) (enqueue-proof node #'judge :first t) (judge))))))
 
 ;;; DEP-03 "The dispute": a disputant's counted DisputeEnter is a function of the SET of its
 ;;; updates, never of their order (two honest nodes receive them in different orders).
@@ -13358,8 +13391,8 @@
   (if (node-worker node)
       (let ((done (bt:make-semaphore)))
         (dolist (e events)
-          (let ((e e)) (enqueue node (lambda () (ignore-errors (handle-fraud node e))))))
-        (enqueue node (lambda () (bt:signal-semaphore done)))
+          (let ((e e)) (enqueue-proof node (lambda () (handle-fraud node e)))))
+        (enqueue-proof node (lambda () (bt:signal-semaphore done)))
         (loop until (bt:wait-on-semaphore done :timeout 60)
               while (and (node-worker node) (bt:thread-alive-p (node-worker node)))))
       (dolist (e events) (ignore-errors (handle-fraud node e)))))
@@ -13443,7 +13476,8 @@
              ;; by the copy that reaches least far, or a copy that reaches further would put the kind out
              (reach (h) (reduce #'min (kin h) :key (lambda (p) (proof-shortfall node (getf p :needs)))))
              (bytes () (reduce #'+ set :key (lambda (p) (getf p :size))))
-             (crowded () (setf (gethash under (node-crowded-proofs node)) now)))
+             ;; from when it first was: or whoever sends another every minute puts the reading off for good
+             (crowded () (unless (gethash under (node-crowded-proofs node)) (setf (gethash under (node-crowded-proofs node)) now))))
       (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) (setf outcome :already-parked))
             ((kin hash)
              (if (and (< (length (kin hash)) *parked-proof-variants*) (<= (+ (bytes) size) *parked-proof-bytes-per-ledger*))
@@ -13526,7 +13560,8 @@
    that SKIPS, signed at T+2 onto T, needs T, not T+1).  An advanced one stays parked, so its
    expiry runs from when it was first parked.  Returns how many were judged."
   (let ((ready '()) (expired 0))
-    (loop for id in (loop for k being the hash-keys of (node-parked-proofs node) collect k)
+    (loop for id in (and (zerop (node-rejudging node))     ; else the last are not all judged yet
+                         (loop for k being the hash-keys of (node-parked-proofs node) collect k))
           do (let ((keep '()))
                (dolist (p (gethash id (node-parked-proofs node)))
                  (let ((tips (proof-need-tips node (getf p :needs))))
@@ -13552,8 +13587,12 @@
     (dolist (p ready (length ready))
       (log! node "judging parked fraud proof ~a on ~a again"
             (getf (getf p :proof) :type) (subseq (getf (getf p :proof) :ledger-id) 0 8))
-      (let ((*received-broadcast* (getf p :content)))
-        (ignore-errors (dispatch-fraud node (getf p :proof)))))))
+      (let ((p p))
+        (flet ((judge () (let ((*received-broadcast* (getf p :content))) (ignore-errors (dispatch-fraud node (getf p :proof))))))
+          (if (node-worker node)
+              (progn (bt:with-lock-held ((node-inbox-lock node)) (incf (node-rejudging node)))
+                     (enqueue-proof node (lambda () (unwind-protect (judge) (bt:with-lock-held ((node-inbox-lock node)) (decf (node-rejudging node)))))))
+              (judge)))))))
 
 ;;; An uncredited migration can still be answered (docs/RULINGS.md 16): by a MigrationCredit at any time.  A
 ;;; member that could judge such a proof waits the accused's own service_response_blocks from then before it
