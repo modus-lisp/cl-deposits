@@ -97,6 +97,8 @@
   (by-seq (make-hash-table :synchronized t))   ; sequence -> this record's own update (read by the checkpoint worker)
   fork-base fork-seq                           ; a fork or view: the record it inherits from, through which sequence
   (checkpoints '())                            ; ((seq . ledger snapshot) ...) newest first, for LEDGER-AT; each made by replay
+  (paid (make-hash-table :test #'equalp :synchronized t))   ; payment hash -> sequence of the InvoiceFulfill, through PAID-TO
+  (paid-to -1)                                 ; (INVOICE-PAYER)
   (file-base 0)                                ; history entries not in this record's file (a fork's inherited prefix)
   (ckpt-mismatches 0)                          ; checkpoints whose replay disagreed with the live state (a bug of ours)
   (ckpt-events '())                            ; messages for the node's log, drained by SAVE-RECORD
@@ -5319,7 +5321,34 @@
              (when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
                (return-from invoice-fulfill-preimage (values (op:field leaf :preimage) (op:field leaf :deposit-id)))))))
 
-(defun invoice-payer (rec payment-id) (nth-value 1 (invoice-fulfill-preimage rec payment-id)))
+(defun paid-in (u payment-id)
+  "The deposit from which the update U paid the invoice PAYMENT-ID, or NIL."
+  (loop for leaf in (let ((o (ignore-errors (op:update-op u)))) (and o (op:leaves o)))
+        when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
+          return (op:field leaf :deposit-id)))
+
+(defun invoice-payer (rec payment-id)
+  "The deposit that paid the invoice PAYMENT-ID on REC, however long ago, or NIL.  A base record keeps the paid
+   hashes (about 100 bytes each) and reads only what is new: the first question after a start reads the
+   InvoiceFulfills and Batches of the cold store from its file, no other update."
+  (if (record-fork-base rec)
+      (nth-value 1 (invoice-fulfill-preimage rec payment-id))
+      (let* ((from (record-paid-to (ensure-indexed rec))) (tip (if (tip rec) (up:update-seq (tip rec)) -1)) (cold (record-cold rec)))
+        (flet ((note (u)
+                 (dolist (leaf (let ((o (ignore-errors (op:update-op u)))) (and o (op:leaves o))))
+                   (when (eq (op:operation-type leaf) :invoice-fulfill)
+                     (setf (gethash (op:field leaf :payment-id) (record-paid rec)) (up:update-seq u))))))
+          (dolist (type '(:invoice-fulfill :batch))
+            (when (and cold (< from (cold-top cold)))
+              (with-cold-cursor ()
+                (dolist (s (reverse (loop for s in (gethash type (cold-by-type cold)) while (> s from) collect s)))
+                  (note (cold-read rec s :cache nil)))))
+            (dolist (u (reverse (loop for u in (gethash type (record-index rec)) while (> (up:update-seq u) from) collect u)))
+              (note u)))
+          (setf (record-paid-to rec) (max from tip)))
+        ;; (an update that another took the place of has paid nothing)
+        (let* ((seq (gethash payment-id (record-paid rec))) (u (and seq (ignore-errors (record-update-at rec seq)))))
+          (and u (paid-in u payment-id))))))
 
 (defun handle-pay-invoice (node rec event params)
   (unless (node-ln node) (fail "no lightning node"))
