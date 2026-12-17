@@ -444,7 +444,7 @@
                           (setf (gethash (u:hex->bytes (second w)) pledges) (list (parse-integer (fifth w)) (parse-integer (fourth w)))))
                          ((string= (first w) "case") (push (rest w) cases))
                          ;; an update the accused signed beside its chain: every case again with it added
-                         ((string= (first w) "sibling") (push (cons (second w) (up:decode-update (u:hex->bytes (third w)))) siblings))
+                         ((string= (first w) "sibling") (push (cons (second w) (mapcar (lambda (u) (up:decode-update (u:hex->bytes u))) (uiop:split-string (third w) :separator ","))) siblings))
                          ;; the manifest a case was built from
                          ((string= (first w) "arms")
                           (setf (gethash (second w) arms)
@@ -483,7 +483,7 @@
                                          :prev-hash (up:chain-hash at) :block-height (up:update-block-height at) :block-hash (u:sha256 (hx "01"))
                                          :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence (1- fork) :reason "quorum_expired")))))
            (up:sign-operator u k)
-           (push (cons "a stranger's DisputeEnter one below the fork point" u) siblings))))
+           (push (list "a stranger's DisputeEnter one below the fork point" u) siblings))))
      (let* ((held (reverse updates)) (h (parse-integer (gethash "spend_height" kv)))
             (judge (lambda (c fn)
                      (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third c)))))
@@ -510,11 +510,10 @@
                                 (funcall judge c (lambda (tx) (nd::rebuild-matches-p view id tx :manifest m)))
                                 (and (string= (second c) "1") (not (eq fork :open)))))))))))
      (dolist (sib (cons nil (reverse siblings)))
-      (let ((view (nd::dispute-view proto id (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))
-                                    :confiscated-at (parse-integer (gethash "spend_height" kv)))))
       (dolist (c (reverse cases))
         (destructuring-bind (name0 verdict hex) c
-         (let* ((name (if sib (format nil "~a, with the sibling ~a" name0 (car sib)) name0))
+         (let* ((h (parse-integer (gethash "spend_height" kv)))
+                (name (if sib (format nil "~a, with the sibling ~a" name0 (car sib)) name0))
                 (tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
                  ;; DEP-03 §Fee ladder: the judge reads the vault rung from the spend's input and its
                  ;; value from that output, as its chain reports it (a pledge line in the vector)
@@ -522,8 +521,11 @@
                  (known (gethash (btx:txin-prev-hash in0) pledges))
                  (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
             (check-equal (format nil "~a: ~:[not excused~;excused~]" name (string= verdict "1"))
-                         (and (nd::rebuild-matches-p view id tx) t)
-                         (string= verdict "1"))))))))
+                         ;; as a judge reads them (REBUILT-CONFISCATION-P): from the vault TX spends
+                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault ups tx h) h) t))
+                                             (list (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))))))
+                           (if (eq (first each) (second each)) (first each) :by-the-order))
+                         (string= verdict "1")))))))
     (length siblings)))
 
 (with-gate ("DEP-06 authorised confiscation: the rebuild from public state, against the shared vector")
@@ -550,6 +552,27 @@
 
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
+
+(with-gate ("DEP-06 authorised confiscation: a QuorumBegin the accused signs beside its chain governs nothing")
+  (check-equal "nineteen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 20)
+  ;; the governing QuorumBegin itself, with no spend to read: of every update, and of one branch walked
+  ;; back from an entry.  Only a second whole chain, entered on by as many, needs the spend or a replica.
+  (let* ((ls (uiop:read-file-lines (vector-path "confiscation_strange_quorum.txt"))) (dec (lambda (h) (up:decode-update (hx h))))
+         (ups (loop for l in ls when (uiop:string-prefix-p "update " l) collect (funcall dec (subseq l 7))))
+         (real (find :quorum-begin ups :key #'op:update-type)) (chain (remove-if-not (lambda (u) (equalp (up:update-operator-id u) (up:update-operator-id real))) ups)) (n 0))
+    (flet ((governs (us at) (let ((u (nd::custody-quorum-begin-at (nd::custody-of us) us at))) (and u (up:chain-hash u)))))
+      (dolist (l ls)
+        (when (uiop:string-prefix-p "sibling " l)
+          (destructuring-bind (name us) (rest (uiop:split-string l :separator " "))
+            (let ((late (mapcar dec (uiop:split-string us :separator ","))))
+              (incf n)
+              (unless (string= name "second_chain")
+                (dolist (with (list (append ups late) (append late ups)))
+                  (check-equal (format nil "~a: at the fork point" name) (governs with 6) (up:chain-hash real))
+                  (check-equal (format nil "~a: past it" name) (governs with 9) (up:chain-hash real))))
+              (check-equal (format nil "~a: by our replica" name) (governs (nd::updates-of-held-vault (append ups late) (nd::make-record :history (reverse chain)) 1010) 9) (up:chain-hash real))
+              (check-equal (format nil "~a: of the entry's own branch" name) (governs chain 6) (up:chain-hash real))))))
+      (check-equal "every one" n 19))))
 
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with
