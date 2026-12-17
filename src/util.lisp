@@ -40,10 +40,29 @@
   (natrium:sha256 (coerce bytes 'octets)))
 
 (defun ascii->bytes (string)
-  (map 'octets #'char-code string))
+  "STRING's bytes: UTF-8, which is what is hashed and signed of any text (DEP-02 §Reading an operation)."
+  (if (every (lambda (c) (< (char-code c) 128)) string)
+      (map 'octets #'char-code string)
+      (coerce (sb-ext:string-to-octets string :external-format :utf-8) 'octets)))
 
 (defun bytes->ascii (bytes)
-  (map 'string #'code-char bytes))
+  "The text of BYTES, which must be UTF-8: deposits-rust reads no other, so an operation with a text
+   that is not does not decode."
+  (cond ((every (lambda (b) (< b 128)) bytes) (map 'string #'code-char bytes))
+        ((utf-8-p bytes) (sb-ext:octets-to-string (coerce bytes 'octets) :external-format :utf-8))
+        (t (error "a text that is not UTF-8"))))
+
+(defun utf-8-p (bytes)
+  "Whether BYTES are well-formed UTF-8 (RFC 3629): no overlong form, no surrogate, nothing past U+10FFFF."
+  (let ((i 0) (n (length bytes)))
+    (flet ((tail (lo hi) (and (< i n) (<= lo (aref bytes i) hi) (incf i))))
+      (loop while (< i n)
+            always (let ((b (aref bytes i)))
+                     (incf i)
+                     (cond ((< b #x80) t)
+                           ((<= #xc2 b #xdf) (tail #x80 #xbf))
+                           ((<= #xe0 b #xef) (and (tail (if (= b #xe0) #xa0 #x80) (if (= b #xed) #x9f #xbf)) (tail #x80 #xbf)))
+                           ((<= #xf0 b #xf4) (and (tail (if (= b #xf0) #x90 #x80) (if (= b #xf4) #x8f #xbf)) (tail #x80 #xbf) (tail #x80 #xbf)))))))))
 
 (defun tagged-hash (tag &rest msgs)
   "BIP-340 tagged hash: SHA256(SHA256(tag) || SHA256(tag) || msgs...)."
@@ -86,21 +105,26 @@
 (defparameter +b64-values+
   (let ((v (make-array 128 :element-type '(signed-byte 8) :initial-element -1)))
     (loop for i from 0 for ch across +b64+ do (setf (aref v (char-code ch)) i))
-    (loop for ch in '(#\= #\Newline #\Space #\Return #\Tab) do (setf (aref v (char-code ch)) -2))
     v)
-  "char code -> 6-bit value; -2 for padding and whitespace (skipped); -1 for anything else.")
+  "char code -> 6-bit value; -1 for anything else.")
 
 (defun base64-decode (string)
-  "Table lookup into a preallocated vector.  The old POSITION-in-the-alphabet per character
+  "STRING's bytes, if it is the one base64 text of them (RFC 4648 §4, padded, as deposits-rust reads it):
+   no whitespace, no padding too few or too many, no bits left over.  A laxer reader took an event the
+   other did not.  Table lookup into a preallocated vector.  The old POSITION-in-the-alphabet per character
    and VECTOR-PUSH-EXTEND per byte were two thirds of a soaked node's 3-minute restart."
   (let* ((string (if (simple-string-p string) string (coerce string 'simple-string)))
          (n (length string))
+         (end (cond ((or (< n 4) (char/= (schar string (1- n)) #\=)) n)
+                    ((char= (schar string (- n 2)) #\=) (- n 2))
+                    (t (1- n))))
          (out (make-array (* 3 (ceiling n 4)) :element-type '(unsigned-byte 8)))
          (table +b64-values+) (bits 0) (nbits 0) (j 0))
-    (declare (simple-string string) (fixnum n j nbits) (type (unsigned-byte 32) bits)
+    (declare (simple-string string) (fixnum n end j nbits) (type (unsigned-byte 32) bits)
              (type (simple-array (signed-byte 8) (128)) table) (type octets out)
              (optimize speed (safety 1)))
-    (dotimes (i n)
+    (unless (zerop (mod n 4)) (error "base64 of ~a characters, not a multiple of 4" n))
+    (dotimes (i end)
       (let* ((ch (schar string i)) (code (char-code ch))
              (v (if (< code 128) (aref table code) -1)))
         (cond ((>= v 0)
@@ -108,8 +132,8 @@
                (when (>= nbits 8)
                  (decf nbits 8)
                  (setf (aref out j) (ldb (byte 8 nbits) bits)) (incf j)))
-              ((= v -2))
               (t (error "bad base64 char ~s" ch)))))
+    (unless (zerop (logand bits (1- (ash 1 nbits)))) (error "base64 with bits left over"))
     (if (= j (length out)) out (subseq out 0 j))))
 
 (defun base64-encode (bytes)

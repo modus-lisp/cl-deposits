@@ -259,7 +259,7 @@
     (nreverse out)))
 
 (defun encode-ledger-ids (ids)
-  (apply #'cat (loop for id in ids collect (cat (octets (length id)) (ascii->bytes id)))))
+  (apply #'cat (loop for id in ids for b = (ascii->bytes id) collect (cat (octets (length b)) b))))
 
 (defun decode-txids (bytes name)
   "BYTES, txids back to back, at least one."

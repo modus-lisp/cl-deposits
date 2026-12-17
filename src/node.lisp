@@ -166,6 +166,9 @@
   ;; same lane ahead of it.  Owned ledgers are never replicas, so the two lanes
   ;; mutate disjoint records.
   (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil) (fast-busy nil)
+  ;; The question lane: what only reads an owned ledger (QUESTION-EVENT-P).  On the main one a balance
+  ;; waited behind every cosign round before it, 30 s each when a member is gone.
+  (ask-inbox '()) (ask-lock (bt:make-lock "questions")) (ask-cv (bt:make-condition-variable)) (ask-worker nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
   (not-ours (make-hash-table :test #'equal :synchronized t))   ; ledger id -> retry-after, for refollow-if-member
@@ -330,11 +333,12 @@
             (bt:make-thread (lambda () (worker-loop node)) :name "cld-worker"))
       (setf (node-fast-worker node)
             (bt:make-thread (lambda () (fast-worker-loop node)) :name "cld-cosigner"))
+      (setf (node-ask-worker node) (bt:make-thread (lambda () (ask-worker-loop node)) :name "cld-answers"))
       (when (typep bus 'bus:chaos-bus)
         ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
         ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
         (bus:bus-add-idle-hook bus (lambda () (and (null (node-fast-inbox node)) (not (node-fast-busy node))
-                                                   (null (node-inbox node)) (not (node-busy node)))))))
+                                                   (null (node-inbox node)) (not (node-busy node)) (null (node-ask-inbox node))))))
     (setf (node-subscription node)
           ;; SINCE a minute ago: the relay would otherwise replay its whole store
           ;; (tens of thousands of events) into this subscription at every start;
@@ -347,6 +351,9 @@
                                (cond ((or (null (node-worker node)) (= (ev:event-kind event) w:+kind-response+))
                                       (handle-event node event))
                                      ((replica-lane-event-p event) (enqueue-fast node event))
+                                     ((question-event-p event)
+                                      (bt:with-lock-held ((node-ask-lock node))
+                                        (push event (node-ask-inbox node)) (bt:condition-notify (node-ask-cv node))))
                                      (t (enqueue node event))))))
     node))
 
@@ -357,7 +364,19 @@
   (when (node-side-dirty node) (save-side-forks node :now t))
   (when (node-worker node) (ignore-errors (bt:destroy-thread (node-worker node))) (setf (node-worker node) nil))
   (when (node-fast-worker node) (ignore-errors (bt:destroy-thread (node-fast-worker node))) (setf (node-fast-worker node) nil))
+  (when (node-ask-worker node) (ignore-errors (bt:destroy-thread (node-ask-worker node))) (setf (node-ask-worker node) nil))
   node)
+
+(defun question-event-p (event)
+  "A request that changes nothing and waits for nobody."
+  (and (= (ev:event-kind event) w:+kind-request+) (equal (w:event-action event) "balance_query")))
+
+(defun ask-worker-loop (node)
+  (loop while (node-loading node) do (sleep 0.1))   ; see make-node
+  (loop (dolist (event (bt:with-lock-held ((node-ask-lock node))
+                         (loop until (node-ask-inbox node) do (bt:condition-wait (node-ask-cv node) (node-ask-lock node)))
+                         (nreverse (shiftf (node-ask-inbox node) '()))))
+          (handle-event node event))))
 
 (defun enqueue (node event)
   (bt:with-lock-held ((node-inbox-lock node))
@@ -1404,7 +1423,10 @@
   "Operator-sign, apply, record, persist, publish (WRITE-AHEAD: saved before any relay sees it).
    The update's cosignatures must already be in place."
   (up:sign-operator update (node-priv node))
-  (handler-case (lg:apply-update-atomically (record-ledger rec) update)       ; signals ledger-error if invalid
+  (handler-case (if (record-fork-p rec)
+                    (lg:apply-update-atomically (record-ledger rec) update)       ; signals ledger-error if invalid
+                    ;; a balance is read beside this (ASK-WORKER-LOOP): before it or after it, never halfway
+                    (sb-thread:with-recursive-lock ((record-apply-lock rec)) (lg:apply-update-atomically (record-ledger rec) update)))
     (lg:ledger-error (e)
       ;; ADVERSARY :sign-invalid — an operator that publishes, with its colluders'
       ;; cosignatures, an update its own validator rejects: the chain advances,
@@ -1630,10 +1652,28 @@
                             :signature (hex->bytes (w:jget res "cosign_signature_hex"))
                             :member-ledger-hash (hex->bytes (w:jget res "member_ledger_hash_hex")))))))
 
+(defun round-cosignature-p (round c)
+  "C is a signer's valid cosignature over the round's cosign_data."
+  (and c (member (up:cosig-pubkey c) (cosign-round-signers round) :key #'lg:member-pubkey :test #'equalp)
+       (ignore-errors (up:verify-cosignature (cosign-round-update round) c))))
+
+(defun round-answer (round ledger-id-hex response)
+  "Who said what in RESPONSE, an answer to a cosign request about LEDGER-ID-HEX: (values x-hex :signed) for a
+   signer's valid cosignature, (values x-hex :refused) for a refusal a signer vouches for (signed by its key,
+   or by one the answer carries its delegation for, DEP-04 §Delegated responders), (values x-hex :behind)
+   when it only lacks our updates, else NIL.  The request is public and anyone can answer it: an answer
+   that merely named a member's key ended the round, and a stranger who sent them stopped the ledger."
+  (let ((c (response-cosignature response)) (e (w:jget response "error")) (by (gethash "responder" response)))
+    (cond (c (and (round-cosignature-p round c) (values (x-hex (up:cosig-pubkey c)) :signed)))
+          ((and (stringp e) (stringp by))
+           (dolist (m (cosign-round-signers round))
+             (let ((x (x-hex (lg:member-pubkey m))))
+               (when (or (string-equal by x) (delegation-names-p (w:jget response "delegation") x ledger-id-hex by))
+                 (return (values x (if (or (search "expected seq " e) (search "have seq " e) (stale-refusal-p response)) :behind :refused))))))))))
+
 (defun round-add (round c)
   "Keep C if it is a signer's valid cosignature over the round's cosign_data, one per signer."
-  (when (and c (member (up:cosig-pubkey c) (cosign-round-signers round) :key #'lg:member-pubkey :test #'equalp)
-             (ignore-errors (up:verify-cosignature (cosign-round-update round) c)))
+  (when (round-cosignature-p round c)
     (bt:with-lock-held ((cosign-round-lock round))
       (unless (member (up:cosig-pubkey c) (cosign-round-cosigs round) :key #'up:cosig-pubkey :test #'equalp)
         (push c (cosign-round-cosigs round))
@@ -1748,7 +1788,8 @@
                                                            (eq (op:update-type update) :quorum-begin)
                                                            (coerce (getf r :rungs) 'vector)))
                                 *extra-cosign-params*))
-         (signer-xs (mapcar (lambda (m) (x-hex (lg:member-pubkey m))) signers))
+         (heard (make-hash-table :test #'eq :synchronized t)) ; an answer -> (who . what), judged once
+         (settles (not (eq (op:update-type update) :quorum-begin)))
          (attempt 0))
     (labels ((take-round ()
                ;; Everything the round holds (earlier attempts, late answers) into the update.
@@ -1756,11 +1797,16 @@
                  (unless (member (up:cosig-pubkey c) (up:update-cosignatures update) :key #'up:cosig-pubkey :test #'equalp)
                    (push c (up:update-cosignatures update)))))
              (enough () (>= (length (up:update-cosignatures update)) required))
-             (answered (r)
-               ;; Who answered, as x-only hex: the cosigner's key on a cosignature, the
-               ;; responder's on a refusal.
-               (let ((c (response-cosignature r)))
-                 (if c (x-hex (up:cosig-pubkey c)) (gethash "responder" r)))))
+             (answer (r) (or (gethash r heard)
+                             (setf (gethash r heard) (multiple-value-bind (who what) (round-answer round (record-id-hex rec) r) (cons who what)))))
+             (over-p (rs)
+               ;; Nothing more is coming, or it would not be enough: every signer has answered, or too many
+               ;; refused.  Not for a QuorumBegin, whose refusals pass (a vault a member does not see yet),
+               ;; nor for a member that is only behind: it is sent what it lacks and asked again.
+               (let ((answers (mapcar #'answer rs)))
+                 (flet ((who (&rest whats) (length (remove-duplicates (loop for (x . what) in answers when (member what whats) collect x) :test #'equal))))
+                   (or (>= (who :signed :refused :behind) (length signers))
+                       (and settles (< (- (length signers) (who :refused)) required)))))))
       (take-round)
       ;; A member may still be applying the update this one chains onto (relays
       ;; reorder); ask again after a pause before giving up.
@@ -1775,11 +1821,8 @@
                  (return-from solicit-cosignatures :stale))
                (dolist (r (send-request node (record-id-hex rec) "cosign_update" params
                                         :want (- required (length (up:update-cosignatures update)))
-                                        :counts (lambda (r) (let ((c (response-cosignature r)))
-                                                              (and c (member (up:cosig-pubkey c) signers :key #'lg:member-pubkey :test #'equalp))))
-                                        ;; Every signer has answered (signed or refused): nothing more is coming.
-                                        :settled (lambda (rs) (let ((who (mapcar #'answered rs)))
-                                                                (every (lambda (x) (member x who :test #'equal)) signer-xs)))
+                                        :counts (lambda (r) (eq (cdr (answer r)) :signed))
+                                        :settled #'over-p
                                         :on-publish (lambda (id)
                                                       (bt:with-lock-held ((cosign-round-lock round))
                                                         (push id (cosign-round-request-ids round)))
@@ -1850,6 +1893,9 @@
      (block attempt
      (let ((height (if height-p height (height node))) (op op0))
     (when op-fn (setf op (funcall op-fn (up:chain-hash (tip rec)))))
+    ;; DEP-02 §Reading a record: judged, and signed, as its members will read it.  A request with an
+    ;; empty field made a draft no member could read, and held this ledger for a round of nothing.
+    (unless *forging* (setf op (op:decode-operation (op:encode-operation op))))
     (check-offers-credited node rec op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
     ;; DEP-02 §Balance Commitments: declare the post-update balances of what OP touches.
     ;; ADVERSARY :omit-commitments — an operator that declares none (red team: DEP-18's
@@ -5259,14 +5305,17 @@
                                             :receive-requires-sig nil))
            (respond node event t :result (w:json-object "deposit_id" (bytes->hex id)))))
         ((string= action "balance_query")
-         (let ((d (lg:find-deposit (record-ledger rec) (deposit-id-param params))))
-           (respond node event t :result (w:json-object "deposit_id" (bytes->hex (lg:deposit-id d))
+         (let ((result
+                 (sb-thread:with-recursive-lock ((record-apply-lock rec))
+                  (let ((d (lg:find-deposit (record-ledger rec) (deposit-id-param params))))
+                                         (w:json-object "deposit_id" (bytes->hex (lg:deposit-id d))
                                                         "balance_msats" (lg:deposit-balance d)
                                                         "locked_msats" (lg:deposit-locked-balance d)
                                                         "available_msats" (lg:deposit-available-balance d)
                                                         "balance" (lg:deposit-balance d)
                                                         "locked_balance" (lg:deposit-locked-balance d)
-                                                        "sequence" (lg:ledger-sequence (record-ledger rec))))))
+                                                        "sequence" (lg:ledger-sequence (record-ledger rec)))))))
+           (respond node event t :result result)))
         ((string= action "transfer_lock")
          (let* ((o (transfer-lock-from-request params))
                 (src (lg:find-deposit (record-ledger rec) (op:field o :source-deposit-id))))
