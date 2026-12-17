@@ -59,4 +59,22 @@
             (check (format nil "~a, the same spend with one output altered is not excused" name)
                    (not (nd::rebuilt-confiscation-p (add-outsider w 50) (w-id w) bad :spend-height (second e))))))))))
 
+;; A member's entry on such a proof counts, and may have been dated before the spend it was signed after
+;; (fork updates are not cosigned): whether the spend is the confiscation then turns on a ground this
+;; judge cannot judge, and it reaches no verdict (DEP-03 §Grounded arms).
+(with-gate ("a member's entry on a proof the judge cannot judge is no verdict, and hides no theft")
+  (let ((w nil) (id nil))
+    (ignore-errors (acquired-world "unjudgeable-member" :before-confiscation (lambda (world ms) (declare (ignore ms)) (setf w world id (w-id world)))))
+    (let ((e (spent-vault-of w)))
+      (check "the members confiscate" e)
+      (when e
+        (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (car (last (w-nodes w)))) :past 1)
+        (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
+        (clrhash nd::*rebuilt-misses*)
+        (check-equal "no verdict on the spend" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 51) id (first e) :spend-height (second e))) '(nil :unknown))
+        (let* ((tx (first e)) (outs (coerce (btx:tx-outputs tx) 'list))
+               (bad (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
+                                                          :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
+          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil)))))))
+
 (report)

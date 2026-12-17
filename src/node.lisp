@@ -8411,6 +8411,19 @@
              args)))
 
 (defun verify-received-proof (node proof)
+  "VERIFY-PROOF-HELD; a failure while a replica it rests on stops short of what it needs is :UNKNOWN
+   too (DEP-06 §Judging a proof: the history is missing, the proof is not invalid).  A member 3 s
+   behind took the grounds of an honest entry for good."
+  (multiple-value-bind (ok why unknown) (verify-proof-held node proof)
+    (cond (ok (values ok why))
+          (unknown (values nil why :unknown))
+          ;; a vault spend's chain is read, and measured, in its own verdict
+          ((and (not (eq (getf proof :type) :unauthorized-vault-spend))
+                (proof-unmet-needs node (ignore-errors (fr:proof-history-needs proof))))
+           (values nil (format nil "our replicas stop short of what it rests on (~a)" why) :unknown))
+          (t (values nil why)))))
+
+(defun verify-proof-held (node proof)
   "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check; DEP-03 §Grounded
    arms: its embedding is not asked for, the DisputeEnter that carries it being a signed, dated
    update on a fork of the accused ledger): (values ok why), third value :UNKNOWN when we cannot
@@ -8465,6 +8478,8 @@
                       (values :ungrounded "its proof does not accuse the operator at its fork point"))
                      (t (values proof "a proof to verify"))))))))
 
+(defvar *supposed-grounds* '() "((entry chain-hash . verdict) ...): what ARM-GROUNDS answers of entries we cannot judge (REBUILD-VERDICT).")
+
 (defun arm-grounds (node id-hex fork)
   "(values verdict why) for FORK's DisputeEnter (DISPUTE-ENTER-OF), VERDICT :GROUNDED, :UNGROUNDED
    or :UNKNOWN."
@@ -8490,8 +8505,9 @@
                      (cond (ok (values :grounded "its proof verifies"))
                            (unknown (values :unknown vwhy))
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))
-            (unless (eq verdict :unknown) (setf (gethash key (node-grounds-verdicts judge)) (cons verdict why)))
-            (values verdict why)))))))
+            (if (eq verdict :unknown)
+                (values (or (cdr (assoc key *supposed-grounds* :test #'equalp)) :unknown) why)
+                (progn (setf (gethash key (node-grounds-verdicts judge)) (cons verdict why)) (values verdict why)))))))))
 
 (defun cut-by-grounds (ruleset entries)
   "DEP-03 §Grounded arms over ENTRIES ((item verdict why) ...), VERDICT :GROUNDED, :UNGROUNDED or
@@ -9509,31 +9525,63 @@
 (defparameter *rebuilt-miss-seconds* 60
   "A rebuild that missed is not tried again (nor the ledger fetched from the relay again) for this long.")
 
+(defparameter *max-supposed-entries* 8 "At most this many entries nobody here can judge are tried both ways (REBUILD-VERDICT).")
+
+(defun unjudged-entries (view id-hex)
+  "The chain hashes of the members' DisputeEnters VIEW counts whose grounds cannot be judged yet."
+  (when (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :grounded-arms)
+    (remove-duplicates (loop for v in (remove nil (list view (counted-view view)))
+                             append (loop for f in (member-forks v id-hex)
+                                          for u = (dispute-enter-of v id-hex f)
+                                          when (and u (eq (arm-grounds v id-hex f) :unknown)) collect (up:chain-hash u)))
+                       :test #'equalp)))
+
+(defun rebuild-verdict (view id-hex tx &key manifest)
+  "REBUILD-MATCHES-P, or :UNKNOWN when it turns on grounds we cannot judge yet: TX is the confiscation
+   if they turn out one way and not the other (DEP-03 §Grounded arms: a judge of a confiscation then
+   reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
+   entry keeps a theft from being proven."
+  (or (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest))
+      (let* ((entries (ignore-errors (unjudged-entries view id-hex))) (n (length entries)))
+        (cond ((zerop n) nil)
+              ((> n *max-supposed-entries*) :unknown)
+              ((loop for mask from 0 below (ash 1 n)
+                     thereis (let ((*supposed-grounds* (loop for e in entries for i from 0 collect (cons e (if (logbitp i mask) :grounded :ungrounded)))))
+                               (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest))))
+               :unknown)))))
+
+(define-condition ground-not-judged (error) ()
+  (:report "no verdict: whether the spend is the confiscation turns on a ground not judged yet"))
+
 (defun rebuilds-p (node id-hex tx updates spend-height)
-  "TX rebuilds from UPDATES, as UPDATES-OF-SPENT-VAULT leaves them, with no manifest.
+  "TX rebuilds from UPDATES, as UPDATES-OF-SPENT-VAULT leaves them, with no manifest (T, NIL or
+   :UNKNOWN, as REBUILD-VERDICT).
    The current dispute (DISPUTE-SCOPE) first.  A confiscation built before that rule, over every
    DisputeEnter a disputant ever made, is excused too: that reading only ever excuses more,
    never convicts more, so it holds under every ruleset (DEP-18)."
-  (let ((scoped (dispute-scope updates)))
-    (or (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
-          (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
+  (let* ((scoped (dispute-scope updates))
+         (latest (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
+                   (and view (forks-of view id-hex) (rebuild-verdict view id-hex tx)))))
+    (if (eq latest t)
+        t
         ;; no confiscation of a ledger that had changed hands was built under that reading
-        (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
-             (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
-               (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))))))
+        (or (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
+                 (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
+                   (and view (forks-of view id-hex) (rebuild-verdict view id-hex tx))))
+            latest))))
 
 (defun rebuilt-confiscation-p (node id-hex tx &key spend-height updates updates-fn)
   "DEP-06: TX (a spend of ID-HEX's vault, confirmed at SPEND-HEIGHT) is the confiscation the
    rules build from public state.  UPDATES (or what UPDATES-FN returns, called only when needed)
    default to the relay's.  A match is cached by txid; a miss is remembered for
    *REBUILT-MISS-SECONDS* and then rebuilt again (arms the relay had not delivered, pledges not
-   yet confirmed)."
+   yet confirmed).  Second value :UNKNOWN when that turns on grounds we cannot judge yet."
   (let ((txid (btx:tx-txid tx)))
     (multiple-value-bind (hit found) (bt:with-lock-held (*rebuilt-confiscations-lock*) (gethash txid *rebuilt-confiscations*))
       (when found (return-from rebuilt-confiscation-p hit)))
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
-        (return-from rebuilt-confiscation-p nil)))
+        (return-from rebuilt-confiscation-p (values nil (fourth miss)))))
     (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
@@ -9547,25 +9595,33 @@
       ;; unchanged update count, never retried it: a judge holding the answer let its challenge
       ;; lapse into false proofs (regtest confiscation-answer, 2026-11-04).
       (declare (ignorable miss disputes))
-      (let ((verdict (or (manifest-confiscation-p node id-hex tx updates spend-height) (rebuilds-p node id-hex tx updates spend-height))))
+      (let* ((named (manifest-confiscation-p node id-hex tx updates spend-height))
+             (read (or (and (not (eq named t)) (rebuilds-p node id-hex tx updates spend-height)) named))
+             (verdict (eq read t)))
         ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
         (if verdict
             (progn (bt:with-lock-held (*rebuilt-confiscations-lock*) (setf (gethash txid *rebuilt-confiscations*) t))
                    (remhash txid *rebuilt-misses*))
-            (setf (gethash txid *rebuilt-misses*) (list (length updates) disputes (get-universal-time))))
-        verdict))))
+            (setf (gethash txid *rebuilt-misses*) (list (length updates) disputes (get-universal-time) read)))
+        (values verdict (and (not verdict) read))))))
 
 (defun manifest-confiscation-p (node id-hex tx updates spend-height)
   "DEP-03 §Arm manifests: some published arm set for ID-HEX's round 1 is valid as of the
    confiscation's block and rebuilds TX byte for byte in the dispute its own arms chain to among
    UPDATES, every signer's (NAMED-DISPUTE).  Never the latest arm or the latest entry of each
    armer: one signed into the window after the spend (fork updates are not cosigned) cannot unmake
-   it.  Under every ruleset: this reading only ever excuses more (DEP-18)."
-  (loop for m in (arm-manifests-of node id-hex 1 :refresh t :updates updates)
-        thereis (and (ignore-errors (rebuild-matches-p (named-view node id-hex updates m :closes spend-height) id-hex tx :manifest m))
-                     (progn (log! node "~a's spend ~a rebuilds from its arm manifest (~a arms)" (subseq id-hex 0 8)
-                                  (subseq (bytes->hex (reverse (btx:tx-txid tx))) 0 16) (length m))
-                            t))))
+   it.  Under every ruleset: this reading only ever excuses more (DEP-18).
+   :UNKNOWN as REBUILD-VERDICT."
+  (let ((unknown nil))
+    (dolist (m (arm-manifests-of node id-hex 1 :refresh t :updates updates) unknown)
+      (let* ((view (ignore-errors (named-view node id-hex updates m :closes spend-height)))
+             (verdict (and view (rebuild-verdict view id-hex tx :manifest m))))
+        (case verdict
+          ((nil))
+          (:unknown (setf unknown :unknown))
+          (t (log! node "~a's spend ~a rebuilds from its arm manifest (~a arms)" (subseq id-hex 0 8)
+                   (subseq (bytes->hex (reverse (btx:tx-txid tx))) 0 16) (length m))
+             (return t)))))))
 
 ;;; Who builds and who signs read the same dispute the judge will: the one the arms chain to.
 
@@ -11392,7 +11448,8 @@
   "DEP-06 §Spend challenge: TX's spend of ID-HEX's vault (under the QuorumBegin at GSEQ, its
    witness at TIER-INDEX of RESERVES) has an answer we can find: the QuorumBegin that is the child
    of its anchor and names it (FR:ROTATION-ANSWER), or the confiscation the rules rebuild from
-   public state.  NIL for an unanchored spend.  Signals when we cannot read the relay."
+   public state.  NIL for an unanchored spend.  Signals when we cannot read the relay, and
+   GROUND-NOT-JUDGED when that turns on a ground we cannot judge yet."
   (let ((anchor (rot:anchor-of tx))
         (*judged-spend* (if prevouts (cons tx (coerce prevouts 'list)) *judged-spend*)))
     (when anchor
@@ -11411,7 +11468,8 @@
             ;; a member challenged rung 1 of a confiscation it had signed, and the challenge lapsed.
             (find (btx:tx-txid tx) (gethash id-hex (node-signed-confiscations node))
                   :key (lambda (e) (btx:tx-txid (car e))) :test #'equalp)
-            (rebuilt-confiscation-p node id-hex tx :spend-height spend-height
+            (multiple-value-bind (ok unknown)
+             (rebuilt-confiscation-p node id-hex tx :spend-height spend-height
                                                    :updates-fn (lambda ()
                                                                  ;; Our own base chain too: an answer carries
                                                                  ;; only the dispute's updates, and a judge whose
@@ -11423,7 +11481,9 @@
                                                                             (ledger-updates-from-relays node id-hex))
                                                                           (let ((r (find-record node id-hex)))
                                                                             (and r (not (record-fork-p r)) (record-history r)))
-                                                                          updates)))))))))
+                                                                          updates))))
+              (when unknown (error 'ground-not-judged))
+              ok))))))
 
 (defun distinct-updates (updates)
   "UPDATES without repeats (by chain hash), first occurrence kept."
@@ -11866,8 +11926,10 @@
             (unless (lg:ruleset-rule-p ruleset :vault-spend-proofs) (setf signers nil))
             (when signers
               (let ((anchor (rot:anchor-of tx)))
-                (cond ((spend-answered-p node id tx qb reserves tier-index :spend-height (getf spend :height)
+                (cond ((handler-case (spend-answered-p node id tx qb reserves tier-index :spend-height (getf spend :height)
                                                                      :prevouts (getf spend :prevouts))
+                         ;; challenged all the same: the challenge convicts nobody, and is owed an answer
+                         (ground-not-judged () nil))
                        (log! node "vault watch: ~a's spend ~a is answered by its anchor (~a)" (subseq id 0 8)
                              (subseq (txid-hex (btx:tx-txid tx)) 0 16) (if (rot:anchor-of tx) "a rotation or confiscation" "-"))
                        nil)
@@ -11940,9 +12002,12 @@
                          (remhash (btx:tx-txid tx) *rebuilt-misses*)
                          (refresh-spend-answers node (getf e :id)))
                        (multiple-value-bind (reserves) (fr:spent-vault (let ((r (find-record node (getf e :id)))) (if r (spent-vault-updates r) '())) (getf e :qb))
-                         (when (and reserves (ignore-errors (spend-answered-p node (getf e :id) tx (getf e :qb) reserves (getf e :tier)
-                                                                              :spend-height (getf e :height)
-                                                                              :prevouts (ignore-errors (fr::parse-prevouts (getf e :prevouts))))))
+                         (when (and reserves (handler-case (spend-answered-p node (getf e :id) tx (getf e :qb) reserves (getf e :tier)
+                                                                             :spend-height (getf e :height)
+                                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf e :prevouts))))
+                                               ;; it may be the confiscation: no lapse until we can say
+                                               (ground-not-judged () (setf lapse nil))
+                                               (error () nil)))
                            (log! node "the challenge of ~a's spend ~a is answered; nothing to prove" (subseq (getf e :id) 0 8)
                                  (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                            (setf (getf e :done) t (getf e :answered) t lapse nil changed t)))
@@ -12018,6 +12083,11 @@
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
                   (when lapsed (refresh-spend-answers node spent-id))
+                  ;; A chain that stops short of the QuorumBegin the proof names says nothing of it: not
+                  ;; "no such QuorumBegin", which refused a true proof for good wherever a relay withheld
+                  ;; the spent ledger, and took the grounds of the disputes entered on it.
+                  (unless (and gseq (some (lambda (u) (>= (up:update-seq u) gseq)) history))
+                    (return-from vault-spend-proof-verdict (values nil "the spent ledger is not held as far as the QuorumBegin the proof names" :unknown)))
                   (multiple-value-bind (ok why unknown)
                       (handler-case
                           (fr:verify-unauthorized-vault-spend
