@@ -260,6 +260,38 @@
                   (check "unanswered, every member disputes it" (every (lambda (m) (disputing-p m w)) ms))
                   (check-signals "and cosigns no credit after it" error (nd::dormancy-credit a la sid))))))))))
 
+;; A source of 5,000 updates takes more than a minute to read and fold (2026-12-17).
+(with-gate ("the worker goes on while the ledger a proof rests on is read")
+  (multiple-value-bind (w a ms la) (offer-world "s3-aside")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (multiple-value-bind (dep txid) (migrate w s sl ms a la)
+        (declare (ignore dep))
+        (mine w 80)
+        (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+        (let* ((proof (migration-proof la a (pair-of w sl) (second (gethash txid (w-txs w))))) (m (first ms)) (reads 0) (during nil) (reading nil) (worker nil)
+               (wait (lambda (f) (loop repeat 200 until (funcall f) do (sleep 0.05)) (funcall f))))
+          (sb-int:encapsulate 'nd::source-chains 'test
+                              (lambda (f &rest args)
+                                (incf reads) (setf reading t) (sleep 1.5)
+                                (multiple-value-prog1 (apply f args) (setf reading nil))))
+          (unwind-protect
+               (progn
+                 (setf worker (bt:make-thread (lambda () (nd::worker-loop m))) (nd::node-worker m) worker)
+                 (nd::enqueue-proof m (lambda () (nd::dispatch-fraud m proof)))
+                 (check "its source is being read" (funcall wait (lambda () reading)))
+                 (nd::enqueue m (lambda () (setf during (if reading :during :after))))
+                 (check "what else the worker has to do is done meanwhile" (funcall wait (lambda () during)))
+                 (check-equal "not after it" during :during)
+                 (nd::enqueue-proof m (lambda () (nd::dispatch-fraud m proof)))     ; heard again
+                 (check "then the proof is judged: it waits for its answer" (funcall wait (lambda () (= 1 (hash-table-count (nd::accusations m))))))
+                 (check "and no longer for the chain" (funcall wait (lambda () (zerop (hash-table-count (nd::node-parked-proofs m))))))
+                 (check "nothing is being read any more" (funcall wait (lambda () (null (nd::node-slow-now m)))))
+                 (check "nor was it for each time it was heard" (<= reads 2) reads))
+            (setf (nd::node-worker m) nil)
+            (when worker (ignore-errors (bt:destroy-thread worker)))
+            (sb-int:unencapsulate 'nd::source-chains 'test)))))))
+
 (with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)
          (blocks (map 'list (lambda (l) (uiop:split-string l :separator " ")) (w:jget v "blocks"))) (chain nil) (source (funcall us (w:jget v "source"))))

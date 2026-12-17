@@ -154,6 +154,7 @@
   (log '()) (log-dropped 0)   ; newest first, and how many older ones LOG! let go
   data-dir
   (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
+  (slow-proofs '()) (slow-now nil)   ; under INBOX-LOCK too: the proofs whose source's ledger is to be read beside the worker (READ-ASIDE), and the one whose is
   (judging-rest 0) (rejudging 0)   ; under INBOX-LOCK too: the internal real time before which the worker judges no proof; parked proofs it has yet to judge again
   (fraud-unread nil)   ; (since . until): what of those REREAD-DROPPED-PROOFS has yet to read
   (inbox '()) (inbox-lock (bt:make-lock "inbox")) (inbox-cv (bt:make-condition-variable)) (worker nil) (busy nil)
@@ -377,8 +378,14 @@
            next)
           (t (bt:condition-wait (node-inbox-cv node) (node-inbox-lock node) :timeout (/ left internal-time-units-per-second)) nil))))
 
+(defvar *received-broadcast* nil
+  "The broadcast JSON text of the fraud proof being handled, so a DisputeEnter it grounds carries
+   it exactly as received (DEP-02 TLV 345), embedding and causal chain included.")
+(defvar *from-a-member* nil "True while it judges one that a seated member entered on.")
+(defvar *on-the-worker* nil "True while the worker judges a fraud proof.")
+
 (defun do-proof-work (node work)
-  (let ((from (get-internal-real-time)))
+  (let ((from (get-internal-real-time)) (*on-the-worker* t))
     (unwind-protect (ignore-errors (funcall (proof-work-fn work)))
       (let ((now (get-internal-real-time)))
         (bt:with-lock-held ((node-inbox-lock node))
@@ -2795,7 +2802,7 @@
                                (unless (equal (getf proof :ledger-id) (record-id-hex rec)) (fail "it is about another ledger"))
                                (dispatch-fraud node proof))
                  (error (e) (log! node "the proof ~a entered on is not judged: ~a" (subseq (bytes->hex signer) 0 8) e)))))
-        (if (node-worker node) (enqueue-proof node #'judge :first t) (judge))))))
+        (if (node-worker node) (enqueue-proof node (lambda () (let ((*from-a-member* t)) (judge))) :first t) (judge))))))
 
 ;;; DEP-03 "The dispute": a disputant's counted DisputeEnter is a function of the SET of its
 ;;; updates, never of their order (two honest nodes receive them in different orders).
@@ -4890,9 +4897,45 @@
             (when (> (hash-table-count *proved-chains*) 256) (clrhash *proved-chains*))
             (setf (gethash key *proved-chains*) chain))))))
 
+(defvar *judged-proof* nil "The proof DISPATCH-FRAUD is at.")
+(defvar *chains-read* nil "(key . chains): what READ-ASIDE read for the proof that is judged again for it.")
+(defparameter *slow-proofs* 32 "How many proofs wait for their source's ledger to be read.  One that finds no room is read on the relays again.")
+
 (defun source-chains-fn (node)
-  "SOURCE-CHAINS as a proof's verifier asks for them (FR::NO-SOURCE-CHAIN)."
-  (lambda (id carried) (source-chains node (bytes->hex id) carried)))
+  "SOURCE-CHAINS as a proof's verifier asks for them (FR::NO-SOURCE-CHAIN).  To read and fold a ledger of 5,000
+   updates takes a minute and more, and the worker answers consent requests: there it has none yet, the proof is
+   undecided, and it is judged again as soon as they are read."
+  (lambda (id carried)
+    (let ((key (list* id (mapcar #'up:chain-hash carried))))
+      (cond ((and *chains-read* (equalp key (car *chains-read*))) (cdr *chains-read*))
+            ((and *on-the-worker* *judged-proof*) (read-aside node key *judged-proof* carried) '())
+            (t (source-chains node (bytes->hex id) carried))))))
+
+(defun read-aside (node key proof carried)
+  "Read the source's chains that PROOF rests on in a thread of their own, one proof's at a time, those that a seated
+   member entered on first; then judge PROOF again with them, before any other."
+  (let ((job (list (parked-proof-key proof) key proof carried *received-broadcast*)))
+    (bt:with-lock-held ((node-inbox-lock node))
+      (cond ((or (equalp (first job) (node-slow-now node)) (find (first job) (node-slow-proofs node) :key #'first :test #'equalp)) (return-from read-aside))
+            (*from-a-member* (push job (node-slow-proofs node)))
+            ((< (length (node-slow-proofs node)) *slow-proofs*) (setf (node-slow-proofs node) (append (node-slow-proofs node) (list job))))
+            (t (let ((id (getf proof :ledger-id)))
+                 (unless (gethash id (node-crowded-proofs node)) (setf (gethash id (node-crowded-proofs node)) (get-universal-time))))
+               (return-from read-aside)))
+      (when (node-slow-now node) (return-from read-aside))
+      (setf (node-slow-now node) t))
+    (log! node "reading the ledger a proof on ~a rests on, beside the worker" (subseq (getf proof :ledger-id) 0 8))
+    (bt:make-thread
+     (lambda ()
+       (loop
+         (destructuring-bind (&optional name key proof carried content)
+             (bt:with-lock-held ((node-inbox-lock node))
+               (let ((next (pop (node-slow-proofs node)))) (setf (node-slow-now node) (first next)) next))
+           (unless name (return))
+           (let ((chains (handler-case (source-chains node (bytes->hex (first key)) carried)
+                           (error (e) (log! node "a proof's source was not read: ~a" e) '()))))
+             (enqueue-proof node (lambda () (let ((*chains-read* (cons key chains)) (*received-broadcast* content)) (dispatch-fraud node proof))) :first t)))))
+     :name "cld-slow-proof")))
 
 (defun source-chains (node id-hex carried)
   "The verified chains of the source ledger ID-HEX: our replica's, what the relays prove, and what
@@ -8002,10 +8045,6 @@
                                               :owned-p (equalp operator33 (node-pubkey node)) :ledger ledger)))
     (when insert (setf (gethash (fork-key (record-id-hex rec) operator33) (node-ledgers node)) fork))
     fork)))
-
-(defvar *received-broadcast* nil
-  "The broadcast JSON text of the fraud proof being handled, so a DisputeEnter it grounds carries
-   it exactly as received (DEP-02 TLV 345), embedding and causal chain included.")
 
 (defun dispute-grounds-json (fraud-proof-hash fraud-proof)
   "DEP-03 §Grounded arms: the broadcast a punitive DisputeEnter carries as its grounds: the one being
@@ -12952,10 +12991,11 @@
     (dispatch-fraud node proof)))
 
 (defun dispatch-fraud (node proof)
-  (case (getf proof :type)
-    (:non-conforming-cosignature (handle-cosigner-fraud node proof))
-    (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))
-    (t (handle-operator-fraud node proof))))
+  (let ((*judged-proof* proof))
+    (case (getf proof :type)
+      (:non-conforming-cosignature (handle-cosigner-fraud node proof))
+      (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))
+      (t (handle-operator-fraud node proof)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Proofs we cannot judge YET.  Regtest 1120-075609 (2026-11-20T08:02:51Z): the reference
