@@ -594,6 +594,11 @@
 (with-gate ("DEP-03 fee ladder: a confiscation of a bumped vault, judged from the spend's input")
   (authorised-confiscation-vector "confiscation_vault_rung.txt"))
 
+;;; inspect/vectors/confiscation_later_vault.txt: the operator's chain goes on past the fork point to
+;;; a rotating QuorumBegin.  The fork point's vault is the dispute's, the later one is not.
+(with-gate ("DEP-06 authorised confiscation: the fork point's vault, never one a later QuorumBegin made")
+  (authorised-confiscation-vector "confiscation_later_vault.txt"))
+
 ;;; inspect/vectors/dispute_rearm.json: DEP-03's re-arm shape, shared with deposits-rust
 ;;; (deposits-core/tests/vectors/dispute_rearm.json).
 (with-gate ("DEP-03 re-arm: the fold against the shared vector")
