@@ -16,7 +16,7 @@
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
+           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:dereliction-window #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
@@ -395,6 +395,20 @@
             (setf found (op:field o :dispute-response-blocks))))))
     (or found +default-dispute-response-blocks+)))
 
+(defun member-window (chain member33 qb-seq original)
+  "The blocks MEMBER has to act on ORIGINAL, a fraud of the ledger of CHAIN under the QuorumBegin at QB-SEQ: its
+   own, and the time whoever is shown such a proof leaves its accused to answer."
+  (+ (member-response-blocks chain member33 qb-seq) (answer-window original chain)))
+
+(defun dereliction-window (proof defrauded-updates)
+  "DEP-19 §6: the blocks a judge of the dereliction PROOF, valid over DEFRAUDED-UPDATES, leaves the accused from
+   when the judge published the fraud and the disclosure.  That the accused had seen them is what the accuser
+   says: it cosigned an update dated after a height the accuser wrote."
+  (let* ((original (e proof :original-proof)) (qb (up:decode-update (hex->bytes (e proof :quorum-begin-update))))
+         (id (hex->bytes (getf original :ledger-id))))
+    (member-window (operator-chain (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) id)) defrauded-updates) (hex->bytes (getf original :accused)) qb)
+                   (hex->bytes (getf proof :accused)) (up:update-seq qb) original)))
+
 (defun acted-on-p (u member33 ledger-id)
   "U is MEMBER's own signed DisputeEnter (not an expiry) or DisputeArmed on LEDGER-ID."
   (and (equalp (up:update-operator-id u) member33) (equalp (up:update-ledger-id u) ledger-id)
@@ -464,15 +478,13 @@
             ((not (and (equalp (up:update-operator-id active) mk) (up:verify-operator-signature active) (confirmed-at-p active)))
              (values nil "member-active update not signed by the accused at a block on our chain"))
             (t (let* ((start (up:update-block-height vis))
-                      (required (member-response-blocks chain mk (up:update-seq qb)))
-                      ;; whoever was shown it first left the accused its time to answer
-                      (required (+ required (answer-window original chain)))
+                      (required (member-window chain mk (up:update-seq qb) original))
                       (deadline (+ start required)))
                  (cond ((< (up:update-block-height active) deadline)
                         (values nil (format nil "member-active block only ~a past visibility; its window is ~a"
                                             (- (up:update-block-height active) start) required)))
-                       ((find-if (lambda (u) (and (acted-on-p u mk d-id) (> (up:update-seq u) since) (<= (up:update-block-height u) deadline))) defrauded-updates)
-                        (values nil "the accused disputed within its window"))
+                       ((find-if (lambda (u) (and (acted-on-p u mk d-id) (> (up:update-seq u) since))) defrauded-updates)
+                        (values nil "the accused disputed it"))
                        (t (values t nil))))))))
     (error (c) (values nil (princ-to-string c)))))
 
@@ -964,6 +976,14 @@
 (defun lapsed-spend-p (proof)
   "Whether PROOF is a vault spend's in its lapsed form."
   (and (eq (getf proof :type) :unauthorized-vault-spend) (e proof :challenge-update) t))
+
+(defun rests-on-silence (proof)
+  "What PROOF says its accused left unanswered, when only its accuser says that they were asked: the challenged
+   spend (\"SPENT-ID:TXID\"), or the fraud a member did not dispute (\"KEY:PROOF-HASH\").  Else NIL."
+  (cond ((lapsed-spend-p proof)
+         (format nil "~(~a~):~a" (e proof :spent-ledger-id) (bytes->hex (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))))))
+        ((and (eq (getf proof :type) :dispute-dereliction) (e proof :original-proof))
+         (format nil "~(~a~):~a" (getf proof :accused) (bytes->hex (proof-hash (e proof :original-proof)))))))
 
 (defun answer-window (proof history)
   "The blocks whoever judges PROOF leaves the accused, whose HISTORY this is, to answer it, from when it
