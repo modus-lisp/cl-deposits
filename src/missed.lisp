@@ -109,7 +109,7 @@
    they published, whom no stranger can crowd out; or, :ANYONE, the newest few pages of everybody's, and :ANYONE-WHOLE as
    many as of a whole ledger: *CROWDED-READ* when there is more."
   (let ((bus (handler-bind ((error (lambda (e) (declare (ignore e)) (setf *cut-read* t)))) (relay-bus node id-hex)))
-        (d (cons "d" (list (tag-of id-hex)))) (seated '()))
+        (d (cons "d" (list (tag-of id-hex)))) (seated '()) (came '()) (replica (ledger-parties node id-hex)))
     (labels ((seats (p e)
                (let ((u (ignore-errors (w:event->update e))))
                  (when (and u (eq (%op-type u) :quorum-begin) (string= (bytes->hex (up:update-ledger-id u)) id-hex)
@@ -128,10 +128,18 @@
                    (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :authors authors
                                                                                :most *most-of-one* :most-bytes *most-bytes-of-one*))
                t)))
-      (case (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :pages *ledger-pages*)
+      (case (read-pages bus (if replica take
+                                ;; with none, the chain that came says who the parties are
+                                (lambda (es)
+                                  (dolist (e es)
+                                    (when (member (second (assoc "t" (ev:event-tags e) :test #'string=)) (cdr +judged-ops+) :test #'equal)
+                                      (let ((u (ignore-errors (w:event->update e))))
+                                        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) (push u came)))))
+                                  (funcall take es)))
+                        (list w:+kind-update+) (cons d window) :unchecked t :pages *ledger-pages*)
         ((t) t)
         ((nil) nil)
-        (t (let* ((ask (ledger-parties node id-hex)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
+        (t (let* ((ask (or replica (ledger-parties node id-hex came))) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
              (loop while (and ask (< (length asked) most))
                    do (let ((p (pop ask)))
                         (push p asked)
@@ -294,9 +302,10 @@
                                  (return (null lost))))))))))))
       (multiple-value-bind (us ok) (from-relays :judged t) (take us) (setf whole ok))
       (take (second kept))
-      (when whole
+      (progn
         (when rec (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))
-        (setf whole (fill-in))
+        ;; not all of the dispute, and the rest is read all the same: it can still excuse
+        (setf whole (and (fill-in) whole))
         (let ((custody (custody-of relay)) (disputes (make-hash-table :test #'equalp)))
           (when custody
             ;; what is off the chain is kept only of who disputes it
