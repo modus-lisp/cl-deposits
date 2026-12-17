@@ -2350,6 +2350,10 @@
                               (and p (some (lambda (old) (some (lambda (l) (same l old)) new)) (op:leaves p)))))
                     return (format nil "refused: the payment this credits was credited at sequence ~a" (up:update-seq u))))))))
 
+(defvar *require-chain-view* t
+  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
+   QuorumBegin over a vault it cannot see, or the credit of a payment it cannot.  NIL only for the offline gates whose nodes have no chain.")
+
 (defvar *deposit-depth* nil "The offline gates': one depth for every node, whose chains are a few blocks long.  NIL: the network's.")
 
 (defun deposit-depth (node)
@@ -3839,10 +3843,6 @@
                    (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
-
-(defvar *require-chain-view* t
-  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
-   QuorumBegin over a vault it cannot see.  NIL only for the offline gates whose nodes have no chain.")
 
 (defun check-reserves-outpoint (node rec o)
   "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it

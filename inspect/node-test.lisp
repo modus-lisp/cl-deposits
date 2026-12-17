@@ -2866,14 +2866,15 @@
                              (op:field o :consumed-notice)
                              (u:sha256 (up:update-message (find :dormancy-notice (reverse (nd:record-history la))
                                                                :key (lambda (x) (op:operation-type (op:decode-operation (up:update-message x))))))))
+                (check-signals "a migration our chain does not show is not credited" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
+                (setf (gethash (cons txid 1) chain)
+                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (nd::dormancy-credit b lb (nd:record-id-hex la))
                 (check "after crediting, the producer accuses no one"
                        (null (fr:uncredited-migration-proof (reverse (nd:record-history la)) (reverse (nd:record-history lb))
                                                             (u:sha256 (hx "b1")) (- h0 200))))
                 (check-equal "the receiver credits the deposit under its descriptor"
                              (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) d1)) 400000)
-                (setf (gethash (cons txid 1) chain)
-                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (stage-b)
                 (check-signals "the receiver's next rotation without the splice is refused" error
                   (progn (nd:rotate-vault b lb :timeout 20) (nd:begin-quorum b lb)))
