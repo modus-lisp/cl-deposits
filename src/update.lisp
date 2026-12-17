@@ -39,7 +39,7 @@
            #:decode-update #:encode-update #:sorted-cosignatures
            #:content-hash #:chain-hash #:header-violation
            #:cosign-digest #:operator-digest
-           #:verify-operator-signature #:verify-cosignature #:verify-cosignatures #:authentic-p
+           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
            #:+cosign-tag+ #:+operator-tag+ #:encode-cosignatures-for-test))
 (in-package #:cl-deposits.update)
@@ -203,26 +203,42 @@ when checking a disclosed PTLC secret against its point)."
 (defun verify-operator-signature (u)
   (and (secp:schnorr-verify (x-only (update-operator-id u)) (operator-digest u) (update-operator-sig u)) t))
 
-(defun verify-cosignature (u cosig)
-  (and (secp:schnorr-verify (x-only (cosig-pubkey cosig))
-                            (cosign-digest u (cosig-member-ledger-hash cosig))
-                            (cosig-signature cosig))
-       t))
+(defun cosignature-checker (u)
+  "A function of a cosignature: whether it verifies over U.  U's header and message are hashed once,
+   whatever the number asked about: they were hashed for each, and one event anyone can sign, a
+   message of 1.5 MB beside 11,000 cosignatures, held a worker for minutes."
+  (let ((prefix (natrium:make-sha256-state)) (state (natrium:make-sha256-state)) (th (sha256 (ascii->bytes +cosign-tag+))))
+    (natrium:sha256-update prefix th) (natrium:sha256-update prefix th)
+    (natrium:sha256-update prefix (coerce (cosign-data u) 'octets))
+    (lambda (cosig)
+      (natrium:sha256-copy-state prefix state)
+      (natrium:sha256-update state (cosig-member-ledger-hash cosig))
+      (and (secp:schnorr-verify (x-only (cosig-pubkey cosig))
+                                (natrium:sha256-final-into state (make-array 32 :element-type '(unsigned-byte 8)))
+                                (cosig-signature cosig))
+           t))))
+
+(defun verify-cosignature (u cosig) (funcall (cosignature-checker u) cosig))
+
+(defun cosigned-by-p (u test)
+  "Whether a cosignature of U that passes TEST verifies."
+  (let ((these (remove-if-not test (update-cosignatures u))))
+    (and these (some (cosignature-checker u) these))))
 
 (defun verify-cosignatures (u &key quorum (threshold 0))
   "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
    is given) belong to it.  Returns (values ok-p reason)."
-  (let ((seen '()))
+  (let ((seen (make-hash-table :test 'equalp)) (checks (and (update-cosignatures u) (cosignature-checker u))))
     (dolist (c (update-cosignatures u))
-      (when (member (cosig-pubkey c) seen :test #'equalp)
+      (when (gethash (cosig-pubkey c) seen)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
-      (push (cosig-pubkey c) seen)
+      (setf (gethash (cosig-pubkey c) seen) t)
       (when (and quorum (not (member (cosig-pubkey c) quorum :test #'equalp)))
         (return-from verify-cosignatures (values nil "cosigner not in quorum")))
-      (unless (verify-cosignature u c)
+      (unless (funcall checks c)
         (return-from verify-cosignatures (values nil "bad cosignature"))))
-    (if (< (length seen) threshold)
-        (values nil (format nil "~a of ~a cosignatures" (length seen) threshold))
+    (if (< (hash-table-count seen) threshold)
+        (values nil (format nil "~a of ~a cosignatures" (hash-table-count seen) threshold))
         (values t nil))))
 
 (defun authentic-p (u)

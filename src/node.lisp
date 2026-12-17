@@ -11124,7 +11124,7 @@
    whose vault is already confiscated (CONTAGION-TARGET-P)."
   (let ((qb (governing-quorum-begin-seq rec (up:update-seq update))))
     (when qb
-      (dolist (signer (cons (up:update-operator-id update) (mapcar #'up:cosig-pubkey (remove-if-not (lambda (c) (up:verify-cosignature update c)) (up:update-cosignatures update)))))
+      (dolist (signer (cons (up:update-operator-id update) (mapcar #'up:cosig-pubkey (remove-if-not (up:cosignature-checker update) (up:update-cosignatures update)))))
         (dolist (target (remove-if-not (lambda (id) (contagion-target-p node id))
                                        (remove (record-id-hex rec) (ledgers-operated-by node signer) :test #'string=)))
           (log! node "contagion: ~a signed the fault on ~a; proof against its ledger ~a"

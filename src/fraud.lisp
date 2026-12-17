@@ -452,7 +452,7 @@
              (values nil "the disclosure is not by a member of that quorum"))
             ((equalp (up:update-operator-id disc) mk) (values nil "the accused disclosed it: it acted"))
             ((not (and (equalp (up:update-ledger-id vis) d-id) (>= (up:update-block-height vis) anchor) (confirmed-at-p vis)
-                       (find-if (lambda (c) (and (equalp (up:cosig-pubkey c) mk) (up:verify-cosignature vis c))) (up:update-cosignatures vis))))
+                       (up:cosigned-by-p vis (lambda (c) (equalp (up:cosig-pubkey c) mk)))))
              (values nil "no cosignature by the accused on the defrauded ledger at or after the anchor"))
             ((null active) (values nil "member-active update not in the member's history"))
             ((not (and (equalp (up:update-operator-id active) mk) (up:verify-operator-signature active) (confirmed-at-p active)))
@@ -579,8 +579,10 @@
 
 (defun tier-cosignatures (update keys)
   "How many distinct, valid cosignatures on UPDATE are by KEYS (x-only)."
-  (count-if (lambda (c) (and (member (up:x-only (up:cosig-pubkey c)) keys :test #'equalp) (up:verify-cosignature update c)))
-            (remove-duplicates (up:update-cosignatures update) :key #'up:cosig-pubkey :test #'equalp)))
+  (let ((checks (up:cosignature-checker update)))
+    (count-if checks (remove-duplicates (remove-if-not (lambda (c) (member (up:x-only (up:cosig-pubkey c)) keys :test #'equalp))
+                                                       (up:update-cosignatures update))
+                                        :key #'up:cosig-pubkey :test #'equalp))))
 
 (defun challenge-op (update)
   "UPDATE's QuorumChallenge operation, when it is one and its operator's signature verifies."
@@ -1538,10 +1540,8 @@
               (embed-height (up:update-block-height embed-update))
               ;; content hashes of the member's ledger at and after the embed
               (later (mapcar #'up:content-hash (remove-if (lambda (u) (< (up:update-seq u) (up:update-seq embed-update))) member-history)))
-              (link (find-if (lambda (u) (some (lambda (c) (and (equalp (up:cosig-pubkey c) member)
-                                                               (member (up:cosig-member-ledger-hash c) later :test #'equalp)
-                                                               (up:verify-cosignature u c)))
-                                               (up:update-cosignatures u)))
+              (link (find-if (lambda (u) (up:cosigned-by-p u (lambda (c) (and (equalp (up:cosig-pubkey c) member)
+                                                                                 (member (up:cosig-member-ledger-hash c) later :test #'equalp)))))
                              operator-history))
               (deadline (+ embed-height service-response-blocks))
               (breach (find-if (lambda (u) (>= (up:update-block-height u) deadline)) operator-history))
@@ -1606,8 +1606,9 @@
    The operator's signature does not cover the pubkey beside a cosignature: a copy could name an
    honest armer there."
   (cons (up:x-only (up:update-operator-id update))
-        (loop for c in (up:update-cosignatures update)
-              when (ignore-errors (up:verify-cosignature update c)) collect (up:x-only (up:cosig-pubkey c)))))
+        (loop with checks = (up:cosignature-checker update)
+              for c in (up:update-cosignatures update)
+              when (ignore-errors (funcall checks c)) collect (up:x-only (up:cosig-pubkey c)))))
 
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence (DEP-03 §Lottery): its accused, plus the
