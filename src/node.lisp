@@ -8314,6 +8314,9 @@
    point, so it cannot win (also by an entry appended to it that names that fork point).  Once we hold the chain up to there, enter again from it on the grounds
    we entered on, and arm.  The new fork, or NIL."
   (let ((r (entry-outrun node (record-id-hex rec))))
+    ;; the time we are given to do it counts from now, and not from the first proposal: none is made before
+    ;; the arm window has closed, and the others would wait for us through a second one
+    (when r (outrun-hold node (record-id-hex rec) r))
     (when (and r (> (reading-seq r) (fork-starts-at fork)))
       (let ((*entering-again* t) (held (and (<= (reading-seq r) (lg:ledger-sequence (record-ledger rec))) (record-update-at rec (reading-seq r)))))
         (if (not (and held (equalp (up:chain-hash held) (reading-hash r))))
