@@ -662,6 +662,8 @@ A deposit is credited and cosigned at `D` confirmations (6 mainnet, 3 signet, 1 
 | Migrations are credited by hand | **open** (found) | `dormancy_credit` is an operator's command in both; nothing watches for a migration to credit, and the signing limit does not cover one. An operator that forgets is convicted as before |
 | Splice-in at one confirmation | **fixed** (both) | DEP-20 §4 asked for DEP-03's depth; both took one. A rotation already recorded is rebuilt and signed whatever its splice-in's depth |
 | cl took a new vault at `CLD_MIN_CONFS` | **fixed** (cl) | DEP-03's default is 6/3/1 and Rust asked it; cl asked 1. cl now asks the larger of the two. An operator with cl members waits as long as one with Rust members did |
+| No wallet can send a depositor's proof of an uncredited payment | **open; found 2026-12-17** | DEP-06's type 1 proof is what makes an operator pay, and a member records it before it arms. The web wallet publishes a record of its own making: `uncredited_onchain` is no proof type, its evidence has neither the payment nor the signatures, and it needs a second, funded deposit to embed a hash the rules do not ask for. A node cannot parse it (tested). Marking it sent then reads a variable that does not exist. The Rust wallet stores the whole signed offer and never builds a proof from it; the cl wallet has none either. Only a node's operator can make one, by cl's `uncredited-offer-proof` control command. Once published under the ledger's tag a proof does reach every member that reads the relay |
+| Members read the depositors' proofs once before arming, the newest page only, and take a failed read for none | **open (both; read)** | Rust `fetch_uncredited_payment_proofs` returns an empty list when the relay does not answer, and cl `record-obligations` ignores the error: either member then arms without the record. Anybody can publish newer events under the tag until the proof is past the page a relay returns (Rust asks for 200, cl for as many as the relay gives). A proof the member took in live is not lost so in cl, until it restarts |
 | The web wallet cried fraud six blocks after an offer ended | **fixed** | With no knowledge of whether the address was paid, while an honest operator had 66 blocks left. It waits 72 blocks past the deadline and says what it does not know. It does not read the ledger's own terms |
 | A payment under the offer's minimum | **open** (read) | Neither credits it (DEP-10) and neither judge checks the minimum, which the evidence does not carry: a payer that underpays an offer could prove it uncredited. The signing limit does not see it either. Older than this change |
 | Members from before this change | note | An old operator among new members asks too early, is told "not yet" until the payment is `D` deep, and asks again each block; on signet that is two blocks, on mainnet five. Its `DepositOpen` may come first. A new operator among old members: nothing changes, they cosign. Old judges convict earlier than new ones only under terms shorter than `D + 6`. A mix is safe at default terms |
@@ -843,3 +845,35 @@ failed for the same reason as merge9's.
 | A watch pass skips the drive of a dispute it queued | fixed (cl, branch `drive-race`; cause proved, not an attack) | `drive-disputes :parallel` queues a fork for a drive slot and then runs `drive-rearms` on its own thread, which takes the same drive lock; a slot that came just then found it held and dropped the fork until the next pass, a minute later (3 of 23 runs of the gate "entering never waits for a running drive" on a busy machine; branch `no-ledger-no-verdict` saw it 8 times in about 100, the lock held by the pass in `drive-rearms` each time it was traced, and 0 in 120 with `:rearms nil`). Now a slot waits up to `*drive-lock-wait*` (2 s; the commit of branch `fork-point`, carried unchanged), and one that still finds the lock taken leaves the fork marked: whoever re-armed it queues it again when it lets go, so no length of re-arm costs a pass. Gate "a drive slot waits a moment for a fork's lock, and leaves a fork whose lock stays taken": on the old code it fails every time (3 of 3 runs), and the old flaky gate passes 120 of 120. A drive that finds another DRIVE at work on the fork still leaves it, as before: that one is doing the work |
 | Identity fork after an enclave handoff | idea | DEP-21 §8 |
 | Endorsing one codebase under two source names to dodge `max_per_source` | idea | DEP-21 open question 6 |
+
+## What a winner owes: the confiscation's whole arm set (proposal for v10; nothing built)
+
+**Today (ruling 14).** A winner must credit the records beneath the arms its claim names. An arm that did not
+reveal is not named, so what it alone has on record binds nobody. One person with two arms can decide that
+after seeing who else revealed.
+
+**Proposed.** The winner owes the records beneath every arm in the set the confiscation was built from. On its
+own that is no better; it needs a second part, a commitment to the set.
+
+**Can an armer load a made-up debt onto an honest winner?** Two cases (read, not tested).
+
+| Record | Today | Whole set, no commitment | Whole set, committed |
+|--|--|--|--|
+| Signed before the confiscation, beneath an arm in it | The winner verifies it, as every record: the operator's signed offer, a member's cosignature, a payment on the chain. An operator and one member can make a true one at no cost, since the operator pays its own address. To bind the winner they reveal that arm, or broadcast the proof so that others record it: both are free | the same; silence no longer avoids it | the same |
+| On a second fork, signed after the confiscation with the first arm's commitment and an old height | Counts for nothing: a record must be beneath every arm the key signed with that commitment | **Yes.** A punitive confiscation's bytes do not change with the residue, so a set naming the second arm rebuilds it too and is as valid. Counting either fork convicts an honest winner of a debt it never saw, which ruling 14 closed. Counting only what both have lets the silent armer sign an empty second fork and shed the debt after all | No. The digest of the first arm is fixed, and by its hash links everything beneath it |
+
+**The commitment.** The confiscation carries an `OP_RETURN` with the fork point's anchor (DEP-03 §On-Chain
+State Anchor). From v10 that would hold a tagged hash of the anchor and the set, each arm as (armer key,
+sequence, operator digest), in the set's order. It adds no bytes to the transaction. Every signer already
+receives the set before it signs. Only one set then rebuilds a confiscation. A re-arm spend would need the same
+for its round's set. Anything that finds the fork point by reading the anchor has to learn the new form.
+
+**When the set is not available.** The judge has no verdict, for or against the winner, and keeps the
+accusation. The proof would carry the set and the updates from the named arm back to its entry, so one honest
+holder is enough; a hash on the chain makes them checkable whoever sends them. If every signer keeps the set
+back, nobody is convicted and the depositor is no better off than today. An honest participant must not be
+surprised later by a set it never had: it should not claim a lottery until it holds the set and each arm's
+updates back to the entry. It loses its place by waiting, which a threshold of signers could use against it.
+
+**Recommended:** both parts together in v10, or neither. Until then the SHOULD in DEP-06 §Residue, and a
+depositor's proof that reaches every member.
