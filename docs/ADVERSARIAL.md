@@ -475,7 +475,7 @@ the signed event, so a request for one ledger is none for another.
 
 | Attack | Status | Notes |
 |---|---|---|
-| A depositor's signature on one ledger, sent to another (both) | **open, shown** | The DEP-17 preimage names no ledger, and a deposit id is the hash of its descriptor, so one key has one deposit on every ledger. A payee sends the payer's `transfer_lock` to a second ledger and is paid twice. The wallets here use a new key for each deposit; nothing makes others |
+| A depositor's signature on one ledger, sent to another (both) | **open, shown** | The DEP-17 preimage names no ledger, and a deposit id is the hash of its descriptor, so one key has one deposit on every ledger. Anyone sends the payer's `transfer_lock` to a second ledger and the payee is paid twice. Rust's wallet uses a new key for each deposit; cl's uses one key for everything. What was run is in "A signature for one ledger, used on another" below |
 
 **What a depositor signature that names its ledger would touch** (nothing of it is done).
 A ledger id in the DEP-17 operation preimage, under a new ruleset (an argument, or preimage version 2):
@@ -490,6 +490,61 @@ A ledger id in the DEP-17 operation preimage, under a new ruleset (an argument, 
 
 A wallet must know the ledger's ruleset before it signs, and a receive authorization, which is no ledger
 operation, must name the ledger too. The check itself is one comparison; the gate and the three encoders are the work.
+
+### A signature for one ledger, used on another (2026-12-17; found by review; the ledger id is ruled, for v10)
+
+Run on whole nodes, a quorum of three on each ledger: cl `a94e847`, Rust `878bc67`, and under `ruleset-v10` cl `2ad3e0e`.
+RUN: done there. READ: from the code only. The signature is on the first ledger's public chain, so a third party can
+send it as well as the payee. It needs money on the second ledger under the same key, an expiry still ahead there, and a
+nonce not used there.
+
+| What the depositor signs | On a second ledger | cl | Rust |
+|---|---|---|---|
+| Transfer lock | taken, and the payee paid again | RUN | RUN |
+| Exit request, key rotation | taken | RUN | RUN |
+| Exit cancel, pay invoice | taken | RUN | not run |
+| Withdrawal (`OnchainLock`) | taken | not run | RUN |
+| Completion by signature (`pk(...)` as completion script) | taken, **if the payer used the same transfer id again** | refuses all of them (RUN), though DEP-09 has them | RUN |
+| Receive authorization | names no ledger | READ | READ |
+| Close | no depositor signs one | READ | READ |
+| Offers, quorum consent, cosignatures | name their ledger | READ | READ |
+
+*Completion by signature.* It signs the transfer id and nothing else of the lock. An arbiter's one release of a lock on A
+also released a lock with that id on B, and on A a later lock with that id, for other amounts (RUN, Rust). The id is inside
+the lock's own signature, so only the payer can repeat it, and no wallet here does. The ledger id closes the case of two
+ledgers. The case of one ledger ends when the id must be the hash of the lock's terms, as DEP-09 has it; neither
+implementation checks that (READ).
+
+*Nobody is convicted for it, and who refuses it can be blamed.* The second ledger's operator did nothing wrong: cl refuses a
+`NonConformingUpdate` proof against it, and Rust's rules find no violation (RUN). Refusing the replayed request is
+censorship by cl's `verify-censorship` (RUN), though nothing acts on that proof today. So an operator is not to be told to
+refuse one.
+
+*Under v10* cl refuses each cross-ledger replay that it took above, and that censorship proof fails (RUN). A signature made
+for a v9 ledger is not taken on a v10 one, nor the reverse (RUN, cl). Rust's own three tests of it pass. Two things stay open there:
+
+| Open under v10 | Shown | Proposed |
+|---|---|---|
+| One operator gives two ledgers on two networks the same ledger id, for the id does not cover the network: a signet payment was taken on mainnet | RUN, cl, v9 and v10 | The network's genesis hash beside the ledger id in the preimage (decision 38) |
+| One ledger: a deposit closed and opened again forgets its nonces, and an old payment was paid again | RUN, cl v9 and v10; Rust v9, with an invoice lock | A closed id does not open while a signature accepted on it is still valid; until that is a rule, members refuse to cosign it (decision 39). Nothing here issues a close (READ), so it takes a hostile operator |
+
+*Who has one key on two ledgers:* cl's wallet always (READ); Rust's when a seed is used with a second data directory, where
+its counter starts again at 0 (READ). It derives the same keys on every network (RUN).
+
+*Until v10:* one key per ledger in the wallet. A descriptor can carry the ledger id too,
+`wsh(or(prove(pk(K)),and(false,prove(hashlock(sha256(LEDGER_ID))))))`: the replay then fails on cl nodes (RUN), and Rust's
+authorizer takes the descriptor (RUN, not on a node).
+
+*Repeat:* the reviewer's `d17-run*.lisp` (cl) and `d17_review_tests.rs` (Rust), in `/mnt/lisp/wt/scratch-review/wal`.
+
+**`wallet_authorization` on an `InvoiceCredit` (TLV 296): not needed as it is.** Rust's comment on the field calls it "a hard
+validity rule". A credit carrying 64 bytes of junk there was cosigned and applied in both, and cl's judge finds it conforming
+(RUN). No wallet, operator, member or judge makes one or reads one, and only unit tests call the function that builds its
+digest, which names no ledger (READ). The DEPs do not mention the field; the "Tiered receive" of DEP-07 that the code
+cites is not there (READ, spec `97c4c0b`). A credit only adds to a deposit, so a depositor risks nothing by its absence. A builder for
+an advertisement that promises it exists in Rust, uncalled; used, it would promise what nobody enforces. Proposed: drop the
+claim, that builder and the digest, and keep decoding the tag so that recorded bytes still read. If a wallet's consent to a
+credit is ever wanted, it is an operation to sign by DEP-17, with the ledger id.
 
 ## Evidence made by others (2026-12)
 
