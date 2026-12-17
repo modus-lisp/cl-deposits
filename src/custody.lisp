@@ -42,17 +42,134 @@
 
 (defun %enter-lvs (u) (and (eq (%op-type u) :dispute-enter) (op:field (op:update-op u) :last-valid-sequence)))
 
-(defun custody-quorum-begin-at (custody updates seq)
+;;; Which QuorumBegin governs.  It was the operator's latest by signer and sequence, so one the accused
+;;; signed afterwards, cosigned by nobody and seating keys of its own, governed the dispute: a key of its own
+;;; entered on it, the honest confiscation no longer rebuilt, and a lapsed challenge convicted its signers
+;;; (found 2026-12-16; inspect/reader-poison-test.lisp).  Past a QuorumBegin an update of the operator's is
+;;; on the ledger's chain if the quorum in force cosigned it, as every replica asks; the first of a
+;;; custodian's, if the members it seats did.  As deposits-rust's custody.rs; vector
+;;; confiscation_strange_quorum.txt.
+
+(defun %members (qb)
+  "The x-only keys QB seats: the parity byte of a key on an update is under no signature, so a copy of one
+   with it flipped verifies, and has its hashes."
+  (mapcar #'up:x-only (op:field (op:update-op qb) :quorum-members)))
+
+(defun %cosigned-by (u qb)
+  "How many of the members the QuorumBegin QB seats cosigned U.  AUTHENTIC-MEMO-P has verified every
+   cosignature U carries."
+  (if (authentic-memo-p u)
+      (let ((members (%members qb)))
+        (count-if (lambda (k) (member k members :test #'equalp))
+                  (remove-duplicates (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures u)) :test #'equalp)))
+      0))
+
+(defun %follows-p (u qb &optional tip)
+  "The quorum of the QuorumBegin QB cosigned U, an update past it: a majority; for a QuorumBegin what DEP-05
+   asks at its height, no later than TIP whatever it says of itself."
+  (let* ((o (op:update-op qb)) (n (length (%members qb))) (h (up:update-block-height u)))
+    (>= (%cosigned-by u qb)
+        (if (and (eq (%op-type u) :quorum-begin) (member (op:field o :protocol-version) lg:+rulesets+ :test #'equal))
+            (lg:establishment-requirement n (lg:lifecycle-tier-at (op:field o :quorum-expiry) (if tip (min tip h) h)))
+            (lg:majority-threshold n)))))
+
+(defun %by-chain-hash (updates)
+  (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u))))
+
+(defun %entry-paths (updates by begins)
+  "Each DisputeEnter's (signer lvs floor . those of BEGINS, QuorumBegins, its links pass): FLOOR the lowest
+   sequence they reach."
+  (loop with low = (if begins (reduce #'min begins :key #'up:update-seq) 0)
+        for e in updates for lvs = (%enter-lvs e)
+        when lvs
+          collect (loop with passed = '() with floor = (up:update-seq e)
+                        for at = (gethash (up:update-prev-hash e) by) then (gethash (up:update-prev-hash at) by)
+                        while (and at (< (up:update-seq at) floor) (>= (up:update-seq at) low))
+                        do (setf floor (up:update-seq at)) (when (member at begins :test #'eq) (push at passed))
+                        finally (return (list* (up:update-operator-id e) lvs floor passed)))))
+
+(defun %members-in (qb paths pred)
+  (length (remove-duplicates (loop with members = (%members qb)
+                                   for path in paths for key = (up:x-only (first path))
+                                   when (and (member key members :test #'equalp) (funcall pred path)) collect key)
+                             :test #'equalp)))
+
+(defun %entered-onto (qb paths) "How many members of QB's quorum entered on a chain that holds QB."
+  (%members-in qb paths (lambda (p) (member qb (cdddr p) :test #'eq))))
+
+(defun %beside-p (u quorum paths)
+  "More of QUORUM's members entered past U's sequence on a chain that does not hold U than on one that does."
+  (let ((seq (up:update-seq u)))
+    (> (%members-in quorum paths (lambda (p) (and (>= (second p) seq) (< (third p) seq) (not (member u (cdddr p) :test #'eq)))))
+       (%members-in quorum paths (lambda (p) (member u (cdddr p) :test #'eq))))))
+
+(defun %without (updates gone custody)
+  "UPDATES without those whose chain hashes GONE holds, nor the disputes entered on them."
+  (if (zerop (hash-table-count gone))
+      updates
+      (progn
+        (dolist (u (sort (copy-list updates) #'< :key #'up:update-seq))
+          (when (and (gethash (up:update-prev-hash u) gone) (not (custody-on-chain-p custody u))) (setf (gethash (up:chain-hash u) gone) t)))
+        (remove-if (lambda (u) (gethash (up:chain-hash u) gone)) updates))))
+
+(defun %span-quorum-begins (span updates &optional tip)
+  "The QuorumBegins of SPAN's chain among UPDATES, oldest first, and T.  With none that its quorum cosigned
+   (a list made by hand), every one its custodian signed, and NIL.  One that more members of the quorum in
+   force entered beside than on is not of the chain in dispute, whoever cosigned it.  An operator can sign two whole chains before its first
+   quorum: the one most of its own members entered on, then the one whose first is the later, then the
+   lower chain hash; a spend or a replica settles it before (UPDATES-UNDER-VAULT)."
+  (let* ((from (span-acquired span))
+         (all (sort (remove-duplicates (remove-if-not (lambda (u) (and (eq (%op-type u) :quorum-begin) (or (null from) (> (up:update-seq u) from)) (span-holds-p span u))) updates)
+                                       :key #'up:chain-hash :test #'equalp)
+                    #'< :key #'up:update-seq))
+         (by (and (rest all) (%by-chain-hash updates))) (onto (make-hash-table :test #'eq)) (firsts '())
+         (paths (and by (%entry-paths updates by all))))
+    (flet ((before (u)
+             ;; the QuorumBegin U's links come to; :NONE when they pass the span's start, NIL when one is missing
+             (if (null by) nil
+                 (loop for at = (gethash (up:update-prev-hash u) by) then (gethash (up:update-prev-hash at) by)
+                       do (cond ((null at) (return nil))
+                                ((member at all :test #'eq) (return at))
+                                ((<= (up:update-seq at) (or from 0)) (return :none)))))))
+      (dolist (u all)
+        (let* ((b (before u))
+               (prior (cond ((eq b :none) nil)
+                            (b (list b))
+                            (t (remove-if-not (lambda (v) (and (gethash v onto) (< (up:update-seq v) (up:update-seq u)))) all)))))
+          (cond ((null prior)
+                 (when (>= (%cosigned-by u u) (lg:majority-threshold (length (%members u)))) (setf (gethash u onto) u) (push u firsts)))
+                (t (let ((v (find-if (lambda (v) (and (gethash v onto) (%follows-p u v tip) (not (%beside-p u v paths)))) prior :from-end t)))
+                     (when v (setf (gethash u onto) (gethash v onto)))))))))
+    (cond ((null firsts) (values all nil))
+          ((null (rest firsts)) (values (remove-if-not (lambda (u) (gethash u onto)) all) t))
+          (t (let ((first (caar (sort (mapcar (lambda (u) (list u (%entered-onto u paths))) firsts)
+                                      (lambda (a b) (cond ((/= (second a) (second b)) (> (second a) (second b)))
+                                                          ((/= (up:update-seq (first a)) (up:update-seq (first b))) (> (up:update-seq (first a)) (up:update-seq (first b))))
+                                                          (t (bytes< (up:chain-hash (first a)) (up:chain-hash (first b))))))))))
+               (values (remove-if-not (lambda (u) (eq (gethash u onto) first)) all) t))))))
+
+(defun custody-quorum-begin-at (custody updates seq &key tip)
   "The QuorumBegin governing at SEQ: the chain's latest at or below it, never one from before the
    custodian of SEQ acquired the ledger (the confiscation spent that vault).  NIL between a
    DisputeAcquire and the custodian's first QuorumBegin: there is no quorum-gated vault, so nothing
-   to confiscate and no one to vote on it."
-  (let ((span (or (find-if (lambda (s) (<= (span-start s) seq)) custody :from-end t) (first custody))) (best nil))
-    (dolist (u updates best)
-      (when (and (<= (up:update-seq u) seq) (or (null (span-acquired span)) (> (up:update-seq u) (span-acquired span)))
-                 (eq (%op-type u) :quorum-begin) (span-holds-p span u)
-                 (or (null best) (>= (up:update-seq u) (up:update-seq best))))
-        (setf best u)))))
+   to confiscate and no one to vote on it.  UPDATES may be any list: every signer's, a fetch by type, one
+   branch walked back from an entry.  TIP, if known: no update is taken to be signed later."
+  (let ((span (or (find-if (lambda (s) (<= (span-start s) seq)) custody :from-end t) (first custody))))
+    (find-if (lambda (u) (<= (up:update-seq u) seq)) (%span-quorum-begins span updates tip) :from-end t)))
+
+(defun cosigned-updates (updates &key tip)
+  "UPDATES without what a custodian signed beside the ledger's chain (its QuorumBegins that are not of it,
+   and past one that is, what that quorum did not cosign), nor the disputes entered on that."
+  (let ((custody (custody-of updates)) (gone (make-hash-table :test #'equalp)))
+    (dolist (span custody)
+      (multiple-value-bind (begins cosigned) (%span-quorum-begins span updates tip)
+        (when cosigned
+          (dolist (u updates)
+            (when (and (span-holds-p span u) (> (up:update-seq u) (span-start span)) (not (member (up:chain-hash u) begins :key #'up:chain-hash :test #'equalp)))
+              (let ((in (find-if (lambda (b) (< (up:update-seq b) (up:update-seq u))) begins :from-end t)))
+                (when (or (eq (%op-type u) :quorum-begin) (and in (not (%follows-p u in tip))))
+                  (setf (gethash (up:chain-hash u) gone) t))))))))
+    (%without updates gone custody)))
 
 (defun custody-seated-p (custody updates u seq)
   "U's signer is a member of the QuorumBegin governing SEQ.  Anyone can sign a DisputeEnter (an
@@ -208,6 +325,13 @@
                 (setf (gethash (up:chain-hash u) gone) t)))
             (remove-if (lambda (u) (and (> (up:update-seq u) acquired) (or (later-p u) (gethash (up:chain-hash u) gone)))) updates))))))
 
+(defun own-chain (updates binds)
+  "Of UPDATES (a relay's, every signer's) those on their ledger's own chain, with custody moved only
+   by the DisputeAcquires BINDS upholds: CHAIN-OF takes every acquire as published, and anyone can
+   publish a complete one (DisputeEnter, DisputeAcquire, a copied QuorumBegin)."
+  (let ((custody (custody-of updates :binds binds)))
+    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
+
 (defun updates-as-of-vault (updates txid vout)
   "UPDATES as they stood before custody left the custodian whose QuorumBegin created TXID:VOUT:
    evidence about an earlier operator is judged against that operator.  All of them when it is the
@@ -220,6 +344,60 @@
                             updates))
                (k (and qb (position-if (lambda (s) (span-holds-p s qb)) custody))))
           (if k (%custody-as-of updates custody k) updates)))))
+
+;;; A spend, or a replica, says which chain is the ledger's where its operator signed two.
+
+(defun %qb-vault-opened-p (u tx)
+  "The witness of TX's first input opens the vault the QuorumBegin update U declares with its signer as
+   operator: a leaf of that vault's, and its control block.  Of a spend not signed yet, the outpoint is
+   all there is to go by."
+  (let* ((in (first (coerce (btx:tx-inputs tx) 'list))) (stack (first (coerce (btx:tx-witnesses tx) 'list))) (n (length stack)))
+    (and in (member (list (btx:txin-prev-hash in) (btx:txin-prev-index in)) (quorum-begin-vaults u) :test #'equalp)
+         (or (zerop n) (>= n 3))
+         (or (zerop n) (let* ((o (op:update-op u))
+                (r (ignore-errors (rs:build-reserves :operator (up:update-operator-id u) :members (op:field o :quorum-members) :ledger-hash (op:field o :ledger-hash)
+                                                     :quorum-expiry (op:field o :quorum-expiry) :ruleset (or (op:field o :protocol-version) "cltv-offset-v2"))))
+                (i (and r (position (nth (- n 2) stack) (rs:reserves-leaves r) :test #'equalp))))
+           (and i (equalp (nth (1- n) stack) (rs:control-block-for-tier r i))))))))
+
+(defun spent-vault-quorum-begin (updates tx)
+  "The QuorumBegin of UPDATES whose vault TX spends, or NIL.  Its signer can sign another that declares the
+   same vault: the one most of the vault's own members cosigned, then entered on."
+  (let ((all (remove-if-not (lambda (u) (and (eq (%op-type u) :quorum-begin) (%qb-vault-opened-p u tx))) updates)))
+    (if (null (rest all))
+        (first all)
+        (let ((paths (%entry-paths updates (%by-chain-hash updates) all)))
+          (caar (sort (mapcar (lambda (u) (list u (%cosigned-by u u) (%entered-onto u paths))) all)
+                      (lambda (a b) (cond ((/= (second a) (second b)) (> (second a) (second b)))
+                                          ((/= (third a) (third b)) (> (third a) (third b)))
+                                          (t (bytes< (up:chain-hash (first a)) (up:chain-hash (first b))))))))))))
+
+(defun updates-under-vault (updates qb tip &optional replica)
+  "UPDATES without the QuorumBegins its signer signed beside QB: at its sequence or past it, any the quorum
+   in force did not cosign; with REPLICA, the ledger's chain as we hold it, any other in its span."
+  (let* ((known (%by-chain-hash replica)) (from (and replica (reduce #'min replica :key #'up:update-seq))) (governing qb) (gone (make-hash-table :test #'equalp)))
+    (loop for u in (sort (remove-if-not (lambda (u) (and (eq (%op-type u) :quorum-begin) (equalp (up:update-operator-id u) (up:update-operator-id qb)))) updates)
+                         #'< :key #'up:update-seq)
+          for seq = (up:update-seq u)
+          for ok = (cond ((or (equalp (up:chain-hash u) (up:chain-hash qb)) (gethash (up:chain-hash u) known)) t)
+                         ((< seq (up:update-seq qb)) (not (and from (>= seq from))))
+                         (t (and (> seq (up:update-seq governing)) (%follows-p u governing tip))))
+          when (and ok (> seq (up:update-seq governing))) do (setf governing u)
+          unless ok do (setf (gethash (up:chain-hash u) gone) t))
+    (%without updates gone (custody-of updates))))
+
+(defun updates-of-spent-vault (updates tx tip)
+  "UPDATES-UNDER-VAULT from the vault TX spends, as they stood before custody left it
+   (UPDATES-AS-OF-VAULT); UPDATES when they hold no such vault."
+  (let* ((in (first (coerce (btx:tx-inputs tx) 'list)))
+         (then (if in (updates-as-of-vault updates (btx:txin-prev-hash in) (btx:txin-prev-index in)) updates))
+         (qb (and in (spent-vault-quorum-begin then tx))))
+    (cosigned-updates (if qb (updates-under-vault then qb tip) then) :tip tip)))
+
+(defun updates-of-held-vault (updates rec tip)
+  "UPDATES-UNDER-VAULT from REC's latest vault, the ledger's chain as we follow it."
+  (let ((qb (and rec (record-latest rec :quorum-begin))))
+    (cosigned-updates (if qb (updates-under-vault updates qb tip (record-history rec)) updates) :tip tip)))
 
 (defun updates-as-of-enter (updates enter)
   "UPDATES-AS-OF-VAULT for the dispute the DisputeEnter ENTER opened: as they stood before custody
