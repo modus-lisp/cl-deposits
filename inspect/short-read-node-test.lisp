@@ -219,6 +219,27 @@
 (with-gate ("with no relay connected nothing is known")
   (check-equal "a read is cut" (nth-value 1 (bus:bus-fetch (cl-deposits.nostr-bus:make-nostr-bus '()) (cl-nostr.filter:make-filter :kinds '(1)))) :cut))
 
+(with-gate ("a proof that waits for a verdict is read again after a restart")
+  ;; It waits in memory.  The mark on disk, from which a start reads what it missed, stayed behind nothing: a proof
+  ;; older than the last mark was never seen again.
+  (multiple-value-bind (w a ms) (offer-world "waits-on")
+    (declare (ignore a))
+    (let* ((m (first ms)) (id (w-id w)) (dir (uiop:ensure-directory-pathname (format nil "~a/waits-~a/" (or (uiop:getenv "TMPDIR") "/tmp") (random 1000000000))))
+           (file (merge-pathnames "read-through.sexp" dir)) (said (lambda () (and (probe-file file) (uiop:read-file-form file)))))
+      (unwind-protect
+           (progn
+             (setf (nd::node-data-dir m) dir)
+             (check "nothing waits: the mark is on disk" (progn (nd::read-missed m :force t) (funcall said)))
+             (with-open-file (out file :direction :output :if-exists :supersede) (prin1 1000 out))
+             (setf (gethash id (nd::node-parked-proofs m)) (list (list :key "k" :hash "h")))
+             (check "read whole" (nd::read-missed m :force t))
+             (check-equal "one waits: the mark on disk stays" (funcall said) 1000)
+             (remhash id (nd::node-parked-proofs m))
+             (nd::read-missed m :force t)
+             (check "judged: it moves" (> (funcall said) 1000)))
+        (setf (nd::node-data-dir m) nil)
+        (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
+
 (with-gate ("vector judge_lacks.json: what a judge lacks of a ledger, and knows that it does (deposits-rust's file)")
   (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_lacks.json"))))
          (updates (map 'vector (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v))))

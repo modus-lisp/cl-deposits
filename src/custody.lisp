@@ -31,6 +31,7 @@
 
 ;;; A custody is its spans, the first operator's first.
 
+(defun custodians (custody) "Everyone who has operated the ledger." (remove-duplicates (mapcar #'span-custodian custody) :test #'equalp))
 (defun custody-changed-p (custody) (and (rest custody) t))
 (defun custody-operator (custody) "The operator in force." (span-custodian (car (last custody))))
 (defun custody-start (custody) "The sequence of the latest acquire that moved custody, 0 with none." (span-start (car (last custody))))

@@ -22,6 +22,7 @@
 (defparameter +judged-ops+ (list* "t" (princ-to-string (op:discriminant :ledger-open)) (princ-to-string (op:discriminant :obligation-record))
                                   +dispute-op-types+)
   "And those a judge rebuilds a dispute from, which has no fork of it to catch up.")
+(defun judged-ops () +judged-ops+)
 (defparameter *missed-pages* 400 "Most pages of one read: past it the read is not finished.")
 (defparameter *missed-pages-of-others* 20
   "Most pages read of everyone at once for one dispute.  Its parties are read by name, so past it what is
@@ -195,7 +196,7 @@
                           ;; A member may name any number too: the part asked for grows with what there is.
                           to (min (max needed (min others (+ last *judge-window*))) (+ last *judge-window* (* 4 (hash-table-count have))))
                         unless (gethash s have) collect s)
-                  needed last (remove-duplicates (mapcar #'span-custodian custody) :test #'equalp) bases entrants)))))
+                  needed last (custodians custody) bases entrants)))))
 
 (defun fork-gaps (updates)
   "Where a fork read by operation lacks an update its signer made between two we have: ((later . first lacking) numbers
@@ -467,7 +468,8 @@
                (unless (eq t (read-missed-rest node bus d batch :since since)) (setf whole nil))))
     (cond (whole (when (and mark (not (node-missed-whole-p node))) (log! node "read what was published since ~a" (when-said mark)))
                  (setf (node-missed-mark node) now (node-missed-whole-p node) t)
-                 (save-missed-mark node now))
+                 ;; Proofs that wait for a verdict wait in memory: down before there is one, we read them again.
+                 (when (zerop (hash-table-count (node-parked-proofs node))) (save-missed-mark node now)))
           (t (setf (node-missed-whole-p node) nil)
              (log! node "the relays have not finished giving us what was published since ~a; asking again next pass"
                    (if mark (when-said mark) "the beginning"))))

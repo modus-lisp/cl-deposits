@@ -2859,7 +2859,7 @@
   "A quorum member's update of its dispute fork, if its budget has room for it."
   (let ((key (side-key id signer)) (f (find-fork node id signer)))
     (cond ((or (and f (record-owned-p f)) (spend-fork-budget node key update))
-           (%ingest-member-update node rec id signer update))
+           (bt:with-recursive-lock-held ((node-ingest-lock node)) (%ingest-member-update node rec id signer update)))
           ((not (gethash key (node-behind-forks node)))
            (setf (gethash key (node-behind-forks node)) (cons id signer))
            (log! node "fork of ~a by ~a: more than we take in at once; the rest is read as its budget allows"
@@ -2894,9 +2894,6 @@
    the order it arrived in); its other updates are held aside (NODE-SIDE-FORKS) until they are
    counted or pruned, so a late DisputeAcquire on a superseded fork, or an earlier entry arriving
    after a later one, moves us to the same fork every member holds."
-  (bt:with-recursive-lock-held ((node-ingest-lock node)) (%ingest-member-update node rec id signer update)))
-
-(defun %ingest-member-update (node rec id signer update)
   (let* ((o (op:decode-operation (up:update-message update)))
          (f (find-fork node id signer))
          (key (side-key id signer)))
@@ -3226,7 +3223,7 @@
     (unless (read-whole-ledger node id-hex (lambda (es) (setf events (append es events)))
                                (cond ((and from to) (list (cons "n" (loop for i from from to to collect (princ-to-string i)))))
                                      (numbers (list (cons "n" (mapcar #'princ-to-string numbers))))
-                                     (judged (list +judged-ops+)))
+                                     (judged (list (judged-ops))))
                                authors)
       (setf *cut-read* t))
     ;; Dedup through a hash table: REMOVE-DUPLICATES on a 6000-update list was
