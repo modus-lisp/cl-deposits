@@ -1,0 +1,32 @@
+;;;; inspect/altered-copies.lisp — load it before any gate file: every update published with cosignatures
+;;;; then has copies about it that anyone can make of it, one with a cosignature more, one with one fewer,
+;;;; and, first and last, one with a member_ledger_hash changed, which the operator's signature does not
+;;;; cover.  The gates pass as they do without, but those that read the bus themselves (node-test.lisp's first).
+(in-package #:cl-deposits.test)
+(defvar *copies* 0) (defvar *stranger-key* (w:nostr-keypair (tk 909090909091)))
+(defun altered-copies (event)
+  (let ((u (ignore-errors (w:event->update event))))
+    (when (and u (up:update-cosignatures u))
+      (flet ((copy (cosigs at)
+               (let ((c (copy-structure u)))
+                 (setf (up:update-cosignatures c) cosigs) (incf *copies*)
+                 (cl-nostr.event:sign-event
+                  (cl-nostr.event:make-event :kind w:+kind-update+ :content (w::base64-encode (up:encode-update c))
+                                             :tags (cl-nostr.event:event-tags event) :created-at at)
+                  *stranger-key*))))
+        (let* ((cs (up:update-cosignatures u)) (at (cl-nostr.event:event-created-at event))
+               (moved (mapcar #'copy-structure cs))
+               (junk (copy-structure (first cs))))
+          (setf (up:cosig-member-ledger-hash (first moved)) (u:sha256 (hx "99"))
+                (up:cosig-pubkey junk) (up:compressed-pubkey (tk 5151)))
+          (list (copy moved (- at 5)) (copy (append cs (list junk)) (- at 5)) (copy (rest cs) (- at 4))
+                (copy moved (+ at 5))))))))
+(defvar *polluting* nil)
+(flet ((around (f bus event)
+         (if (or *polluting* (/= (cl-nostr.event:event-kind event) w:+kind-update+))
+             (funcall f bus event)
+             (let ((cs (altered-copies event)))
+               (let ((*polluting* t)) (dolist (c (butlast cs)) (funcall f bus c)))
+               (prog1 (funcall f bus event)
+                 (let ((*polluting* t)) (dolist (c (last cs)) (funcall f bus c))))))))
+  (sb-int:encapsulate 'bus:bus-publish 'pollute #'around))

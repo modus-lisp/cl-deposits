@@ -51,6 +51,8 @@ lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
 lisp_gate decoder-fuzz inspect/acquire-world.lisp inspect/decoder-fuzz-test.lisp
+# disputes, acquisitions and proofs over a relay where every cosigned update has altered copies about it
+lisp_gate altered-copies inspect/altered-copies.lisp inspect/custodian-cycle-test.lisp inspect/rule-break-test.lisp inspect/winner-residue-test.lisp inspect/altered-copies-test.lisp
 lisp_gate second-dispute inspect/second-dispute-test.lisp
 lisp_gate acquire-author inspect/acquire-author-test.lisp
 lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp

@@ -91,6 +91,7 @@
   (index (make-hash-table :test #'eq))         ; operation type -> this record's own updates of it, newest first
   (by-hash (make-hash-table :test #'equalp))   ; chain hash -> this record's own update's sequence
   (by-seq (make-hash-table :synchronized t))   ; sequence -> this record's own update (read by the checkpoint worker)
+  (under-cosigned :unknown)                    ; see the function of that name
   fork-base fork-seq                           ; a fork or view: the record it inherits from, through which sequence
   (checkpoints '())                            ; ((seq . ledger snapshot) ...) newest first, for LEDGER-AT; each made by replay
   (file-base 0)                                ; history entries not in this record's file (a fork's inherited prefix)
@@ -2866,7 +2867,7 @@
                                            (not (equalp (up:operator-digest u) (up:operator-digest update)))
                                            (fr:equivocation-pair-p u update)))
                           (append (and applied (list applied)) (gethash (record-id-hex rec) (node-early node))))))
-      (when ours
+      (when (and ours (not (unvouched node (record-id-hex rec) seq)))
         ;; ...and only if both follow this ledger's chain.  ledger_id is unsigned and
         ;; the operator signs its other ledgers with the same key: one of their
         ;; updates, relabelled with this ledger's id, is not an equivocation.
@@ -3444,7 +3445,8 @@
       (if (not (and (integerp from) (>= from 0)))
           (respond node event nil :error "from_sequence must be a sequence")
           (let* ((tip (lg:ledger-sequence (record-ledger rec)))
-                 (hi (min tip (+ from *ledger-history-max* -1) (if (integerp to) to most-positive-fixnum))))
+                 ;; another's chain only as far as we vouch for it
+                 (hi (min tip (or (let ((at (and (not (record-owned-p rec)) (under-cosigned rec)))) (and at (1- at))) tip) (+ from *ledger-history-max* -1) (if (integerp to) to most-positive-fixnum))))
             (respond node event t
                      :result (w:json-object "updates" (coerce (loop for s from from to hi for u = (record-update-at rec s)
                                                                     while u collect (base64-encode (up:encode-update u)))
@@ -7579,29 +7581,59 @@
 ;;; files from then still hold them: a load takes a file as it is.  None is accepted from a relay.
 (defun under-cosigned (rec)
   "The sequence of a QuorumBegin in REC's log, the first of its custody, that fewer than a majority of
-   the quorum it seats cosigned (DEP-05 §Lifecycle); NIL when there is none."
-  (let ((starts (mapcar #'up:update-seq (record-updates-of rec :dispute-acquire)))
-        (begins (reverse (record-updates-of rec :quorum-begin))))   ; oldest first
-    (loop for (before u) on (cons nil begins) while u
-          for members = (mapcar #'up:x-only (op:field (op:update-op u) :quorum-members))
-          when (and (or (null before) (some (lambda (s) (< (up:update-seq before) s (up:update-seq u))) starts))
-                    (< (length (remove-duplicates (loop for c in (up:update-cosignatures u) for k = (up:x-only (up:cosig-pubkey c))
-                                                        when (member k members :test #'equalp) collect k)
-                                                  :test #'equalp))
-                       (lg:majority-threshold (length members))))
-            return (up:update-seq u))))
+   the quorum it seats cosigned (DEP-05 §Lifecycle); NIL when there is none.  Found once: what comes
+   after a load is checked as it comes."
+  (when (eq (record-under-cosigned rec) :unknown)
+    (ensure-indexed rec)
+    (let* ((base (record-fork-base rec)) (through (record-fork-seq rec)) (inherited (and base (under-cosigned base)))
+           (starts (mapcar #'up:update-seq (record-updates-of rec :dispute-acquire)))
+           (begins (reverse (if base (gethash :quorum-begin (record-index rec)) (record-updates-of rec :quorum-begin)))))   ; oldest first
+      (setf (record-under-cosigned rec)
+            (if (and inherited (<= inherited through)) inherited
+                (loop for (before u) on (cons (and base (record-latest base :quorum-begin :below (1+ through))) begins) while u
+                      for members = (mapcar #'up:x-only (op:field (op:update-op u) :quorum-members))
+                      when (and (or (null before) (some (lambda (s) (< (up:update-seq before) s (up:update-seq u))) starts))
+                                (< (length (remove-duplicates (loop for c in (up:update-cosignatures u) for k = (up:x-only (up:cosig-pubkey c))
+                                                                    when (member k members :test #'equalp) collect k)
+                                                              :test #'equalp))
+                                   (lg:majority-threshold (length members))))
+                        return (up:update-seq u))))))
+  (record-under-cosigned rec))
 
-(defun check-vouched (rec)
+(defun unvouched (node id-hex seq)
+  "Why we do not vouch for the chain of the ledger ID-HEX through SEQ, as we hold it; NIL when we do."
+  (let* ((rec (find-record node id-hex)) (at (and rec (under-cosigned rec))))
+    (and at (<= at seq)
+         (format nil "our log of ~a holds seq ~a short of its cosignatures (DEP-05 §Lifecycle); we vouch for nothing on it"
+                 (subseq id-hex 0 8) at))))
+
+(defun check-vouched (node rec)
   "A member vouches for nothing that stands on an update its ledger's quorum did not cosign: no
    consent, no cosignature (DEP-05).  Mirrors deposits-rust's unvouched."
-  (let ((seq (and (not (record-owned-p rec)) (under-cosigned rec))))
-    (when seq (fail "our log of ~a holds seq ~a short of its cosignatures (DEP-05 §Lifecycle); we vouch for nothing on it"
-                    (subseq (record-id-hex rec) 0 8) seq))))
+  (let ((at (and (not (record-owned-p rec)) (under-cosigned rec))))
+    (when at (fail "~a" (or (unvouched node (record-id-hex rec) most-positive-fixnum)
+                            (format nil "the fork of ~a holds seq ~a short of its cosignatures (DEP-05 §Lifecycle); we vouch for nothing on it"
+                                    (subseq (record-id-hex rec) 0 8) at))))))
+
+(defun proof-unvouched (node proof)
+  "Why the fraud proof PROOF rests on a log we do not vouch for, NIL when on none: it proves nothing,
+   from us or to us.  On the accused's ledger what counts is before the fault, when the proof names
+   one; on any other it names, all of it.  As deposits-rust's verify_fraud_broadcast."
+  (let* ((ev (getf proof :evidence)) (id (getf proof :ledger-id))
+         (other (remove id (remove nil (list (getf ev :fault-ledger-id) (getf ev :spent-ledger-id) (getf ev :member-ledger-id)
+                                             (getf (getf ev :original-proof) :ledger-id)))
+                        :test #'equal))
+         (fault (case (getf proof :type)
+                  (:non-conforming-update (getf ev :fault-sequence))
+                  (:equivocation (getf ev :sequence))
+                  (:non-conforming-cosignature (and (equal (getf ev :fault-ledger-id) id) (getf ev :fault-sequence))))))
+    (or (and id (unvouched node id (if (integerp fault) (1- fault) most-positive-fixnum)))
+        (some (lambda (l) (and (stringp l) (unvouched node l most-positive-fixnum))) other))))
 
 (defun check-fork-custody (node rec)
   "A member extends a fork past its DisputeAcquire only once that binds (DEP-06: one that does not is
    absent): a lottery's loser that named the winner's claim seated a quorum of the winner's own members."
-  (check-vouched rec)
+  (check-vouched node rec)
   (when (and (record-fork-p rec) (fork-op rec :dispute-acquire) (not (acquire-binds-p node rec)))
     (fail "not yet: the DisputeAcquire on this fork of ~a does not bind here (its claim unconfirmed, or not its author's)"
           (subseq (record-id-hex rec) 0 8))))
@@ -7646,7 +7678,7 @@
    and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
    chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
    the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
-  (check-vouched rec)
+  (check-vouched node rec)
   (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
@@ -7748,6 +7780,11 @@
 
 (defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "ENTER-DISPUTE, under its lock."
+  ;; Our fork would carry the chain up to there as valid.
+  (let ((why (unvouched node (record-id-hex rec) last-valid-seq)))
+    (when why
+      (note-dispute node (record-id-hex rec) "not disputing (~a): ~a" reason why)
+      (return-from %enter-dispute nil)))
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
   ;; end (its lottery, and any re-arm round, are what remain).  A restart forgot this: its forks
   ;; had yielded, so the ledger looked undisputed and expired, and the node opened a second
@@ -12371,7 +12408,10 @@
                 (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "unauthorized_vault_spend" :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))))))
 
 (defun broadcast-fraud (node proof)
-  (bus:bus-publish (node-bus node) (w:fraud-event (node-keypair node) (getf proof :ledger-id) (getf proof :accused) (fr:broadcast->json proof))))
+  (let ((why (proof-unvouched node proof)))
+    (if why
+        (log! node "no ~a proof on ~a from us: ~a" (getf proof :type) (subseq (getf proof :ledger-id) 0 8) why)
+        (bus:bus-publish (node-bus node) (w:fraud-event (node-keypair node) (getf proof :ledger-id) (getf proof :accused) (fr:broadcast->json proof))))))
 
 (defun handle-fraud (node event)
   ;; ADVERSARY :ignore-fraud — a member that drops every fraud proof while it keeps
@@ -12383,6 +12423,10 @@
     (dispatch-fraud node proof)))
 
 (defun dispatch-fraud (node proof)
+  (let ((why (proof-unvouched node proof)))
+    (when why
+      (log! node "fraud proof not judged: ~a" why)
+      (return-from dispatch-fraud nil)))
   (case (getf proof :type)
     (:non-conforming-cosignature (handle-cosigner-fraud node proof))
     (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))

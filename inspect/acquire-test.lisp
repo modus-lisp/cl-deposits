@@ -575,7 +575,29 @@
           (let ((r (ask)))
             (check (format nil "from ~a: no consent, and it says why (~a)" from (second r))
                    (and (null (first r)) (search "short of its cosignatures" (or (second r) ""))))))
-        (check "nor a cosignature" (handler-case (progn (nd::check-not-deposed b rec) nil) (error (e) (search "short of its cosignatures" (princ-to-string e)))))))))
+        (flet ((short-p (thunk) (handler-case (progn (funcall thunk) nil) (error (e) (search "short of its cosignatures" (princ-to-string e)))))
+               (said (text) (count-if (lambda (l) (search text l)) (nd::node-log b))))
+          (check "nor a cosignature" (short-p (lambda () (nd::check-not-deposed b rec))))
+          (check "nor a dispute that would carry it, said and no error: a sweep goes on to the other ledgers"
+                 (and (null (nd::enter-dispute b rec seq :reason "fraud"))
+                      (last-log b "not disputing (fraud): our log of")))
+          ;; evidence: none from us that stands on it, none taken; what is below it counts as ever
+          (flet ((proof (at) (list :type :non-conforming-update :ledger-id id :accused (nd:node-pubkey-hex win)
+                                   :evidence (list :fault-update-hex "00" :fault-sequence at))))
+            (let ((sent (length (bus::mock-bus-events (w-bus w)))))
+              (nd::broadcast-fraud b (proof (1+ seq))) (nd::dispatch-fraud b (proof (1+ seq)))
+              (check-equal "no proof of ours on it is sent" (length (bus::mock-bus-events (w-bus w))) sent))
+            (check-equal "and none is judged" (said "fraud proof not judged") 1)
+            (check "one about an update below it is neither" (null (nd::proof-unvouched b (proof seq)))))
+          ;; others are shown the part below
+          (let ((got nil))
+            (sb-int:encapsulate 'nd::respond 'capture (lambda (f n r ok &rest kw) (when (eq n b) (setf got (getf kw :result))) (apply f n r ok kw)))
+            (unwind-protect
+                 (nd::handle-ledger-history b (w:request-event (nd::node-keypair win) id "ledger_history" (w:json-object)
+                                                             :extra-tags (list (list "p" (nd:node-pubkey-hex b))))
+                                            (w:json-object "from_sequence" (- seq 2)))
+              (sb-int:unencapsulate 'nd::respond 'capture))
+            (check-equal "its history is shown up to the update before it" (and got (length (w:jget got "updates"))) 2)))))))
 
 (with-gate ("acquisition: the exits the deposed operator left due are paid by the rotation that follows at once (DEP-20)")
   (let* ((w (acquired-world "exits" :exit t)) (out (add-outsider w 50)) (win (winner w)) (id (w-id w))
