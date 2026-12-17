@@ -90,3 +90,4 @@
                           (handler-case (progn (if (string= (gethash "what" c) "operation") (op:decode-operation b) (up:decode-update b)) t)
                             (error () nil))
                           (and (gethash "reads" c) t)))))
+(report)
