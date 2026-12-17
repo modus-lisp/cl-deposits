@@ -76,8 +76,9 @@
    that operation at its height (LG:COSIGNATURES-ASKED), which is no later than TIP whatever U says of
    itself: the count falls as it rises, to none, and it is U's signer's own word."
   (let* ((o (op:update-op qb)) (h (up:update-block-height u))
-         (asked (lg:cosignatures-asked (op:update-op u) (length (%members qb)) (op:field o :protocol-version) (op:field o :quorum-expiry)
-                                       (if tip (min tip h) h))))
+         (does (ignore-errors (op:update-op u)))       ; one that does not decode no replica takes
+         (asked (and does (lg:cosignatures-asked does (length (%members qb)) (op:field o :protocol-version) (op:field o :quorum-expiry)
+                                       (if tip (min tip h) h)))))
     (and asked (%by-members-only-p u qb) (or (zerop asked) (>= (%cosigned-by u qb) asked)))))
 
 (defun cosigned-on-p (u qb &optional tip)

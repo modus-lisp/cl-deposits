@@ -70,6 +70,36 @@
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
 
+;;; A builder's anchor and the sum it pays are read at one sequence.  Over a member's older entry with no
+;;; proof, naming 6, and two at 8, a deposits-rust build of November took the anchor at 6 and the sum at
+;;; 8, which no judge rebuilds (regtest c25946c6, 8f85e70f).
+(with-gate ("DEP-03 where a dispute starts: an unproved lower entry moves neither the anchor nor the sum")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_unproved_entry.json")))) (id (gethash "ledger" v))
+         (req (gethash "request" v)) (heard '()) (answer nil)
+         (n (cv-node v 1 (bus:make-mock-bus))) (voter (cv-node v 2 (bus:make-mock-bus)))
+         (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+         (opener (up:update-operator-id (find 0 ups :key #'up:update-seq)))
+         (anchor (lambda (seq) (nd::fork-point-anchor (find-if (lambda (u) (and (= seq (up:update-seq u)) (equalp opener (up:update-operator-id u)))) ups)))))
+    (sb-int:encapsulate 'nd::send-request 'ear (lambda (f node id-hex action params &rest r)
+                                                 (declare (ignore f node id-hex r)) (push (cons action params) heard) nil))
+    (unwind-protect (ignore-errors (nd::confiscate n id :respectful t))
+      (sb-int:unencapsulate 'nd::send-request 'ear))
+    (let* ((ours (cdr (assoc "confiscation_sign" heard :test #'string=)))
+           (tx (and ours (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (elt (w:jget ours "unsigned_rungs") 0)))))))
+      (check "we propose it" ours)
+      (when tx
+        (check-equal "the anchor is 8's, not 6's" (list (equalp (cl-deposits.rotation:anchor-of tx) (funcall anchor 8)) (equalp (cl-deposits.rotation:anchor-of tx) (funcall anchor 6))) '(t nil))
+        (check-equal "and so is the sum" (btx:txout-value (elt (btx:tx-outputs tx) 0)) 8000)
+        (check-equal "over the two with grounds" (length (w:jget ours "arms")) 2)
+        (dolist (k '("sighash" "unsigned_tx" "unsigned_rungs" "tier_index"))
+          (check-equal (format nil "deposits-rust's ~a" k) (w:jget ours k) (gethash k req)))
+        (check-equal "its arms" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req)))))
+    (sb-int:encapsulate 'nd::respond 'ear (lambda (f node request success &key result error)
+                                            (declare (ignore f node request)) (setf answer (list success result error))))
+    (unwind-protect (nd::handle-confiscation-sign voter (w:request-event (nd::node-keypair voter) id "confiscation_sign" req) req)
+      (sb-int:unencapsulate 'nd::respond 'ear))
+    (check "a voter signs it" (first answer) (third answer))))
+
 ;;; What a node from before 2026-12-16 proposes, over entries naming 6, 8 and 8, at the lowest.
 (with-gate ("DEP-03 where a dispute starts: a proposal from before the rule is excused but not signed")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal_before.json")))) (id (gethash "ledger" v))
