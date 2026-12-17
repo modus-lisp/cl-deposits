@@ -218,6 +218,7 @@
         (check-equal "one answer of the relay does not hold it" (length (bus:bus-fetch relay (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) 10)
         (setf (nd::node-bus m) relay)
         (check-equal "read to the end, it is there" (let ((n 0)) (nd::map-fraud-events m (w-id w) (lambda (page) (incf n (length page)))) n) 25)
+        (nd::note-newly-cosigned m t)     ; it has cosigned this ledger all along
         (let ((*chain-read* nil))
           (dolist (f (subseq false 0 4)) (nd::dispatch-fraud m f))
           (nd::dispatch-fraud m p)

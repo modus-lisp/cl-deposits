@@ -111,7 +111,11 @@
         (when v
           (loop with i = 0 while (< i (length v))
                 do (let ((n (aref v i)))
-                     (push (map 'string #'code-char (subseq v (1+ i) (min (length v) (+ 1 i n)))) out)
+                     ;; one that does not read voids the declaration
+                     (when (> (+ 1 i n) (length v)) (return-from member-supported-rulesets nil))
+                     (push (handler-case (bytes->ascii (subseq v (1+ i) (+ 1 i n)))
+                             (error () (return-from member-supported-rulesets nil)))
+                           out)
                      (incf i (1+ n)))))
         (nreverse out)))))
 
@@ -515,7 +519,7 @@
   "DEP-10 offer digest, what the operator signs: ledger_id the hex text, the offer's id (32 bytes) and
    deposit_id (16 bytes), len(address) one byte, deadline LE32, the range it credits LE64 each."
   (let ((tag (sha256 (ascii->bytes "deposits/offer/v2"))))
-    (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (octets (length address)) (ascii->bytes address)
+    (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (octets (length (ascii->bytes address))) (ascii->bytes address)
                  (int->le deadline 4) (int->le min-sats 8) (int->le max-sats 8)))))
 
 (defun signed-offer-cosign-digest (offer-digest operator33 operator-signature member-ledger-hash)
@@ -529,7 +533,7 @@
    offer's deposit_id (16 bytes), len(address) one byte, deadline LE32.  Read in recorded evidence only."
   (let ((tag (sha256 (ascii->bytes "deposits/offer_cosign"))))
     (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (up:x-only operator33)
-                 (octets (length address)) (ascii->bytes address) (int->le deadline 4) member-ledger-hash))))
+                 (octets (length (ascii->bytes address))) (ascii->bytes address) (int->le deadline 4) member-ledger-hash))))
 
 (defun segwit-address-spk (address)
   "The scriptPubKey of a segwit ADDRESS (any network: the hrp is read off the address)."

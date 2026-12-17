@@ -79,9 +79,29 @@ string is the key file's content)."
 
 (defun json (object) (js:stringify object))
 (defun parse-json (string) (js:parse string))
+(defun check-json-text (string)
+  "Signals unless what STRING nests is at most 127 arrays and objects deep, and each number in it a whole one
+   from 0 to 2^64-1 in digits alone: readers stop at different depths, and round, overflow and underflow the
+   other numbers each in their way.  (One of 200,000 digits also held a worker for seconds.)"
+  (let ((depth 0) (in-string nil) (escaped nil) (n 0) (digits 0))
+    (declare (fixnum depth digits))
+    (loop for c across string
+          do (cond (escaped (setf escaped nil))
+                   (in-string (case c (#\\ (setf escaped t)) (#\" (setf in-string nil))))
+                   ((char<= #\0 c #\9)
+                    (setf n (+ (* 10 n) (- (char-code c) 48)))
+                    (when (or (> (incf digits) 20) (> n (1- (ash 1 64)))) (error "JSON: a number past 2^64-1")))
+                   (t (when (and (find c ".eE-+") (or (plusp digits) (find c "+-."))) (error "JSON: a number that is not whole, or negative"))
+                      (setf digits 0 n 0)
+                      (case c
+                        (#\" (setf in-string t))
+                        ((#\[ #\{) (when (> (incf depth) 127) (error "JSON: nested too deep")))
+                        ((#\] #\}) (decf depth))))))))
+
 (defun parse-json-strict (string)
-  "PARSE-JSON of what is judged: signals when an object names a key twice, which one reader would take the
-   first of and another the last."
+  "PARSE-JSON of what is judged (DEP-06 §Broadcast): signals when an object names a key twice, which one reader
+   would take the first of and another the last, and as CHECK-JSON-TEXT does."
+  (check-json-text string)
   (labels ((table (v)
              (cond ((eq v :false) nil)
                    ((listp v) (let ((h (make-hash-table :test #'equal)))

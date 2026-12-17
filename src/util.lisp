@@ -35,10 +35,19 @@
   (natrium:sha256 (coerce bytes 'octets)))
 
 (defun ascii->bytes (string)
-  (map 'octets #'char-code string))
+  "STRING in UTF-8."
+  (if (every (lambda (c) (< (char-code c) 128)) string)
+      (map 'octets #'char-code string)
+      (coerce (sb-ext:string-to-octets string :external-format :utf-8) 'octets)))
 
 (defun bytes->ascii (bytes)
-  (map 'string #'code-char bytes))
+  "The text BYTES are in UTF-8; signals when they are none.  (Read a byte to a character, as it was once, a
+   text the reference refuses passed, and one it reads had another hash here.)"
+  (if (every (lambda (b) (< b 128)) bytes)
+      (map 'string #'code-char bytes)
+      (let ((text (sb-ext:octets-to-string (coerce bytes 'octets) :external-format :utf-8)))
+        (unless (equalp (ascii->bytes text) bytes) (error "not UTF-8"))
+        text)))
 
 (defun tagged-hash (tag &rest msgs)
   "BIP-340 tagged hash: SHA256(SHA256(tag) || SHA256(tag) || msgs...)."

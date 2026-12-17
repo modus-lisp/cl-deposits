@@ -3839,7 +3839,7 @@
                  (cons 6 (ascii->bytes own-id))
                  ;; ADVERSARY :withhold-rulesets — a member that declares fewer rulesets (red team:
                  ;; DEP-18's refusal of a ruleset a seated member did not declare).
-                 (cons 7 (apply #'cat (mapcar (lambda (s) (cat (octets (length s)) (ascii->bytes s)))
+                 (cons 7 (apply #'cat (mapcar (lambda (s) (let ((b (ascii->bytes s))) (cat (octets (length b)) b)))
                                               (set-difference lg:+supported-rulesets+ (getf (node-adversary node) :withhold-rulesets)
                                                               :test #'string=))))
                  (let ((v (w:jget params "min_fee_bps"))) (and v (cons 10 (int->be v 2))))

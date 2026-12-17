@@ -597,7 +597,22 @@ ignores changed cl's verdict; and its `hex->bytes` dropped an odd last digit and
 signature of 129 digits verified here and not there. The reference read a struct from an array, which cl does not, and
 refused a whole broadcast for a malformed embedding that nothing is judged by. Both read by one strict form now
 (`json->proof`, `OneReading`), whose rule is DEP-06's and whose vector is `proof_reading.json`.
-Not compared: how the two parsers treat nesting near 128 levels, and text that is not valid UTF-8.
+
+*Depth, numbers and bytes (2026-12-16).* Compared then: 61,141 texts, by hand and by mutation, as a broadcast and as the
+evidence of an `ObligationRecord`. Before: 327 of 25,141 read differently, each enough to fork a ledger when a member
+records it. The reference refused 128 levels and cl took them; 1.7976931348623159e308 and 10^309 were numbers here and not
+there, 1e-400 the other way; bytes that are no UTF-8 were text here; and what is not ASCII had another hash, or none, here. Now
+both refuse any number that is not whole, from 0 to 2^64-1 and in digits, at any depth (which also ends cl's quadratic
+reading of long ones), and no text differs.
+
+*Text in a ledger.* Looking for the cause: `bytes->ascii` took a byte for a character, so cl applied an update whose reason,
+descriptor or address was not UTF-8 and the reference refused it: two ledgers, for an operator that signs one such update. cl
+decodes strictly now. The other way, the reference took a `QuorumBegin`'s list of member ledgers that is cut short or
+no UTF-8, and cl did not: strict there too. And an offer's address of more than 255 bytes was signed with its length
+modulo 256 there, and refused here: no evidence in either. Vector: `proof_reading.json` (`records`, `operations`).
+
+Still open, read only: the reference skips a public key it cannot read in a `QuorumBegin`'s members, and cl keeps its bytes;
+whether a fold then differs was not run.
 
 **Type 7: what is still open.**
 

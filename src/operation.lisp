@@ -251,7 +251,7 @@
     (nreverse out)))
 
 (defun encode-ledger-ids (ids)
-  (apply #'cat (loop for id in ids collect (cat (octets (length id)) (ascii->bytes id)))))
+  (apply #'cat (loop for id in ids collect (let ((b (ascii->bytes id))) (cat (octets (length b)) b)))))
 
 (defun decode-exit-outputs (bytes)
   "DEP-02 type 280: repeated deposit_id(16) || amount_msats(8) || vout(4), as ((id amount vout) ...)."
