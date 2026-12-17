@@ -21,7 +21,8 @@
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
            #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
-           #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof))
+           #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof
+           #:credit-terms #:governing-service-response-blocks #:address-deposit-depth))
 (in-package #:cl-deposits.fraud)
 
 (defparameter +types+
@@ -363,8 +364,9 @@
       (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
 (defun acquired-ledger-p (updates operator33)
-  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
-  (some (lambda (u) (and (zerop (up:update-seq u)) (not (equalp (up:update-operator-id u) operator33)))) updates))
+  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it.
+   Only the LedgerOpen that derives the ledger's id says who did: anybody signs an update at sequence 0."
+  (some (lambda (u) (and (not (equalp (up:update-operator-id u) operator33)) (update-opens-ledger-p u (up:update-ledger-id u)))) updates))
 
 (defun operator-chain (updates operator33 qb)
   "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order.  One
@@ -1297,30 +1299,45 @@
   (let ((q (custody-vault-seq history aseq)))
     (uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) history))))
 
-(defun fork-recorded-payments (updates vault-qb aseq)
-  "The same from UPDATES, of other forks of the ledger, each author's its own: those of a participant in
-   the dispute over VAULT-QB's vault (the QuorumBegin update) that the custody change at ASEQ ended, which
-   entered at a fork point from it to ASEQ and armed above the record.  A participant is one of the quorum
-   VAULT-QB seated, and each update carries its signature: anyone may publish a fork of any ledger, and a
-   stranger's record would convict a winner on what it had no cause to read."
-  (let* ((q (if vault-qb (up:update-seq vault-qb) -1))
-         (members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members)))
-         (updates (remove-if-not (lambda (u) (and (member (ignore-errors (op:update-type u)) '(:dispute-enter :obligation-record :dispute-armed))
-                                                  (member (up:update-operator-id u) members :test #'equalp) (up:verify-operator-signature u)))
-                                 updates)))
-   (flet ((by (u type test)
-           (loop for x in updates
-                 when (and (eq (ignore-errors (op:update-type x)) type) (equalp (up:update-operator-id x) (up:update-operator-id u))
-                           (funcall test (up:update-seq x) (up:update-seq u)))
-                   collect x)))
-    (uncredited-proofs-of
-     (remove-if-not
-      (lambda (u)
-        (and (eq (ignore-errors (op:update-type u)) :obligation-record)
-             (let ((enter (reduce (lambda (a b) (if (and a (> (up:update-seq a) (up:update-seq b))) a b)) (by u :dispute-enter #'<) :initial-value nil)))
-               (and enter (<= q (op:field (op:update-op enter) :last-valid-sequence)) (< (op:field (op:update-op enter) :last-valid-sequence) aseq)
-                    (by u :dispute-armed #'>)))))
-      updates)))))
+(defun members-updates (updates vault-qb)
+  "Those of UPDATES by a member of the quorum VAULT-QB (the QuorumBegin update of the confiscated vault) seated."
+  (let ((members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members))))
+    (remove-if-not (lambda (u) (member (up:update-operator-id u) members :test #'equalp)) updates)))
+
+(defun noted-payments (updates vault-qb)
+  "The uncredited_proofs (JSON texts) any member of VAULT-QB's quorum has recorded among UPDATES, of other forks
+   of the ledger.  One not among FORK-RECORDED-PAYMENTS is no duty of the winner's: it is told of it."
+  (uncredited-proofs-of (remove-if-not #'up:verify-operator-signature
+                                       (remove :obligation-record (members-updates updates vault-qb)
+                                               :key (lambda (u) (ignore-errors (op:update-type u))) :test-not #'eq))))
+
+(defun fork-recorded-payments (updates vault-qb aseq counted)
+  "The uncredited_proofs (JSON texts) on record beneath the arms the claimed lottery drew among (DEP-06
+   §Residue; ruled 2026-12-16), from UPDATES, every update of the ledger's other forks, whole: COUNTED is what
+   the claim's leaf names (LOT:CLAIM-MEMBERS), each (x-only key . commitment).
+   A record is beneath an arm when previous_hash leads from the arm back to it, all in its author's signed
+   updates, and on to a DisputeEnter of the dispute over VAULT-QB's vault that the custody change at ASEQ
+   ended; an arm that leads to none has nothing beneath it.  Where one key signed several arms of one
+   commitment the chain cannot say which was drawn, and only what is beneath each of them counts: the
+   signer alone can bring that about, and a second fork adds nothing to what the winner had to read."
+  (let ((q (if vault-qb (up:update-seq vault-qb) -1)) (updates (members-updates updates vault-qb)))
+    (loop for (key . commitment) in counted
+          for own = (remove key updates :key (lambda (u) (up:x-only (up:update-operator-id u))) :test-not #'equalp)
+          for by-hash = (let ((h (make-hash-table :test #'equalp))) (dolist (u own h) (setf (gethash (up:chain-hash u) h) u)))
+          append (let ((beneath '()))
+                   (loop for arm being the hash-values of by-hash
+                         when (and (eq (ignore-errors (op:update-type arm)) :dispute-armed)
+                                   (equalp (op:field (op:update-op arm) :commitment-hash) commitment)
+                                   (up:verify-operator-signature arm))
+                           do (let* ((chain '())
+                                     (enter (loop for u = arm then (gethash (up:update-prev-hash u) by-hash)
+                                                  while (and u (up:verify-operator-signature u))
+                                                  when (eq (ignore-errors (op:update-type u)) :dispute-enter) return u
+                                                  do (push u chain)))
+                                     (lvs (and enter (op:field (op:update-op enter) :last-valid-sequence))))
+                                (cond ((null enter) (push '() beneath))
+                                      ((and (<= q lvs) (< lvs aseq)) (push (uncredited-proofs-of chain) beneath)))))
+                   (and beneath (reduce (lambda (a b) (intersection a b :test #'string=)) beneath))))))
 
 (defun payment-recorded-p (history aseq uncredited-proof records)
   "UNCREDITED-PROOF (a JSON text) is on record, byte for byte: on the custodian's own chain, or in
@@ -1484,14 +1501,17 @@
    The reference classifies the same way (FraudProofType::requires_embedding)."
   (member type '(:uncredited-lightning-payment)))
 
-(defun dispute-fork-point (proof tip)
+(defun dispute-fork-point (proof tip &key cosigned)
   "DEP-06 (Entering a dispute, where it forks): the last_valid_sequence of a dispute entered on
    PROOF from a replica whose tip is TIP.  A faulty update forks from the update before the fault;
    an omission or a lapse forks from the tip, keeping the valid update the proof cites as evidence.
+   An equivocation forks from the tip too when every update of our chain carries its cosignatures
+   (COSIGNED) and it reaches the sequence signed twice: the sibling nobody cosigned is the
+   operator's lie, and the deposits its quorum cosigned are the ledger's.
    Vector: dispute_entry.txt (forkpoint rows)."
   (let ((ev (getf proof :evidence)))
     (min tip (case (getf proof :type)
-               (:equivocation (1- (getf ev :sequence)))
+               (:equivocation (if (and cosigned (>= tip (getf ev :sequence))) tip (1- (getf ev :sequence))))
                (:non-conforming-update (1- (getf ev :fault-sequence)))
                (t tip)))))
 

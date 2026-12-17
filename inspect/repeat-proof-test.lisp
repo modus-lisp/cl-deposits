@@ -73,12 +73,17 @@
         (let ((m (w-restart w m (gen-priv w 2))))
           (dotimes (i 3) (rp-send w m one) (rp-send w m two))
           (check-equal "nor more after a restart" (rp-counts w m) '(1 1))
-          ;; what the operator signs twice under the vault in effect is not for that fork to answer
+          ;; that fork is from the tip of a cosigned chain, under the vault in effect, so it answers what
+          ;; the operator signs twice under the same vault too; under another QuorumBegin it does not
           (nd:credit-onchain a (w-la w) (w-dep w) 1000000 :txid (u:sha256 (hx "d3")))
           (let* ((seq (lg:ledger-sequence (nd:record-ledger (w-la w)))) (three (rp-proof w a seq 1)))
             (check "the new fault is after the latest QuorumBegin" (> seq (nd::latest-quorum-begin-seq (base m w))))
             (rp-send w m three)
-            (check-equal "it draws an entry of its own" (first (rp-counts w m)) 2)
+            (check-equal "the same fork answers it" (rp-counts w m) '(1 1))
+            (mine w 80) (rotate-again w a) (mine w 10)
+            (nd:credit-onchain a (w-la w) (w-dep w) 1000000 :txid (u:sha256 (hx "d4")))
+            (rp-send w m (rp-proof w a (lg:ledger-sequence (nd:record-ledger (w-la w))) 1))
+            (check-equal "a fault after another rotation draws an entry of its own" (first (rp-counts w m)) 2)
             (let ((after (rp-counts w m)))
               (dotimes (i 3) (rp-send w m one) (rp-send w m three) (rp-send w m two))
               (check-equal "and all three in turn nothing more" (rp-counts w m) after))))))))

@@ -314,3 +314,15 @@
            "funding_address" address "deadline_block" deadline "min_sats" min "max_sats" max "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey key))
            "cosigner_ledger_hash" (u:bytes->hex mlh) "cosign_signature" (u:bytes->hex cosigned)
            (and signed (list "operator_signature" (u:bytes->hex signed))))))
+
+(defun spoiled (proof)
+  "Copies of PROOF that anybody can make: each with its hash, and one thing the hash leaves out spoiled."
+  (remove-if-not (lambda (c) (equalp (fr:proof-hash c) (fr:proof-hash proof)))
+                 (append (loop for (k v) on (getf proof :evidence) by #'cddr
+                               unless (eq k :source-chain)
+                                 collect (let ((c (copy-list proof)) (ev (copy-list (getf proof :evidence))))
+                                           (setf (getf ev k) (typecase v (string "00") (integer (1+ v)) (t (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9)))
+                                                 (getf c :evidence) ev)
+                                           c))
+                         (when (fr:migration-proof-p proof)
+                           (loop for chain in '("00" #("zz") #("00")) collect (let ((c (copy-list proof))) (setf (getf c :evidence) (append (list :source-chain chain) (getf proof :evidence))) c))))))
