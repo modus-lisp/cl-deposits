@@ -571,27 +571,72 @@ revealed. In v10 every claim needs it:
 2. It sends the voters its claim: input 0 the lottery, input 1 its pledge, output 0 the **new quorum's vault**.
    No output is ever under its key alone, and the rotation is the claim.
 3. A majority of the voters sign if that vault is one they would cosign a `QuorumBegin` for: the members, and the
-   amount of question 36.
+   amount of question 36. Who has signed a claim signs no re-arm for the next 144 blocks.
 4. The winner broadcasts, signs its `DisputeAcquire` and, once the vault has confirmed, the `QuorumBegin`.
+5. From 144 blocks a majority of the voters may draw again, as today, **also when everyone revealed**, and
+   without the winner that did not claim.
+6. From 1008 the winner may claim alone, so that voters who are gone do not lock the money.
 
-| Case | What happens |
-|---|---|
-| The winner wants to keep the money | The voters do not sign. It has no other way to the output until 5 |
-| 5. The old quorum is gone, or won't answer | A second leaf: the winner alone, 1008 blocks after the lottery confirmed. Without it, dead voters would lock the money. From there it is trusted, as today |
-| A majority of the voters refuses an honest winner, to draw again | It must not pay. Today a majority may re-arm an unclaimed lottery after 144 blocks. Where everybody revealed, that must not be allowed before the winner's own leaf has been open for a while, so 1152 or later. The script can't tell, so it is a judge's rule: an earlier re-arm spend convicts its signers |
-| The winner does not claim at all | The others re-arm it, but from 1152 and not from 144 |
-| A majority of the voters and the winner agree to steal | They can, as they can spend the vault today. All who signed are known and can be proven against |
+*Corrected 2026-12-17.* The first version forbade step 5 before 1152, to protect a winner from voters who
+refuse it. That gave everything to a patient thief: it asks nobody, waits for 1008, and who stopped it would have
+been convicted. Found by the coordinator. The order has to be the voters first and the lone winner after.
+
+**Three ways to tell a winner who did not ask from voters who did not answer**
+
+- *B1, the order above.* Nothing is told apart. Living voters decide for 864 blocks, about six days.
+- *B2, the lone claim is judged.* From 1008 the winner may pay any output, so it can pay a proper vault too. If its
+  claim does not, it is option A's proof. An honest winner that still has no members leaves the output alone.
+- *B3, the request is public and dated.* A date in the winner's own ledger is its signer's word, and can be put
+  back. Only a block proves one, so the request, or its digest, has to go on chain. Even then it moves no money: it
+  only shows a judge who was asked.
+
+| | Today | B as first written | B1 | B2 without B1 | B3 without B1 |
+|---|---|---|---|---|---|
+| Honest winner, dead voters | claims at once | after 7 days | after 7 days | after 7 days, into a vault | after 7 days, and a transaction more |
+| Honest winner, hostile majority | claims at once if all revealed | after 7 days | **loses the draw** | after 7 days | after 7 days, and can prove it asked |
+| Thief, honest voters | **takes all** | **takes all** after 7 days | nothing | takes all, and is proven against | takes all, and is proven against |
+| Thief, dead voters | **takes all** | **takes all** after 7 days | **takes all** after 7 days | takes all, and is proven against | takes all; "nobody answered" excuses it unless B2 is there too |
+
+Only B1 changes the third row, and it alone decides where the money goes.
+
+**What does a hostile majority gain by B1?** Little, but not nothing.
+
+- It can take the lottery output today. If one of its own armers withholds its reveal, the claim needs its
+  attestation. It refuses, and 144 blocks after the confiscation its own signatures spend the output, to anywhere.
+  If that spend is not the next round, it convicts them. If it is, it is a lawful redraw.
+- So what B1 adds is the redraw for free: today it costs an armer that withholds its reveal its part in that draw,
+  and its share where the ruleset pays shares. And they may repeat it until one of them wins, without a proof
+  against any of them.
+- It is not quite "a majority can spend the vault anyway". The lottery counts the members without the accused:
+  two of three. The vault asks for three of four until + 720, so two members need the operator's key as well.
+
+That can be narrowed by B3: a winner that puts its request on chain in the first 144 blocks, naming a vault that a
+judge finds proper, makes a redraw within the next 144 a punitive proof against its signers. It costs a transaction
+only where the voters refuse, and it needs a judge's rule for "proper" that all read alike. I would leave it out of
+v10's first version, and write down that a hostile majority can redraw.
+
+**Recommendation: B1 with B2.** B1 protects the depositors as long as a majority of the old quorum answers within a
+week, and no scheme here does better without one. B2 makes the theft that remains cost the thief its other ledgers.
+
+*Where somebody withheld its reveal* there is no lone claim, today or then: a script cannot see who did not reveal,
+so a lone leaf would let a thief claim a draw of itself only. With dead voters such a lottery waits, as today, for
+the recovery leaves that ask for fewer signatures (1008, 4032, 8064).
 
 *What an honest winner loses:* time. It needs its new members and a majority of the old ones before it can
-claim, and where the old ones are silent it waits seven days. Its claim's fee is fixed when they sign, so a
-higher one needs new signatures.
+claim, and where the old ones are silent it waits seven days. One that has no members after 144 blocks may lose
+the draw. Its claim's fee is fixed when they sign, so a higher one needs new signatures.
+
+*The script is small enough.* Counted with cl's `build-lottery` for seven armers and seven voters, four to sign:
+today it has 131 leaves, and the 126 for a part of the armers already hold the voters' check. The full leaf gets it
+too, 632 bytes becoming 873, and one leaf is added: 132 leaves, still eight deep. The claim's largest witness grows
+from about 1,530 to 2,030 bytes, 126 vbytes more.
 
 *What it needs:* a new lottery script, so a new ruleset. It holds for confiscations of vaults begun under that
 ruleset. The vault's own script does not change for it, and no covenant is needed. Judges need the new script,
-the re-arm schedule above and the shape of the claim.
+the shape of the claim, that a later round leaves out who did not claim, and option A's proof.
 
 *With ruling 29 (the tiers, entry 16):* option B is only as good as the old majority. Where one signature is
-enough to confiscate, the others are usually gone, and the winner gets the second leaf. Under option 3 of entry
+enough to confiscate, the others are usually gone, and the winner gets the lone leaf. Under option 3 of entry
 16 the members' majority acts from + 144, which is when option B holds. A thief that confiscates alone at + 4032
 also waits 1008 blocks more. *With entry 15:* the announced set decides who may win, this decides what the winner
 may do.
@@ -614,13 +659,12 @@ A variant: the claim pays an interim output that the winner spends only with the
 majority alone after a wait. The winner can then claim before it has found members. But nothing makes the
 claim pay that output either, so it needs the same signature, and one transaction more.
 
-| | A: proof | B: signed claim |
+| | A: proof | B: signed claim (B1 and B2) |
 |---|---|---|
-| Stops the theft | no | yes, while a majority of the old quorum answers |
-| Depositors get their money | no | yes |
-| The old quorum is gone | still proven | trusts the winner after 1008 blocks |
+| Stops the theft | no | yes, if a majority of the old quorum answers within a week |
+| Depositors get their money | no | yes, then |
+| The old quorum is gone | still proven | trusts the winner after 1008 blocks, and proves it if it steals |
 | Ledgers that exist | all, once nodes know the proof | after their next rotation into v10 |
 
-**Not checked:** all of this is from the spec and the code. The heights 1008 and 1152 are proposals. Whether a
-lottery script with a majority leaf beside every claim leaf stays small enough for seven armers has not been
-counted.
+**Not checked:** all of this is from the spec and the code; only the script's size was computed. The heights are
+proposals.
