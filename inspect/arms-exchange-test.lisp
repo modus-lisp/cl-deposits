@@ -131,7 +131,7 @@
 
 ;; One left behind enters again, and the builder does not hear of it: it would draw without the member, at
 ;; the same fork point.  The voter that did sends it both updates.
-(load (merge-pathnames "fork-point-test.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "fork-point-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (with-gate ("arms exchange: a member that entered again unseen by the builder is in its next proposal")
   (multiple-value-bind (ms id a low tip) (fp-world "genesis:fp-exchange")
     (declare (ignore a))
