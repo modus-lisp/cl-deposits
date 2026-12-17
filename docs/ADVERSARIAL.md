@@ -158,14 +158,21 @@ comparison (`recorded-verdicts.sh`, `honest/regtest.txt`).
 | Spend | Ledger | Accused | Why it is refused | Excused |
 |---|---|---|---|---|
 | `c57e78a0bc91be3d…` | aa5bdc01 | 023d42a6 and 024cd869, on their ledgers c0573b85 and 4d51315f | The third armer's later arm (seq 13, its pledge confirmed four blocks after the spend) hides the one it was built from, and its builder never published a manifest | with a manifest naming the three arms at 12, which anyone may publish; the relay has none |
-| `c25946c600965c68…` | c0e0f8ab | 02a41759 and 02c1e295, on 13 ledgers | Its builder (deposits-rust, November) took the dispute at 6, from a third member's older entry with no proof, for the anchor, and what is owed from its own fork at 8: 1,000 sats where the reading at 6 owes none. Everything else rebuilds | by no one reading: at 6 the sum differs, at 8 (option A) the anchor. Needs a decision |
-| `8f85e70f591504e1…` | 7cc761db | 02a41759 and 02c1e295, on 36 ledgers | the same | the same |
 
-Refused and not a judge's fault: `466c0c31` (3db3cc36) and `deec8c47` (94b054a5), by a member that had been down (above);
-`bb07fb61` (4aae4f61, nobody accused), whose builder left out an armer it held accused by a vault spend that today's rules
-do not count among the dispute's grounds; `3734d641` (ad3a565e, nobody accused), whose proof rests on an offer its operator
-never signed, made after the list of recorded offers was drawn up. `cb8c96d5` (e138fc4b, nobody accused) is over the two armers
-that have grounds, of three; they entered on the third's acquisition, whose claim never landed, so no judge counts an armer there (read from the logs and the judges' answer).
+**Refused rightly: the builder's fault** (ruled 2026-12-17: both judges stay strict, no list of exceptions). `honest/regtest.refused.txt`;
+the comparison fails if either judge excuses one.
+
+| Spend | Ledger | Accused | What its builder did | Can today's builders |
+|---|---|---|---|---|
+| `c25946c600965c68…` | c0e0f8ab | 02a41759 and 02c1e295, on 13 ledgers | deposits-rust, November: the anchor of sequence 6, from a third member's older entry with no proof, and what is owed at 8 from its own fork (1,000 sats, where 6 owes none). No one reading has both | no: both at 8. Shared proposal `confiscation_unproved_entry.json`, which each implementation builds and signs the same |
+| `8f85e70f591504e1…` | 7cc761db | 02a41759 and 02c1e295, on 36 ledgers | the same | the same |
+| `466c0c315051aa0f…` | 3db3cc36 | 023d42a6 | confiscated over its own arm alone after it had been down | no: it reads the dispute whole first (gates `missed`) |
+| `deec8c47355ed9ef…` | 94b054a5 | 023d42a6 | the same | the same |
+| `cb8c96d5b17a3917…` | e138fc4b | nobody | took two armers that had entered on a third member's acquisition whose claim never landed | no: gate `reader-poison`, Rust `a_claim_that_never_landed_seats_nobody_a_builder_counts` |
+| `bb07fb61e245d50e…` | 4aae4f61 | nobody | left out an armer it held accused by a vault spend that today's rules do not count among the dispute's grounds | **no test of its own yet** |
+
+`3734d641` (ad3a565e, nobody accused) is another matter: its proof rests on an offer its operator never signed, made after
+the list of recorded offers was drawn up, and it goes on that list.
 
 ## Backdated arms (ruled 2026-11-15: option A, arm manifests)
 
