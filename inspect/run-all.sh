@@ -33,6 +33,7 @@ compile_gate () {
   if grep -E 'undefined variable: (CL-DEPOSITS|COMMON-LISP:)' <<<"$out"; then return 1; fi
   grep -q 'compilation unit' <<<"$out" || grep -q . <<<"$out"
 }
+bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
 echo "== cl-deposits offline gate suite =="
 run_gate compile compile_gate
 lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
