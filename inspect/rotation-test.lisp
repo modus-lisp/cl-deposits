@@ -671,7 +671,7 @@
                                              (list :notice-update (dec "notice") :qb-update (dec "qb"))
                                              (list :uncredited-proof (gethash (if (member kind '("payment" "short") :test #'string=) "payment" "late") kv)
                                                    :records (and (search "-fork" kind)
-                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged") ("late-unsigned-on-a-fork" . "unsigned") ("late-other-amount-on-a-fork" . "other-amount") ("late-backdated-on-a-fork" . "6") ("late-beneath-an-uncounted-arm" . "uncounted")
+                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged") ("late-unsigned-on-a-fork" . "unsigned") ("late-other-amount-on-a-fork" . "other-amount") ("late-backdated-on-a-fork" . "backdated") ("late-beneath-an-uncounted-arm" . "uncounted")
                                                                                                                 ("late-on-a-gapped-fork" . "gapped") ("late-on-a-second-fork" . "second") ("late-on-both-forks" . "both"))
                                                                                                           :test #'string=))
                                                                                               kv)
