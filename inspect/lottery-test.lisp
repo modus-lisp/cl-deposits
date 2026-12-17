@@ -444,7 +444,7 @@
                           (setf (gethash (u:hex->bytes (second w)) pledges) (list (parse-integer (fifth w)) (parse-integer (fourth w)))))
                          ((string= (first w) "case") (push (rest w) cases))
                          ;; an update the accused signed beside its chain: every case again with it added
-                         ((string= (first w) "sibling") (push (cons (second w) (up:decode-update (u:hex->bytes (third w)))) siblings))
+                         ((string= (first w) "sibling") (push (cons (second w) (mapcar (lambda (u) (up:decode-update (u:hex->bytes u))) (uiop:split-string (third w) :separator ","))) siblings))
                          ;; the manifest a case was built from
                          ((string= (first w) "arms")
                           (setf (gethash (second w) arms)
@@ -484,7 +484,7 @@
                                          :prev-hash (up:chain-hash at) :block-height (up:update-block-height at) :block-hash (u:sha256 (hx "01"))
                                          :message (op:encode-operation (list :type :dispute-enter :last-valid-sequence (1- fork) :reason "quorum_expired")))))
            (up:sign-operator u k)
-           (push (cons "a stranger's DisputeEnter one below the fork point" u) siblings))))
+           (push (list "a stranger's DisputeEnter one below the fork point" u) siblings))))
      (let* ((held (reverse updates)) (h (parse-integer (gethash "spend_height" kv)))
             (judge (lambda (c fn)
                      (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third c)))))
@@ -513,10 +513,10 @@
                                 (funcall judge c (lambda (tx) (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views)))
                                 (and (string= (second c) "1") (not (eq fork :open)))))))))))
      (dolist (sib (cons nil (reverse siblings)))
-      (let ((all (if sib (append (reverse updates) (list (cdr sib)) (list (cdr sib))) (reverse updates))))
       (dolist (c (reverse cases))
         (destructuring-bind (name0 verdict hex) c
-         (let* ((name (if sib (format nil "~a, with the sibling ~a" name0 (car sib)) name0))
+         (let* ((h (parse-integer (gethash "spend_height" kv)))
+                (name (if sib (format nil "~a, with the sibling ~a" name0 (car sib)) name0))
                 (tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex))))
                  ;; DEP-03 §Fee ladder: the judge reads the vault rung from the spend's input and its
                  ;; value from that output, as its chain reports it (a pledge line in the vector)
@@ -524,8 +524,11 @@
                  (known (gethash (btx:txin-prev-hash in0) pledges))
                  (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
             (check-equal (format nil "~a: ~:[not excused~;excused~]" name (string= verdict "1"))
-                         (and (nd::read-confiscation-p proto id tx all (parse-integer (gethash "spend_height" kv))) t)
-                         (string= verdict "1"))))))))
+                         ;; as a judge reads them (REBUILT-CONFISCATION-P): from the vault TX spends
+                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault ups tx h) h) t))
+                                             (list (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))))))
+                           (if (eq (first each) (second each)) (first each) :by-the-order))
+                         (string= verdict "1")))))))
     (length siblings)))
 
 (with-gate ("DEP-06 authorised confiscation: the rebuild from public state, against the shared vector")
@@ -552,6 +555,27 @@
 
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
+
+(with-gate ("DEP-06 authorised confiscation: a QuorumBegin the accused signs beside its chain governs nothing")
+  (check-equal "nineteen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 20)
+  ;; the governing QuorumBegin itself, with no spend to read: of every update, and of one branch walked
+  ;; back from an entry.  Only a second whole chain, entered on by as many, needs the spend or a replica.
+  (let* ((ls (uiop:read-file-lines (vector-path "confiscation_strange_quorum.txt"))) (dec (lambda (h) (up:decode-update (hx h))))
+         (ups (loop for l in ls when (uiop:string-prefix-p "update " l) collect (funcall dec (subseq l 7))))
+         (real (find :quorum-begin ups :key #'op:update-type)) (chain (remove-if-not (lambda (u) (equalp (up:update-operator-id u) (up:update-operator-id real))) ups)) (n 0))
+    (flet ((governs (us at) (let ((u (nd::custody-quorum-begin-at (nd::custody-of us) us at))) (and u (up:chain-hash u)))))
+      (dolist (l ls)
+        (when (uiop:string-prefix-p "sibling " l)
+          (destructuring-bind (name us) (rest (uiop:split-string l :separator " "))
+            (let ((late (mapcar dec (uiop:split-string us :separator ","))))
+              (incf n)
+              (unless (string= name "second_chain")
+                (dolist (with (list (append ups late) (append late ups)))
+                  (check-equal (format nil "~a: at the fork point" name) (governs with 6) (up:chain-hash real))
+                  (check-equal (format nil "~a: past it" name) (governs with 9) (up:chain-hash real))))
+              (check-equal (format nil "~a: by our replica" name) (governs (nd::updates-of-held-vault (append ups late) (nd::make-record :history (reverse chain)) 1010) 9) (up:chain-hash real))
+              (check-equal (format nil "~a: of the entry's own branch" name) (governs chain 6) (up:chain-hash real))))))
+      (check-equal "every one" n 19))))
 
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with
@@ -1879,21 +1903,74 @@
     (loop for c across (gethash "cases" v)
           do (let ((name (gethash "name" c)) (us (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" c))))
                (dolist (us (list us (reverse us)))
-                 (let* ((got (nd::dispute-readings us)) (low (car (last got))))
+                 (let* ((tip (gethash "tip" c)) (got (nd::dispute-readings us :tip tip)) (low (car (last got))))
                    (check-equal (format nil "~a: fork points, who may win, what is owed" name)
                                 (loop for r in got when (nd::reading-supported-p r)
                                       collect (list (nd::reading-seq r)
                                                     (sort (loop for u in (nd::reading-updates r)
-                                                                when (eq (op:update-type u) :dispute-armed) collect (u:bytes->hex (up:update-operator-id u)))
+                                                                when (eq (op:update-type u) :dispute-armed) collect (u:bytes->hex (up:update-operator-id u)) into by
+                                                                finally (return (remove-duplicates by :test #'string=)))   ; an appended entry leaves two arms
                                                           #'string<)
                                                     (let ((op (up:update-operator-id (find 0 us :key #'up:update-seq))))
                                                       (floor (lg:total-obligations (lg:replay (remove op (nd::reading-updates r) :key #'up:update-operator-id :test-not #'equalp)))
                                                              1000))))
                                 (loop for r across (gethash "supported" c)
                                       collect (list (gethash "fork_point" r) (sort (coerce (gethash "may_win" r) 'list) #'string<) (gethash "owed_sats" r))))
+                   (flet ((enters (us) (count :dispute-enter us :key #'op:update-type)))
+                     (check-equal (format nil "~a: how many entries count" name) (enters (nd::reading-counted (first got))) (gethash "counted" c))
+                     (let* ((arms (loop for u in (remove-duplicates (sort (remove :dispute-armed (nd::reading-updates (first got)) :key #'op:update-type :test-not #'eq)
+                                                                                 #'< :key #'up:update-seq)
+                                                                           :key #'up:update-operator-id :test #'equalp)
+                                        collect (list (up:update-operator-id u) (up:update-seq u) (up:operator-digest u))))
+                            (named (and arms (first (nd::dispute-readings us :manifest arms :tip tip)))))
+                       (when arms
+                         (check-equal (format nil "~a: the same by a manifest of those who may win" name)
+                                      (list (nd::reading-supported-p named) (nd::reading-seq named) (u:bytes->hex (nd::reading-hash named))
+                                            (enters (nd::reading-counted named)) (enters (nd::reading-updates named)))
+                                      (list (nd::reading-supported-p (first got)) (nd::reading-seq (first got)) (u:bytes->hex (nd::reading-hash (first got)))
+                                            (gethash "counted" c) (length arms))))))
                    (check-equal (format nil "~a: the reading before the rule comes last, at the lowest named" name)
                                 (list (nd::reading-supported-p low) (nd::reading-seq low)) (list nil (gethash "lowest" c)))
                    (check-equal (format nil "~a: entered below its own promise" name)
-                                (and (nd::named-below-own-promise us (first got)) t) (eq t (gethash "below_own_promise" c)))))))))
+                                (and (nd::named-below-own-promise us (first got) :tip tip) t) (eq t (gethash "below_own_promise" c)))))))))
+
+;;; inspect/vectors/cosigned.json: what a quorum cosigned is what DEP-05 asks for that operation at that
+;;; height, whether a judge asks (by the QuorumBegin) or a replica (by its state); shared with
+;;; deposits-rust, which writes it.
+(with-gate ("DEP-05 what a quorum cosigned: every operation, tier and count (shared vector)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "cosigned.json"))))
+         (qb (up:decode-update (u:hex->bytes (gethash "quorum_begin" v)))) (o (op:update-op qb)) (n 0))
+    (loop for c across (gethash "cases" v)
+          do (let* ((u (up:decode-update (u:hex->bytes (gethash "update" c)))) (tip (gethash "tip" c)) (want (eq t (gethash "cosigned" c))))
+               (incf n)
+               (check-equal (format nil "a judge: ~a" (gethash "name" c)) (and (nd::cosigned-on-p u qb (and (integerp tip) tip)) t) want)
+               (unless (integerp tip)     ; a replica reads an update's height at its own tip
+                 (let ((ledger (lg:make-ledger)))
+                   (setf (lg:ledger-quorum-members ledger) (mapcar (lambda (k) (lg::make-quorum-member :pubkey k)) (op:field o :quorum-members))
+                         (lg:ledger-active-ruleset ledger) (op:field o :protocol-version) (lg:ledger-quorum-expiry ledger) (op:field o :quorum-expiry))
+                   (multiple-value-bind (required signers tier alone allowed) (lg:cosign-requirement ledger (op:update-op u) (up:update-block-height u))
+                     (declare (ignore tier alone))
+                     (let ((by (remove-duplicates (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures u)) :test #'equalp)))
+                       (check-equal (format nil "a replica: ~a" (gethash "name" c))
+                                    (and allowed
+                                         (or (zerop required)      ; where none is asked for, nobody looks
+                                             (and (>= (length by) required)
+                                         (every (lambda (k) (member k signers :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp)) by))) t)
+                                    want)))))))
+    (check "every row judged" (> n 180))))
+
+;;; A custodian's first QuorumBegin is cosigned by those it seats, not by the quorum of the operator it won
+;;; the ledger from: second_dispute.json's chain, at its second dispute.
+(with-gate ("a custodian's first quorum is judged by its own members (shared vector)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "second_dispute.json"))))
+         (us (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v)))
+         (hash (up:update-prev-hash (find 17 us :key #'nd::%enter-lvs)))
+         (chain (coerce (loop with out = '() for h = hash then (up:update-prev-hash u)
+                              for u = (find h us :key #'up:chain-hash :test #'equalp)
+                              do (push u out) until (zerop (up:update-seq u)) finally (return out))
+                        'vector))
+         (begins (loop for u across chain when (eq (op:update-type u) :quorum-begin) collect (up:update-seq u))))
+    (check-equal "its QuorumBegins" begins (list 4 13 17))
+    (dolist (from (rest begins)) (check-equal (format nil "stands from ~a to the fork point" from) (nd::stands-through chain hash from) 17))))
 
 (report)

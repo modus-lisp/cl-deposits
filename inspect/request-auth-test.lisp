@@ -71,8 +71,11 @@
            (vouch (lambda (by) (list (list "v" (nd::x-hex (nd:node-pubkey by)))
                                      (list "va" (u:bytes->hex (secp:schnorr-sign (nd::node-priv by)
                                                                                     (u:sha256 (u:ascii->bytes (concatenate 'string "nostr301:" x))) zero))))))
-           (offer (lambda (op) (w:json-object "offer_id" (make-string 64 :initial-element #\2) "deposit_id" (u:bytes->hex dep)
-                                              "operator_id" (nd:node-pubkey-hex op) "funding_address" "tb1qmine" "deadline_block" 1100)))
+           (offer (lambda (op &key (key (nd::node-priv a)) (min 1) (max 1000) (shown max))
+                    (let* ((oid (make-string 64 :initial-element #\2))
+                           (sig (secp:schnorr-sign key (lg:offer-digest id (u:hex->bytes oid) dep "tb1qmine" 1100 min max) zero)))
+                      (w:json-object "offer_id" oid "deposit_id" (u:bytes->hex dep) "operator_id" (nd:node-pubkey-hex op) "funding_address" "tb1qmine"
+                                     "deadline_block" 1100 "min_sats" min "max_sats" shown "operator_signature" (u:bytes->hex sig)))))
            (invoice (w:json-object "payment_hash" (make-string 64 :initial-element #\3) "deposit_id" (u:bytes->hex dep)
                                    "amount_msat" 1000 "invoice" "lnbc1")))
       (loop for (action params) in (list (list "cosign_offer" (funcall offer a)) (list "cosign_invoice" invoice))
@@ -84,6 +87,14 @@
                (check (format nil "~a: they do for the operator" action) (asked a id action params))
                (check "and for the Nostr key it attests" (asked delegate id action params :tags (funcall vouch a))))
       (check "an offer in another operator's name is refused" (null (asked a id "cosign_offer" (funcall offer b))))
+      ;; DEP-10: a key the operator attests may ask, and a leaked one does.  It cannot make an offer.
+      (flet ((refused (label why params)
+               (multiple-value-bind (ok errors) (asked delegate id "cosign_offer" params :tags (funcall vouch a))
+                 (check label (and (null ok) errors (every (lambda (e) (search why e)) errors)) errors))))
+        (refused "the operator's delegate gets no cosignature on an offer it signed itself" "signature on the offer does not verify" (funcall offer a :key (nd::node-priv delegate)))
+        (refused "nor on one whose maximum it raised" "signature on the offer does not verify" (funcall offer a :shown 100000))
+        (refused "nor on one with no signature" "no operator_signature" (let ((o (funcall offer a))) (remhash "operator_signature" o) o))
+        (refused "nor on one that credits nothing" "minimum is above" (funcall offer a :min 1001)))
       ;; end to end
       (let ((rec (nd:find-record a id)))
         (check "make_offer still gets its cosignature"

@@ -522,7 +522,7 @@
     (check-equal "terms cases" 6 n)))
 
 (with-gate ("DEP-20 §8.3 UncreditedOnchainPayment migration evidence: the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()) (chain #'fr:no-chain-view))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()) (chain #'fr:no-chain-view) (lines nil))
     (with-open-file (in (vector-path "migration_proof.txt"))
       (flet ((hob (b) (cdr (assoc b blocks :test #'equalp)))
              (source () (list (up:decode-update (u:hex->bytes (gethash "notice" kv))) (up:decode-update (u:hex->bytes (gethash "qb" kv))))))
@@ -531,7 +531,7 @@
                 do (let ((w (uiop:split-string line :separator " ")))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
-                       ((string= (first w) "output") (setf chain (output-line w #'hob)))
+                       ((string= (first w) "output") (setf chain (output-line w #'hob (and lines chain)) lines t))
                        ((string= (first w) "block") (push (cons (u:hex->bytes (second w)) (parse-integer (third w))) blocks))
                        ((string= (first w) "terms")
                         (check-equal "the receiver's governing service_response_blocks"
@@ -549,7 +549,7 @@
                               (check "the broadcast JSON is migration evidence with no embedding"
                                      (and (fr::e p :proof-update) (null (w:jget (w:parse-json js) "embedding"))))
                               (check-equal "a forged carried service_response_blocks 0 is ignored: rejected"
-                                           (if (fr:verify-proof p :history history :output-in-block chain) "1" "0")
+                                           (if (fr:verify-proof p :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0")
                                            (car (last w))))))
                        ((string= (first w) "proof")
                         (let* ((pu (find (parse-integer (second w)) history :key #'up:update-seq))
@@ -559,7 +559,7 @@
                                                             :confirmed-at-block-hash (car (rassoc 150 blocks))))))
                           (check-equal (format nil "proof hash at ~a" (second w)) (u:bytes->hex (fr:proof-hash proof)) (nth 5 w))
                           (check-equal (format nil "verdict at ~a" (second w))
-                                       (if (fr:verify-proof proof :history history :output-in-block chain) "1" "0") (nth 3 w))))
+                                       (if (fr:verify-proof proof :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0") (nth 3 w))))
                        (t (setf (gethash (first w) kv) (second w))))))))))
 
 (with-gate ("DEP-20 §8.3 (L4): the accept must come from a quorum-backed receiver ledger — the shared vector")
@@ -654,7 +654,7 @@
           (write-string text o))))))
 
 (with-gate ("DEP-06 obligations: offer evidence, payment records, UnhonouredObligation (proof 11) — the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil) (lines nil))
     (with-open-file (in (vector-path "unhonoured_obligation.txt"))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
@@ -669,13 +669,13 @@
                                              (list :notice-update (dec "notice") :qb-update (dec "qb"))
                                              (list :uncredited-proof (gethash (if (member kind '("payment" "short") :test #'string=) "payment" "late") kv)
                                                    :records (and (search "-fork" kind)
-                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged"))
+                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged") ("late-unsigned-on-a-fork" . "unsigned") ("late-other-amount-on-a-fork" . "other-amount"))
                                                                                                           :test #'string=))
                                                                                               kv)
                                                                                              (find 4 history :key #'up:update-seq) (up:update-seq (acquire))))))))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
-                       ((string= (first w) "output") (setf chain (output-line w #'hob)))
+                       ((string= (first w) "output") (setf chain (output-line w #'hob (and lines chain)) lines t))
                        ((string= (first w) "fork") (push (up:decode-update (u:hex->bytes (third w))) (gethash (second w) kv)))
                        ((member (first w) '("payment" "late") :test #'string=) (setf (gethash (first w) kv) (subseq line (1+ (length (first w))))))
                        ((string= (first w) "offer")

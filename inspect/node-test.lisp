@@ -2737,11 +2737,10 @@
       (multiple-value-bind (req offer) (nd:wallet-migrate w src dep 1000000 dst :height *height* :blocks-valid 288)
         (check "the destination's offer is cosigned by a member" (w:jget offer "cosign_signature"))
         (check "and verifies against the DEP-10 digest"
-               (secp:schnorr-verify (up:x-only (u:hex->bytes (w:jget offer "cosigner_pubkey")))
-                                    (nd::offer-cosign-digest dst (u:hex->bytes (w:jget offer "offer_id")) (u:hex->bytes (w:jget offer "deposit_id")) (nd:node-pubkey b)
-                                                             (w:jget offer "funding_address") (w:jget offer "deadline_block")
-                                                             (u:hex->bytes (w:jget offer "cosigner_ledger_hash")))
-                                    (u:hex->bytes (w:jget offer "cosign_signature"))))
+               (multiple-value-bind (terms signature) (nd::offer-terms-digest dst offer (nd:node-pubkey b))
+                 (secp:schnorr-verify (up:x-only (u:hex->bytes (w:jget offer "cosigner_pubkey")))
+                                      (lg:signed-offer-cosign-digest terms (nd:node-pubkey b) signature (u:hex->bytes (w:jget offer "cosigner_ledger_hash")))
+                                      (u:hex->bytes (w:jget offer "cosign_signature")))))
         (check "the exit request expires 6 blocks before the offer's deadline"
                (equal (getf (gethash (u:hex->bytes req) (lg:ledger-pending-exits (nd:record-ledger la))) :expires-at)
                       (- (w:jget offer "deadline_block") 6)))
@@ -2764,7 +2763,7 @@
                          (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w))))
                          (* 1000 (- 1000 (* 2 (+ 9 34)))))))))))
 
-(with-gate ("DEP-10 offer cosign digest: the shared vector (deposits-rust generated)")
+(with-gate ("DEP-10 offer cosign digest of recorded offers: the shared vector (deposits-rust generated)")
   (let ((cur nil) (cases '()))
     (with-open-file (in (vector-path "offer_cosign.txt"))
       (loop for line = (read-line in nil) while line
@@ -2774,7 +2773,7 @@
     (dolist (c cases)
       (flet ((f (k) (cdr (assoc k c :test #'string=))))
         (check-equal (format nil "~a digest" (f "case"))
-                     (u:bytes->hex (nd::offer-cosign-digest (f "ledger") (u:hex->bytes (f "offer")) (u:hex->bytes (f "deposit")) (u:hex->bytes (f "operator"))
+                     (u:bytes->hex (lg:offer-cosign-digest (f "ledger") (u:hex->bytes (f "offer")) (u:hex->bytes (f "deposit")) (u:hex->bytes (f "operator"))
                                                             (f "address") (parse-integer (f "deadline")) (u:hex->bytes (f "member_ledger_hash"))))
                      (f "digest"))))))
 
@@ -2835,10 +2834,14 @@
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (chain (make-hash-table :test #'equalp))
          (cf (lambda (txid vout) (or (gethash (cons txid vout) chain) (list :value-sats 39000 :confirmations 6))))
-         (a (nd:make-node :priv (tk 11111111111111111141) :bus bus :height-fn hf :chain-fn cf :broadcast-fn (lambda (b) b t)))
-         (b (nd:make-node :priv (tk 22222222222222222242) :bus bus :height-fn hf :chain-fn cf :broadcast-fn (lambda (b) b t)))
-         (c (nd:make-node :priv (tk 33333333333333333343) :bus bus :height-fn hf :chain-fn cf))
-         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf :chain-fn cf))
+         (rotation nil)                  ; the source's, once it is on chain: a credit is judged by what it pays
+         (outf (lambda (txid vout block) (declare (ignore block))
+                 (let ((o (and rotation (equalp txid (btx:tx-txid rotation)) (nth vout (coerce (btx:tx-outputs rotation) 'list)))))
+                   (if o (values :paid *height* (btx:txout-script o) (btx:txout-value o)) :absent))))
+         (a (nd:make-node :priv (tk 11111111111111111141) :bus bus :height-fn hf :chain-fn cf :output-in-block outf :broadcast-fn (lambda (b) b t)))
+         (b (nd:make-node :priv (tk 22222222222222222242) :bus bus :height-fn hf :chain-fn cf :output-in-block outf :broadcast-fn (lambda (b) b t)))
+         (c (nd:make-node :priv (tk 33333333333333333343) :bus bus :height-fn hf :chain-fn cf :output-in-block outf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf :chain-fn cf :output-in-block outf))
          (la (nd:open-ledger a :reserves-id "genesis:msrc" :reserves 15600000 :collateral 23400000)) (src (nd:record-id-hex la))
          (lb (nd:open-ledger b :reserves-id "genesis:mdst" :reserves 15600000 :collateral 23400000))
          (w1 (nd:make-wallet :priv (tk 77777777777777777741) :bus bus))
@@ -2855,7 +2858,7 @@
         (setf *height* (+ h0 10))
         (multiple-value-bind (manifest hash total) (nd::dormancy-offer a la)
           (check-equal "the offer lists the small dormant deposit" (mapcar (lambda (e) (getf e :deposit-id)) manifest) (list d1))
-          (let* ((acc (nd::dormancy-accept b lb manifest (u:sha256 (hx "0f")) total))
+          (let* ((acc (nd::dormancy-accept b lb manifest (u:sha256 (hx "0f")) total :source-ledger (u:hex->bytes src)))
                  (accept-hex (up:encode-update acc)))
             (check "the receiver's members cosigned the accept" (>= (length (up:update-cosignatures acc)) 2))
             (let ((rqb (up:encode-update (nd::receiver-governing-quorum-begin a acc)))
@@ -2908,6 +2911,9 @@
                              (op:field o :consumed-notice)
                              (u:sha256 (up:update-message (find :dormancy-notice (reverse (nd:record-history la))
                                                                :key (lambda (x) (op:operation-type (op:decode-operation (up:update-message x))))))))
+                (check-signals "members cosign no credit of a migration our chain does not hold" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
+                (nd::clear-rotation b lb)
+                (setf rotation tx)
                 (nd::dormancy-credit b lb (nd:record-id-hex la))
                 (check "after crediting, the producer accuses no one"
                        (null (fr:uncredited-migration-proof (reverse (nd:record-history la)) (reverse (nd:record-history lb))
@@ -3100,12 +3106,13 @@
 (with-gate ("DEP-06 proof 11: a member disputes the new operator, however it holds the chain")
   ;; The shared proof-11 vector's ledger: member 3 holds it as a replica (the reference's shape)
   ;; or, as cl does after a custody change, as the original chain plus the winner's fork.
-  (let ((kv (make-hash-table :test #'equal)) (history '()))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil))
     (with-open-file (in (vector-path "unhonoured_obligation.txt"))
       (loop for line = (read-line in nil) while line
             unless (or (zerop (length line)) (char= (char line 0) #\#))
               do (let ((w (uiop:split-string line :separator " ")))
-                   (cond ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
+                   (cond ((string= (first w) "output") (setf chain (output-line w (constantly 250) chain)))
+                         ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
                          ((member (first w) '("ledger" "accused" "notice" "qb" "confiscation") :test #'string=)
                           (setf (gethash (first w) kv) (second w)))))))
     (let* ((id (gethash "ledger" kv)) (winner (u:hex->bytes (gethash "accused" kv)))
@@ -3116,7 +3123,7 @@
                                              :acquire-update (u:bytes->hex (up:encode-update acquire))
                                              :confiscation-tx (gethash "confiscation" kv)
                                              :proof-update (u:bytes->hex (up:encode-update (find seq history :key #'up:update-seq)))))))
-           (member-node (lambda () (nd:make-node :priv (tk 3) :bus (bus:make-mock-bus) :height-fn (lambda () 400))))
+           (member-node (lambda () (nd:make-node :priv (tk 3) :bus (bus:make-mock-bus) :height-fn (lambda () 400) :output-in-block chain)))
            (disputed-p (lambda (n)
                          (let* ((f (nd::find-fork n id (nd:node-pubkey n))) (u (and f (first (nd:record-history f)))))
                            (and u (equalp (up:update-operator-id u) (nd:node-pubkey n))
@@ -4156,7 +4163,6 @@
                                          (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
              (parked (lambda (n) (length (gethash id (nd::node-parked-proofs n)))))
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
-             ;; (up to a minute: on a loaded machine ten seconds were not enough, 2026-12-16)
              (settle (lambda (n) (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
@@ -4165,6 +4171,10 @@
         (check-equal "the proof needs the update before its fault" (fr:proof-history-needs proof)
                      (list (cons id tip)))
         (check "on a caught-up replica the proof verifies" (fr:verify-proof proof :history history))
+        ;; A catch-up may end before the call that started it returns: it leaves no entry behind.
+        (let ((n (nd:make-node :priv (tk 44444444444444444483) :bus (bus:make-mock-bus) :height-fn hf)))
+          (dotimes (i 2000) (nd::kick-proof-catch-up n (format nil "~64,'0x" i) 1))
+          (check "2000 catch-ups with nothing to do leave no entry" (funcall settle n)))
         ;; Behind, with no relay to catch up from: parked, not refused.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof)
@@ -4719,28 +4729,39 @@
           ;; DEP-10: a funding address is taken only from an offer a seated member cosigned
           (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
                 (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
-            (flet ((offer (by signed shown &optional (operator op33))
-                     (let ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
-                           (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6)))
-                       (w:json-object "offer_id" (u:bytes->hex offer-id) "operator_id" (u:bytes->hex operator)
-                                      "funding_address" shown "deadline_block" 400
-                                      "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey by))
-                                      "cosigner_ledger_hash" (u:bytes->hex mh)
-                                      "cosign_signature"
-                                      (u:bytes->hex
-                                       (secp:schnorr-sign by (lg:offer-cosign-digest id offer-id (op:deposit-id (nd::wallet-descriptor wal))
-                                                                                         op33 signed 400 mh)
-                                                             (nd::random-aux)))))))
-              (check "an offer a member cosigned is taken" (eq t (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund"))))
-              (check-signals "not with the address swapped after the member signed" error
-                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qthief")))
-              (check-signals "nor one a stranger cosigned" error
-                             (nd::wallet-check-offer wal id (offer (tk 6666666666666666) "bcrt1qthief" "bcrt1qthief")))
-              (check-signals "nor one that names another operator" error
-                             (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund" (up:compressed-pubkey (tk 6666666666666666)))))
-              (check-signals "nor one with no cosignature" error
-                             (nd::wallet-check-offer wal id (w:json-object "operator_id" (u:bytes->hex op33)
-                                                                           "funding_address" "bcrt1qthief" "deadline_block" 400))))))
+            (labels ((offer (by signed shown &key (operator op33) (key (tk #x0101010101010101010101010101010101010101010101010101010101010101)) (min 1) (max 5000) (deadline 400000000)
+                                                  (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal))))
+                       ;; KEY the operator's (the vector's); SIGNED the address both signed, SHOWN the one the answer gives
+                       (let* ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
+                              (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6))
+                              (terms (lg:offer-digest id offer-id deposit signed deadline min max))
+                              (sig (if key (secp:schnorr-sign key terms (nd::random-aux)) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))))
+                         (apply #'w:json-object "offer_id" (u:bytes->hex offer-id) "operator_id" (u:bytes->hex operator) "deposit_id" (u:bytes->hex deposit)
+                                "funding_address" shown "deadline_block" deadline "min_sats" min "max_sats" shown-max
+                                "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey by)) "cosigner_ledger_hash" (u:bytes->hex mh)
+                                "cosign_signature" (u:bytes->hex (secp:schnorr-sign by (if key (lg:signed-offer-cosign-digest terms op33 sig mh)
+                                                                                           (lg:offer-cosign-digest id offer-id deposit op33 signed deadline mh))
+                                                                                    (nd::random-aux)))
+                                (and key (list "operator_signature" (u:bytes->hex sig))))))
+                     (refused (why label offer)
+                       (check (format nil "~a" label)
+                              (handler-case (progn (nd::wallet-check-offer wal id offer :min-sats 1 :max-sats 5000) nil)
+                                (nd:node-error (e) (search why (princ-to-string e)))))))
+              (check "an offer its operator signed and a member cosigned is taken"
+                     (eq t (nd::wallet-check-offer wal id (offer member "bcrt1qfund" "bcrt1qfund") :min-sats 1 :max-sats 5000)))
+              (refused "operator's signature" "not with the address swapped after they signed" (offer member "bcrt1qfund" "bcrt1qthief"))
+              (refused "operator_signature" "nor one the operator did not sign, its member's cosignature good" (offer member "bcrt1qfund" "bcrt1qfund" :key nil))
+              (refused "operator's signature" "nor one signed by another key, the one that answers for the operator included"
+                       (offer member "bcrt1qfund" "bcrt1qfund" :key (tk 6666666666666666)))
+              (refused "operator's signature" "nor with its maximum raised after it was signed" (offer member "bcrt1qfund" "bcrt1qfund" :max 10 :shown-max 5000))
+              (refused "not what was asked" "nor one that credits less than was asked" (offer member "bcrt1qfund" "bcrt1qfund" :max 4999))
+              (refused "not what was asked" "nor one that credits nothing as small as was asked" (offer member "bcrt1qfund" "bcrt1qfund" :min 2))
+              (refused "deadline" "nor one whose deadline has passed" (offer member "bcrt1qfund" "bcrt1qfund" :deadline 1))
+              (refused "another deposit" "nor one for another deposit" (offer member "bcrt1qfund" "bcrt1qfund" :deposit (make-array 16 :element-type '(unsigned-byte 8) :initial-element 9)))
+              (refused "not in the ledger's quorum" "nor one a stranger cosigned" (offer (tk 6666666666666666) "bcrt1qthief" "bcrt1qthief"))
+              (refused "does not name" "nor one that names another operator" (offer member "bcrt1qfund" "bcrt1qfund" :operator (up:compressed-pubkey (tk 6666666666666666))))
+              (refused "no cosignature" "nor one with no cosignature"
+                       (let ((o (offer member "bcrt1qfund" "bcrt1qfund"))) (remhash "cosign_signature" o) o)))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator

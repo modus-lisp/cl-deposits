@@ -23,14 +23,14 @@
            #:exit-dust-msats #:completion-satisfied-p #:fees-due #:spk-type #:dust-floor-sats #:standard-output-p #:*update-seq* #:ledger-reference-feerate #:rotation-feerate #:exit-cost
            #:ledger-dormancy-notice #:dormancy-spin-outs #:dormancy-amount-msats #:deposit-last-signed-activity
            #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:accept-taken-over #:dormancy-offer-entries #:segwit-address-spk
-           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:ledger-expiry-ground-p #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
+           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:ledger-expiry-ground-p #:offer-cosign-digest #:offer-digest #:signed-offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
            #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
-           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
+           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:cosignatures-asked #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
            #:speculate #:fill-balance-commitments #:commitment-targets))
 (in-package #:cl-deposits.ledger)
 
@@ -511,9 +511,22 @@
    UncreditedOnchainPayment with offer evidence against LEDGER whose descriptor hashes to its
    deposit_id and whose offer cosignature is by a member of LEDGER's quorum (DEP-06).")
 
+(defun offer-digest (ledger-id-hex offer-id deposit-id address deadline min-sats max-sats)
+  "DEP-10 offer digest, what the operator signs: ledger_id the hex text, the offer's id (32 bytes) and
+   deposit_id (16 bytes), len(address) one byte, deadline LE32, the range it credits LE64 each."
+  (let ((tag (sha256 (ascii->bytes "deposits/offer/v2"))))
+    (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (octets (length address)) (ascii->bytes address)
+                 (int->le deadline 4) (int->le min-sats 8) (int->le max-sats 8)))))
+
+(defun signed-offer-cosign-digest (offer-digest operator33 operator-signature member-ledger-hash)
+  "DEP-10, what a member signs: the operator's statement (OFFER-DIGEST), its x-only key and its
+   signature, so both signatures name one set of terms."
+  (let ((tag (sha256 (ascii->bytes "deposits/offer_cosign/v2"))))
+    (sha256 (cat tag tag offer-digest (up:x-only operator33) operator-signature member-ledger-hash))))
+
 (defun offer-cosign-digest (ledger-id-hex offer-id deposit-id operator33 address deadline member-ledger-hash)
-  "DEP-10 offer cosign digest: ledger_id the hex text, the offer's deposit_id (16 bytes),
-   len(address) one byte, deadline LE32."
+  "What a member signed before operators signed their offers (2026-12): ledger_id the hex text, the
+   offer's deposit_id (16 bytes), len(address) one byte, deadline LE32.  Read in recorded evidence only."
   (let ((tag (sha256 (ascii->bytes "deposits/offer_cosign"))))
     (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (up:x-only operator33)
                  (octets (length address)) (ascii->bytes address) (int->le deadline 4) member-ledger-hash))))
@@ -573,7 +586,7 @@
                                    what (total-obligations ledger) (ledger-reserves-amount ledger)))))
 
 (defun migration-evidence (ledger notice-bytes qb-bytes)
-  "DEP-20 §8.3 / DEP-06: a source's signed DormancyNotice carrying an accept of LEDGER and the
+  "DEP-20 §8.3 / DEP-06: a source's signed DormancyNotice carrying an accept of LEDGER (or its id) and the
    source QuorumBegin that consumed it (same operator and ledger, later, naming the notice).
    (values notice qb qb-update to-us), TO-US when QB migrates to the accept's signer; or a
    ledger error."
@@ -583,7 +596,7 @@
         (error () (fail :migration-evidence "the source updates do not decode")))
     (let ((acc (and (eq (op:operation-type notice) :dormancy-notice) (op:field notice :dormancy-accept)
                     (ignore-errors (up:decode-update (op:field notice :dormancy-accept))))))
-      (unless (and acc (up:verify-operator-signature nu) (equalp (up:update-ledger-id acc) (ledger-id ledger)))
+      (unless (and acc (up:verify-operator-signature nu) (equalp (up:update-ledger-id acc) (if (ledger-p ledger) (ledger-id ledger) ledger)))
         (fail :migration-evidence "the notice does not carry this ledger's accept"))
       (unless (and (eq (op:operation-type qb) :quorum-begin) (up:verify-operator-signature qu)
                    (equalp (up:update-operator-id qu) (up:update-operator-id nu))
@@ -1435,6 +1448,14 @@
    rotation\"; vector acquisition_quorum.json, expiry_ground)."
   (not (and (null (ledger-quorum-members ledger)) (ledger-quorum-at-fork ledger))))
 
+(defun cosignatures-asked (op n ruleset expiry height)
+  "DEP-05 §Lifecycle: the cosignatures OP needs at HEIGHT of a quorum of N begun under RULESET to last
+   until EXPIRY; NIL when none can be enough (a value-moving operation past expiry).  Whoever asks what
+   a quorum cosigned asks this: a replica by its state, a judge by the QuorumBegin (custody.lisp)."
+  (let ((tier (if (member ruleset +rulesets+ :test #'equal) (lifecycle-tier-at expiry height) :tier0)))
+    (cond ((eq tier :tier0) (majority-threshold n))
+          ((establishment-p op) (establishment-requirement n tier)))))
+
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the
    member list the signatures must come from: the active quorum, or for the
@@ -1448,10 +1469,9 @@
       (return-from cosign-requirement (values 0 '() :tier0 nil t)))
     (let ((tier (if (member (ledger-active-ruleset ledger) +rulesets+ :test #'string=)
                     (lifecycle-tier ledger height)
-                    :tier0)))
-      (cond ((eq tier :tier0) (values (majority-threshold (length signers)) signers tier nil t))
-            ((not (establishment-p op)) (values 0 signers tier nil nil))
-            (t (values (establishment-requirement (length signers) tier) signers tier (eq tier :tier3) t))))))
+                    :tier0))
+          (asked (cosignatures-asked op (length signers) (ledger-active-ruleset ledger) (ledger-quorum-expiry ledger) height)))
+      (values (or asked 0) signers tier (and asked (eq tier :tier3)) (and asked t)))))
 
 (defun establishment-requirement (n tier)
   "DEP-05: the cosignatures, of a quorum of N, an establishment (a QuorumBegin among them)

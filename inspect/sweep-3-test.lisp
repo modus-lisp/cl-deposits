@@ -1,0 +1,204 @@
+;;;; inspect/sweep-3-test.lisp — what one key, or one member, made others believe (sweep 3, 2026-12-16):
+;;;;   1. a stranger's DisputeEnter, DisputeAcquire and copied QuorumBegin made it the custodian of a
+;;;;      ledger its reader held no replica of;
+;;;;   2. a stranger's own notice and QuorumBegin convicted a receiver that had credited its migration;
+;;;;   3. one member's ObligationRecord of such a pair made a confiscation pay it what it invented;
+;;;;   4. members cosigned a MigrationCredit of such a pair.
+(in-package #:cl-deposits.test)
+(load (merge-pathnames "swept-migration-test.lisp" (or *load-truename* *default-pathname-defaults*)))
+
+(defparameter *liar* (w:even-y-privkey (tk 4242424242)) "The key of somebody with no seat and no ledger.")
+(defun liar-pub () (up:compressed-pubkey *liar*))
+(defun by-key (priv id seq prev o &key (height 1))
+  (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey priv) :ledger-id id :seq seq :prev-hash prev :block-height height
+                                  :block-hash (w-block height) :message (op:encode-operation o))))
+    (up:sign-operator u priv) u))
+(defun liar-entry (msats) (let ((d (format nil "pk(~a)" (u:bytes->hex (liar-pub))))) (list :deposit-id (op:deposit-id d) :amount msats :fees (op:make-fees) :descriptor d)))
+
+(defun forged-pair (accept to manifest txid vout &key (priv *liar*) (id (u:sha256 (hx "babe"))) (offered manifest) premium
+                                                      (hash (op:field (op:update-op accept) :manifest-hash)) (vault 0) (migrated-to to))
+  "A notice carrying ACCEPT and the QuorumBegin that consumed it, signed by PRIV on a ledger nobody has."
+  (let* ((n (by-key priv id 1 (u:sha256 (hx "01"))
+                    (append (list :type :dormancy-notice :rotation-height 5 :migration-receiver to :manifest-hash hash
+                                  :migration-manifest offered :dormancy-accept (up:encode-update accept))
+                            (and premium (list :premium premium)))))
+         (q (by-key priv id 2 (u:sha256 (hx "02"))
+                    (append (list :type :quorum-begin :reserves-id "bcrt1qx" :spending-txid txid :new-outpoint-txid txid :new-outpoint-vout vault
+                                  :amount 0 :collateral-amount 0 :quorum-expiry 9000 :ledger-hash id :quorum-members (list (up:compressed-pubkey (tk 5151)))
+                                  :consumed-notice (u:sha256 (up:update-message n)))
+                            (and manifest (list :migration-manifest manifest :migration-receiver migrated-to :migration-vout vout))))))
+    (list n q)))
+
+(defun pair-of (w sl)
+  "The notice and QuorumBegin of SL's latest migration, off its own ledger."
+  (declare (ignore w))
+  (multiple-value-bind (qu nu) (fr:latest-migration (reverse (nd:record-history sl))) (list nu qu)))
+
+(defun base-vault (la) (let ((o (op:update-op (nd::record-latest la :quorum-begin)))) (list (op:field o :new-outpoint-txid) (op:field o :new-outpoint-vout))))
+(defun paid-to (tx spk) (loop for o in (btx:tx-outputs tx) when (equalp (btx:txout-script o) spk) sum (btx:txout-value o)))
+(defun k-spk (e) (lg:pk-key-path-spk (getf e :descriptor)))
+
+(with-gate ("a stranger's custody change moves no ledger its reader holds no replica of")
+  (multiple-value-bind (w a ms la) (offer-world "s3-chain")
+    (declare (ignore ms))
+    (let* ((reader (add-outsider w 50)) (id (w-id w)) (me (liar-pub)) (want (mapcar #'up:chain-hash (reverse (nd:record-history la))))
+           (tip (nd::tip la)) (seq (lg:ledger-sequence (nd:record-ledger la)))
+           (enter (by-key *liar* (hx id) (1+ seq) (up:chain-hash (nd::record-update-at la seq)) (list :type :dispute-enter :last-valid-sequence seq :reason "x") :height *height*))
+           (acquire (by-key *liar* (hx id) (+ 2 seq) (up:chain-hash enter) (list :type :dispute-acquire :new-custodian me :claim-txid (u:sha256 (hx "c1")) :new-reserves-address "bcrt1qx") :height *height*))
+           (begin (by-key *liar* (hx id) (+ 3 seq) (up:chain-hash acquire) (op:update-op (nd::record-latest la :quorum-begin)) :height *height*)))
+      (declare (ignorable tip a))
+      (check "its reader has no replica" (null (nd:find-record reader id)))
+      (dolist (u (list enter acquire begin)) (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair *liar*) u)))
+      (check "the custodian's updates, as published, are the stranger's" (equalp me (nd::custody-operator (nd::custody-of (nd::ledger-updates-from-relays reader id)))))
+      (check-equal "the chain read is the operator's" (mapcar #'up:chain-hash (nd::relay-chain reader id)) want)
+      (check-equal "whichever way round" (mapcar #'up:chain-hash (nd::chain-proved-by reader id (reverse (nd::ledger-updates-from-relays reader id)))) want))))
+
+(defun migration-proof (la a pair h)
+  (list :type :uncredited-onchain-payment :accused (nd:node-pubkey-hex a) :ledger-id (nd:record-id-hex la)
+        :evidence (list :source-notice-update (u:bytes->hex (up:encode-update (first pair))) :source-qb-update (u:bytes->hex (up:encode-update (second pair)))
+                        :proof-update (u:bytes->hex (up:encode-update (nd::record-latest la :onchain-credit))) :confirmed-at-block-hash (w-block h))))
+(defun verdict (n la proof) (multiple-value-list (nd::verify-proof-here n proof :history (reverse (nd:record-history la)))))
+(defun disputing-p (n w) (and (nd:find-fork n (w-id w) (nd:node-pubkey n)) t))
+
+(with-gate ("a receiver is convicted on its source's own chain, and by nobody else's notice")
+  (multiple-value-bind (w a ms la) (offer-world "s3-proof")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (multiple-value-bind (dep txid vout) (migrate w s sl ms a la)
+        (declare (ignore dep vout))
+        (let* ((acc (nd::record-latest la :dormancy-accept)) (ao (op:update-op acc)) (to (nd:node-pubkey a)) (real (pair-of w sl)) (h (second (gethash txid (w-txs w))))
+               (manifest (op:field (op:update-op (first real)) :migration-manifest)) (spk (op:field ao :exit-address)) (m (first ms)) (judge (add-outsider w 50))
+               (own (w-fund w (hx "bad1") 400 spk)) (h1 (second (gethash own (w-txs w)))) (src (op:field ao :source-ledger-id)))
+          (mine w 80)
+          (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+          ;; not yet credited: the real pair convicts, and each other one is refused for its own reason
+          (check "the migration left uncredited convicts" (first (verdict m la (migration-proof la a real h))))
+          (loop for (name why pair hh) in
+                (list (list "a ledger of the stranger's" "not of the source ledger" (forged-pair acc to (list (liar-entry 400000)) own 0) h1)
+                      (list "the accept's source, with a manifest of its own" "manifest" (forged-pair acc to (list (liar-entry 400000)) own 0 :id src) h1)
+                      (list "the accepted manifest offered, another entry migrated" "does not list" (forged-pair acc to (list (liar-entry 400000)) own 0 :id src :offered manifest) h1)
+                      (list "the accepted manifest, and no vault of its own" "pay the vault" (forged-pair acc to manifest own 0 :id src) h1)
+                      (list "the real migration's output, signed for again" "pay the vault" (forged-pair acc to manifest txid (op:field (op:update-op (second real)) :migration-vout) :id src) h))
+                do (let ((v (verdict m la (migration-proof la a pair hh))))
+                     (check (format nil "~a: refused (~a)" name (second v)) (and (null (first v)) (null (third v)) (search why (second v))))))
+          ;; the source's ledger withheld from the relays: no verdict yet, until somebody brings its chain
+          (let* ((proof (migration-proof la a real h)) (chain (map 'vector (lambda (u) (u:bytes->hex (up:encode-update u))) (reverse (nd:record-history sl))))
+                 (with (lambda (c) (let ((p (copy-tree proof))) (setf (getf p :evidence) (append (getf p :evidence) (list :source-chain c))) p))) (sid (nd:record-id-hex sl)))
+            (sb-int:encapsulate 'nd::ledger-updates-from-relays 'withheld (lambda (f n id &rest r) (unless (string= id sid) (apply f n id r))))
+            (unwind-protect
+                 (progn
+                   (check "withheld: not judged yet" (eq :unknown (third (verdict judge la proof))))
+                   (check "the chain brought beside it: convicted" (first (verdict judge la (funcall with chain))))
+                   (check "and through its JSON" (first (verdict judge la (fr:json->proof (w:parse-json (w:json (fr:proof->json (funcall with chain))))))))
+                   (check "as the watcher of the source attaches it" (first (verdict judge la (fr:with-source-chain proof (reverse (nd:record-history sl))))))
+                   (check "one too long for an event is left out" (let ((fr::*carried-chain-hex* 100)) (eq proof (fr:with-source-chain proof (reverse (nd:record-history sl))))))
+                   (check "it is no part of the proof's hash" (equalp (fr:proof-hash proof) (fr:proof-hash (funcall with chain))))
+                   (check "a chain cut short of the migration: not yet" (eq :unknown (third (verdict judge la (funcall with (subseq chain 0 (- (length chain) 1)))))))
+                   (check "one without its LedgerOpen: not yet" (eq :unknown (third (verdict judge la (funcall with (subseq chain 1))))))
+                   (check "one of junk" (null (first (verdict judge la (funcall with (vector "00")))))))
+              (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'withheld)))
+          ;; credited, nothing convicts and no member moves
+          (nd::dormancy-credit a la (nd:record-id-hex sl))
+          (mine w 80)
+          (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f2")))
+          (check "credited: the real pair convicts nobody" (null (first (verdict m la (migration-proof la a real h)))))
+          (nd::dispatch-fraud m (migration-proof la a (forged-pair acc to (list (liar-entry 400000)) own 0) h1))
+          (check "no member disputes on a stranger's" (not (disputing-p m w))))))))
+
+(with-gate ("members cosign a MigrationCredit only of the migration its source's chain records")
+  (multiple-value-bind (w a ms la) (offer-world "s3-credit")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (migrate w s sl ms a la)
+      (let* ((acc (nd::record-latest la :dormancy-accept)) (ao (op:update-op acc)) (to (nd:node-pubkey a)) (own (w-fund w (hx "bad1") 400 (op:field ao :exit-address))) (src (op:field ao :source-ledger-id)))
+        (flet ((credit (pair) (handler-case (progn (nd:append-operation a la (list :type :migration-credit :source-notice-update (up:encode-update (first pair)) :source-qb-update (up:encode-update (second pair)))) t)
+                                (error () (nd::clear-rotation a la) nil))))
+          (check "invented deposits" (not (credit (forged-pair acc to (list (liar-entry 400000)) own 0))))
+          (check "invented deposits, under the source's id" (not (credit (forged-pair acc to (list (liar-entry 400000)) own 0 :id src))))
+          (check "an end to the accept with nothing credited" (not (credit (forged-pair acc to nil own 0))))
+          (check "the same under the source's id" (not (credit (forged-pair acc to nil own 0 :id src))))
+          (check "the real one" (credit (pair-of w sl))))))))
+
+(defun confiscate-with (name records &key (real t) (msats 420000))
+  "A world whose ledger has accepted a migration, REAL when its source made it, and is confiscated with
+   RECORDS on the members' forks: of (accept to real-pair vault-spk world) the pairs each member records,
+   by position.  (values world confiscation real-entry members)."
+  (multiple-value-bind (w a ms la) (offer-world name)
+    (know-pledges w)
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (let (entry)
+        (if real
+            (progn (migrate w s sl ms a la :msats msats) (setf entry (first (op:field (op:update-op (second (pair-of w sl))) :migration-manifest))))
+            (let ((m (list (list :deposit-id (op:deposit-id "pk(x)") :amount 400000 :fees (op:make-fees) :descriptor "pk(x)"))))
+              (nd::dormancy-accept a la m (u:sha256 (hx "0f")) 400000 :source-ledger (u:sha256 (hx "50")))))
+        (let* ((acc (nd::record-latest la :dormancy-accept)) (vault (base-vault la))
+               (pairs (funcall records acc (nd:node-pubkey a) (and real (pair-of w sl)) (op:field (op:update-op acc) :exit-address) w)))
+          (sb-int:encapsulate 'nd::record-obligations 'theirs
+                              (lambda (f node fork) (declare (ignore f))
+                                (dolist (p (nth (or (position node ms) 99) pairs))
+                                  (nd::commit-update node fork (nd::new-update node fork (list :type :obligation-record :source-notice-update (up:encode-update (first p))
+                                                                                               :source-qb-update (up:encode-update (second p))))))))
+          (unwind-protect (progn (lapse-and-arm w ms) (second-winner w ms))
+            (sb-int:unencapsulate 'nd::record-obligations 'theirs))
+          (values w (apply #'spender-of w vault) entry ms acc))))))
+
+(with-gate ("a confiscation pays no migration one member invented")
+  (multiple-value-bind (w tx) (confiscate-with "s3-inv" (lambda (acc to real spk w) (declare (ignore real))
+                                                          (list (list (forged-pair acc to (list (liar-entry 9000000)) (w-fund w (hx "bad1") 400 spk) 0))))
+                                               :real nil)
+    (declare (ignore w))
+    (check "it confirmed" tx)
+    (check-equal "the liar is paid" (and tx (paid-to tx (k-spk (liar-entry 1)))) 0)
+    (check-equal "and nothing of its was swept" (and tx (length (btx:tx-inputs tx))) 1)))
+
+(with-gate ("an honest member's record of the real migration is paid, whatever stands beside it")
+  (dolist (c (list (list "alone" (lambda (acc to real spk w) (declare (ignore acc to spk w)) (list (list real))))
+                   (list "recorded by all" (lambda (acc to real spk w) (declare (ignore acc to spk w)) (list (list real) (list real) (list real))))
+                   (list "recorded twice by one" (lambda (acc to real spk w) (declare (ignore acc to spk w)) (list (list real real))))
+                   (list "beside invented ones"
+                         (lambda (acc to real spk w)
+                           (let* ((qo (op:update-op (second real))) (m (op:field qo :migration-manifest)) (src (up:update-ledger-id (second real)))
+                                  (bad (list (forged-pair acc to (list (liar-entry 9000000)) (w-fund w (hx "bad1") 400 spk) 0)
+                                             ;; the real output, signed for again with another amount
+                                             (forged-pair acc to (list (list* :amount 419000 (loop for (k v) on (first m) by #'cddr unless (eq k :amount) append (list k v))))
+                                                          (op:field qo :new-outpoint-txid) (op:field qo :migration-vout) :id src)
+                                             (forged-pair acc to m (op:field qo :new-outpoint-txid) (op:field qo :migration-vout) :id src)
+                                             ;; an output the vault cannot spend, and one that is on no chain
+                                             (forged-pair acc to m (w-fund w (hx "bad2") 420 (k-spk (liar-entry 1))) 0 :id src)
+                                             (forged-pair acc to m (u:sha256 (hx "dead")) 0 :id src))))
+                             (list bad (list real) (reverse bad)))))))
+    (multiple-value-bind (w tx e) (confiscate-with (format nil "s3-~a" (substitute #\- #\Space (first c))) (second c))
+      (declare (ignore w))
+      (check (format nil "~a: it confirmed" (first c)) tx)
+      (when tx
+        (check-equal "  the deposit is paid, once" (loop for o in (btx:tx-outputs tx) when (equalp (btx:txout-script o) (k-spk e)) collect (btx:txout-value o)) (list (nth-value 1 (lg:owed-spk-sats e))))
+        (check-equal "  the migration's output was swept" (length (btx:tx-inputs tx)) 2)
+        (check-equal "  nobody else is" (paid-to tx (k-spk (liar-entry 1))) 0)))))
+
+
+(with-gate ("a seated member's offer names a payment between strangers")
+  ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address
+  ;; was paid: not that the operator made the offer, nor that anyone paid the operator.  The operator's
+  ;; own signature is missing (DEP-10; docs/RULINGS.md 3).
+  (multiple-value-bind (w a ms la) (offer-world "s3-offer")
+    (let* ((m (first ms)) (payee (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 777777))))) (txid (w-fund w (hx "ee01") 9000 payee)))
+      (incf *height*) (setf (second (gethash txid (w-txs w))) *height*)
+      (let* ((block (w-block *height*)) (desc (getf (liar-entry 1) :descriptor)) (address (cl-consensus.encoding:segwit-encode "bcrt" 1 (subseq payee 2)))
+             (offer-id (u:sha256 (hx "0ff3"))) (hash (u:sha256 (hx "11"))) (deadline (+ *height* 144))
+             (sig (secp256k1-fast.schnorr:schnorr-sign (nd::node-priv m) (lg:offer-cosign-digest (w-id w) offer-id (op:deposit-id desc) (nd:node-pubkey a) address deadline hash)))
+             (offer (w:json-object "offer_id" (u:bytes->hex offer-id) "deposit_id" (u:bytes->hex (op:deposit-id desc)) "operator_id" (nd:node-pubkey-hex a) "funding_address" address
+                                   "deadline_block" deadline "cosigner_pubkey" (nd:node-pubkey-hex m) "cosigner_ledger_hash" (u:bytes->hex hash) "cosign_signature" (u:bytes->hex sig))))
+        (mine w 80)
+        (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+        (let ((proof (offer-proof w offer desc txid block 9000)) (vault (base-vault la)))
+          (nd::broadcast-fraud m proof)
+          (dolist (x ms) (nd::dispatch-fraud x proof))
+          (check "no member disputes the honest operator" (notany (lambda (x) (disputing-p x w)) ms))
+          (dolist (x ms) (nd:drive-disputes x))
+          (mine w 1)
+          (when (nd:find-fork m (w-id w) (nd:node-pubkey m))
+            (setf *height* (max *height* (1+ (nd:dispute-arm-closes m (nd:find-record m (w-id w))))))
+            (second-winner w ms))
+          (let ((tx (apply #'spender-of w vault)))
+            (check "its vault pays the liar nothing" (or (null tx) (zerop (paid-to tx (k-spk (liar-entry 1))))))))))))
