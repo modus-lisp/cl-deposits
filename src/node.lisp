@@ -7928,7 +7928,7 @@
    rotation_order::dispute_scope.  Vectors inspect/vectors/enter_after_yield.txt, second_dispute.json.
    OF, a QuorumBegin's sequence: the dispute of that one, of the entries it governs and no others
    (an entry naming a later sequence does not move it to another; NAMED-DISPUTE)."
-  (let* ((custody (custody-of updates))
+  (let* ((updates (cosigned-updates updates)) (custody (custody-of updates))
          (enters (and custody
                       (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-enter)
                                                       (custody-disputant-p custody u)
@@ -8010,7 +8010,7 @@
    (DISPUTE-SCOPE), what the shape and the accused are read from: a manifest chooses its arms,
    never whose proofs count.  Signals when it names an arm not held, or one whose chain reaches no
    entry, or arms whose entries fall under different QuorumBegins."
-  (let ((custody (or (custody-of updates) (fail "no LedgerOpen for this ledger"))) (named '()) (q nil))
+  (let* ((updates (cosigned-updates updates :tip closes)) (custody (or (custody-of updates) (fail "no LedgerOpen for this ledger"))) (named '()) (q nil))
     (when (null manifest) (fail "empty manifest"))
     (dolist (m manifest)
       (let ((arm (named-arm updates m)) (label (format nil "~a/~a" (%armer-label (first m)) (second m))))
@@ -9383,6 +9383,19 @@
 (defparameter *rebuilt-miss-seconds* 60
   "A rebuild that missed is not tried again (nor the ledger fetched from the relay again) for this long.")
 
+(defun rebuilds-p (node id-hex tx updates spend-height)
+  "TX rebuilds from UPDATES, as UPDATES-OF-SPENT-VAULT leaves them, with no manifest.
+   The current dispute (DISPUTE-SCOPE) first.  A confiscation built before that rule, over every
+   DisputeEnter a disputant ever made, is excused too: that reading only ever excuses more,
+   never convicts more, so it holds under every ruleset (DEP-18)."
+  (let ((scoped (dispute-scope updates)))
+    (or (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
+          (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
+        ;; no confiscation of a ledger that had changed hands was built under that reading
+        (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
+             (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
+               (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))))))
+
 (defun rebuilt-confiscation-p (node id-hex tx &key spend-height updates updates-fn)
   "DEP-06: TX (a spend of ID-HEX's vault, confirmed at SPEND-HEIGHT) is the confiscation the
    rules build from public state.  UPDATES (or what UPDATES-FN returns, called only when needed)
@@ -9398,8 +9411,7 @@
     (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
-           (updates (let ((in (first (coerce (btx:tx-inputs tx) 'list))) (settled (settled-updates updates (acquire-judge node))))
-                      (if in (updates-as-of-vault settled (btx:txin-prev-hash in) (btx:txin-prev-index in)) settled)))
+           (updates (updates-of-spent-vault (settled-updates updates (acquire-judge node)) tx (or spend-height (height node))))
            (disputes (count-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed :obligation-record)))
                                updates))
            (miss (gethash txid *rebuilt-misses*)))
@@ -9409,17 +9421,7 @@
       ;; unchanged update count, never retried it: a judge holding the answer let its challenge
       ;; lapse into false proofs (regtest confiscation-answer, 2026-11-04).
       (declare (ignorable miss disputes))
-      ;; The current dispute (DISPUTE-SCOPE) first.  A confiscation built before that rule, over every
-      ;; DisputeEnter a disputant ever made, is excused too: that reading only ever excuses more,
-      ;; never convicts more, so it holds under every ruleset (DEP-18).
-      (let* ((scoped (dispute-scope updates))
-             (verdict (or (manifest-confiscation-p node id-hex tx updates spend-height)
-                          (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
-                            (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
-                          ;; no confiscation of a ledger that had changed hands was built under that reading
-                          (and (/= (length scoped) (length updates)) (not (custody-changed-p (custody-of updates)))
-                               (let ((view (ignore-errors (dispute-view node id-hex updates :confiscated-at spend-height :every-enter t))))
-                                 (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))))))
+      (let ((verdict (or (manifest-confiscation-p node id-hex tx updates spend-height) (rebuilds-p node id-hex tx updates spend-height))))
         ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
         (if verdict
             (progn (bt:with-lock-held (*rebuilt-confiscations-lock*) (setf (gethash txid *rebuilt-confiscations*) t))
@@ -9458,7 +9460,7 @@
     (if (and held (equalp (car held) stamp))
         (cdr held)
         (let ((view (or (ignore-errors (named-view node id-hex (dispute-updates-held node id-hex) manifest))
-                        (named-view node id-hex (ledger-updates-from-relays node id-hex) manifest))))
+                        (named-view node id-hex (updates-of-held-vault (ledger-updates-from-relays node id-hex) (find-record node id-hex) (height node)) manifest))))
           (setf (node-adversary view) (node-adversary node))
           (when (> (hash-table-count *named-views*) 16) (clrhash *named-views*))
           (setf (gethash key *named-views*) (cons stamp view))
