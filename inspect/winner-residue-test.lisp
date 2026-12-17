@@ -221,10 +221,11 @@
     (drive-all w 8)
     (setf (getf (nd::node-adversary win) :withhold-residue) nil)
     (let* ((b (base win w)) (l (nd:record-ledger b)) (id (u:sha256 (hx "0ffe"))) (desc (format nil "pk(~a)" (u:bytes->hex (up:compressed-pubkey (tk 77))))) (height (nd::height win))
+           (spk (lot:key-path-spk (up:x-only (nd:node-pubkey win)))) (address (cl-consensus.encoding:segwit-encode "tb" 1 (subseq spk 2)))
            (acq (nd::record-latest b :dispute-acquire)) (room (- (lg:ledger-reserves-amount l) (lg:total-obligations l))))
       (check "its reserves hold the residue and the slack beside what it owes" (>= room (+ 300000 nd::*repeat-credit-slack-msat*)))
       (setf (gethash id (nd::record-offers b))
-            (list :offer-id id :descriptor desc :deposit-id (op:deposit-id desc) :address "bcrt1qoffer" :spk (hx "5120")
+            (list :offer-id id :descriptor desc :deposit-id (op:deposit-id desc) :address address :spk spk
                   :deadline (+ height 100) :min 1 :max 1 :status :open :created height))
       (let ((seq (lg:ledger-sequence l)))
         (check-signals "paid before the acquire: not yet" nd:node-error
@@ -233,8 +234,8 @@
       ;; a later payment past what the offer holds gets what the residue and the slack leave
       (setf (getf (gethash id (nd::record-offers b)) :max) 100000000)
       (check-equal "paid after it: the room beside the residue and the slack"
-                   (nd::credit-offer-output win b id (u:sha256 (hx "0b")) 0 100000000 height) (- room 300000 nd::*repeat-credit-slack-msat*))
-      (check-equal "then 1 msat of the slack" (nd::credit-offer-output win b id (u:sha256 (hx "0c")) 0 5000 height) 1)
+                   (nd::credit-offer-output win b id (w-fund w (hx "0b") 100000000 spk) 0 100000000 height) (- room 300000 nd::*repeat-credit-slack-msat*))
+      (check-equal "then 1 msat of the slack" (nd::credit-offer-output win b id (w-fund w (hx "0c") 5000 spk) 0 5000 height) 1)
       (nd::drive-residue win b)
       (check-equal "and the residue is credited whole" (nd::accepted-msats win b) 0)
       (check "in an OnchainCredit of 300000 msats"

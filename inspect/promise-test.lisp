@@ -51,8 +51,8 @@
                      (refused "open for 100000 blocks, the most is 1008"
                               (lambda () (nd:wallet-make-offer stranger id 15000 :min-sats 1 :blocks-valid 100000)))
                      nil)
-        (check-equal "asked again for a day, it is refused for its size (all but the sat of slack no promise may take)"
-                     (refused "do not hold as much" (lambda () (nd:wallet-make-offer stranger id 14999 :min-sats 1 :blocks-valid 144)))
+        (check-equal "asked again for a day, it is refused for its size (all but the 1000 sats of slack no promise may take)"
+                     (refused "do not hold as much" (lambda () (nd:wallet-make-offer stranger id 14000 :min-sats 1 :blocks-valid 144)))
                      nil)
         (check "a stranger is given half the room" (nd:wallet-make-offer stranger id 7500 :min-sats 1 :blocks-valid 144))
         (check-equal "and a second key gets nothing more"
@@ -71,8 +71,8 @@
         (check-equal "what is promised is what was given" (nd::promised-msats a la) 8100000)
         ;; The operator's own credit leaves promised room alone.
         (check-signals "the operator's own credit does not take promised room" nd:node-error
-          (nd::check-direct-credit-room a la 6899001))
-        (check "and may take the rest" (null (nd::check-direct-credit-room a la 6899000)))
+          (nd::check-direct-credit-room a la 5900001))
+        (check "and may take the rest" (null (nd::check-direct-credit-room a la 5900000)))
         ;; Only the deadline ends an offer: one we hold completed still holds its room.
         (let ((offer (loop for o being the hash-values of (nd::record-offers la) return o)))
           (setf (getf (gethash (getf offer :offer-id) (nd::record-offers la)) :status) :completed)

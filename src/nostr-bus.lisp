@@ -38,10 +38,11 @@
 
 (defmethod bus:bus-fetch ((bus nostr-bus) filter)
   ;; FETCH-EVENTS returns what it has when its time is up and does not say so.  It returns early
-  ;; only when every relay has finished, so the time it took tells the two apart.
-  (let* ((start (get-internal-real-time))
+  ;; only when every relay has finished, so the time it took tells the two apart; and at once, with
+  ;; nothing, when none is connected, which is no answer either.
+  (let* ((start (get-internal-real-time)) (up (bus-ready-p bus))
          (events (reverse (pool:fetch-events (nostr-bus-pool bus) filter :timeout bus:*fetch-timeout*))))
-    (if (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second))
+    (if (or (not up) (not (bus-ready-p bus)) (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second)))
         (values events :cut)
         events)))
 

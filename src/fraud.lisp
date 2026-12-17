@@ -722,6 +722,32 @@
     (let ((vs (loop for m in members for v = (gethash m declared) when v collect v)))
       (if vs (reduce #'max vs) +default-service-response-blocks+))))
 
+;;; DEP-10 §Depth.  A payment is credited once it is so many confirmations deep, so evidence that it
+;;; was not credited must leave the operator that wait: a ledger whose terms are shorter than the depth
+;;; convicted an operator that did as it must.
+
+(defun network-deposit-depth (network)
+  "Confirmations an on-chain payment needs before it is credited, and before its credit is cosigned:
+   DEP-03's of a vault (6 on mainnet, 1 on regtest, 3 on every other test network)."
+  (cond ((member network '("mainnet" "bitcoin" "main") :test #'string-equal) 6)
+        ((string-equal network "regtest") 1)
+        (t 3)))
+
+(defun address-deposit-depth (address)
+  "NETWORK-DEPOSIT-DEPTH of the network ADDRESS, a segwit address, is on."
+  (flet ((on (hrp) (eql 0 (search hrp address))))
+    (network-deposit-depth (cond ((on "bcrt1") "regtest") ((on "bc1") "mainnet") (t "signet")))))
+
+(defconstant +credit-margin-blocks+ 6
+  "Blocks an operator has at least to credit a payment once it is deep enough: as many as a
+   cosigner's tip may lag or lead the update it signs (DEP-02).")
+
+(defun credit-terms (terms depth)
+  "DEP-06 §The payment: the blocks after its confirming block that an offer's payment must be credited
+   within, on a ledger whose governing service_response_blocks is TERMS: those, but never fewer than
+   the DEPTH it is credited at and +CREDIT-MARGIN-BLOCKS+."
+  (max terms (+ depth +credit-margin-blocks+)))
+
 ;;; DEP-06 §The payment, §The cosigner.  An uncredited payment is the one fault whose evidence is not
 ;;; the accused's own signature, so whoever sends it may have made all of it up: the payment is read
 ;;; from our own chain, and its offer counts only when one of the accused's own quorum signed it.
@@ -1023,9 +1049,10 @@
    cosigned it (CHECK-OFFER-SIGNATURES); its descriptor hashes to its deposit_id; the output TXID:VOUT
    is in the named block of our chain, pays the offer's address the stated amount, no less than the
    offer's minimum, and confirmed by the offer's deadline; the accused
-   signed PROOF-SEQUENCE at least the ledger's governing service_response_blocks later (its own
-   terms; the carried required_confirmations is ignored, or a forger lowers it to frame an honest
-   operator); and no OnchainCredit of the payment at or before it.  HISTORY is the ledger's own chain
+   signed PROOF-SEQUENCE at least CREDIT-TERMS blocks later (the ledger's governing
+   service_response_blocks, or the depth a payment is credited at and a margin where that is more; the
+   carried required_confirmations is ignored, or a forger lowers it to frame an honest operator); and
+   no OnchainCredit of the payment at or before it.  HISTORY is the ledger's own chain
    from sequence 0."
   (handler-case
       (let* ((deposit (offer-deposit-id proof))
@@ -1044,7 +1071,7 @@
         (check-cosigner history proof cosigner pu)
         (when (onchain-credited-p history seq txid vout) (error "the payment was credited: not fraud"))
         (let ((ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
-              (srb (governing-service-response-blocks history seq)))
+              (srb (credit-terms (governing-service-response-blocks history seq) (address-deposit-depth (e proof :funding-address)))))
           (multiple-value-bind (confirmed paid-spk sats) (chain-payment output-in-block txid vout block-hash (max 0 (- ph srb)))
             (unless (equalp paid-spk spk) (error "the payment does not pay the offer's address"))
             (unless (eql sats (e proof :amount-sats)) (error "the payment is ~a sats, not the ~a the proof states" sats (e proof :amount-sats)))
@@ -1052,7 +1079,7 @@
             (when (> confirmed (e proof :deadline-block))
               (error "the payment confirmed at ~a, after the offer's deadline ~a" confirmed (e proof :deadline-block)))
             (when (< (- ph confirmed) srb)
-              (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment confirmed" srb))
+              (error "the proof update is fewer than ~a blocks (what the ledger has to credit it in) after the payment confirmed" srb))
             ;; seated by the time of the payment: no offer precedes its signer
             (check-cosigner history proof cosigner pu confirmed)
             (values sats nil))))
