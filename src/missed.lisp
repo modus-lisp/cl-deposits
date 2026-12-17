@@ -99,12 +99,12 @@
   "Members asked by name whom only a QuorumBegin read in a flood seats: any member can sign one that names as many
    as it likes.  Those our replica knows are asked first.")
 
-(defun read-whole-ledger (node id-hex take window &optional parties)
+(defun read-whole-ledger (node id-hex take window &optional authors)
   "Call TAKE on the updates the relays hold of ID-HEX, those tagged WINDOW if given; whether they finished.  When
    there is more than *LEDGER-PAGES* of them, or a second more than a page, on what the ledger's parties
    published by their names, of a whole ledger what a dispute or a rotation is read from: nobody's flood hides
-   another's.  A party's own hides only its own, and holds off nobody.  PARTIES are asked besides those our replica
-   names."
+   another's.  A party's own hides only its own, and holds off nobody.  AUTHORS: only what
+   they published, whom no stranger can crowd out; or, :ANYONE, the newest few pages of everybody's."
   (let ((bus (handler-bind ((error (lambda (e) (declare (ignore e)) (setf *cut-read* t)))) (relay-bus node id-hex)))
         (d (cons "d" (list (tag-of id-hex)))) (seated '()))
     (labels ((seats (p e)
@@ -116,10 +116,17 @@
                (read-pages bus (lambda (es) (dolist (e es) (seats p e)) (funcall take es)) (list w:+kind-update+)
                            (cons d (or window (list +judged-ops+)))
                            :unchecked t :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*)))
+      (when authors
+        (return-from read-whole-ledger
+          (and (if (eq authors :anyone)
+                   (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :pages 4)
+                   (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :authors authors
+                                                                               :most *most-of-one* :most-bytes *most-bytes-of-one*))
+               t)))
       (case (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :pages *ledger-pages*)
         ((t) t)
         ((nil) nil)
-        (t (let* ((ask (union parties (ledger-parties node id-hex) :test #'string=)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
+        (t (let* ((ask (ledger-parties node id-hex)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
              (loop while (and ask (< (length asked) most))
                    do (let ((p (pop ask)))
                         (push p asked)
@@ -131,7 +138,8 @@
 ;;; updates and from every update of the ledger up to the fork point (what it owes its depositors is replayed from
 ;;; them).  With one of those missing the rebuild fails, and "no confiscation" then accuses honest signers.  So the
 ;;; dispute is read first, each party's by name, then the ledger's chain by sequence, from its start, and what each
-;;; disputant signed between its entry and its arm; and whatever is not read is said to be missing.  A long ledger takes several calls: each goes on from where the last one stopped.
+;;; disputant signed between its entry and its arm; and whatever is not read is said to be missing.  A long ledger
+;;; takes several calls: each goes on from where the last one stopped.
 ;;; The same in deposits-rust (judge_read.rs).
 
 (defparameter *judge-window* 200 "Sequences asked for at once.")
@@ -143,26 +151,30 @@
   "(node key . ledger id) -> (last asked for, updates, gaps), read so far; GAPS is (update above . first lacking) -> when read.")
 
 (defun chain-lacks (updates)
-  "The sequences of the ledger's chain up to the fork point of its dispute that UPDATES lack, and the last they
-   have.  Only a seated member's entry names a fork point, and only one that is there."
-  (let ((custody (custody-of updates)))
+  "What UPDATES lack of the ledger's chain, from its start up to the fork point of its dispute: (values sequences
+   needed last custodians).  The sequences, lowest first, and of what is past the LAST we have no more than a part at a
+   time; up to NEEDED the chain is there to be had: custody moved at it, or a seated member entered on it."
+  (let ((custody (custody-of updates)) (have (make-hash-table)) (last 0) (needed 0) (others 0))
     (if (null custody)
-        (values (list 0) 0)
-        (let ((have (make-hash-table)) (last 0) (named 0))
+        (values (list 0) 0 0 '())
+        (progn
+          (setf needed (custody-start custody))
           (dolist (u updates)
             (when (custody-on-chain-p custody u) (setf (gethash (up:update-seq u) have) t last (max last (up:update-seq u)))))
           (dolist (u updates)
-            (when (eq (%op-type u) :dispute-enter)
-              (let ((lvs (op:field (op:update-op u) :last-valid-sequence)))
-                (when (and (> lvs named) (or (not (custody-changed-p custody)) (and (custody-disputant-p custody u) (>= lvs (custody-start custody))))
-                           (custody-seated-p custody updates u lvs))
-                  (setf named lvs)))))
-          ;; what is past the last we have is asked for a window at a time: a member may name any number
-          (values (loop for s from 0 to (min named (+ last *judge-window*)) unless (gethash s have) collect s) last)))))
+            (let ((lvs (%enter-lvs u)))
+              (when (and lvs (or (not (custody-changed-p custody)) (and (custody-disputant-p custody u) (>= lvs (custody-start custody)))))
+                (if (custody-seated-p custody updates u lvs) (setf needed (max needed lvs)) (setf others (max others lvs))))))
+          (values (loop for s from 0
+                          ;; Anyone may enter and name any number, and nobody is made to wait for one that is not there.
+                          ;; A member may name any number too: the part asked for grows with what there is.
+                          to (min (max needed (min others (+ last *judge-window*))) (+ last *judge-window* (* 4 (hash-table-count have))))
+                        unless (gethash s have) collect s)
+                  needed last (remove-duplicates (mapcar #'span-custodian custody) :test #'equalp))))))
 
 (defun fork-gaps (updates)
   "Where a fork read by operation lacks an update its signer made between two we have: ((later . first lacking) numbers
-   later's signer) of each, lowest first.  A fork holds whatever its disputant did meanwhile (it seats a quorum of its
+   signer) of each, lowest first.  A fork holds whatever its disputant did meanwhile (it seats a quorum of its
    own before it arms), and an arm chains back through all of it."
   (let ((custody (custody-of updates)) (by (make-hash-table :test #'equalp)) (last 0) (out '()))
     (when custody
@@ -174,14 +186,14 @@
                      ;; an entry starts a fork; and no fork goes far past the chain
                      when (and (> b (1+ a)) (<= a (+ last 1000)) (not (eq (%op-type v) :dispute-enter)))
                        do (push (list (cons (up:chain-hash v) (1+ a)) (loop for s from (1+ a) below (min b (+ 1 a *judge-window*)) collect s)
-                                      (bytes->hex (up:x-only (up:update-operator-id v))))
+                                      (up:update-operator-id v))
                                 out)))
       (sort out #'< :key #'cdar))))
 
 (defun updates-for-judge (node id-hex &key (budget *judge-budget*))
   "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no
    verdict (a match still excuses), and the next call reads on."
-  (let* ((whole t) (asked 0) (start (get-internal-real-time)) (absent (make-hash-table)) (key (cons (node-pubkey-hex node) id-hex))
+  (let* ((whole t) (asked 0) (start (get-internal-real-time)) (read (make-hash-table)) (nothing-from nil) (key (cons (node-pubkey-hex node) id-hex))
          (kept (gethash key *judge-chains*)) (gaps (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
          (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
     (when kept (maphash (lambda (k at) (when (< (- start at) (* *gap-read* internal-time-units-per-second)) (setf (gethash k gaps) at))) (third kept)))
@@ -189,41 +201,63 @@
                (loop for u in us for h = (up:chain-hash u)
                      unless (gethash h seen) do (setf (gethash h seen) t) (push u relay) (push u all)))
              (from-relays (&rest keys)
-               (let ((*cut-read* nil))
-                 (take (apply #'ledger-updates-from-relays node id-hex keys))
-                 (not *cut-read*)))
-             (out-of-time () (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second)))
-             (ask (numbers open)
-               "Ask for NUMBERS a window at a time, and who has a fork there by name, calling OPEN on the last of each read."
-               (loop while numbers
-                     ;; at least one a call, or a slow relay would have us start over for good
-                     do (when (and (plusp asked) (out-of-time)) (return nil))
-                        (incf asked)
-                        (let* ((some (loop repeat *judge-window* while numbers collect (pop numbers)))
-                               (there (loop for (nil ns who) in (fork-gaps all) when (intersection ns some) collect who)))
-                          (unless (from-relays :numbers some :parties (union (ledger-parties node id-hex all) there :test #'string=)) (return nil))
-                          (funcall open some))
+               "What came, and whether the relays finished."
+               (let* ((*cut-read* nil) (us (apply #'ledger-updates-from-relays node id-hex keys))) (values us (not *cut-read*))))
+             (window (some who)
+               "The updates numbered SOME: what WHO published, then for what that leaves what anyone did.  And whether the relays finished."
+               (let ((got '()) (there (make-hash-table)))
+                 (when who
+                   (multiple-value-bind (us ok) (from-relays :numbers some :authors (mapcar (lambda (k) (bytes->hex (up:x-only k))) who))
+                     (unless ok (return-from window (values us nil)))
+                     (setf got us)
+                     (dolist (u us) (when (member (up:update-operator-id u) who :test #'equalp) (setf (gethash (up:update-seq u) there) t)))))
+                 (let ((rest (remove-if (lambda (s) (gethash s there)) some)))
+                   (if (null rest) (values got t)
+                       (multiple-value-bind (us ok) (from-relays :numbers rest :authors :anyone) (values (append got us) ok))))))
+             (late () "At least one window a call, or a slow relay would have us start over for good."
+               (and (> (incf asked) 1) (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second))))
+             (chain (wanted last custodians)
+               (loop while wanted
+                     for some = (loop repeat *judge-window* while wanted collect (pop wanted))
+                     do (when (late) (return nil))
+                        (multiple-value-bind (got ok) (window some custodians)
+                          (unless ok (return nil))
+                          (dolist (s some) (setf (gethash s read) t))
+                          (take got)
+                          (when (and (> (first some) last) (notany (lambda (u) (member (up:update-operator-id u) custodians :test #'equalp)) got))
+                            (setf nothing-from (first some))
+                            (return t)))
                      finally (return t)))
+             (forks (open)
+               (let ((numbers (sort (remove-duplicates (mapcan (lambda (g) (copy-list (second g))) open)) #'<)))
+                 (loop while numbers
+                       do (let* ((some (loop repeat *judge-window* while numbers collect (pop numbers))) (from (first some)) (to (car (last some))))
+                            (when (late) (return nil))
+                            (multiple-value-bind (got ok)
+                                (window some (remove-duplicates (loop for (nil ns who) in open when (and (<= (first ns) to) (>= (car (last ns)) from)) collect who)
+                                                                :test #'equalp))
+                              (unless ok (return nil))
+                              (take got)
+                              ;; a gap is read when its last sequence is, in order
+                              (dolist (g open) (when (<= (car (last (second g))) to) (setf (gethash (first g) gaps) (get-internal-real-time))))))
+                       finally (return t))))
              (fill-in ()
                (loop
-                 (multiple-value-bind (lacks last) (chain-lacks all)
-                   (let ((wanted (remove-if (lambda (s) (gethash s absent)) lacks)))
+                 (multiple-value-bind (lacks needed last custodians) (chain-lacks all)
+                   (let ((wanted (remove-if (lambda (s) (or (gethash s read) (and nothing-from (>= s nothing-from)))) lacks)))
                      (if wanted
-                         (unless (ask wanted (lambda (some)
-                                               (let ((there (make-hash-table)))
-                                                 (dolist (u all) (setf (gethash (up:update-seq u) there) t))
-                                                 (dolist (s some) (unless (gethash s there) (setf (gethash s absent) t))))))
-                           (return nil))
+                         (unless (chain wanted last custodians) (return nil))
                          (let ((open (remove-if (lambda (g) (gethash (first g) gaps)) (fork-gaps all))))
-                           ;; The relays finished and do not have these.  Past the last there is, the ledger ends.  Below it
-                           ;; one is lost: a judge with a replica has what there is, another cannot say.
-                           (unless open (return (or (and rec t) (every (lambda (s) (> s last)) lacks))))
-                           (unless (ask (sort (remove-duplicates (mapcan (lambda (g) (copy-list (second g))) open)) #'<)
-                                        (lambda (some)
-                                          (let ((to (car (last some))))
-                                            (dolist (g open) (when (<= (car (last (second g))) to) (setf (gethash (first g) gaps) (get-internal-real-time)))))))
-                             (return nil)))))))))
-      (setf whole (from-relays :judged t))
+                           (if open
+                               (unless (forks open) (return nil))
+                               ;; The relays finished, and do not have these.  One below what we have is lost.  So is one
+                               ;; below what a member entered on: but a judge with a replica takes the chain to end there,
+                               ;; or any member could hold its verdict off for good by naming a number.
+                               (let ((lost (remove-if-not (lambda (s) (or (< s last) (and (null rec) (<= s needed)))) lacks)))
+                                 (when lost
+                                   (log! node "no verdict on ~a: no relay has its update ~a (~a more missing)" (subseq id-hex 0 16) (first lost) (length (rest lost))))
+                                 (return (null lost)))))))))))
+      (multiple-value-bind (us ok) (from-relays :judged t) (take us) (setf whole ok))
       (take (second kept))
       (when whole
         (when rec (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))

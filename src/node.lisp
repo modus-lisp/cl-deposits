@@ -3207,7 +3207,7 @@
     (when cut (setf *cut-read* t))
     events))
 
-(defun ledger-updates-from-relays (node id-hex &key from to numbers judged parties)
+(defun ledger-updates-from-relays (node id-hex &key from to numbers judged authors)
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO or those in NUMBERS (the `n` tag every update event carries),
    or (JUDGED) what a judge reads a dispute from.
@@ -3226,7 +3226,7 @@
                                (cond ((and from to) (list (cons "n" (loop for i from from to to collect (princ-to-string i)))))
                                      (numbers (list (cons "n" (mapcar #'princ-to-string numbers))))
                                      (judged (list +judged-ops+)))
-                               parties)
+                               authors)
       (setf *cut-read* t))
     ;; Dedup through a hash table: REMOVE-DUPLICATES on a 6000-update list was
     ;; quadratic in EQUALP on 300-byte vectors and took minutes per ledger.
