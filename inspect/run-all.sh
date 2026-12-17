@@ -47,6 +47,9 @@ lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
+lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
+lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
+lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
