@@ -1089,7 +1089,22 @@ strangers' updates at every sequence, thousands at one, and entries that name a 
 faults of this reader itself the record showed: a disputant seats members on its fork before it arms, which a read by
 operation misses (3 honest spends refused), and a member may have entered on a fork the ledger did not follow.
 
-**How long it takes, and the arm window (run).** TIMING
+**How long it takes, and the arm window (run; UNFINISHED).** deposits-rust, release
+build, a judge without a replica, a relay that gives 500 at a time, host at load 125: 5,000 updates read in 10 s, a
+theft judged in 12 s and an honest confiscation in 7; 20,000 in 49, 54 and 28 s. Here 20,000 took 65 s in all. Both
+grow in step with the length. Scaled up, not run: the default window of 6 blocks, about an hour, is missed at very
+roughly 500,000 updates. deposits-rust's 600 s for one proof (branch `loop-free`) end at about 220,000, for a judge
+with a replica too, since that is the rebuilding. Before 2026-12-17 the rebuilding grew with the square of the length
+(44 s at 5,000; `entries_of`). Still to run: 50,000, and a member of signet's D (795,268 updates) in both.
+
+**A ledger of more than 50,000 updates could not be confiscated (deposits-rust; run).** Memory keeps the newest 50,000,
+and where the relay did not give the whole ledger a builder found no arms and a voter refused: "DepositNotFound". Both
+read the log now (`a_ledger_longer_than_memory_is_confiscated`; not yet seen to pass whole, since the voter's half
+came with a merge). Here a ledger's history is read from its file (read, not run).
+
+**A read cut short had a member publish the ledger again, each pass (deposits-rust; run).** It took what an unfinished
+read lacked for what the relays lack: 309 updates in the test. Now it asks for the newest by number first
+(`a_read_cut_short_has_nobody_publish_the_ledger_again`).
 
 **A member that has not read to the end stays out (run, both).** It neither enters nor arms: the entry needs the
 verdict, and the arm needs the entry. deposits-rust `a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute`:
