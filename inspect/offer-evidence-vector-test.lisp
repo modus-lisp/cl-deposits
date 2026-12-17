@@ -28,7 +28,7 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 83)))
+    (check-equal "every case" n 97)))
 
 (with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
   (let ((n 0))
@@ -41,6 +41,19 @@
                (check-equal "the member's digest" (u:bytes->hex digest) (w:jget c "cosign_digest"))
                (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature")))))
              (check "the JSON a wallet is sent says the same" (equalp terms (nd::offer-terms-digest (w:jget c "ledger_id") c (hx (w:jget c "operator_id"))))))
+    (check-equal "every case" n 3)))
+
+(with-gate ("DEP-10: what an operator and a member sign of an invoice: the shared vector")
+  (let ((n 0))
+    (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "signed_invoice.json"))) "cases")
+          for operator = (hx (w:jget c "operator_pubkey"))
+          for terms = (ln:invoice-digest (w:jget c "ledger_id") (hx (w:jget c "payment_hash")) (hx (w:jget c "deposit_id")) (w:jget c "amount_msat"))
+          do (incf n)
+             (check-equal (format nil "~a: the operator's digest" (w:jget c "name")) (u:bytes->hex terms) (w:jget c "invoice_digest"))
+             (check-bytes "the operator's signature, on what a wallet is sent" (nth-value 1 (nd::invoice-terms-digest (w:jget c "ledger_id") c operator)) (hx (w:jget c "operator_signature")))
+             (let ((digest (ln:invoice-cosign-digest terms operator (hx (w:jget c "operator_signature")) (hx (w:jget c "member_ledger_hash")))))
+               (check-equal "the member's digest" (u:bytes->hex digest) (w:jget c "cosign_digest"))
+               (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature"))))))
     (check-equal "every case" n 3)))
 
 ;; History: the offers that convicted before operators signed are evidence still, and no other is.

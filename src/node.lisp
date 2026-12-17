@@ -4831,20 +4831,19 @@
             (list :rec rec :deposit-id deposit-id :amount amount :bolt11 bolt11 :created (get-universal-time) :by-owner by-owner
                   :expiry (or (ignore-errors (cl-deposits.lightning.decode:invoice-expiry-seconds bolt11)) 3600)))
       (save-invoices node)
-      (let* ((operator-hash (tip-content-hash rec))
-             (operator-sig (schnorr:schnorr-sign (node-priv node)
-                                                 (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount operator-hash)
-                                                 (random-aux)))
+      ;; Our signature makes the invoice our debt (DEP-10).  It is on disk by now: any member we ever seat
+      ;; can cosign it, answered or not.
+      (let* ((terms (ln:invoice-digest (record-id-hex rec) hash deposit-id amount))
+             (operator-sig (schnorr:schnorr-sign (node-priv node) terms (random-aux)))
              (result (w:json-object "invoice" bolt11 "amount_msat" amount "amount_sats" (floor amount 1000)
                                     "deposit_id" (bytes->hex deposit-id) "payment_hash" (bytes->hex hash)
                                     "operator_pubkey" (node-pubkey-hex node)
-                                    "operator_ledger_hash" (bytes->hex operator-hash)
                                     "operator_signature" (bytes->hex operator-sig))))
         (when (eq (lg:ledger-quorum-state ledger) :active)
           (let* ((members (lg:ledger-quorum-members ledger))
                  (responses (send-request node (record-id-hex rec) "cosign_invoice"
                                           (w:json-object "payment_hash" (bytes->hex hash) "deposit_id" (bytes->hex deposit-id)
-                                                         "amount_msat" amount "invoice" bolt11)))
+                                                         "amount_msat" amount "invoice" bolt11 "operator_signature" (bytes->hex operator-sig))))
                  (good (find-if (lambda (r)
                                   (let ((res (w:jget r "result")))
                                     (and (w:jget r "success") res
@@ -4852,8 +4851,7 @@
                                            (and (member pk members :key #'lg:member-pubkey :test #'equalp)
                                                 (schnorr:schnorr-verify
                                                  (up:x-only pk)
-                                                 (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount
-                                                                            (hex->bytes (w:jget res "cosigner_ledger_hash")))
+                                                 (ln:invoice-cosign-digest terms (node-pubkey node) operator-sig (hex->bytes (w:jget res "cosigner_ledger_hash")))
                                                  (hex->bytes (w:jget res "cosign_signature"))))))))
                                 responses)))
             (unless good (fail "no quorum member cosigned the invoice"))
@@ -4864,26 +4862,38 @@
                     (gethash "cosign_signature" result) (w:jget res "cosign_signature")))))
         (respond node event t :result result)))))
 
+(defun invoice-terms-digest (ledger-id-hex invoice operator33)
+  "(values digest signature): what OPERATOR33 signed of INVOICE, a make_invoice answer or a cosign_invoice
+   request, and its signature.  Fails when that is missing or does not verify."
+  (flet ((bytes (k n) (let ((b (ignore-errors (hex->bytes (w:jget invoice k))))) (and b (= (length b) n) b))))
+    (let ((hash (bytes "payment_hash" 32)) (deposit (bytes "deposit_id" 16)) (amount (w:jget invoice "amount_msat")) (sig (bytes "operator_signature" 64)))
+      (unless (and hash deposit (typep amount '(unsigned-byte 64))) (fail "the invoice's terms are missing"))
+      (let ((terms (ln:invoice-digest ledger-id-hex hash deposit amount)))
+        (unless (and sig (ignore-errors (schnorr:schnorr-verify (up:x-only operator33) terms sig)))
+          (fail "the operator's signature on the invoice is missing or does not verify"))
+        (values terms sig)))))
+
 (defun handle-cosign-invoice (node event params)
   (let ((rec (find-record node (w:event-ledger-id event))))
     (when (and rec (not (record-owned-p rec)))
       (handler-case
-          (let* ((hash (progn
-                         ;; as for an offer: a member of an operator in good standing
-                         (check-not-deposed node rec)
-                         (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
-                                         :key #'lg:member-pubkey :test #'equalp)
-                           (fail "not a quorum member"))
-                         (hex->bytes (w:jget params "payment_hash"))))
-                 (deposit-id (hex->bytes (w:jget params "deposit_id")))
+          (let* ((deposit-id (progn
+                               ;; as for an offer: a member of an operator in good standing
+                               (check-not-deposed node rec)
+                               (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
+                                               :key #'lg:member-pubkey :test #'equalp)
+                                 (fail "not a quorum member"))
+                               (hex->bytes (w:jget params "deposit_id"))))
                  (amount (w:jget params "amount_msat"))
                  (ledger (record-ledger rec)))
             (lg:find-deposit ledger deposit-id)
             (unless (<= (+ (lg:total-obligations ledger) amount) (lg:ledger-reserves-amount ledger))
               (fail "invoice would exceed reserves"))
-            (let* ((mlh (member-ledger-hash node))
+            (let* ((mlh (member-ledger-hash node)) (operator (lg:ledger-operator-key ledger))
+                   ;; as for an offer: only what the operator itself signed, whoever asks
                    (sig (schnorr:schnorr-sign (node-priv node)
-                                              (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount mlh)
+                                              (multiple-value-bind (terms signature) (invoice-terms-digest (record-id-hex rec) params operator)
+                                                (ln:invoice-cosign-digest terms operator signature mlh))
                                               (random-aux))))
               (respond node event t :result (w:json-object "cosign_signature" (bytes->hex sig)
                                                            "cosigner_pubkey" (node-pubkey-hex node)
@@ -6753,29 +6763,42 @@
 ;;; Wallet: receive over Lightning
 
 (defun wallet-make-invoice (wal ledger-id-hex deposit-id amount-msat &key description operator-pubkey)
-  "Ask the operator for an invoice; verify the attestation signatures it and a
-   cosigner put on (ledger, payment hash, deposit, amount).  Returns
-   (values bolt11 payment-hash attestation)."
+  "Ask the operator for an invoice and take it only when WALLET-CHECK-INVOICE does.  Returns (values
+   bolt11 payment-hash answer); the answer is the evidence if a payment is never credited."
   (multiple-value-bind (ok res err)
       (wallet-request wal ledger-id-hex "make_invoice"
                       (w:json-object "amount_msats" amount-msat "deposit_id" (bytes->hex deposit-id) "description" description))
     (unless ok (fail "make_invoice: ~a" err))
-    (let* ((hash (hex->bytes (w:jget res "payment_hash")))
-           (op-pk (hex->bytes (w:jget res "operator_pubkey"))))
-      (when (and operator-pubkey (not (equalp op-pk operator-pubkey))) (fail "invoice attested by the wrong operator"))
-      (unless (= (w:jget res "amount_msat") amount-msat) (fail "amount mismatch"))
-      (unless (schnorr:schnorr-verify (up:x-only op-pk)
-                                      (ln:invoice-cosign-message ledger-id-hex hash deposit-id amount-msat
-                                                                 (hex->bytes (w:jget res "operator_ledger_hash")))
-                                      (hex->bytes (w:jget res "operator_signature")))
-        (fail "operator invoice attestation does not verify"))
-      (when (w:jget res "cosign_signature")
-        (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (w:jget res "cosigner_pubkey")))
-                                        (ln:invoice-cosign-message ledger-id-hex hash deposit-id amount-msat
-                                                                   (hex->bytes (w:jget res "cosigner_ledger_hash")))
-                                        (hex->bytes (w:jget res "cosign_signature")))
-          (fail "cosigner invoice attestation does not verify")))
-      (values (w:jget res "invoice") hash res))))
+    (when (and operator-pubkey (not (equalp (ignore-errors (hex->bytes (w:jget res "operator_pubkey"))) operator-pubkey)))
+      (fail "invoice attested by the wrong operator"))
+    (wallet-check-invoice wal ledger-id-hex res deposit-id amount-msat)
+    (values (w:jget res "invoice") (hex->bytes (w:jget res "payment_hash")) res)))
+
+(defun wallet-check-invoice (wal ledger-id-hex invoice deposit-id amount-msat)
+  "DEP-10 §Offline receive: an invoice is handed to a payer only if its BOLT11 asks for AMOUNT-MSAT under the
+   payment hash that the operator the ledger's verified chain ends with signed for DEPOSIT-ID, and a seated
+   member cosigned that: a payment to any other is evidence of nothing.  Returns :UNVOUCHED on a ledger
+   with no quorum, T otherwise, and fails when the invoice must not be paid."
+  (let* ((ledger (or (wallet-ledger wal ledger-id-hex) (fail "make_invoice: ledger is UNVERIFIED"))) (operator (lg:ledger-operator-key ledger)))
+    (flet ((bytes (k n) (let ((b (ignore-errors (hex->bytes (w:jget invoice k))))) (and b (= (length b) n) b)))
+           (refuse (why) (fail "make_invoice: the invoice is not vouched for (~a): it is not used" why)))
+      (unless (and (equalp (bytes "deposit_id" 16) deposit-id) (eql (w:jget invoice "amount_msat") amount-msat))
+        (refuse "it is not for the deposit and amount asked for"))
+      (let ((bolt11 (w:jget invoice "invoice")))
+        (unless (and (stringp bolt11) (equalp (ignore-errors (ln:invoice-payment-hash bolt11)) (bytes "payment_hash" 32))
+                     (eql (ignore-errors (ln:invoice-amount-msat bolt11)) amount-msat))
+          (refuse "its BOLT11 is for another payment hash or amount")))
+      (multiple-value-bind (terms signature)
+          (handler-case (invoice-terms-digest ledger-id-hex invoice operator) (node-error (e) (refuse e)))
+        (if (null (lg:ledger-quorum-members ledger))
+            :unvouched
+            (let ((pk (bytes "cosigner_pubkey" 33)) (sig (bytes "cosign_signature" 64)) (hash (bytes "cosigner_ledger_hash" 32)))
+              (unless (and pk sig hash) (refuse "it carries no cosignature"))
+              (unless (member pk (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+                (refuse "its cosigner is not in the ledger's quorum"))
+              (unless (ignore-errors (schnorr:schnorr-verify (up:x-only pk) (ln:invoice-cosign-digest terms operator signature hash) sig))
+                (refuse "its cosignature does not verify"))
+              t))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Disputes (DEP-06): forks, arming, confiscation, reveal, claim

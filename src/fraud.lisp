@@ -55,7 +55,8 @@
         (:non-conforming-cosignature
          (cat (s :fault-ledger-id) (int->le (getf ev :fault-sequence) 8) (int->le (getf ev :governing-quorumbegin-seq) 8) (s :fault-update-hex)))
         (:stale-cosignature (cat (s :stale-update-hash) (s :declared-member-hash) (s :member-later-hash)))
-        (:uncredited-lightning-payment (cat (s :payment-hash) (b :deposit-id) (int->le (getf ev :amount-msat) 8) (s :preimage)))
+        (:uncredited-lightning-payment (cat (s :payment-hash) (b :deposit-id) (int->le (getf ev :amount-msat) 8) (s :preimage)
+              (if (getf ev :operator-signature) (s :operator-signature) #())))
         (:uncredited-onchain-payment
          (if (getf ev :source-qb-update)
              ;; DEP-20 §8.3 migration evidence (the reference's UncreditedMigration).
@@ -988,10 +989,28 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
+(defun check-invoice-signatures (proof)
+  "The invoice PROOF's evidence carries is the accused's, by its signature, and the stated cosigner's, by
+   its own over that, on one set of terms (DEP-10).  Signals otherwise."
+  (let ((operator (hex->bytes (getf proof :accused))) (signature (e proof :operator-signature)) (hash (hex->bytes (e proof :payment-hash)))
+        (deposit (offer-deposit-id proof)) (tip (hex->bytes (e proof :cosigner-ledger-hash))))
+    (unless (and (= (length operator) 33) (= (length hash) 32) (= (length deposit) 16) (= (length tip) 32)
+                 (typep (e proof :amount-msat) '(unsigned-byte 64)) (typep signature '(or null string)))
+      (error "malformed invoice"))
+    (unless signature (error "the operator did not sign the invoice"))
+    (let ((terms (cl-deposits.lightning::invoice-digest (getf proof :ledger-id) hash deposit (e proof :amount-msat))) (signature (hex->bytes signature)))
+      (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
+        (error "the operator's signature on the invoice does not verify"))
+      (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (e proof :cosigner-pubkey)))
+                                      (cl-deposits.lightning::invoice-cosign-digest terms operator signature tip)
+                                      (hex->bytes (e proof :cosign-signature)))
+        (error "invoice cosignature does not verify")))))
+
 (defun verify-uncredited-lightning (proof history)
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
-   hashes to the payment hash; a member of a quorum the accused had on the ledger cosigned the
-   invoice (anyone can make a preimage, its hash, and a key to sign with); the accused signed
+   hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
+   ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
+   sign with, and a member an invoice its operator never made); the accused signed
    PROOF-SEQUENCE; and no credit of the payment at or before it.  Entering a dispute on one also
    needs its embedding, which we verify nowhere and so decline (HANDLE-OPERATOR-FRAUD); grounds
    carried by a DisputeEnter are this evidence alone (DEP-03 §Grounded arms)."
@@ -999,11 +1018,7 @@
       (let* ((hash (hex->bytes (e proof :payment-hash))) (cosigner (hex->bytes (e proof :cosigner-pubkey)))
              (seq (e proof :proof-sequence)) (pu (find seq history :key #'up:update-seq)))
         (unless (equalp (sha256 (hex->bytes (e proof :preimage))) hash) (error "the preimage does not hash to the payment hash"))
-        (unless (schnorr:schnorr-verify (up:x-only cosigner)
-                                        (cl-deposits.lightning::invoice-cosign-message (getf proof :ledger-id) hash (offer-deposit-id proof) (e proof :amount-msat)
-                                                               (hex->bytes (e proof :cosigner-ledger-hash)))
-                                        (hex->bytes (e proof :cosign-signature)))
-          (error "invoice cosignature does not verify"))
+        (check-invoice-signatures proof)
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
         (labels ((hit (o) (case (op:operation-type o)

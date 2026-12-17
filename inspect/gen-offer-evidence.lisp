@@ -80,12 +80,20 @@
                                      (and by (list :min-sats min :max-sats max :operator-signature (oh op-sig))))))))
 (defun without (key) (lambda (ev) (loop for (k v) on ev by #'cddr unless (eq k key) append (list k v))))
 
-(defun invoice-case (&key (accused *a*) (signer *m1*) (seq 4) (preimage (u:sha256 (hx "9e"))) (hash (u:sha256 preimage)))
-  (let* ((mlh (u:sha256 (hx "3e"))) (dep (op:deposit-id *desc*))
-         (sig (secp:schnorr-sign (okeyof signer) (cl-deposits.lightning::invoice-cosign-message (oh *lid*) hash dep 9000000 mlh) *zero*)))
-    (list :type :uncredited-lightning-payment :accused (oh (opub accused)) :ledger-id (oh *lid*)
-          :evidence (list :invoice "lntb1x" :payment-hash (oh hash) :deposit-id dep :amount-msat 9000000 :cosigner-pubkey (oh (opub signer))
-                          :cosigner-ledger-hash (oh mlh) :cosign-signature (oh sig) :preimage (oh preimage) :proof-sequence seq))))
+(defun invoice-case (&key (accused *a*) (signer *m1*) (says signer) (seq 4) (preimage (u:sha256 (hx "9e"))) (hash (u:sha256 preimage)) (lid (oh *lid*)) (amount 9000000)
+                       ;; as for an offer: who signs it, the terms signed, what the member covered, and the last word
+                       (by accused) signed cosigned (edit #'identity))
+  (let* ((mlh (u:sha256 (hx "3e"))) (dep (op:deposit-id *desc*)) (terms (ln:invoice-digest lid hash dep amount))
+         (sign (lambda (key digest) (secp:schnorr-sign (okeyof key) digest *zero*)))
+         (op-sig (and by (funcall sign by (destructuring-bind (&key (lid lid) (hash hash) (dep dep) (amount amount)) signed (ln:invoice-digest lid hash dep amount)))))
+         (sig (funcall sign signer (if (and by (not (eq cosigned :old)))
+                                       (ln:invoice-cosign-digest terms (opub accused) (or cosigned op-sig) mlh)
+                                       ;; the statement a member signed before operators signed
+                                       (ln::tagged-hash "deposits/invoice_cosign" (u:ascii->bytes lid) hash dep (u:int->le amount 8) mlh)))))
+    (list :type :uncredited-lightning-payment :accused (oh (opub accused)) :ledger-id lid
+          :evidence (funcall edit (append (list :invoice "lntb1x" :payment-hash (oh hash) :deposit-id dep :amount-msat amount :cosigner-pubkey (oh (opub says))
+                                                :cosigner-ledger-hash (oh mlh) :cosign-signature (oh sig) :preimage (oh preimage) :proof-sequence seq)
+                                          (and by (list :operator-signature (oh op-sig))))))))
 
 (defun paid (&key (height 110) (spk *spk*) (sats 9000)) (w:json-object "answer" "paid" "height" height "script" (oh spk) "sats" sats))
 (defun no-block (tip) (w:json-object "answer" "no_block" "tip" tip))
@@ -175,6 +183,21 @@
    (list "an invoice by a member only the former operator had" "changed hands at 200" (invoice-case :accused *b* :seq 8) nil :invalid)
    (list "an invoice, against the former operator after the custody change" "changed hands at 200" (invoice-case :seq 8) nil :invalid)
    (list "an invoice, the preimage not its own" "plain" (invoice-case :hash (u:sha256 (hx "01"))) nil :invalid)
+   ;; its signatures
+   (list "an invoice its operator never signed" "plain" (invoice-case :by nil) nil :invalid)
+   (list "an invoice signed by the member that cosigned it" "plain" (invoice-case :by *m1*) nil :invalid)
+   (list "an invoice signed by a stranger" "plain" (invoice-case :by *stranger*) nil :invalid)
+   (list "the former operator's invoice, against the new one" "changed hands at 200" (invoice-case :accused *b* :signer *m2* :by *a* :seq 8) nil :invalid)
+   (list "a stranger's cosignature in a member's name" "plain" (invoice-case :signer *stranger* :says *m1*) nil :invalid)
+   (list "an invoice its operator signed for another payment" "plain" (invoice-case :signed (list :hash (oblock 1))) nil :invalid)
+   (list "an invoice its operator signed for another deposit" "plain" (invoice-case :signed (list :dep (op:deposit-id "pk(x)"))) nil :invalid)
+   (list "an invoice its operator signed for less" "plain" (invoice-case :signed (list :amount 8999999)) nil :invalid)
+   (list "an invoice its operator signed for another ledger of its own" "plain" (invoice-case :signed (list :lid (oh (oblock 9)))) nil :invalid)
+   (list "an invoice of another ledger" "plain" (invoice-case :lid (oh (oblock 9))) nil :invalid)
+   (list "the member cosigned another signature than the invoice's" "plain" (invoice-case :cosigned (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) nil :invalid)
+   (list "the member signed the old statement beside the operator's signature on an invoice" "plain" (invoice-case :cosigned :old) nil :invalid)
+   (list "an invoice, the operator's signature left out" "plain" (invoice-case :edit (without :operator-signature)) nil :invalid)
+   (list "an invoice, an empty signature" "plain" (invoice-case :by nil :edit (lambda (ev) (append ev (list :operator-signature "")))) nil :invalid)
    (list "an invoice, the ledger's chain not held from its start" "from 2 on" (invoice-case) nil :unknown)))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
