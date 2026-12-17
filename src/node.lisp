@@ -1764,7 +1764,7 @@
                 (getf (node-adversary node) :falsify-commitments))
       ;; The request was judged before we had the append lock: another one may since have taken its
       ;; nonce.  An operation that no longer conforms is never signed.
-      (let ((why (or (cf:descriptor-refusal (record-ledger rec) op)
+      (let ((why (or (cf:descriptor-refusal (record-ledger rec) op) (strict-member-refusal op)
                      (cf:violation (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*)
@@ -4089,11 +4089,35 @@
                                     (promised-msats node rec) amount-msats "credit"))))
     (when why (fail "~a" why))))
 
+(defvar *max-promised-descriptor-bytes* 8192
+  "The longest descriptor we promise a credit under where the quorum declares no shorter limit (DEP-08):
+   its DepositOpen must still reach the members, encrypted, in one relay event.")
+
+(defun strict-member-refusal (op)
+  "Why we do not seat the member OP, a QuorumAddMember, names: its limit on descriptors is below what we
+   promise credits under, and the offers we signed outlive the quorum that would have opened their deposits."
+  (let ((max (and (eq (op:operation-type op) :quorum-add-member) (op:field op :max-descriptor-bytes))))
+    (when (and max (< max *max-promised-descriptor-bytes*))
+      (format nil "a member that takes descriptors of ~a bytes at most: we promise credits under ~a" max *max-promised-descriptor-bytes*))))
+
+(defun check-promised-descriptor (rec descriptor)
+  "Fail unless the deposit of DESCRIPTOR is open on REC, or can be.  An offer is a debt from the moment a
+   payment to it confirms, and its first credit needs the deposit: one whose DepositOpen no member cosigns
+   can never be paid, and a payment to it, of any size, convicted us, or stopped our ledger at the block it was due."
+  (unless (stringp descriptor) (fail "offer refused: a descriptor is a string"))
+  (unless (gethash (op:deposit-id descriptor) (lg:ledger-deposits (record-ledger rec)))
+    (let ((long (length (sb-ext:string-to-octets descriptor :external-format :utf-8)))
+          (why (cf:descriptor-refusal (record-ledger rec) (list :type :deposit-open :descriptor descriptor))))
+      (when (> long *max-promised-descriptor-bytes*)
+        (fail "offer refused: a descriptor of ~a bytes, the most is ~a" long *max-promised-descriptor-bytes*))
+      (when why (fail "offer refused: ~a" why)))))
+
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid &key by-owner)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
    active.  BY-OWNER: the deposit's own key asked.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
   (unless (and (integerp blocks-valid) (plusp blocks-valid)) (fail "blocks_valid must be a positive number of blocks"))
+  (check-promised-descriptor rec descriptor)
   (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
     (multiple-value-bind (address spk) (offer-address node offer-id)
@@ -4389,11 +4413,14 @@
     (let* ((st (offer-watch-state node)) (scanned (ow-scanned st)) (first nil))
       (flet ((paid-at (h) (when (or (null first) (< h first)) (setf first h))))
         (loop for (nil nil o) in (remove rec (watched-offers node (height node) scanned) :key #'first :test-not #'eq)
+              ;; only what would convict us: an offer we did not sign (from before operators signed theirs)
+              ;; is no evidence, and one nobody can credit would stop us for nothing
+              when (getf o :signature)
               do (let ((unread (if scanned (max (1+ scanned) (offer-made-at o)) (offer-made-at o))))
                    (when (<= unread (getf o :deadline)) (paid-at unread))))
         (loop for (oid txid vout nil h) in (ow-owed st)
               for o = (gethash oid (record-offers rec))
-              when (and o (not (offer-credit rec o txid vout))) do (paid-at h)))
+              when (and o (getf o :signature) (not (offer-credit rec o txid vout))) do (paid-at h)))
       (and first (+ first -1 (fr::credit-terms (governing-terms (record-ledger rec)) (deposit-depth node)))))))
 
 (defun credit-before-signing (node rec)

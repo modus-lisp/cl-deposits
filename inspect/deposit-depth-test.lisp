@@ -176,6 +176,54 @@
                            (t (check-equal "before it signs past its terms it credits what no member had vouched for" (dd-credits w a) 1)
                               (check "so the evidence proves nothing" (search "was credited" (or (second (judged)) "")) (judged)))))))))))
 
+;; The limit on what we sign must not let a payment stop an honest operator's ledger: every payment a
+;; stranger can make for a few hundred sats is credited, or owed nothing, and the operator signs on.
+(with-gate ("no small payment stops a ledger")
+  (multiple-value-bind (w a ms la) (offer-world "stop")
+    (declare (ignore ms))
+    (let* ((wallet (lambda (i) (nd:make-wallet :priv (tk (gen-priv w i)) :bus (w-bus w)))) (payer (funcall wallet 98)) (n 59)
+           (signs (lambda () (null (dd-said (lambda () (nd:wallet-open-deposit (funcall wallet (incf n)) (w-id w)))))))
+           (dep (lambda (wal) (op:deposit-id (nd::wallet-descriptor wal))))
+           (pay (lambda (offer sats seed) (pay-offer w offer sats :seed seed)))
+           (balance (lambda (wal) (let ((d (gethash (funcall dep wal) (lg:ledger-deposits (nd:record-ledger la))))) (and d (lg:deposit-balance d))))))
+      ;; 330 sats to an offer for a deposit no member lets anyone open stopped it
+      (loop for (what desc seed) in (list (list "no descriptor at all" "garbage" "a1") (list "a count that wraps" "thresh(18446744073709551617, pk(02))" "a2")
+                                          (list "one of 9000 bytes" (format nil "~a~a" (make-string 9000 :initial-element #\0) "pk") "a3"))
+            do (multiple-value-bind (ok result why) (nd::wallet-request payer (w-id w) "make_offer" (w:json-object "descriptor" desc "max_sats" 1000 "min_sats" 1 "blocks_valid" 144) :timeout 8)
+                 (when ok
+                   (funcall pay (if (stringp result) (w:parse-json result) result) 330 seed) (dd-pass w a 80))
+                 (check (format nil "~a: no offer is made" what) (and (not ok) (search "offer refused" (princ-to-string (list result why)))) (list ok result why))
+                 (check "and the ledger signs on" (funcall signs))))
+      (let* ((good (nd:wallet-make-offer payer (w-id w) 2000 :min-sats 1000)) (late (funcall wallet 97)) (gone (funcall wallet 96)) (old (funcall wallet 95))
+             (short (nd:wallet-make-offer late (w-id w) 1000 :blocks-valid 3)) (closed (nd:wallet-make-offer gone (w-id w) 1000)) (unsigned (nd:wallet-make-offer old (w-id w) 1000)))
+        (funcall pay good 330 "b1") (funcall pay good 2500 "b2") (funcall pay good 1000 "b3") (funcall pay good 1000 "b4")
+        (nd:wallet-open-deposit gone (w-id w))
+        (nd:append-operation a la (list :type :deposit-close :deposit-id (funcall dep gone)))
+        (funcall pay closed 900 "b5")
+        (funcall pay short 900 "b6")                      ; after its deadline
+        ;; an offer kept from before operators signed theirs, of a deposit nobody can open
+        (let ((o (gethash (u:hex->bytes (w:jget unsigned "offer_id")) (nd::record-offers la))))
+          (setf (getf o :signature) nil (getf o :descriptor) "garbage" (getf o :deposit-id) (op:deposit-id "garbage")
+                (gethash (u:hex->bytes (w:jget unsigned "offer_id")) (nd::record-offers la)) o))
+        (funcall pay unsigned 900 "b7")
+        (dd-pass w a 80)
+        (check "below the minimum, above the maximum, twice, late, to a deposit since closed, to an unsigned offer: it signs on" (funcall signs))
+        (check-equal "what was owed is credited: the maximum and two more; the closed deposit's, open again; nothing late"
+                     (mapcar balance (list payer gone late)) '(4000000 900000 nil))
+        ;; acceptable when it was signed, and not later: the deposit opened by someone else on other terms...
+        (let* ((other (funcall wallet 94)) (offer (nd:wallet-make-offer other (w-id w) 1000)))
+          (nd:append-operation a la (list :type :deposit-open :deposit-id (funcall dep other) :descriptor (nd::wallet-descriptor other)
+                                          :fees (op:make-fees :annualized-bps 100 :frequency-blocks 500) :receive-requires-sig t))
+          (funcall pay offer 900 "b8") (dd-pass w a 80)
+          (check-equal "a deposit someone opened meanwhile, on its own terms, is credited" (funcall balance other) 900000)
+          (check "and it signs on" (funcall signs)))
+        ;; ... and no member is seated that would refuse what is promised already
+        (let ((m (nd:make-node :priv (tk (gen-priv w 40)) :bus (w-bus w))))
+          (check "a member with a stricter limit on descriptors is not seated"
+                 (search "we promise credits under" (or (dd-said (lambda () (nd:append-operation a la (list* :max-descriptor-bytes 100
+                   (list :type :quorum-add-member :member-pubkey (nd:node-pubkey m) :member-ledger-id (u:sha256 (hx "40")) :membership-blocks 100))))) ""))))
+        (check-equal "the unsigned offer's payment is still tried" (length (nd::ow-owed (nd::offer-watch-state a))) 1)))))
+
 (with-gate ("splices and migrations wait as long")
   (multiple-value-bind (w a ms la) (offer-world "splice")
     (let* ((spk (lot:key-path-spk (up:x-only (nd:node-pubkey a)))) (txid (w-fund w (hx "b1") 5000 spk)) (ledger (nd:record-ledger la)))
