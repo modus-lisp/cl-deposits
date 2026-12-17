@@ -6,7 +6,8 @@
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
-(let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
+;; sbcl --script THIS KEYFILE ..., with or without a "--" before KEYFILE
+(let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
        (ledger (second args)) (action (third args)) (rest (cdddr args)))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
