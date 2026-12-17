@@ -1042,9 +1042,11 @@
         (let ((srb (governing-service-response-blocks history seq)))
           (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) srb)
             (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" srb)))
+        ;; Only the credit that was promised answers: of the signed deposit, for the signed amount or
+        ;; more.  An InvoiceFulfill debits who pays; its own deposit is credited beside it or not at all.
         (labels ((hit (o) (case (op:operation-type o)
-                            (:invoice-credit (equalp (op:field o :payment-hash) hash))
-                            (:invoice-fulfill (equalp (sha256 (op:field o :preimage)) hash))
+                            (:invoice-credit (and (equalp (op:field o :payment-hash) hash) (equalp (op:field o :deposit-id) (offer-deposit-id proof))
+                                                  (>= (op:field o :amount) (e proof :amount-msat))))
                             (:batch (some #'hit (op:batch-operations o))))))
           (when (some (lambda (u) (and (<= (up:update-seq u) seq)
                                        (let ((o (ignore-errors (op:decode-operation (up:update-message u))))) (and o (hit o)))))

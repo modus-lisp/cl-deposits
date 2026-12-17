@@ -189,6 +189,10 @@
 (defun o-paid (who height &key (hash (u:sha256 (u:sha256 (hx "9e")))) (deposit (op:deposit-id *desc*)) (amount 9000000))
   (list who height (list :type :invoice-credit :payment-hash hash :deposit-id deposit :amount amount :invoice-id "bolt11:lntb1x" :sequence-number 1)))
 
+(defun o-debit (who height)
+  (list who height (list :type :invoice-fulfill :deposit-id (op:deposit-id "pk(x)") :amount 9000000 :payment-id (u:sha256 (u:sha256 (hx "9e"))) :sequence-number 1 :witness '()
+                         :preimage (u:sha256 (hx "9e")))))
+
 (defun invoice-bases ()
   (let ((start (list (o-open) (o-add *a* *m1* 55) (o-quorum *a* 60 *m1*))))
     (list (list "invoice" (append start (list (o-any *a* 100) (o-any *a* 200) (o-any *a* 300))))
@@ -197,6 +201,12 @@
           (list "invoice, replaced its member at 90" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200))))
           (list "invoice, changed hands at 250" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200) (o-acquire 250) (o-any *b* 350) (o-any *b* 480))))
           (list "invoice, credited at 150" (append start (list (o-any *a* 100) (o-any *a* 140) (o-paid *a* 150) (o-any *a* 200) (o-any *a* 300))))
+          (list "invoice, credited to another deposit" (append start (list (o-paid *a* 150 :deposit (op:deposit-id "pk(x)")) (o-any *a* 200))))
+          (list "invoice, credited a msat short" (append start (list (o-paid *a* 150 :amount 8999999) (o-any *a* 200))))
+          (list "invoice, credited a msat over" (append start (list (o-paid *a* 150 :amount 9000001) (o-any *a* 200))))
+          ;; a payment between two deposits of the ledger: the payer's debit, with and without the payee's credit
+          (list "invoice, debited and not credited" (append start (list (o-debit *a* 150) (o-any *a* 200))))
+          (list "invoice, credited beside the debit" (append start (list (list *a* 150 (list :type :batch :ops (list (third (o-debit *a* 150)) (third (o-paid *a* 150))))) (o-any *a* 200))))
           (list "invoice, credited after" (append start (list (o-any *a* 200) (o-paid *a* 210)))))))
 
 (defun invoice-cases ()
@@ -236,6 +246,11 @@
    (list "an invoice, dated only by the next operator's update" "invoice, changed hands at 250" :invalid :signer *m2* :known 350 :by-b t :preimage (u:sha256 (hx "a5")))
    ;; credited
    (list "an invoice credited" "invoice, credited at 150" :invalid)
+   (list "an invoice credited to another deposit than the signed one" "invoice, credited to another deposit" t)
+   (list "an invoice credited a millisatoshi short" "invoice, credited a msat short" t)
+   (list "an invoice credited a millisatoshi over" "invoice, credited a msat over" :invalid)
+   (list "an invoice another deposit paid, and its payee never credited" "invoice, debited and not credited" t)
+   (list "an invoice another deposit paid, credited in the same batch" "invoice, credited beside the debit" :invalid)
    (list "an invoice credited, and an update from before the credit cited" "invoice, credited at 150" :invalid :known 160 :at 140)
    (list "an invoice credited only after the proof update" "invoice, credited after" t)))
 
