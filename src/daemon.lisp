@@ -805,8 +805,15 @@
   "(txid vout block-hash) -> what our chain holds there, by FR:NO-CHAIN-VIEW's contract.  The
    transaction is read from the block itself (getrawtransaction with a blockhash), so it needs no
    -txindex, and \"not in that block\" is told apart from \"we cannot look\" (a pruned block,
-   bitcoind down)."
+   bitcoind down).  Asked of no block, it finds the one that holds it (-txindex)."
   (lambda (txid vout block-hash)
+   (if (null block-hash)
+    (multiple-value-bind (tx confs unread) (funcall (bitcoin-cli-tx-fn cli) txid)
+      (let ((out (and tx (plusp confs) (nth vout (coerce (cl-consensus.tx:tx-outputs tx) 'list)))))
+        (cond (unread (values :unread unread))
+              ((null out) :absent)
+              (t (let ((h (funcall (bitcoin-cli-tx-height-fn cli) txid)))
+                   (if h (values :paid h (cl-consensus.tx:txout-script out) (cl-consensus.tx:txout-value out)) (values :unread "no block height")))))))
     (flet ((ask (&rest args)
              (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
                (values (and (plusp (length out)) out) (or err "no answer")))))
@@ -826,7 +833,7 @@
                                         (values :paid height (cl-consensus.tx:txout-script out) (cl-consensus.tx:txout-value out))
                                         :absent)))
                              ((search "in the provided block" err) :absent)
-                             (t (values :unread err))))))))))))
+                             (t (values :unread err)))))))))))))
 
 (defun bitcoin-cli-block-outputs-fn (cli)
   "Height -> (values hash prev-hash outputs) of that block of the best chain, OUTPUTS every output
