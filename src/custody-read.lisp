@@ -267,9 +267,11 @@
 
 ;;; What a wallet asks its relays for, and what it keeps of the answers.
 
-(defstruct (sent (:conc-name sent-)) u by at)   ; an update as a relay returned it: its sender's x-only key, its created_at
+(defstruct (sent (:conc-name sent-)) u by at %key)   ; an update as a relay returned it: its sender's x-only key, its created_at
+(defun sent-key (s) "What tells one update's bytes from another's." (or (sent-%key s) (setf (sent-%key s) (bytes->hex (sha256 (up:encode-update (sent-u s)))))))
 
 (defstruct (custody-view (:conc-name cv-))
+  (known (make-hash-table :test #'equal))   ; the SENT-KEY of each of READ, and with its sender's key before it
   (read '())             ; the custody updates, newest updates and parents read (SENT)
   (asked '()) at         ; sequences asked for; when the custody updates were last read
   now                    ; the CUSTODY-READ they give
@@ -362,10 +364,12 @@
                         (lambda (a b) (or (> (car a) (car b)) (and (= (car a) (car b)) (string< (cdr a) (cdr b))))))))
       (cons own (loop for (nil . k) in others repeat (1- *custody-senders*) collect k)))))
 
+(defun %sent-key-by (s) (concatenate 'string (sent-by s) (sent-key s)))
+(defun %view-push (view s)
+  (setf (gethash (sent-key s) (cv-known view)) t (gethash (%sent-key-by s) (cv-known view)) t)
+  (push s (cv-read view)))
 (defun %view-keep (view sent)
-  (dolist (s sent)
-    (unless (find (up:encode-update (sent-u s)) (cv-read view) :key (lambda (r) (up:encode-update (sent-u r))) :test #'equalp)
-      (push s (cv-read view)))))
+  (dolist (s sent) (unless (gethash (sent-key s) (cv-known view)) (%view-push view s))))
 
 (defun %read-custody-updates (bus view id-hex)
   "Bring VIEW's custody updates up to date.  Whoever the ledger ever seated writes them, and whom it seats they
@@ -385,8 +389,8 @@
           (relays-flooded () (setf flooded t)))
         (loop
           (dolist (s kept)
-            (unless (find-if (lambda (r) (and (string= (sent-by r) (sent-by s)) (equalp (up:encode-update (sent-u r)) (up:encode-update (sent-u s))))) (cv-read view))
-              (when (ignore-errors (up:authentic-p (sent-u s))) (push s (cv-read view)))))
+            (unless (gethash (%sent-key-by s) (cv-known view))
+              (when (ignore-errors (up:authentic-p (sent-u s))) (%view-push view s))))
           (setf keys (%seated-by (cv-read view) id) kept '())
           (setf aside (remove-if (lambda (s) (when (gethash (up:update-operator-id (sent-u s)) keys) (push s kept) t)) aside))
           (when (null kept) (return)))
@@ -438,7 +442,7 @@
       (unless (cv-transfers-at view) (setf since (reduce #'min got :key #'sent-at :initial-value started)))
       (setf got (append got (%walk-updates bus id-hex #'vouched :ops '(71 72) :senders #'senders :since (max 0 (- since 60))))))
     (setf (cv-transfers-at view) started)
-    (dolist (s got) (pushnew s (cv-transfers view) :key (lambda (s) (up:encode-update (sent-u s))) :test #'equalp))))
+    (dolist (s got) (pushnew s (cv-transfers view) :key #'sent-key :test #'string=))))
 
 (defun wallet-custody (wal id-hex)
   "The CUSTODY-VIEW WAL keeps of the ledger ID-HEX."

@@ -1,7 +1,7 @@
 ;;;; inspect/relay-custody.lisp — what a wallet's custody reading makes of each ledger whose id stands in the file
 ;;;; $IDS, off the relay $RELAY: as deposits-rust's deposits-wallet/examples/custody.rs prints it.  By hand.
 (in-package #:cl-deposits.node)
-(let* ((bus (cl-deposits.nostr-bus:make-nostr-bus (list (uiop:getenv "RELAY")))) (wal (make-wallet :priv (sha256 (ascii->bytes "relay-custody")) :bus bus)))
+(let* ((bus (cl-deposits.nostr-bus:make-nostr-bus (list (uiop:getenv "RELAY")))) (wal (make-wallet :priv (gossamer:pooled-copy (sha256 (ascii->bytes "relay-custody"))) :bus bus)))
   (dolist (id (uiop:read-file-lines (uiop:getenv "IDS")))
     (let ((start (get-internal-real-time)))
       (multiple-value-bind (l chain responders why) (wallet-ledger wal id)
