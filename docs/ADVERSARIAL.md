@@ -744,9 +744,13 @@ at 56144. From the nodes' logs (regtest-devnet, UTC) and the relay:
 | 00:39:53 | Rust ref2, ref3, ref7 | `Fraud proof rejected`: ref7 `the spend is answered`; ref2 and ref3 `no such QuorumBegin on the spent ledger` |
 | block 56236 | | 3f0e3cf8 spends d4cc2d4d's vault, by the lottery of those four; e5da052c acquires the ledger (00:45:58) |
 
-The member lost its ledger to a proof deposits-rust refused. merge9's cl still left bb272714 unexcused, judged
-from the same relay (inspect/recorded-spends.lisp), and does not now. **Inferred, not run:** that cld364's code
-of that day failed for the same reason. It held b19e890e itself, so of the two it would be the lost entry.
+The member lost its ledger to a proof deposits-rust refused. Run again over the recorded relay and blocks
+(`inspect/recorded-watch.lisp`), merge9's cl watch does all of it: holding the ledger, it challenges the spend
+as it confirms, with the same log line; owing a lapsed challenge, it accuses 02a41759; and a node that holds
+nothing believes the accusation. With both faults fixed it finds the spend answered, proves nothing, and
+refuses the accusation (`the spend is answered`). With only the relay read fixed it still does all three, so
+at cld364, which held the ledger, it was the lost entry. **Inferred, not run:** that the code of that day
+failed for the same reason as merge9's.
 3f0e3cf8 in turn is excused by neither implementation, now or on merge9's Rust: its grounds were false.
 
 ## Infrastructure attacks
