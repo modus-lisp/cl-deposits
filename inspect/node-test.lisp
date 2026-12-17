@@ -4260,7 +4260,21 @@
                             (list (cons id (+ 999 k)))))
           (check-equal "the parked set is bounded" (funcall parked n) 2)
           (check-equal "a nearer proof displaces the furthest-reaching" (nd::park-proof n proof (list (cons id tip)))
-                       :parked-displacing))
+                       :parked-displacing)
+          ;; Copies of one hash have one place together, and put nothing out (a stale cosignature's sequences are
+          ;; no part of its hash): neither another proof nor one of themselves.
+          (flet ((copy (k) (nd::park-proof n (list :type :stale-cosignature :accused (nd:node-pubkey-hex a) :ledger-id id
+                                                   :evidence (list :stale-update-sequence k :stale-update-hash "aa" :declared-member-hash "bb"
+                                                                   :member-later-sequence 9 :member-later-hash "cc" :member-ledger-id id))
+                                           (list (cons id (+ tip k)))))
+                 (waits (p) (find (nd::parked-proof-key p) (gethash id (nd::node-parked-proofs n)) :key (lambda (e) (getf e :key)) :test #'equalp)))
+            (check-equal "four copies wait, however many come" (loop for k from 1 to 9 collect (copy k))
+                         '(:parked-displacing :parked :parked :parked :full :full :full :full :full))
+            (check "the proof that waited still does" (waits proof))
+            (check-equal "in two places of two" (funcall parked n) 5))
+          ;; by the pass that says so, or waits out a chain that cannot answer
+          (nd::park-proof n proof (list (cons id tip)) :now (+ (get-universal-time) nd::*parked-proof-ttl*))
+          (check-equal "a late one is not dropped because another comes" (funcall parked n) 5))
         ;; Every need met and it still fails: refused, as before.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (funcall catch-up n)

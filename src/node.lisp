@@ -223,7 +223,7 @@
   (migrations-watched (make-hash-table :test (quote equal) :synchronized t)) ; "ledger:seq" -> (:height h :hash b) | :done
   (obligation-proofs (make-hash-table :test (quote equal) :synchronized t))  ; ledger id hex -> verified offer-evidence proof JSON texts
   ;; ledger id hex -> proofs we could not judge yet: our replica was behind the sequence they
-  ;; rest on (JUDGE-LATER-P).  Each a plist (:hash :proof :content :needs :at).
+  ;; rest on (JUDGE-LATER-P).  Each a plist (:key :hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
   (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
@@ -12853,33 +12853,44 @@
 
 (defparameter *chain-rejudge-seconds* 60 "How often a proof that waits for our chain is judged again.")
 
+(defun parked-proof-key (proof)
+  "What tells two parked proofs apart: every term.  A proof's hash does not cover the signatures, the block or
+   the proof update, so anyone can make a copy that is refused and has the hash of one that waits."
+  (sha256 (sb-ext:string-to-octets (w:json (fr:proof->json proof)) :external-format :utf-8)))
+
 (defun settle-parked-proof (node proof)
   "PROOF reached a verdict: it waits for nothing."
   (let* ((id (getf proof :ledger-id)) (set (gethash id (node-parked-proofs node))))
-    (verdict-reached node (parked-name proof))
-    (when set
-      (let* ((hash (fr:proof-hash proof)) (keep (remove hash set :key (lambda (p) (getf p :hash)) :test #'equalp)))
+    (let* ((key (parked-proof-key proof)) (hash (fr:proof-hash proof)) (keep (remove key set :key (lambda (p) (getf p :key)) :test #'equalp)))
+      ;; a copy of it may wait still, under the same name
+      (unless (find hash keep :key (lambda (p) (getf p :hash)) :test #'equalp) (verdict-reached node (parked-name proof)))
+      (when set
         (if keep (setf (gethash id (node-parked-proofs node)) keep) (remhash id (node-parked-proofs node)))))))
+
+(defparameter *parked-proof-variants* 4 "At most this many copies of one proof wait, equal in what its hash covers.")
 
 (defun park-proof (node proof needs &key (now (get-universal-time)) on-chain)
   "Park PROOF under its accused ledger, ON-CHAIN when it waits for our chain view and not for an
    update.  Returns :parked, :already-parked, :parked-displacing
-   (the set was full and PROOF reaches less far than the one it displaced) or :full."
-  (let* ((id (getf proof :ledger-id)) (hash (fr:proof-hash proof))
-         (set (remove-if (lambda (p) (>= (- now (getf p :at)) *parked-proof-ttl*))
-                         (gethash id (node-parked-proofs node))))
-         (entry (list :hash hash :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
+   (the set was full and PROOF reaches less far than the one it displaced) or :full.  Proofs of one hash take
+   one place together, a few of them (*PARKED-PROOF-VARIANTS*), and leave it together: anybody can make any
+   number of copies of a proof, so a copy puts nothing out, its own kind or another."
+  (let* ((id (getf proof :ledger-id)) (key (parked-proof-key proof)) (hash (fr:proof-hash proof))
+         (set (gethash id (node-parked-proofs node)))     ; expired ones too: REJUDGE-PARKED-PROOFS drops them
+         (kinds (remove-duplicates (mapcar (lambda (p) (getf p :hash)) set) :test #'equalp))
+         (entry (list :key key :hash hash :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
                       :tips (proof-need-tips node needs))))
-    (flet ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome))
-      (cond ((find hash set :key (lambda (p) (getf p :hash)) :test #'equalp) (done set :already-parked))
-            ((< (length set) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
-            (t (let ((worst (reduce (lambda (a b) (if (>= (proof-shortfall node (getf a :needs))
-                                                          (proof-shortfall node (getf b :needs)))
-                                                      a b))
-                                    set)))
-                 (if (> (proof-shortfall node (getf worst :needs)) (proof-shortfall node needs))
-                     (done (cons entry (remove worst set)) :parked-displacing)
-                     (done set :full))))))))
+    (labels ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome)
+             (kin (h) (remove h set :key (lambda (p) (getf p :hash)) :test-not #'equalp))
+             ;; by the copy that reaches least far, or a copy that reaches further would put the kind out
+             (reach (h) (reduce #'min (kin h) :key (lambda (p) (proof-shortfall node (getf p :needs))))))
+      (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) :already-parked)
+            ((kin hash) (if (< (length (kin hash)) *parked-proof-variants*) (done (cons entry set) :parked) :full))
+            ((< (length kinds) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
+            (t (let ((worst (reduce (lambda (a b) (if (>= (reach a) (reach b)) a b)) kinds)))
+                 (if (> (reach worst) (proof-shortfall node needs))
+                     (done (cons entry (set-difference set (kin worst) :test #'eq)) :parked-displacing)
+                     :full)))))))
 
 (defun relay-blind-p (node id-hex)
   "FAULT :blind-relay (a ledger id prefix, redteam): true when NODE must read none of ID-HEX's updates
@@ -13007,6 +13018,8 @@
                                            :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
           (save-accusations node)))))
 
+(defvar *held-verdict*)   ; bound by DRIVE-ACCUSATIONS alone: what HANDLE-OPERATOR-FRAUD made of the proof held
+
 (defun forget-accusation (node proof)
   (when (remhash (bytes->hex (fr:proof-hash proof)) (accusations node)) (save-accusations node)))
 
@@ -13028,18 +13041,24 @@
 
 (defun drive-accusations (node)
   "Each proof whose window has closed is judged again, and acted on now if it still stands; one against us
-   is answered, once a block."
+   is answered, once a block.  Nothing but this ends a wait (DEP-06 §The migration, A late credit answers):
+   the proof held is judged false, or it was acted on.  One not judged since (we were down, or cannot yet) is held until it is."
   (let ((h (accusations node)) (tip (height node)))
     (loop for k in (loop for k being the hash-keys of h collect k)
           for a = (gethash k h)
           for proof = (and a (fr:json->proof (w:parse-json (getf a :proof))))
           for rec = (and proof (find-record node (getf proof :ledger-id)))
           do (cond ((null a))
-                   ((or (null rec) (> tip (+ (getf a :until) 144))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
+                   ((or (null rec) (and (> tip (+ (getf a :until) 144)) (getf a (if (getf a :mine) :tried :judged)))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
                    ((getf a :mine) (unless (eql (getf a :tried) tip)
                                      (setf (gethash k h) (list* :tried tip (alexandria:remove-from-plist a :tried)))
                                      (answer-accusation node rec proof)))
-                   ((>= tip (getf a :until)) (let ((*received-broadcast* (getf a :content))) (ignore-errors (dispatch-fraud node proof))))))))
+                   ((>= tip (getf a :until))
+                    (let ((*received-broadcast* (getf a :content)) (*held-verdict* nil))
+                      (ignore-errors (dispatch-fraud node proof))
+                      (if (eq *held-verdict* :false)
+                          (forget-accusation node proof)
+                          (setf (gethash k h) (list* :judged (not (eq *held-verdict* :unknown)) (alexandria:remove-from-plist a :judged))))))))))
 
 (defun offer-proof-p (proof)
   (and (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update))))
@@ -13141,7 +13160,8 @@
                  (log! node "an uncredited migration on ~a, verified: the accused has until ~a to credit it" (subseq id 0 8)
                        (getf (note-accusation node rec proof) :until))
                  (return-from handle-operator-fraud nil))
-                ((not unknown) (forget-accusation node proof))))
+                ;; only what was held itself ends the wait, and not whatever comes with its hash
+                ((boundp '*held-verdict*) (setf *held-verdict* (cond (ok :stands) (unknown :unknown) (t :false))))))
         (if ok
             (let ((last-valid (fr:dispute-fork-point proof (lg:ledger-sequence (record-ledger rec)))))
               (log! node "fraud proof ~a on ~a verified: disputing from seq ~a" (getf proof :type) (subseq id 0 8) last-valid)
