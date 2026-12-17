@@ -373,10 +373,30 @@ the silent ones, if they act together, can spend at that height too.
 | 7, two | any time | any time | any time | any time |
 | 7, three | + 720, race | + 720, no race | any time | + 144, no race |
 
-So with an honest majority of the members, all three options end the race. Without one, none does. One
+So with an honest majority of the members answering, all three options end the race. Without one, none does,
+and where the dishonest are themselves a majority the race becomes a certain loss. One
 dishonest member and one gone for good, of three: the vault is stuck until + 4032 under 1 and 3, which is
 3,312 blocks or about 23 days longer than today, and then the honest member races. Under 2 it races at
 + 720, as today.
+
+**Seated outsiders.** A lottery winner with one consenting former member fills the other two of three seats
+with outsiders (DEP-06 "Whom it seats"), and both may be one attacker. An outsider is a member to every tier,
+so it counts as a possible silent thief above. Each seat takes a third of the claim as collateral; the thief
+keeps that money, so it is capital and not a loss. Three members, the rest honest:
+
+| Silent outsiders | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| One, everybody else answers | the operator rotates with the other two; if the operator is gone, race at + 720 | the operator rotates; if it is gone, the two confiscate at + 720, no race | the two can act any time | the operator rotates; if it is gone, the two confiscate at + 144, no race |
+| One, and one former member is down | one signature forced: + 720, race | forced: + 4032, race | forced: + 720, race | forced: + 4032, race |
+| **Two, one attacker** | the operator and the honest member have 2 of 3 and cannot rotate: + 720, **race** | **they take the vault at + 720, no race**; the honest member alone could not before + 4032 | **they take it at any time** | **they take it at + 144, no race** |
+
+So no option helps against two, and each makes it worse: every threshold that lets an honest majority of the
+members act without the operator lets a dishonest one do so too. What has to hold is that outsiders are a
+minority of the seats: at most one of three. Decision 30 (may a winner seat more than one outsider?) asks
+exactly that. Its price: a winner that finds only one former member seats nobody, and holds the claim under
+its own key until a second consents. With five or seven members, of whom one or two are outsiders and the
+rest honest, options 1 to 3 never come to one signature; today two of five do (+ 720, when the operator is
+gone). But DEP-06 seats outsiders only in quorums of three, so three is the case that counts.
 
 **A late but honest operator** re-establishes through Tier 0, which never closes:
 
@@ -406,7 +426,9 @@ instead of all three or two with the operator.
 any threshold; it can only choose when they race. With one, that member is the quorum. At + 4032 one
 signature is enough for every size, so a vault still unclaimed there is raced for.
 
-**Recommendation: option 3, and v10 requires at least three members.**
+**Recommendation: option 3, at least three members, and outsiders never a majority of the seats** (at most one
+of three, decision 30). The three belong together: if a winner may go on seating two outsiders, options 1 to 3
+should not be adopted for such a vault, because today's race is better than a certain loss.
 
 - It has the thresholds of 1, and its members can act from + 144 instead of + 720. The operator's day of
   grace is then in the script, where no setting and no early entrant can shorten it against a minority;
@@ -424,6 +446,6 @@ answer a spend challenge. The scripts differ, so a ledger moves to it by a rotat
 `QuorumUpgrade`. The members' wait becomes the script's 144 and their arm window falls after it. Vaults made
 before keep the old tiers until they rotate.
 
-**Not checked.** The options are computed from the leaves, not run; only today's tiers were run with whole
+**Not checked.** The options, and the theft by outsiders, are computed from the leaves, not run; only today's tiers were run with whole
 nodes, for three members. Whether a ledger may be refused a rotation because it has too few members, or must
 be let past its expiry on the old ruleset, is part of the ruling.
