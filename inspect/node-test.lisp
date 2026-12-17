@@ -4950,10 +4950,10 @@
       (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
                    (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
       (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
-      (let ((read (fdefinition 'nd::relay-read)))
-        (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (prog1 (apply read a) (setf nd::*cut-read* t))))
+      (let ((read (fdefinition 'nd::read-whole-ledger)))
+        (setf (fdefinition 'nd::read-whole-ledger) (lambda (&rest a) (apply read a) nil))
         (unwind-protect (check-equal "a lookup cut short may lack the operator's next: unknown" (nd::replica-currency b (nd:find-record b id)) :unknown)
-          (setf (fdefinition 'nd::relay-read) read)))
+          (setf (fdefinition 'nd::read-whole-ledger) read)))
       ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
       ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
       (let* ((rc (nd:find-record c id))

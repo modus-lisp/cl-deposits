@@ -101,7 +101,8 @@
    there is more than *LEDGER-PAGES* of them, or a second more than a page, on what the ledger's parties
    published by their names, of a whole ledger what a dispute or a rotation is read from: nobody's flood hides
    another's.  A party's own hides only its own, and holds off nobody."
-  (let ((bus (relay-bus node id-hex)) (d (cons "d" (list (tag-of id-hex)))) (seated '()))
+  (let ((bus (handler-bind ((error (lambda (e) (declare (ignore e)) (setf *cut-read* t)))) (relay-bus node id-hex)))
+        (d (cons "d" (list (tag-of id-hex)))) (seated '()))
     (labels ((seats (p e)
                (let ((u (ignore-errors (w:event->update e))))
                  (when (and u (eq (%op-type u) :quorum-begin) (string= (bytes->hex (up:update-ledger-id u)) id-hex)
