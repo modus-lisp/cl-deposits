@@ -1619,7 +1619,29 @@
                    (check "a lock that stays taken does not keep the slot" (until (lambda () (zerop (slots))))))
                  (check-equal "nor is that fork driven" (sb-thread:semaphore-count driven) 0)
                  (nd::drive-disputes b :parallel t :rearms nil)
-                 (check "the next pass drives it" (sb-thread:wait-on-semaphore driven :timeout 300)))
+                 (check "the next pass drives it" (sb-thread:wait-on-semaphore driven :timeout 300))
+                 ;; The daemon's pass: the queue, then the re-arms on the pass's own thread.  Here the
+                 ;; re-arm of this fork asks a slow node, until after the slot came for the lock.
+                 (check "the slot ends again" (until (lambda () (zerop (slots)))))
+                 (let ((held (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore)) pass)
+                   (sb-int:encapsulate 'nd::%drive-rearm 'slow
+                                       (lambda (f &rest args)
+                                         (sb-thread:signal-semaphore held) (sb-thread:wait-on-semaphore go-on :timeout 600) (apply f args)))
+                   (unwind-protect
+                        (progn
+                          (setf pass (bt:make-thread (lambda () (nd::drive-rearms b)) :name "pass"))
+                          (check "a re-arm holds the fork's lock" (sb-thread:wait-on-semaphore held :timeout 300))
+                          (nd::drive-disputes b :parallel t :rearms nil)
+                          (check "the slot gives way" (until (lambda () (and (zerop (queued)) (zerop (slots))))))
+                          (check-equal "and has not driven it" (sb-thread:semaphore-count driven) 0)
+                          (sb-thread:signal-semaphore go-on)
+                          (check "the re-arm over, the fork is driven, with no other pass" (sb-thread:wait-on-semaphore driven :timeout 60))
+                          (bt:join-thread pass)
+                          (check "the slots end" (until (lambda () (zerop (slots)))))
+                          (check-equal "it was driven once" (sb-thread:semaphore-count driven) 0)
+                          (check-equal "and nothing is left to drive" (hash-table-count nd::*drive-missed*) 0))
+                     (sb-int:unencapsulate 'nd::%drive-rearm 'slow)
+                     (sb-thread:signal-semaphore go-on 10))))
             (setf nd::*drive-fn* saved nd::*drive-lock-wait* wait)))))))
 
 (with-gate ("entering never waits for a running drive, whose fork then signs no more")
@@ -3948,7 +3970,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:missed :manifests :parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
