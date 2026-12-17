@@ -8692,6 +8692,7 @@
                   (length (remove-duplicates (loop for (by nil nil pledge) in arms when (and pledge (equalp (list (first pledge) (second pledge)) coin)) collect by)
                                              :test #'equalp)))))))
 
+(defparameter *lapsed-ground-seconds* 60 "How long a verdict on an entry's lapsed proof stands before it is judged again.")
 (defun arm-grounds (node id-hex fork)
   "(values verdict why) for FORK's DisputeEnter (DISPUTE-ENTER-OF), VERDICT :GROUNDED, :UNGROUNDED
    or :UNKNOWN."
@@ -8731,7 +8732,6 @@
                              (list* verdict why (and (lapsed-ground-p o) (+ (get-universal-time) *lapsed-ground-seconds*))))
                        (values verdict why)))))))))
 
-(defparameter *lapsed-ground-seconds* 60 "How long a verdict on an entry's lapsed proof stands before it is judged again.")
 (defun lapsed-ground-p (o)
   "Whether the DisputeEnter O carries a vault spend's proof in its lapsed form."
   (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))
