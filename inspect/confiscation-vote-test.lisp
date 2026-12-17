@@ -83,6 +83,15 @@
                  (dolist (f (list (lambda () (nd::dispute-to-confiscate n id)) (lambda () (nd::dispute-proposed n id m))))
                    (check "neither builds nor signs" (handler-case (progn (funcall f) nil) (error (e) (search "not yet" (princ-to-string e)))))))))))
 
+;;; inspect/vectors/entry_ahead.json, written by deposits-rust's fork_support_tests.rs: which entries
+;;; dated above the tip are waited for.  Only a member's first, or it could renew the wait for good.
+(with-gate ("DEP-03 only a member's first entry is waited for, and no stranger's (shared vector)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "entry_ahead.json")))))
+    (check-equal "every case is read" (length (gethash "cases" v)) 9)
+    (loop for c across (gethash "cases" v)
+          do (dolist (k '("ledger" "member_keys" "transactions")) (setf (gethash k c) (gethash k v)))
+             (check-equal (gethash "name" c) (and (nd::entry-ahead (cv-node c 0 (bus:make-mock-bus)) (gethash "ledger" v)) t) (and (gethash "waits" c) t)))))
+
 ;;; A builder's anchor and the sum it pays are read at one sequence.  Over a member's older entry with no
 ;;; proof, naming 6, and two at 8, a deposits-rust build of November took the anchor at 6 and the sum at
 ;;; 8, which no judge rebuilds (regtest c25946c6, 8f85e70f).
