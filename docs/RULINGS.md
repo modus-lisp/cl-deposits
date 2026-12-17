@@ -33,3 +33,36 @@ Decisions by the protocol's owner, newest first. The DEP text is the rule; this 
 **Earlier the same day:** a member that signs two conflicting arms is excluded from that dispute's lottery (v10).
 
 **Member policy, not a judged rule (the maintainers' call, open to objection):** once a recorded rotation completes, members wait `service_response_blocks` from its confirmation, once per recorded `QuorumBegin`, before acting on the quorum-expiry ground.
+
+## Waiting for a ruling (as of 2026-12-17)
+
+None of these is decided. The recommendation is what the branches named here build or assume; none of it lands
+before the ruling.  "v10" means it would come with the next ruleset, `confirmed-vault-v10`.
+
+| | Question | Recommended |
+|---|---|---|
+| 17 | Is an honest confiscation still right for its own manifest's arms if a proof turns up later? | Yes, only at tiers of two or more signers |
+| 18 | Who may take part in the lottery for a vault? (v10) | Members of the governing quorum, each pledging its own coin, counted once |
+| 19 | What dates an unpaid Lightning credit? (`lightning-anchor`) | A Bitcoin anchor |
+| 20 | Are Lightning depositors repaid from a confiscation? (v10) | Yes |
+| 21 | An entry whose evidence can't be judged yet (depends on 17) | Ignored until it can be |
+| 22 | How does a wallet confirm a takeover? (`wallet-contested-custody`) | Through an explorer; without one the ledger is unverified |
+| 23 | Size of one update when cosigning | 64 KiB at most |
+| 24 | An offer whose descriptor no ledger may open (`proposed-24-descriptor-evidence`) | No evidence |
+| 25 | The courier's fee formula (DEP-13) | As deposits-rust has it |
+| 26 | Early release of a failed payment (v10) | Yes |
+| 27 | DEP-05's sentence on cosigning two updates at one sequence (`two-updates-proposed`) | Drop it |
+| 28 | The reason a `DisputeYield` gives; changes the ruling of 2026-11-10 | Option A of three; needs its own answer |
+| 29 | The vault's spending tiers (v10; REVIEW.md) | Option 3 |
+| 30 | Outsiders seated by a new owner | At most one of three |
+| 31 | Which updates must a wallet check? (`wallet-custody-read`) | Only those that decide custody |
+| 32 | New withdrawals of the old on-chain kind | Nodes stop accepting them |
+| 33 | What a lottery winner owes (v10; ADVERSARIAL.md, "the confiscation's whole arm set") | The records beneath every arm, with the set committed to in the confiscation's `OP_RETURN` |
+| 34 | Does the operator sign each Lightning invoice? (`signed-invoices`; `slow-proofs`, `arm-after-read` and `loop-free` build on it) | Yes |
+| 35 | Deposit offers at or past `quorum_expiry` (`offer-past-expiry`) | Members refuse to cosign; one cosigned late stays evidence |
+| 36 | An acquirer's first vault (`first-vault-floor`) | At least the lottery's output and the declared pledge, less fees |
+| 37 | A lottery winner that keeps everything (v10) | Not ready: options are being written |
+| 38 | Does a depositor's signature name the network as well as the ledger? (v10) | Yes |
+| 39 | Reopening a closed deposit (v10; until then members may refuse) | Not before every signature accepted on it has expired |
+| 40 | Descriptors that read what neither implementation records | Not ready: recorded data is being read |
+| 41 | A lock under an id that is pending already (v10; members refuse one now) | Non-conforming |
