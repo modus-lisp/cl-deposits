@@ -589,6 +589,13 @@
               (check-equal "no proof of ours on it is sent" (length (bus::mock-bus-events (w-bus w))) sent))
             (check-equal "and none is judged" (said "fraud proof not judged") 1)
             (check "one about an update below it is neither" (null (nd::proof-unvouched b (proof seq)))))
+          ;; a later custodian's chain that stands on it: as the fork it is first, and as our base after
+          (let* ((later (nd::make-fork b rec seq (nd:node-pubkey (first (w-nodes w))) :insert nil))
+                 (promoted (nd::index-record (nd::make-record :id-hex id :ledger (nd:record-ledger later) :history (copy-list (nd::record-history rec))))))
+            (check "nor does a later change of custody on top of it clear it"
+                   (and (short-p (lambda () (nd::check-fork-custody b later))) (short-p (lambda () (nd::check-vouched b promoted)))))
+            (check "one that forks below it does not stand on it"
+                   (null (nd::under-cosigned (nd::make-fork b rec (1- seq) (nd:node-pubkey (first (w-nodes w))) :insert nil)))))
           ;; others are shown the part below
           (let ((got nil))
             (sb-int:encapsulate 'nd::respond 'capture (lambda (f n r ok &rest kw) (when (eq n b) (setf got (getf kw :result))) (apply f n r ok kw)))
