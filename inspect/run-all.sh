@@ -45,6 +45,7 @@ lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
 lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate swept-migration inspect/swept-migration-test.lisp
+lisp_gate expiry-wait inspect/expiry-wait-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp

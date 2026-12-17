@@ -62,9 +62,9 @@ recorded in docs/REDTEAM.md and docs/TRUST-MODEL.md; this lists only what does n
   deposits-rust f430f56, shared vector `lottery_subsets.txt`). Open: nobody revealing leaves the output
   for a re-arm round that neither implementation orchestrates yet.
 - **Past expiry, a quorum confiscates its own vault long before Tier 1 opens.** Every member arms
-  on the QuorumExpired proof and the confiscation lands within blocks; Tier 1 (expiry + 720) is
-  reachable only while the whole quorum is idle. Correct, but it means the recovery tiers are
-  exercised only by derelict quorums.
+  after 144 blocks and the confiscation lands within blocks; Tier 1 (expiry + 720) is reached when
+  the quorum is idle, or when silent members keep the others short of a majority (ADVERSARIAL.md "After
+  an expiry").
 
 ## Devnet infrastructure
 

@@ -1051,6 +1051,9 @@
 ;; a test reason), and a yielded fork takes no further arm of its round (DEP-06 Phase 4 fold, as
 ;; deposits-rust's Tombstoned).
 (setf cl-deposits.node::*drive-dispute-on-enter* nil)
+;; Nor do they wait for the operator (DEP-05, 144 blocks; inspect/expiry-wait-test.lisp): they dispute
+;; a block or a few past the expiry, some of them on another member's proof.
+(setf nd:*expiry-grace-blocks* 0)
 (with-gate ("respectful dispute on quorum expiry; the winner re-establishes a quorum on its fork")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
