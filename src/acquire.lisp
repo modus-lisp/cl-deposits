@@ -36,9 +36,9 @@
   (let* ((o (op:update-op qb)) (txids (or (fr:rotation-rungs o) (list (op:field o :new-outpoint-txid)))))
     (or (null (node-chain-fn node))
         (some (lambda (txid)
-                (or (ignore-errors (funcall (node-chain-fn node) txid (op:field o :new-outpoint-vout)))
+                (or (funcall (node-chain-fn node) txid (op:field o :new-outpoint-vout))
                     (and (node-tx-confs-fn node)
-                         (let ((c (ignore-errors (funcall (node-tx-confs-fn node) txid)))) (and c (plusp c))))))
+                         (let ((c (funcall (node-tx-confs-fn node) txid))) (and c (plusp c))))))
               txids))))
 
 (defun superseded-dir (node) (merge-pathnames "superseded/" (node-data-dir node)))
