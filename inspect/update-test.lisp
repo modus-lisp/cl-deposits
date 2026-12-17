@@ -106,8 +106,11 @@
     (check "quorum membership enforced" (not (up:verify-cosignatures u :quorum (list (up:update-operator-id u)))))))
 
 (with-gate ("signed-update: the highest sequence, against the shared vector")
-  (let ((cases (w:jget (w:parse-json (uiop:read-file-string (vector-path "sequence_bounds.json"))) "cases")))
-    (check-equal "cases" (length cases) 4)
+  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "sequence_bounds.json")))) (cases (w:jget v "cases")) (ops (w:jget v "operations")))
+    (check-equal "cases" (list (length cases) (length ops)) '(4 10))
+    (loop for c across ops
+          do (check-equal (w:jget c "name") (and (handler-case (op:decode-operation (hx (w:jget c "operation"))) (op:op-error () nil)) t)
+                          (eq t (w:jget c "decodes"))))
     (loop for c across cases
           for u = (handler-case (up:decode-update (hx (w:jget c "update"))) (cl-deposits.tlv:tlv-error () nil))
           do (check-equal (w:jget c "name") (and u (up:verify-operator-signature u) (princ-to-string (up:update-seq u)))
