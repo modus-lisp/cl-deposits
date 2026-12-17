@@ -1,0 +1,529 @@
+;;;; src/custody-read.lisp — whose a ledger is, read off the updates that decide it and no others
+;;;; (DEP-04 §"Reading a long ledger", PROPOSED).  Of signet's 795,000-update ledger D they are 107; the
+;;;; rest are payments.  Mirrors deposits-rust's deposits-core/src/custody_read.rs; vector
+;;;; inspect/vectors/custody_read.json.
+;;;;
+;;;; VERIFIED-LEDGER proves every update from the ledger's start.  This proves less: that each update
+;;;; which seats a quorum, opens a dispute or ends one was written by whoever might, and cosigned by the
+;;;; quorum in force before it.  Two that are neighbours must link by hash.  Between two that are not,
+;;;; the payments are the quorum's word: it cosigned the later one on top of them.  A custody update
+;;;; nobody shows goes unseen, unless the ledger's newest updates carry the signatures of a quorum this
+;;;; reading does not know, or a member begins a quorum of its own and how it won is not shown; then there
+;;;; is no reading at all.  A change of custody that stands on an update nobody shows is left out, as the
+;;;; whole-chain reading leaves it out.
+;;;;
+;;;; A dispute that ends in no acquire is left out too.  The whole-chain reading follows one when it is
+;;;; longer than the operator's own branch, and then shows the quorum from before the fork.
+
+(in-package #:cl-deposits.node)
+
+(defparameter +custody-ops+ '(1 12 43 44 45 46 54 55 56 57 60 106)
+  "The operations a custody reading asks a relay for (DEP-04, tag t).  QuorumJoin is among them because a
+   custodian that has seated no quorum yet may write one, and up to its QuorumBegin every update must link.")
+(defparameter +custody-newest+ 100 "How many of a ledger's newest updates are read with them.")
+
+(defstruct (custody-read (:conc-name cr-))
+  ledger                 ; its operator, quorum, expiry and ruleset now; no deposit is in it, nor any balance
+  rows                   ; the custody updates on its chain, oldest first
+  newest                 ; its newest updates that link to each other, oldest first, the last its tip as read
+  (unplaced '())         ; sequences asked for and not shown that some change of custody claims to stand on
+  eras)                  ; ((from-sequence . ledger) ...), the latest first: the operator and quorum from there on
+
+(defstruct (custody-row (:conc-name crow-)) u op hash)
+(defstruct (custody-branch (:conc-name cb-)) acquires top read why wants)
+
+(defun %update-kind (u)
+  (let ((m (up:update-message u))) (and (> (length m) 2) (= 0 (aref m 0)) (= 1 (aref m 1)) (aref m 2))))
+
+(defun custody-state-before (read seq)
+  "The state the update at SEQ was written on, as far as a custody reading knows it."
+  (cdr (find-if (lambda (e) (< (car e) seq)) (cr-eras read))))
+
+(defun custody-refusal (read u)
+  "NIL when U, an authentic update, was written by the ledger's operator at its sequence and cosigned by
+   the quorum in force there; else why not."
+  (let ((l (custody-state-before read (up:update-seq u))))
+    (if l (handler-case (chain-may-follow l (lg:ledger-operator-key l) u) (error (e) (princ-to-string e)))
+        "before the ledger's start")))
+
+(defun %without-balances (op)
+  "OP less what only a state with balances can judge: what a QuorumBegin pays out of deposits."
+  (if (eq (op:operation-type op) :quorum-begin)
+      (alexandria:remove-from-plist op :exit-cutoff-height :exit-outputs :dormancy-outputs :migration-manifest
+                                       :migration-receiver :migration-vout :splice-in-outpoint :consumed-notice)
+      op))
+
+(defun %custody-take (ledger after row)
+  "LEDGER with ROW's update on it, a copy; or NIL when it may not be written there."
+  (handler-case
+      (let ((u (crow-u row)) (op (%without-balances (crow-op row))))
+        (and (null (chain-may-follow ledger after u))
+             (null (cf:violation ledger op (up:update-block-height u)))
+             (lg:apply-update (lg:copy-ledger ledger) u :check-chain nil :op op)))
+    (error () nil)))
+
+(defun %strangers-signed-p (ledger u)
+  "Whether U, refused on LEDGER, carries the cosignatures of a quorum that is not LEDGER's: a key not
+   seated, or a majority of the seated after their term (a renewal is missing)."
+  (let* ((seated (mapcar #'lg:member-pubkey (lg:ledger-quorum-members ledger)))
+         (keys (remove-duplicates (mapcar #'up:cosig-pubkey (up:update-cosignatures u)) :test #'equalp)))
+    (and keys
+         (or (set-difference keys seated :test #'equalp)
+             (and (lg:ledger-quorum-expiry ledger) (>= (up:update-block-height u) (lg:ledger-quorum-expiry ledger))
+                  (> (length keys) (floor (length seated) 2))))
+         t)))
+
+(defun custody-of-ledger (authentic id-hex &key asked)
+  "The custody reading of ledger ID-HEX that AUTHENTIC gives: its custody updates (+CUSTODY-OPS+), its
+   newest, and those asked for, in any order, among whatever else was published; the caller has checked
+   each (UP:AUTHENTIC-P).  Returns a CUSTODY-READ; or (values NIL why); or (values NIL why wants), WANTS
+   the sequences that changes of custody stand on and that must be read too (tag n).  ASKED: those it has
+   asked for already; what they did not show is absent."
+  (let* ((id (hex->bytes id-hex)) (rows '()) (seen (make-hash-table :test #'equalp))
+         (by-author (make-hash-table :test #'equalp))   ; author -> its rows but its DisputeEnters, by sequence
+         (by-prev (make-hash-table :test #'equalp)) (by-hash (make-hash-table :test #'equalp))
+         (known (make-hash-table :test #'equalp))       ; chain hash -> update, custody or not
+         (stood-on (make-hash-table :test #'equalp))    ; chain hash -> an update stands on it
+         (of-author (make-hash-table :test #'equalp)) (to-acquire (make-hash-table :test #'eq)) (forks '()))
+    (dolist (u authentic)
+      (when (equalp (up:update-ledger-id u) id)
+        ;; by the whole encoding: a copy with a key's parity byte flipped shares every hash
+        (let ((k (sha256 (up:encode-update u))) (h (up:chain-hash u)))
+          (unless (gethash k seen)
+            (setf (gethash k seen) t (gethash (up:update-prev-hash u) stood-on) t)
+            (unless (gethash h known) (setf (gethash h known) u))
+            (push u (gethash (up:update-operator-id u) of-author))
+            (let ((op (and (member (%update-kind u) +custody-ops+) (ignore-errors (op:decode-operation (up:update-message u))))))
+              (when op
+                (let ((row (make-custody-row :u u :op op :hash h)))
+                  (push row rows)
+                  (push row (gethash h by-hash))
+                  (push row (gethash (up:update-prev-hash u) by-prev))
+                  (unless (eq (op:operation-type op) :dispute-enter) (push row (gethash (up:update-operator-id u) by-author))))))))))
+    ;; pushed newest first: back to the order given, then by sequence
+    (maphash (lambda (k v) (setf (gethash k by-author) (stable-sort (reverse v) #'< :key (lambda (r) (up:update-seq (crow-u r)))))) by-author)
+    (maphash (lambda (k v) (setf (gethash k by-prev) (reverse v))) by-prev)
+    (maphash (lambda (k v) (setf (gethash k of-author) (stable-sort (reverse v) #'> :key #'up:update-seq))) of-author)
+    (setf rows (nreverse rows))
+    ;; a fork that ends in no acquire moves nothing
+    (dolist (a rows)
+      (when (eq (op:operation-type (crow-op a)) :dispute-acquire)
+        (let ((todo (list a)))
+          (loop while todo
+                do (let* ((r (pop todo)) (u (crow-u r)))
+                     (unless (gethash r to-acquire)
+                       (setf (gethash r to-acquire) t)
+                       (if (eq (op:operation-type (crow-op r)) :dispute-enter)
+                           (when (plusp (up:update-seq u)) (push r forks))
+                           (dolist (b (gethash (up:update-prev-hash u) by-hash))
+                             (when (and (equalp (up:update-operator-id (crow-u b)) (up:update-operator-id u))
+                                        (= (1+ (up:update-seq (crow-u b))) (up:update-seq u)))
+                               (push b todo))))))))))
+    (setf forks (stable-sort (nreverse forks) #'< :key (lambda (r) (up:update-seq (crow-u r)))))
+    (labels
+        ((better (best b) (if (or (null best)
+                                  (and (cb-acquires b) (not (cb-acquires best)))
+                                  (and (eq (cb-acquires b) (cb-acquires best)) (> (cb-top b) (cb-top best))))
+                              b best))
+         (next (ledger at alone)
+           ;; the custody updates AT's author wrote next, each (row . state after it), or why that cannot
+           ;; be said; several only where it writes ALONE, those on the way to an acquire before any others
+           (let* ((u (crow-u at)) (by (up:update-operator-id u)) (first (1+ (up:update-seq u)))
+                  (of (member-if (lambda (r) (>= (up:update-seq (crow-u r)) first)) (gethash by by-author))))
+             (loop while of
+                   do (let* ((seq (up:update-seq (crow-u (car of)))) (took '()))
+                        (when (and alone (> seq first)) (return nil))
+                        (loop while (and of (= (up:update-seq (crow-u (car of))) seq))
+                              do (let ((r (pop of)))
+                                   (when (or (/= seq first) (equalp (up:update-prev-hash (crow-u r)) (crow-hash at)))
+                                     (let ((after (%custody-take ledger by r)))
+                                       (when after (push (cons r after) took))))))
+                        (setf took (nreverse took))
+                        (cond ((null took))
+                              ((null (cdr took)) (return took))
+                              (alone (return (or (remove-if-not (lambda (c) (gethash (car c) to-acquire)) took) took)))
+                              (t
+                               ;; one update signed by several majorities has as many hashes: it is the one
+                               ;; another stands on, if any is shown
+                               (let ((on (remove-if-not (lambda (c) (gethash (crow-hash (car c)) stood-on)) took))
+                                     (one (up:content-hash (crow-u (caar took)))))
+                                 (return (cond ((and on (null (cdr on))) on)
+                                               ((every (lambda (c) (equalp (up:content-hash (crow-u (car c))) one)) took) (list (first took)))
+                                               (t (values nil (format nil "two custody updates at seq ~a, both cosigned" seq))))))))))))
+         (stands-on (ledger at enter)
+           ;; whether the fork ENTER opens stands on the ledger as it went on from AT: :HERE, :UNKNOWN or NIL
+           (let* ((e (crow-u enter)) (a (crow-u at)) (parent (gethash (up:update-prev-hash e) known)))
+             (cond ((not (member (up:update-operator-id e) (lg:ledger-disputing-quorum ledger) :key #'lg:member-pubkey :test #'equalp)) nil)
+                   ((equalp (up:update-prev-hash e) (crow-hash at)) :here)
+                   ((null parent) :unknown)
+                   ((/= (up:update-seq parent) (1- (up:update-seq e))) nil)
+                   ((or (and (= (up:update-seq parent) (up:update-seq a)) (equalp (up:content-hash parent) (up:content-hash a)))
+                        (and (> (up:update-seq parent) (up:update-seq a)) (equalp (up:update-operator-id parent) (up:update-operator-id a))
+                             (handler-case (null (chain-may-follow ledger (up:update-operator-id a) parent)) (error () nil))))
+                    :here))))
+         (end (ledger path eras acquires)
+           ;; the branch that ends with PATH (the last first): its newest updates must be what the quorum
+           ;; it ends with would have signed
+           (let* ((at (crow-u (first path))) (last (up:update-seq at)) (newest '()) (unknown nil))
+             (dolist (u (gethash (up:update-operator-id at) of-author))
+               (when (<= (up:update-seq u) last) (return))
+               (when (or (null newest) (and (equalp (up:update-prev-hash (first newest)) (up:chain-hash u))
+                                            (= (up:update-seq (first newest)) (1+ (up:update-seq u)))))
+                 (let ((why (handler-case (chain-may-follow ledger (up:update-operator-id at) u) (error (e) (princ-to-string e)))))
+                   (cond ((null why) (push u newest))
+                         ((and (null newest) (%strangers-signed-p ledger u)) (unless unknown (setf unknown why)))))))
+             (let* ((tip (car (last newest))) (top (if tip (up:update-seq tip) last)))
+               (if unknown
+                   (make-custody-branch :acquires acquires :top top
+                                        :why (format nil "its newest updates are not signed by the quorum read for it; a change of custody is missing from what the relays show (~a)" unknown))
+                   (let ((l (lg:copy-ledger ledger)))
+                     (when tip (setf (lg:ledger-sequence l) (up:update-seq tip) (lg:ledger-chain-tip l) (up:chain-hash tip)))
+                     (make-custody-branch :acquires acquires :top top
+                                          :read (make-custody-read :ledger l :rows (reverse (mapcar #'crow-u path)) :newest newest :eras eras)))))))
+         (follow (ledger path eras)
+           ;; where the ledger goes from the first of PATH, whose state is LEDGER
+           (let ((best nil) (wants '()) (acquires nil) (fault nil))
+             (loop
+               (let* ((at (first path)) (type (op:operation-type (crow-op at))) (seq (up:update-seq (crow-u at)))
+                      (normal (eq (lg:ledger-dispute-state ledger) :normal))
+                      ;; a fork, and a custodian until it has seated a quorum, writes alone: each update links
+                      (alone (or (not normal) (and (null (lg:ledger-quorum-members ledger)) (lg:ledger-quorum-at-fork ledger) t))))
+                 (when (member type '(:ledger-open :quorum-begin :dispute-acquire :quorum-upgrade)) (push (cons seq ledger) eras))
+                 (when (eq type :dispute-acquire) (setf acquires t))
+                 (multiple-value-bind (next why) (next ledger at alone)
+                   (setf fault why)
+                   ;; nobody but its author signed these: what else it wrote here is another branch
+                   (dolist (c (reverse (rest next))) (setf best (better best (follow (cdr c) (cons (car c) path) eras))))
+                   (let ((until (and next (up:update-seq (crow-u (car (first next)))))))
+                     (when normal
+                       (dolist (f forks)
+                         (let ((below (1- (up:update-seq (crow-u f)))))
+                           (when (and (>= below seq) (or (null until) (< below until)))
+                             (case (stands-on ledger at f)
+                               (:here (let ((fork (%custody-take ledger (up:update-operator-id (crow-u at)) f)))
+                                        (when fork
+                                          (let ((b (follow fork (cons f path) eras)))
+                                            (when (cb-acquires b) (setf best (better best b)))))))
+                               (:unknown (pushnew below wants))))))))
+                   (if next
+                       (setf path (cons (car (first next)) path) ledger (cdr (first next)))
+                       (return)))))
+             (let ((b (end ledger path eras acquires)))
+               (when fault (setf b (make-custody-branch :acquires acquires :top (cb-top b) :why fault)))
+               (setf best (better best b)))
+             (let ((unplaced (intersection wants asked)) (wants (set-difference wants asked)))
+               (when (cb-read best) (setf (cr-unplaced (cb-read best)) (union unplaced (cr-unplaced (cb-read best)))))
+               (when wants
+                 (setf best (make-custody-branch :acquires (cb-acquires best) :top (cb-top best) :wants (union wants (cb-wants best))))))
+             best)))
+      (let ((best nil) (opens nil))
+        (dolist (r (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev))
+          (when (fr:update-opens-ledger-p (crow-u r) id)
+            (setf opens t)
+            (let ((l (%custody-take (lg:make-ledger) nil r)))
+              (when l (setf best (better best (follow l (list r) '())))))))
+        (cond ((not opens) (values nil "no LedgerOpen that derives this ledger's id was read"))
+              ((null best) (values nil "its LedgerOpen does not apply"))
+              ((cb-wants best)
+               (let ((wants (sort (copy-list (cb-wants best)) #'<)))
+                 (values nil (format nil "a change of custody stands on an update the relays do not show (seq ~{~a~^, ~})" wants) wants)))
+              ((cb-read best)
+               ;; a QuorumBegin by someone the ledger seated, neither its opener nor shown to have acquired it
+               ;; before, or whose dispute stands on an update that is not shown: the winner's, where the relays
+               ;; hide how it won
+               (let* ((read (cb-read best)) (opener (up:update-operator-id (first (cr-rows read))))
+                      (seated (loop for (nil . l) in (cr-eras read) append (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))))
+                      (u (loop for r in rows for u = (crow-u r) for by = (up:update-operator-id u)
+                               when (and (eq (op:operation-type (crow-op r)) :quorum-begin) (not (equalp by opener)) (member by seated :test #'equalp)
+                                         (or (find-if (lambda (f) (let ((below (1- (up:update-seq (crow-u f)))))
+                                                                    (and (member below (cr-unplaced read)) (< below (up:update-seq u))
+                                                                         (equalp (up:update-operator-id (crow-u f)) by))))
+                                                      forks)
+                                          (notany (lambda (a) (and (eq (op:operation-type (crow-op a)) :dispute-acquire) (equalp (up:update-operator-id (crow-u a)) by)
+                                                                  (< (up:update-seq (crow-u a)) (up:update-seq u))))
+                                                 rows)))
+                                 return u)))
+                 (if u
+                     (values nil (format nil "~a of its quorum began a quorum of its own at seq ~a, and the relays do not show the whole of the dispute that let it"
+                                         (subseq (bytes->hex (up:update-operator-id u)) 0 16) (up:update-seq u)))
+                     read)))
+              (t (values nil (cb-why best))))))))
+
+(defun custody-lock (read updates transfer-id)
+  "What became of transfer TRANSFER-ID on READ's ledger, as far as UPDATES (authentic ones) show: its
+   TransferLock and what settled it, each written by the operator and cosigned by the quorum in force at
+   its sequence.  (values :PENDING lock), (values :COMPLETED witness), :FAILED, or :NOT-SHOWN, which is not
+   \"never made\".  Whether the lock was good (its source had the funds, its witness was the depositor's) is
+   what those members vouched for; it is not checked again."
+  (let ((found :not-shown) (lock nil))
+    (dolist (u updates (values found lock))
+      (when (and (member (%update-kind u) '(70 71 72)) (null (custody-refusal read u)))
+        (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
+          (when (and o (equalp (op:field o :transfer-id) transfer-id))
+            (case (op:operation-type o)
+              (:transfer-complete (return (values :completed (op:field o :script-witness))))
+              (:transfer-fail (setf found :failed lock nil))
+              (:transfer-lock (when (eq found :not-shown) (setf found :pending lock o))))))))))
+
+;;; What a wallet asks its relays for, and what it keeps of the answers.
+
+(defstruct (sent (:conc-name sent-)) u by at)   ; an update as a relay returned it: its sender's x-only key, its created_at
+
+(defstruct (custody-view (:conc-name cv-))
+  (read '())             ; the custody updates, newest updates and parents read (SENT)
+  (asked '()) at         ; sequences asked for; when the custody updates were last read
+  now                    ; the CUSTODY-READ they give
+  (transfers '()) transfers-at)   ; the locks and settlements read since when, for WALLET-VERIFIED-LOCK
+
+(defparameter *locks-from* (* 2 24 3600) "How far back (seconds) a lock that may still be pending is looked for.")
+(defparameter *custody-aside* (ash 16 20) "Bytes of unknown people's updates kept in case one of them turns out to be seated.")
+(defparameter *custody-page* 1000 "Events asked for at a time.")
+(defparameter *custody-senders* 5 "How many of the keys that send an operator's updates are asked for its newest.")
+
+(defun unix-now () (- (get-universal-time) 2208988800))
+
+(define-condition relays-unread (error) ((why :initarg :why)) (:report (lambda (c s) (write-string (slot-value c 'why) s))))
+(define-condition relays-flooded (relays-unread) ((got :initarg :got :initform '())))
+
+(defun %fetch-page (bus id-hex &key ops tags authors since until (limit *custody-page*))
+  (multiple-value-bind (events cut)
+      (bus:bus-fetch bus (flt:make-filter :kinds (list w:+kind-update+) :authors authors :since since :until until :limit limit
+                                          :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
+                                                        (and ops (list (cons "t" (mapcar #'princ-to-string ops))))
+                                                        tags)))
+    (when cut (error 'relays-unread :why "the relays did not finish answering"))
+    events))
+
+(defun %event-sent (e id want)
+  "The update event E carries, as a SENT, when it is of the ledger ID, WANT takes it and it is authentic.  WANT
+   sees it before its signatures are checked, so a flood of other people's costs no more than its reading."
+  (let ((u (ignore-errors (w:event->update e))))
+    (when (and u (equalp (up:update-ledger-id u) id))
+      (let ((s (make-sent :u u :by (ev:event-pubkey e) :at (ev:event-created-at e))))
+        (when (and (funcall want s) (ignore-errors (up:authentic-p u))) s)))))
+
+(defun %walk-updates (bus id-hex want &key ops tags since senders)
+  "Every update under ID-HEX's tag of OPS and TAGS since SINCE that WANT takes (%EVENT-SENT), a page at a time,
+   the newest first.  Where one second holds more of one operation than a relay hands out at once, which anyone
+   can bring about, all of them that SENDERS (a function: x-only keys, hex) sent; it fails when that is too much
+   too."
+  (handler-case (%walk-pages bus id-hex want :ops ops :tags tags :since since)
+    (relays-flooded (e)
+      (let ((authors (and senders (funcall senders))))
+        (unless authors (error e))
+        (append (%walk-pages bus id-hex want :ops ops :tags tags :since since :authors authors) (slot-value e 'got))))))
+
+(defun %walk-pages (bus id-hex want &key ops tags since authors)
+  (let ((id (hex->bytes id-hex)) (seen (make-hash-table :test #'equal)) (until nil) (largest 100) (out '()) (flooded nil))
+    (flet ((take (events)
+             (let ((fresh nil))
+               (dolist (e events fresh)
+                 (unless (gethash (ev:event-id e) seen)
+                   (setf fresh t (gethash (ev:event-id e) seen) t)
+                   (let ((s (%event-sent e id want))) (when s (push s out))))))))
+      (loop
+        (let ((events (%fetch-page bus id-hex :ops ops :tags tags :authors authors :since since :until until)))
+          (when (null events) (return))
+          (setf largest (max largest (length events)))
+          (let ((oldest (reduce #'min events :key #'ev:event-created-at)))
+            (if (take events)
+                (setf until oldest)
+                ;; nothing new at or before that second: the end, or a second that holds more than a page
+                (progn
+                  (dolist (op (or ops '(nil)))
+                    (let ((at (%fetch-page bus id-hex :ops (and op (list op)) :tags tags :authors authors :since oldest :until oldest)))
+                      (take at)
+                      (when (>= (length at) largest) (setf flooded t))))
+                  (when (zerop oldest) (return))
+                  (setf until (1- oldest)))))))
+      (when flooded (error 'relays-flooded :why "the relays hold more of its updates of one second than they hand out" :got out))
+      out)))
+
+(defun %sent-opens-p (s id) (and (zerop (up:update-seq (sent-u s))) (fr:update-opens-ledger-p (sent-u s) id)))
+
+(defun %seated-by (read id)
+  "The keys that may have written custody updates of the ledger, as READ names them: its opener and everyone any
+   of them seated."
+  (let ((keys (make-hash-table :test #'equalp)))
+    (dolist (s read keys)
+      (when (%sent-opens-p s id) (setf (gethash (up:update-operator-id (sent-u s)) keys) t))
+      (when (member (%update-kind (sent-u s)) '(12 43))
+        (let ((o (ignore-errors (op:decode-operation (up:update-message (sent-u s))))))
+          (case (and o (op:operation-type o))
+            (:quorum-add-member (setf (gethash (op:field o :quorum-member) keys) t))
+            (:quorum-begin (dolist (k (op:field o :quorum-members)) (setf (gethash k keys) t)))))))))
+
+(defun %senders-of (read author)
+  "The x-only keys (hex) that send AUTHOR's updates: its own, then those that sent the most of READ."
+  (let ((n (make-hash-table :test #'equal)) (own (bytes->hex (up:x-only author))))
+    (dolist (s read) (when (equalp (up:update-operator-id (sent-u s)) author) (incf (gethash (sent-by s) n 0))))
+    (remhash own n)
+    (let ((others (sort (loop for k being the hash-keys of n using (hash-value c) collect (cons c k))
+                        (lambda (a b) (or (> (car a) (car b)) (and (= (car a) (car b)) (string< (cdr a) (cdr b))))))))
+      (cons own (loop for (nil . k) in others repeat (1- *custody-senders*) collect k)))))
+
+(defun %view-keep (view sent)
+  (dolist (s sent)
+    (unless (find (up:encode-update (sent-u s)) (cv-read view) :key (lambda (r) (up:encode-update (sent-u r))) :test #'equalp)
+      (push s (cv-read view)))))
+
+(defun %read-custody-updates (bus view id-hex)
+  "Bring VIEW's custody updates up to date.  Whoever the ledger ever seated writes them, and whom it seats they
+   say; what anyone else publishes under its tag is not even checked."
+  (let* ((id (hex->bytes id-hex)) (aside '()) (flooded nil) (since (and (cv-at view) (max 0 (- (cv-at view) 600)))))   ; one sent again keeps its first date
+    (loop
+      (let* ((keys (%seated-by (cv-read view) id)) (kept '()) (size 0) (spilled nil) (before (length (cv-read view))))
+        (handler-case
+         (%walk-pages bus id-hex
+                       (lambda (s)
+                         (let* ((u (sent-u s)) (one (+ (length (up:update-message u)) (* 128 (+ 2 (length (up:update-cosignatures u)))))))
+                           (cond ((or (gethash (up:update-operator-id u) keys) (%sent-opens-p s id)) (push s kept))
+                                 ((<= (+ size one) *custody-aside*) (incf size one) (push s aside))
+                                 (t (setf spilled t)))
+                           nil))
+                       :ops +custody-ops+ :since since)
+          (relays-flooded () (setf flooded t)))
+        (loop
+          (dolist (s kept)
+            (unless (find-if (lambda (r) (and (string= (sent-by r) (sent-by s)) (equalp (up:encode-update (sent-u r)) (up:encode-update (sent-u s))))) (cv-read view))
+              (when (ignore-errors (up:authentic-p (sent-u s))) (push s (cv-read view)))))
+          (setf keys (%seated-by (cv-read view) id) kept '())
+          (setf aside (remove-if (lambda (s) (when (gethash (up:update-operator-id (sent-u s)) keys) (push s kept) t)) aside))
+          (when (null kept) (return)))
+        (when (or (not spilled) (= before (length (cv-read view)))) (return))
+        (setf aside '() since nil)))       ; more than is kept: read it again, knowing more of the seated
+    ;; what the keys that send this ledger's updates sent is asked for apart, until they are known
+    (loop while flooded
+          do (let ((before (length (cv-read view))) (keys (%seated-by (cv-read view) id)))
+               (%view-keep view (%walk-pages bus id-hex (lambda (s) (or (gethash (up:update-operator-id (sent-u s)) keys) (%sent-opens-p s id)))
+                                             :ops +custody-ops+ :authors (%known-senders view id)))
+               (when (= before (length (cv-read view))) (return))))))
+
+(defun %known-senders (view id)
+  "The keys known to send the ledger's updates: those that sent one of VIEW's, and the own keys of everyone it names."
+  (remove-duplicates (append (mapcar #'sent-by (cv-read view))
+                             (loop for k being the hash-keys of (%seated-by (cv-read view) id) collect (bytes->hex (up:x-only k))))
+                     :test #'string=))
+
+(defun %read-custody (bus view id-hex)
+  "Read what is new of ledger ID-HEX's custody updates, the newest updates of whoever may operate it and the
+   updates that changes of custody stand on, into VIEW; (values CUSTODY-READ why)."
+  (let ((id (hex->bytes id-hex)) (started (unix-now)))
+    (%read-custody-updates bus view id-hex)
+    (dolist (author (remove-duplicates (loop for s in (cv-read view)
+                                             when (or (%sent-opens-p s id) (eql (%update-kind (sent-u s)) 55)) collect (up:update-operator-id (sent-u s)))
+                                       :test #'equalp))
+      ;; each sender apart: one who sends another's update again cannot crowd out its own later ones
+      (dolist (by (%senders-of (cv-read view) author))
+        (%view-keep view (loop for e in (%fetch-page bus id-hex :authors (list by) :limit +custody-newest+)
+                               for s = (%event-sent e id (lambda (s) (equalp (up:update-operator-id (sent-u s)) author)))
+                               when s collect s))))
+    (loop
+      (multiple-value-bind (read why wants) (custody-of-ledger (mapcar #'sent-u (cv-read view)) id-hex :asked (cv-asked view))
+        (unless wants
+          (setf (cv-at view) started (cv-now view) read)
+          (return (values read why)))
+        (let ((keys (%seated-by (cv-read view) id)))
+          (%view-keep view (%walk-updates bus id-hex (lambda (s) (gethash (up:update-operator-id (sent-u s)) keys))
+                                          :tags (list (cons "n" (mapcar #'princ-to-string wants))))))
+        (setf (cv-asked view) (append wants (cv-asked view)))))))
+
+(defun %read-transfers (bus view id-hex deposit)
+  "Read into VIEW the locks to DEPOSIT, two days back at first and then what is new, and what settled them."
+  (let* ((started (unix-now)) (since (or (cv-transfers-at view) (- started *locks-from*))) (got '()))
+    (flet ((vouched (s) (null (custody-refusal (cv-now view) (sent-u s))))
+           (senders () (%known-senders view (hex->bytes id-hex))))
+      (setf got (%walk-updates bus id-hex #'vouched :ops '(70) :senders #'senders :tags (list (cons "i" (list (bytes->hex deposit)))) :since (max 0 (- since 60))))
+      ;; what settles a lock comes after it
+      (unless (cv-transfers-at view) (setf since (reduce #'min got :key #'sent-at :initial-value started)))
+      (setf got (append got (%walk-updates bus id-hex #'vouched :ops '(71 72) :senders #'senders :since (max 0 (- since 60))))))
+    (setf (cv-transfers-at view) started)
+    (dolist (s got) (pushnew s (cv-transfers view) :key (lambda (s) (up:encode-update (sent-u s))) :test #'equalp))))
+
+(defun wallet-custody (wal id-hex)
+  "The CUSTODY-VIEW WAL keeps of the ledger ID-HEX."
+  (or (gethash id-hex (wallet-custody-views wal)) (setf (gethash id-hex (wallet-custody-views wal)) (make-custody-view))))
+
+(defun custody-pending-lock (wal id-hex to-deposit script)
+  "The lock to TO-DEPOSIT behind SCRIPT that WAL's reading of the ledger ID-HEX shows pending, read afresh: its
+   TransferLock, cosigned by the quorum in force, with no settlement of it among those read since.  NIL when the
+   relays did not finish answering: one whose settlement may be missing is not shown as pending."
+  (let* ((view (wallet-custody wal id-hex)))
+    (handler-case (%read-transfers (wallet-bus wal) view id-hex to-deposit)
+      (relays-unread () (return-from custody-pending-lock nil)))
+    (let ((us (mapcar #'sent-u (cv-transfers view))))
+      (dolist (u us)
+        (let ((o (and (eql (%update-kind u) 70) (ignore-errors (op:decode-operation (up:update-message u))))))
+          (when (and o (equalp (op:field o :destination-deposit-id) to-deposit) (string= (op:field o :completion-script) script))
+            (multiple-value-bind (is lock) (custody-lock (cv-now view) us (op:field o :transfer-id))
+              (when (eq is :pending)
+                (return (list :transfer-id (op:field lock :transfer-id) :amount (op:field lock :amount)
+                              :timeout-height (op:field lock :timeout-height) :source (op:field lock :source-deposit-id)))))))))))
+
+;;; The whole-chain reading (VERIFIED-LEDGER), kept: a patient user pays for it once.
+
+(defun %kept-file (wal id-hex) (and (wallet-store wal) (merge-pathnames (format nil "chain_~a.sexp" id-hex) (wallet-store wal))))
+
+(defun %chain-seats (chain)
+  "Everyone CHAIN seated, and its authors."
+  (let ((keys (make-hash-table :test #'equalp)))
+    (dolist (u chain (loop for k being the hash-keys of keys collect k))
+      (setf (gethash (up:update-operator-id u) keys) t)
+      (when (eql (%update-kind u) 12)
+        (dolist (k (op:field (op:decode-operation (up:update-message u)) :quorum-members)) (setf (gethash k keys) t))))))
+
+(defun %keep-chain (wal id-hex ledger chain others at &optional seats)
+  "Keep what WAL's reading of every update came to at AT (unix seconds): LEDGER after the last of CHAIN, the
+   newest of CHAIN, and, by hash, those of OTHERS that are not on it, so that they are not judged again."
+  (let ((f (%kept-file wal id-hex)) (on (make-hash-table :test #'equalp)))
+    (when f
+      (dolist (u chain) (setf (gethash (up:chain-hash u) on) t))
+      (let* ((state (lg:encode-state ledger))
+             (text (with-standard-io-syntax
+                     (let ((*print-readably* nil))       ; else a base string prints as an array
+                       (prin1-to-string
+                      (list :at at :tip (bytes->hex (up:encode-update (car (last chain)))) :state state
+                            :newest (mapcar (lambda (u) (bytes->hex (up:encode-update u))) (last chain +custody-newest+))
+                            :seats (mapcar #'bytes->hex (or seats (%chain-seats chain)))
+                            :passed (loop for u in others for h = (if (stringp u) u (bytes->hex (up:chain-hash u)))
+                                          unless (gethash (hex->bytes h) on) collect h))))))
+             (new (make-pathname :type (format nil "new~a" (sb-posix:getpid)) :defaults f)))
+        (handler-case
+            (progn (ensure-directories-exist f)
+                   (with-open-file (o new :direction :output :if-exists :supersede) (format o "~a~%~a" (bytes->hex (sha256 (ascii->bytes text))) text))
+                   (uiop:rename-file-overwriting-target new f))
+          (error (e) (format *error-output* "~&could not keep the reading of ~a: ~a~%" id-hex e)))))))
+
+(defun %kept-chain (wal id-hex)
+  (let ((f (%kept-file wal id-hex)))
+    (when (and f (probe-file f))
+      (ignore-errors
+       (with-open-file (in f)
+         (let ((sum (read-line in)) (text (uiop:slurp-stream-string in)))
+           (when (string= sum (bytes->hex (sha256 (ascii->bytes text))))
+             (with-standard-io-syntax (let ((*read-eval* nil)) (read-from-string text))))))))))
+
+(defun %extend-kept-chain (wal id-hex)
+  "(values ledger newest) from what an earlier reading of every update came to and what was published since; NIL
+   when there is none, or when something new may have moved the chain below its end: then all of it is read."
+  (let ((kept (%kept-chain wal id-hex)))
+    (when kept
+      (let* ((last (up:decode-update (hex->bytes (getf kept :tip)))) (base (lg:decode-state (getf kept :state))) (now (unix-now))
+             (seats (make-hash-table :test #'equalp)) (passed (make-hash-table :test #'equal)))
+        (dolist (k (getf kept :seats)) (setf (gethash (hex->bytes k) seats) t))
+        (dolist (h (getf kept :passed)) (setf (gethash h passed) t))
+        (let* ((fresh (handler-case
+                          (mapcar #'sent-u (%walk-updates (wallet-bus wal) id-hex
+                                                          (lambda (s) (and (gethash (up:update-operator-id (sent-u s)) seats)
+                                                                           (not (gethash (bytes->hex (up:chain-hash (sent-u s))) passed))))
+                                                          :since (max 0 (- (getf kept :at) 60))))
+                        (relays-unread () (return-from %extend-kept-chain nil))))
+               (newest (mapcar (lambda (h) (up:decode-update (hex->bytes h))) (getf kept :newest))))
+          (multiple-value-bind (ledger more) (verified-ledger fresh id-hex :authentic (constantly t) :base base :last last)
+            (let* ((chain (append newest more)) (on (make-hash-table :test #'equalp)) (top (lg:ledger-sequence ledger)))
+              (dolist (u chain) (setf (gethash (up:chain-hash u) on) t))
+              ;; one of a key the ledger seated, off the chain, that may carry a branch past it, or a gap
+              (when (notany (lambda (u) (and (not (gethash (up:chain-hash u) on)) (or (eql (%update-kind u) 55) (>= (up:update-seq u) top)))) fresh)
+                (%keep-chain wal id-hex ledger chain (append (getf kept :passed) fresh) now
+                             (remove-duplicates (append (mapcar #'hex->bytes (getf kept :seats)) (%chain-seats more)) :test #'equalp))
+                (values ledger (last chain +custody-newest+))))))))))

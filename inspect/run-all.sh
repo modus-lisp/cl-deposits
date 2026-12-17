@@ -46,6 +46,7 @@ lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
+lisp_gate custody-read inspect/custody-read-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp

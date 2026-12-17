@@ -3,6 +3,9 @@
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS
+;;;;        CLD_WHOLE_CHAIN=1  check every update of a ledger from its start, not only those that decide whose it is
+;;;;                           (a long one takes many minutes and, the first time, --dynamic-space-size 32GB);
+;;;;                           what it comes to is kept beside KEYFILE, and only what is new is read after
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
@@ -13,11 +16,12 @@
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
                    (cl-deposits.nostr-bus:make-nostr-bus (uiop:split-string (env "CLD_RELAYS" "ws://127.0.0.1:7777") :separator ","))))
-         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))))
+         (wal (cl-deposits.node:make-wallet :priv priv :store (uiop:pathname-directory-pathname (truename keyfile)) :bus (or bus (cl-deposits.bus:make-mock-bus))))
          ;; One process per command: operation nonces must still climb across
          ;; invocations (an operator refuses a nonce it accepted within the expiry window).
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy
-                   (setf (cl-deposits.node::wallet-nonce wal) (get-universal-time))))
+                   (setf (cl-deposits.node::wallet-nonce wal) (get-universal-time)
+                         (cl-deposits.node::wallet-whole-chain wal) (string= (env "CLD_WHOLE_CHAIN" "") "1"))))
          (hx #'cl-deposits.util:hex->bytes) (hex #'cl-deposits.util:bytes->hex)
          (*print-pretty* nil))
     (handler-case
@@ -96,6 +100,7 @@
                   (res (cl-deposits.node:wallet-escalate wal member-ledger (funcall hx h) ledger operator)))
              (format t "~s~%" (list :status :ok :request-hash h :reply res))))
           (t (error "unknown action ~a" action)))
-      (error (e) (format t "~s~%" (list :status :error :message (princ-to-string e)))))
+      ;; a full heap among them, which is no ERROR
+      (serious-condition (e) (format t "~s~%" (list :status :error :message (remove #\Newline (princ-to-string e))))))
     (when bus (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus bus)))
     (finish-output)))

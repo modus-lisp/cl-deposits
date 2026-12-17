@@ -6878,10 +6878,12 @@
   (place 0)              ; its place among the updates given that stand beside it: the first wins a tie
   best (acq nil) (length 0))   ; the best branch on it: its first step, whether it carries an acquire, its length
 
-(defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p))
+(defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p) base last)
   "The ledger ID-HEX as UPDATES prove it: (values ledger chain), the fold and the updates of the
    best valid chain from the LedgerOpen that derives the id; or (values NIL NIL why).  AUTHENTIC
    judges each update's signatures (a reader that has checked some before passes its memory).
+   BASE: a ledger already proven up to the update LAST, which this takes over; the chain is then what
+   follows LAST.
    At a fork that is the branch that carries a DisputeAcquire, else the longer.  Every branch is
    folded from genesis, each update judged once on the state below it: by whoever may write it there,
    cosigned at its tier, applying, breaking no rule.  One refused is absent, with what stands on it: it
@@ -6889,7 +6891,7 @@
    (Until 2026-12 the walk chose first and judged after.  It looked for the acquire down the first child
    alone, so one DisputeEnter that anybody can publish on the winner's chain hid it; and it gave up past
    64 refusals, so 65 forged custody changes left a reader with the deposed operator.)"
-  (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step))
+  (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step :u last)) (kept nil)
          (on (make-hash-table :test #'equalp)))   ; chain hash -> how many updates stand on it, refused or not
     (dolist (u updates)
       (when (and (equalp (up:update-ledger-id u) id) (funcall authentic u))
@@ -6923,9 +6925,11 @@
                (or (null (cs-best s)) (and acq (not (cs-acq s)))
                    (and (eq acq (cs-acq s)) (or (> length (cs-length s))
                                                 (and (= length (cs-length s)) (< place (cs-place (cs-best s)))))))))
-      (setf (cs-ledger root) (lg:make-ledger)
-            (cs-todo root) (mapcar (lambda (u) (cons 0 u)) (remove-if-not (lambda (u) (fr:update-opens-ledger-p u id)) (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev))))
+      (setf (cs-ledger root) (or base (lg:make-ledger))
+            (cs-todo root) (if last (next base last) (mapcar (lambda (u) (cons 0 u)) (remove-if-not (lambda (u) (fr:update-opens-ledger-p u id)) (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev)))))
+      (when (and base (cs-todo root)) (setf kept (lg:copy-ledger base)))   ; one tried on it may spoil it
       (unless (cs-todo root)
+        (when last (return-from verified-ledger (values base '())))
         (return-from verified-ledger
           (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" n))))
       (loop with at = root
@@ -6942,9 +6946,11 @@
       (let* ((chain (loop for s = (cs-best root) then (cs-best s) while s collect s))
              (us (mapcar #'cs-u chain)))
         ;; the tip's own state, unless an update that did not apply was tried on it
-        (if chain
-            (values (or (cs-ledger (first (last chain))) (lg:replay us)) us)
+        (if (or chain base)
+            (values (or (cs-ledger (if chain (first (last chain)) root)) (if base (dolist (u us kept) (lg:apply-update kept u)) (lg:replay us))) us)
             (values nil nil "its LedgerOpen does not apply"))))))
+
+(defvar *wallet-whole-chain* nil "Whether a new wallet reads a ledger's whole chain (WALLET-LEDGER).")
 
 (defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
@@ -6952,11 +6958,15 @@
   ;; chain hashes of updates whose signatures this wallet has checked
   (checked (make-hash-table :test #'equalp))
   ;; ledger id -> (newest-created-at . updates): what it has read under the ledger's tag
-  (read (make-hash-table :test #'equal)))
+  (read (make-hash-table :test #'equal))
+  ;; judge every update of a ledger from its start (VERIFIED-LEDGER), not only those that decide whose it is
+  (whole-chain *wallet-whole-chain*)
+  (store nil)                                 ; a directory that keeps what that came to (%KEPT-CHAIN), or NIL
+  (custody-views (make-hash-table :test #'equal)))   ; ledger id -> CUSTODY-VIEW (WALLET-CUSTODY)
 
-(defun make-wallet (&key priv bus)
+(defun make-wallet (&key priv bus store)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this wallet owns
-         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus) priv)))
+         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus :store (and store (uiop:ensure-directory-pathname store))) priv)))
     (bus:bus-subscribe bus (flt:make-filter :kinds (list w:+kind-response+))
                        (lambda (event)
                          (let ((wt (gethash (w:event-request-id event) (wallet-pending wal))))
@@ -6981,8 +6991,11 @@
     wal))
 
 (defun wallet-ledger (wal ledger-id-hex &key refresh)
-  "What WAL knows of a ledger, read off its relays and verified (VERIFIED-LEDGER):
-   (values ledger chain responders), or (values NIL NIL NIL why) when its chain cannot be built.
+  "What WAL knows of a ledger, read off its relays and verified: (values ledger chain responders), or
+   (values NIL NIL NIL why) when it cannot be.  LEDGER names the operator and the quorum, read off the updates
+   that decide them (CUSTODY-OF-LEDGER), which are CHAIN, with the newest; it holds no deposit and no balance.
+   With WALLET-WHOLE-CHAIN, all of them from the ledger's start (VERIFIED-LEDGER): on a ledger of hundreds of
+   thousands that takes many minutes and gigabytes.
    RESPONDERS are the x-only keys whose answer about it counts: its operator, and the delegate an
    advertisement signed by that operator names (DEP-04 §Wallet trust path).  A read the relays did
    not finish is tried again with longer to finish before it counts as a ledger that does not verify."
@@ -6994,10 +7007,31 @@
                (return (values ledger chain responders
                                (if (and cut why) (format nil "~a; the relays did not finish answering" why) why)))))))
 
+(defun %responders (wal ledger-id-hex ledger)
+  "The x-only keys whose answer about LEDGER counts: its operator's, and the delegate's its own ad names."
+  (let* ((x (bytes->hex (up:x-only (lg:ledger-operator-key ledger))))
+         (ads (bus:bus-fetch (wallet-bus wal) (flt:make-filter :kinds (list w:+kind-advertisement+) :authors (list x)
+                                                               :tags (list (cons "d" (list ledger-id-hex))))))
+         (ad (first (sort (remove-if-not (lambda (e) (string= (ev:event-pubkey e) x)) ads) #'> :key #'ev:event-created-at)))
+         (delegate (let ((d (and ad (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "delegate_pubkey")))))
+                     (and (stringp d) (= (length d) 66) (subseq d 2)))))
+    (remove-duplicates (remove nil (list x delegate)) :test #'string=)))
+
 (defun %wallet-ledger (wal ledger-id-hex refresh)
   "One read for WALLET-LEDGER; fifth value :CUT when the relays did not finish it."
   (let ((known (gethash ledger-id-hex (wallet-ledgers wal))) (cut nil) (now (- (get-universal-time) 2208988800)))
-    (when (or refresh (null known))
+    (when (and (or refresh (null known)) (not (wallet-whole-chain wal)))
+      (multiple-value-bind (read why)
+          (handler-case (%read-custody (wallet-bus wal) (wallet-custody wal ledger-id-hex) ledger-id-hex)
+            (relays-unread (e) (setf cut t) (values nil (princ-to-string e))))
+        (setf known (if read
+                        (list :verified (cr-ledger read) (append (cr-rows read) (cr-newest read)) (%responders wal ledger-id-hex (cr-ledger read)))
+                        (list :unverified why)))
+        (unless (and cut (null read)) (setf (gethash ledger-id-hex (wallet-ledgers wal)) known))))
+    (when (and (or refresh (null known)) (wallet-whole-chain wal))
+      (multiple-value-bind (ledger chain) (%extend-kept-chain wal ledger-id-hex)
+        (when ledger
+          (return-from %wallet-ledger (values ledger chain (%responders wal ledger-id-hex ledger)))))
       (let* ((had (gethash ledger-id-hex (wallet-read wal)))
              ;; only what is new since the last read (a minute of overlap: relays index by second)
              (events (multiple-value-bind (es end)
@@ -7031,17 +7065,8 @@
                                                       (or (gethash h checked)
                                                           (and (up:authentic-p u) (setf (gethash h checked) t))))))
           (setf known
-                (if ledger
-                    (let* ((operator (lg:ledger-operator-key ledger)) (x (bytes->hex (up:x-only operator)))
-                           (ads (bus:bus-fetch (wallet-bus wal)
-                                               (flt:make-filter :kinds (list w:+kind-advertisement+) :authors (list x)
-                                                                :tags (list (cons "d" (list ledger-id-hex))))))
-                           (ad (first (sort (remove-if-not (lambda (e) (string= (ev:event-pubkey e) x)) ads)
-                                            #'> :key #'ev:event-created-at)))
-                           (delegate (let ((d (and ad (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "delegate_pubkey")))))
-                                       (and (stringp d) (= (length d) 66) (subseq d 2)))))
-                      (list :verified ledger chain (remove-duplicates (remove nil (list x delegate)) :test #'string=)))
-                    (list :unverified why)))
+                (if ledger (list :verified ledger chain (%responders wal ledger-id-hex ledger)) (list :unverified why)))
+          (when (and ledger (not cut)) (%keep-chain wal ledger-id-hex ledger chain updates now))
           ;; nothing learned from a part of a ledger is remembered against it
           (unless (and cut (null ledger)) (setf (gethash ledger-id-hex (wallet-ledgers wal)) known)))))
     (if (eq (first known) :verified)
@@ -7345,6 +7370,8 @@
    anyone's, and one that was on the chain may since have been completed or refunded."
   (let ((ledger (wallet-ledger wal ledger-id-hex :refresh t))
         (script (if point (format nil "pointlock(~a)" (bytes->hex point)) (format nil "sha256(~a)" (bytes->hex hash)))))
+    (when (and ledger (not (wallet-whole-chain wal)))
+      (return-from wallet-verified-lock (custody-pending-lock wal ledger-id-hex to-deposit script)))
     (when ledger
       (loop for tid being the hash-keys of (lg:ledger-pending-transfers ledger) using (hash-value p)
             when (and (equalp (getf p :destination) to-deposit) (string= (getf p :completion-script) script))

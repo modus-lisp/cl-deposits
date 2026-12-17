@@ -32,6 +32,7 @@
      (:file "fraud")    ; DEP-06: fraud proofs — canonical hashing, verification, JSON
      (:file "node")     ; the node: operator, quorum member, and the wallet side
      (:file "custody")  ; DEP-06 Phase 4: the ledger's operator and chain in a mixed list of updates
+     (:file "custody-read") ; DEP-04: whose a long ledger is, off the updates that decide it alone
      (:file "acquire")  ; DEP-06 Phase 4: the acquisition rotation, and the winner's fork as its ledger's base
      (:file "courier")  ; DEP-13: couriers — two-leg HTLC transfers across ledgers
      (:file "nostr-bus") ; the bus over cl-nostr relays
