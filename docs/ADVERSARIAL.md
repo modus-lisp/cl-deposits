@@ -617,6 +617,12 @@ decodes strictly now. The other way, the reference took a `QuorumBegin`'s list o
 no UTF-8, and cl did not: strict there too. And an offer's address of more than 255 bytes was signed with its length
 modulo 256 there, and refused here: no evidence in either. Vector: `proof_reading.json` (`records`, `operations`).
 
+*What is recorded holds none of it.* Read from the relay logs of both networks, every update and proof, whether a ledger took it
+or not: 329,718 regtest and 8,966,412 signet updates, 4.8 million texts in their operations (those of batches too), their member lists
+and manifests. Each text is UTF-8 and no list is cut short, so strictness here refuses no recorded update. Of 191,945 proofs, 12 regtest
+ones are refused: six fuzzed equivocations at sequence -1 or 2^80, three that are no JSON and three nested beyond reading.
+None on signet. The recorded verdicts of five regtest ledgers are the same in both implementations.
+
 Still open, read only: the reference skips a public key it cannot read in a `QuorumBegin`'s members, and cl keeps its bytes;
 whether a fold then differs was not run.
 
