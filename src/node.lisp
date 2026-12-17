@@ -9737,6 +9737,7 @@
               (unless (rot:verify-spend signed i prevouts) (fail "claim input ~a does not verify" i)))
             ;; Custody is the claim on chain, not our belief in it: a claim the network refuses
             ;; takes nothing, so no DisputeAcquire for it.
+            (keep-claim node signed)
             (when (and (node-broadcast-fn node) (null (broadcast node signed)))
               (fail "claim ~a refused by the network" (txid-hex (btx:tx-txid signed))))
             (unless (node-broadcast-fn node) (broadcast node signed))

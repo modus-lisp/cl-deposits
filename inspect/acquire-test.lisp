@@ -866,4 +866,19 @@
             (remhash id (nd::node-known-confiscations o))
             (check "a chain that does not answer refuses no dispute" (nd:enter-dispute o (base o w) seq :reason "non_conforming_update" :fraud-proof-hash (u:sha256 (hx "08"))))))))))
 
+(with-gate ("a winner's claim that falls out of the mempool is sent again, after a restart too")
+  (dolist (dirs '(nil t))
+    (let* ((w (acquired-world (format nil "evicted-~a" dirs) :dirs dirs :members 5)) (out (add-outsider w 50)) (win (winner w)) (claim (claim-of w win))
+           (tx (first (gethash claim (w-txs w)))))
+      (declare (ignorable out))
+      ;; its block is reorganised away, and the mempool does not take it back by itself
+      (dolist (in (btx:tx-inputs tx)) (remhash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-spent w)))
+      (loop for nil in (btx:tx-outputs tx) for i from 0 do (remhash (okey claim i) (w-utxos w)))
+      (remhash claim (w-txs w))
+      (when dirs (setf win (w-restart w win (gen-priv w (position win (w-nodes w))))))
+      (drive-all w 1)
+      (check (format nil "the claim is on the chain again~:[~;, restarted~]" dirs) (gethash claim (w-txs w)))
+      (drive-all w 4)
+      (check "and the winner takes the vault" (settled-p w win)))))
+
 (report)
