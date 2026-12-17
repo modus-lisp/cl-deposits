@@ -36,7 +36,7 @@
            #:open-ledger #:append-operation #:add-member #:trim-staged #:prepare-quorum #:begin-quorum #:credit-onchain
            #:node-chain-fn #:node-pledge-fn #:lottery-armers #:split-armers #:eligibility-floor-sats #:node-min-confs #:node-data-dir #:record-pinned #:height #:tip
            #:node-error #:request #:wallet #:make-wallet #:wallet-pubkey #:wallet-request
-           #:wallet-open-deposit #:wallet-balance #:wallet-transfer #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
+           #:wallet-open-deposit #:wallet-prove-payment #:payments-in #:wallet-balance #:wallet-transfer #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
            #:wallet-make-invoice #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
            #:rotate-vault #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
@@ -7146,6 +7146,70 @@
                       (w:json-object "offer_id" offer-id-hex "txid" txid-hex "vout" vout "amount_sats" 0))
     (unless ok (fail "complete_offer: ~a" err))
     res))
+
+;;; A payment its operator never credited, proven by the depositor (DEP-06, proof type 1).  The reference's
+;;; wallet has the same command: deposits-rust `deposits-wallet/src/wallet_cli/proof.rs`.
+
+(defun payments-in (tx addresses)
+  "The outputs of an explorer's transaction (TX, an Esplora GET /tx/<txid> answer) that pay one of
+   ADDRESSES: a list of (:vout :sats :address :block :height), BLOCK as a chain holds it."
+  (let* ((status (w:jget tx "status")) (block (and status (w:jget status "block_hash"))) (height (and status (w:jget status "block_height"))))
+    (unless (and status (eq (w:jget status "confirmed") t) (stringp block) (integerp height))
+      (fail "it has not confirmed: nothing is owed for it yet"))
+    (loop for out across (coerce (w:jget tx "vout") 'vector) for i from 0
+          for address = (w:jget out "scriptpubkey_address")
+          when (and address (member address addresses :test #'equal))
+            collect (list :vout i :sats (w:jget out "value") :address address :block (reverse (hex->bytes block)) :height height))))
+
+(defun payment-proof (ledger-id-hex history offer descriptor txid paid)
+  "The proof that OFFER, to the deposit of DESCRIPTOR, was paid by output PAID (PAYMENTS-IN's) of TXID (as
+   a chain holds it) and never credited on the ledger whose verified chain HISTORY is, judged here by the
+   rules each member judges it by, on PAID's word.  Fails, saying why, when it would count for nothing,
+   or not yet."
+  (unless (w:jget offer "operator_signature")
+    (fail "its operator did not sign this offer, so no member will count a proof of it.  Ask the operator to credit the payment; there is nothing to prove it with"))
+  (unless (w:jget offer "cosign_signature") (fail "no member of the quorum cosigned this offer, so nobody will count a proof of it"))
+  (let* ((history (sort (copy-list history) #'< :key #'up:update-seq)) (accused (hex->bytes (w:jget offer "operator_id"))) (height (getf paid :height))
+         ;; the operator's newest update: what it signed last, the payment still not on the ledger
+         (last (or (find accused history :key #'up:update-operator-id :test #'equalp :from-end t)
+                   (fail "the operator that made this offer signed nothing on this ledger")))
+         (due (+ height (fr:credit-terms (fr:governing-service-response-blocks history (up:update-seq last)) (fr:address-deposit-depth (w:jget offer "funding_address")))))
+         (proof (fr:make-uncredited-offer-proof ledger-id-hex offer descriptor txid (getf paid :vout) (getf paid :sats) (getf paid :block) 0 last)))
+    ;; its deposit by the descriptor, which an operator's answer may leave out
+    (setf (getf (getf proof :evidence) :deposit-id) (bytes->hex (op:deposit-id descriptor)))
+    (when (< (up:update-block-height last) due)
+      (fail "too early: the payment confirmed at block ~a, and the operator has until block ~a to credit it.  Its newest update is dated block ~a.  Try again once it has signed one at block ~a or later"
+            height due (up:update-block-height last) due))
+    (multiple-value-bind (ok why)
+        (fr:verify-proof proof :history history :height-of-block (constantly height)
+                               :output-in-block (lambda (txid vout block)
+                                                  (declare (ignore txid vout block))
+                                                  (values :paid height (address->spk (getf paid :address)) (getf paid :sats))))
+      (unless ok (fail "~a" why)))
+    proof))
+
+(defun wallet-prove-payment (wal ledger-id-hex offers descriptor txid payments &key (wait 20))
+  "Prove each of PAYMENTS (PAYMENTS-IN's) that an offer of OFFERS is owed, and publish the proofs under the
+   ledger's tag, where every member reads them.  Returns the proofs, each seen on a relay; fails, saying
+   why, when there is none."
+  (let ((whys '()) (proofs '())
+        (history (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex)
+                   (declare (ignore responders))
+                   (if ledger chain (fail "the ledger is UNVERIFIED (~a): its operator is not accused on it" why)))))
+    (dolist (paid payments)
+      (dolist (offer offers)
+        (when (equal (w:jget offer "funding_address") (getf paid :address))
+          (handler-case (push (payment-proof ledger-id-hex history offer descriptor txid paid) proofs)
+            (error (e) (push (princ-to-string e) whys))))))
+    (unless proofs (fail "nothing was sent: ~:[that transaction pays none of the offers this wallet holds for the deposit~;~:*~{~a~^; ~}~]" whys))
+    (dolist (proof proofs (nreverse proofs))
+      (let ((event (w:fraud-event (wallet-keypair wal) ledger-id-hex (getf proof :accused) (fr:broadcast->json proof)))
+            (end (+ (get-universal-time) wait)))
+        (bus:bus-publish (wallet-bus wal) event)
+        ;; sent is not stored, and the command exits
+        (loop until (bus:bus-fetch (wallet-bus wal) (flt:make-filter :ids (list (ev:event-id event))))
+              do (when (> (get-universal-time) end) (fail "no relay holds the proof just sent: send it again"))
+                 (sleep 0.5))))))
 
 (defun wallet-migrate (wal from-ledger-hex deposit-id amount-msats to-ledger-hex &key (height 0) (blocks-valid 288))
   "DEP-20 §10: move AMOUNT-MSATS from DEPOSIT-ID on FROM-LEDGER-HEX to our deposit on

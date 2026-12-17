@@ -1,10 +1,27 @@
 ;;;; bin/cl-deposits-wallet.lisp — a one-shot wallet.
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
+;;;;            offer MAX-SATS [BLOCKS-VALID] | prove-payment TXID[:VOUT] (EXPLORER-URL | BLOCK HEIGHT SATS)
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+;;; Every offer this wallet was given, one to a line of KEYFILE.offers: what a payment to it that is never
+;;; credited is proven with (DEP-06).
+(defun offers-file (keyfile) (concatenate 'string (namestring keyfile) ".offers"))
+(defun keep-offer (keyfile ledger offer)
+  (with-open-file (out (offers-file keyfile) :direction :output :if-exists :append :if-does-not-exist :create)
+    (write-line (cl-deposits.wire:json (cl-deposits.wire:json-object "ledger_id" ledger "offer" offer)) out)))
+(defun kept-offers (keyfile ledger)
+  (when (probe-file (offers-file keyfile))
+    (with-open-file (in (offers-file keyfile))
+      (loop for line = (read-line in nil) while line
+            for kept = (ignore-errors (cl-deposits.wire:parse-json line))
+            when (and kept (equal (cl-deposits.wire:jget kept "ledger_id") ledger)) collect (cl-deposits.wire:jget kept "offer")))))
+(defun ask-explorer (url txid)
+  "An Esplora API's (https://mempool.space/api) account of TXID.  It learns which payment you ask about."
+  (cl-deposits.wire:parse-json
+   (uiop:run-program (list "curl" "-fsS" "--max-time" "20" (format nil "~a/tx/~a" (string-right-trim "/" url) txid)) :output :string :error-output :output)))
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
@@ -64,9 +81,26 @@
           ((string= action "offer")   ; offer MAX-SATS [BLOCKS-VALID] — a cosigned DEP-10 funding offer for our deposit
            (let ((offer (cl-deposits.node:wallet-make-offer wal ledger (parse-integer (first rest))
                                                             :blocks-valid (parse-integer (or (second rest) "144")))))
+             (keep-offer keyfile ledger offer)
              (format t "~s~%" (list :status :ok :funding-address (cl-deposits.wire:jget offer "funding_address")
                                     :descriptor (cl-deposits.node::wallet-descriptor wal)
                                     :offer (cl-deposits.wire:json offer)))))
+          ((string= action "prove-payment")   ; the depositor's proof that a payment to one of our offers was never credited
+           (let* ((name (uiop:split-string (or (first rest) (error "prove-payment: TXID[:VOUT] required")) :separator ":"))
+                  (txid (string-downcase (first name))) (vout (and (second name) (parse-integer (second name))))
+                  (offers (or (kept-offers keyfile ledger) (error "this wallet holds no offer on that ledger: it has nothing to prove a payment with")))
+                  (addresses (mapcar (lambda (o) (cl-deposits.wire:jget o "funding_address")) offers))
+                  (paid (cond ((cdr (rest rest))      ; BLOCK HEIGHT SATS: which offer it paid is not said
+                               (unless vout (error "prove-payment: name the output, TXID:VOUT"))
+                               (loop for a in (remove-duplicates addresses :test #'equal)
+                                     collect (list :vout vout :sats (parse-integer (fourth rest)) :address a
+                                                   :block (reverse (funcall hx (second rest))) :height (parse-integer (third rest)))))
+                              ((second rest) (remove-if-not (lambda (p) (or (null vout) (= vout (getf p :vout))))
+                                                            (cl-deposits.node:payments-in (ask-explorer (second rest) txid) addresses)))
+                              (t (error "prove-payment: give an explorer's URL, or BLOCK HEIGHT SATS"))))
+                  (proofs (cl-deposits.node:wallet-prove-payment wal ledger offers (cl-deposits.node::wallet-descriptor wal) (reverse (funcall hx txid)) paid)))
+             (format t "~s~%" (list :status :ok :proofs (mapcar (lambda (p) (funcall hex (cl-deposits.fraud:proof-hash p))) proofs)
+                                    :note "published; every member checks it on its own chain before it disputes"))))
           ((string= action "complete-offer")   ; complete-offer OFFER-ID TXID VOUT  (LEDGER = the offer's ledger)
            (format t "~s~%" (list :status :ok :result (format nil "~a" (cl-deposits.node:wallet-complete-offer
                                                                     wal ledger (first rest) (second rest) (parse-integer (third rest)))))))
