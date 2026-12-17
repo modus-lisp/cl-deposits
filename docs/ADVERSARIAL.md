@@ -565,7 +565,7 @@ second hole behind it.
   dating, so that another anchor can take its place. An embedding on another ledger counts for nothing: neither
   implementation ever checked that a causal link came after what it linked to.
 - *The anchor (option A).* `OP_RETURN "DEP6" ‖ root`, the root a proof's leaf or that of a tree of them. It dates the
-  payment at its block's height on the judge's own chain, and the cited update must be `max(service_response_blocks, 12)`
+  payment at its block's height on the judge's own chain, and the cited update must be `max(service_response_blocks, 12)` blocks
   later: so the anchor is as deep as any network asks of a payment when it first convicts, without a depth of its
   own to agree on. Reorganised away it is no evidence, and named in its new block it is the same proof again. A silent
   chain is no verdict. `offer_evidence.json` (24 cases, six trees), and on whole nodes in both.
