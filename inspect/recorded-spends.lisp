@@ -76,8 +76,8 @@
                  (incf n)
                  (loop for (tx . h) in spends
                        do (let ((ok (handler-case (and (nd::rebuilt-confiscation-p node id tx :spend-height h) t)
-                                      (error (e) (format t "ERROR ~a ~a~%" (subseq id 0 16) (substitute #\Space #\Newline (princ-to-string e))) nil))))
+                                      (error (e) (format t "~&ERROR ~a ~a~%" (subseq id 0 16) (substitute #\Space #\Newline (princ-to-string e))) nil))))
                             (incf judged) (when ok (incf excused))
-                            (format t "SPEND ~a ~a at ~a: ~:[no confiscation~;excused~]~%" (subseq id 0 16) (u:bytes->hex (reverse (btx:tx-txid tx))) h ok)
+                            (format t "~&SPEND ~a ~a at ~a: ~:[no confiscation~;excused~]~%" (subseq id 0 16) (u:bytes->hex (reverse (btx:tx-txid tx))) h ok)
                             (finish-output)))))))
-  (format t "~a disputed ledgers, ~a spends of their vaults, ~a confiscations excused~%" n judged excused))
+  (format t "~&~a disputed ledgers, ~a spends of their vaults, ~a confiscations excused~%" n judged excused))
