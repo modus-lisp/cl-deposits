@@ -182,6 +182,19 @@
                        (handler-case (judged-records w win) (nd::chain-unread () :unread)) :unread)
           (setf (gethash claim txs) held))))))
 
+;; One that armed and did not reveal is not named by the claim, so what it alone has on record binds nobody.  The
+;; depositor of that payment did nothing wrong: our own winner pays it.
+(with-gate ("what only an arm the claim does not name has on record is no duty, and our winner credits it")
+  (multiple-value-bind (w win dust member) (loser-told-world "silent")
+    (let* ((json (w:json (fr:proof->json (first dust)))) (rec (chain-of w win)) (acquire (nd::record-latest rec :dispute-acquire))
+           (named (nd::claimed-members win acquire)) (silent (up:x-only (nd:node-pubkey member))))
+      (check "its arm was among them" (find silent named :key #'car :test #'equalp))
+      ;; as the claim of those that did reveal names them
+      (setf (gethash (op:field (op:update-op acquire) :claim-txid) nd::*claimed-members*) (remove silent named :key #'car :test #'equalp))
+      (check "no judge counts the record" (not (member json (judged-records w win) :test #'string=)))
+      (drive-all w 10)
+      (check "and the winner credits the payment" (credited-p w win (first dust))))))
+
 (with-gate ("a payment proven only after the rotation convicts nobody, and is credited while there is room")
   (multiple-value-bind (w win dust) (residue-world "proven-late" :other t :unproven t :dust '(300 2500))
     (drive-all w 10)

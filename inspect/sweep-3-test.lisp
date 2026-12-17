@@ -256,7 +256,20 @@
                 (setf *height* (+ from window 200))
                 (let ((*chain-read* nil)) (s3-drive (list m)))
                 (check "not judged, it is held" (= 1 (hash-table-count (nd::accusations m))))
-                (check "and nothing entered" (not (disputing-p m w)))))
+                (check "and nothing entered" (not (disputing-p m w)))
+                ;; nor when its source cannot be read, and the proof held brings none of it
+                (let ((held (gethash sid (nd::node-ledgers m))))
+                  (remhash sid (nd::node-ledgers m))
+                  (sb-int:encapsulate 'nd::ledger-updates-from-relays 'unread
+                                      (lambda (f node id &rest keys) (if (string-equal id sid) (error "the relays do not answer") (apply f node id keys))))
+                  (unwind-protect
+                       (progn (check "the proof held brings no source" (notany (lambda (a) (fr::carried-source-chain (fr:json->proof (w:parse-json (getf a :proof)))))
+                                                                               (loop for a being the hash-values of (nd::accusations m) collect a)))
+                              (s3-drive (list m))
+                              (check "its source not read: no verdict, and it is held" (= 1 (hash-table-count (nd::accusations m))))
+                              (check "still nothing entered" (not (disputing-p m w))))
+                    (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'unread)
+                    (when held (setf (gethash sid (nd::node-ledgers m)) held))))))
             ;; a member that restarts remembers when it saw it first
             (when answers
               (nd::dispatch-fraud a (fr:with-source-chain proof (reverse (nd:record-history sl))))
