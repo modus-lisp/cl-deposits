@@ -66,8 +66,8 @@
 
 (defun %by-members-only-p (u qb)
   "No one but a member of QB's quorum cosigned U: a replica refuses one that a stranger cosigned as well, so
-   a judge that took it would put every honest member on a chain it cannot enter on.  (Where no signature is
-   asked for, at the last tier, a replica looks at none, and so does a judge.)"
+   a judge that took it would put every honest member on a chain it cannot enter on.  However many are asked
+   for, none too (DEP-05 §\"Only the quorum's\")."
   (let ((members (%members qb)))
     (every (lambda (c) (member (up:x-only (up:cosig-pubkey c)) members :test #'equalp)) (up:update-cosignatures u))))
 
@@ -78,14 +78,14 @@
   (let* ((o (op:update-op qb)) (h (up:update-block-height u))
          (asked (lg:cosignatures-asked (op:update-op u) (length (%members qb)) (op:field o :protocol-version) (op:field o :quorum-expiry)
                                        (if tip (min tip h) h))))
-    (and asked (or (zerop asked) (and (%by-members-only-p u qb) (>= (%cosigned-by u qb) asked))))))
+    (and asked (%by-members-only-p u qb) (or (zerop asked) (>= (%cosigned-by u qb) asked)))))
 
 (defun cosigned-on-p (u qb &optional tip)
   "U is the chain's, cosigned: by the quorum of QB, the QuorumBegin in force before it; with none (NIL), a
-   QuorumBegin by a majority of the members it seats, and nothing else needs one."
+   QuorumBegin by a majority of the members it seats, and nothing else by anyone."
   (cond (qb (%follows-p u qb tip))
         ((eq (%op-type u) :quorum-begin) (and (%by-members-only-p u u) (>= (%cosigned-by u u) (lg:majority-threshold (length (%members u))))))
-        (t t)))
+        (t (null (up:update-cosignatures u)))))
 
 (defun %by-chain-hash (updates)
   (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u))))

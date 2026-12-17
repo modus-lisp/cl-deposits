@@ -2802,6 +2802,18 @@
             (log! node "ignored an update on ~a at seq ~a that is not on its chain (another ledger's, relabelled?)"
                   (subseq (record-id-hex rec) 0 8) seq))))))
 
+(defun cosigned-p (ledger op update)
+  "Whether UPDATE, of the operation OP on LEDGER as it stands before it, carries the cosignatures its
+   tier asks of the quorum in force, and none by anyone else, also when none is needed (DEP-05 §\"Only
+   the quorum's\").  Else (values NIL why), :UNCOSIGNABLE when no threshold allows the operation there.
+   Mirrors deposits-rust's acceptance::cosigned; vector update_acceptance.json."
+  (multiple-value-bind (required signers tier operator-alone allowed)
+      (lg:cosign-requirement ledger op (up:update-block-height update))
+    (declare (ignore tier operator-alone))
+    (cond ((not allowed) (values nil :uncosignable))
+          ((and (zerop required) (null (up:update-cosignatures update))) t)
+          (t (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)))))
+
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
     (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
@@ -2810,23 +2822,20 @@
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
       (report-conflict node rec update)
       (return-from %accept-update :echo))
-    (multiple-value-bind (required signers tier operator-alone allowed)
-        (lg:cosign-requirement ledger op (up:update-block-height update))
-      (declare (ignore tier operator-alone))
-      ;; A dispute's winner's chain re-read from our own file (CLD_VERIFY_ON_LOAD): its DisputeEnter
-      ;; opened a fork, which no quorum cosigns; the fold clears the quorum there.
-      (when (and *replaying* (eq (op:operation-type op) :dispute-enter)) (setf required 0 allowed t))
-      (unless allowed (fail "uncosignable operation at seq ~a" (up:update-seq update)))
-      (when (plusp required)
-        (multiple-value-bind (ok why)
-            (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
-          (unless ok
-            ;; Still the operator's word, against another it signed for this sequence: one we hold
-            ;; already, or one yet to come.
-            (when (= (up:update-seq update) (1+ (lg:ledger-sequence ledger)))
-              (report-conflict node rec update)
-              (hold-update node rec update))
-            (fail "seq ~a: ~a" (up:update-seq update) why)))))
+    ;; A dispute's winner's chain re-read from our own file (CLD_VERIFY_ON_LOAD): its DisputeEnter
+    ;; opened a fork, which no quorum cosigns; the fold clears the quorum there.
+    (multiple-value-bind (ok why) (if (and *replaying* (eq (op:operation-type op) :dispute-enter))
+                                      (values (null (up:update-cosignatures update)) "a cosigned DisputeEnter")
+                                      (cosigned-p ledger op update))
+      (unless ok
+        ;; Still the operator's word, against another it signed for this sequence: one we hold
+        ;; already, or one yet to come.
+        (when (and (not (eq why :uncosignable)) (= (up:update-seq update) (1+ (lg:ledger-sequence ledger))))
+          (report-conflict node rec update)
+          (hold-update node rec update))
+        (if (eq why :uncosignable)
+            (fail "uncosignable operation at seq ~a" (up:update-seq update))
+            (fail "seq ~a: ~a" (up:update-seq update) why))))
     (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))

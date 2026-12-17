@@ -2065,15 +2065,12 @@
                  (let ((ledger (lg:make-ledger)))
                    (setf (lg:ledger-quorum-members ledger) (mapcar (lambda (k) (lg::make-quorum-member :pubkey k)) (op:field o :quorum-members))
                          (lg:ledger-active-ruleset ledger) (op:field o :protocol-version) (lg:ledger-quorum-expiry ledger) (op:field o :quorum-expiry))
-                   (multiple-value-bind (required signers tier alone allowed) (lg:cosign-requirement ledger (op:update-op u) (up:update-block-height u))
-                     (declare (ignore tier alone))
-                     (let ((by (remove-duplicates (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures u)) :test #'equalp)))
-                       (check-equal (format nil "a replica: ~a" (gethash "name" c))
-                                    (and allowed
-                                         (or (zerop required)      ; where none is asked for, nobody looks
-                                             (and (>= (length by) required)
-                                         (every (lambda (k) (member k signers :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp)) by))) t)
-                                    want)))))))
+                   (check-equal (format nil "a replica: ~a" (gethash "name" c)) (and (nd::cosigned-p ledger (op:update-op u) u) t) want)))))
+    ;; before any quorum nobody's is one of them
+    (let ((early (find-if (lambda (u) (and u (up:update-cosignatures u)))
+                          (map 'list (lambda (c) (and (search "value" (gethash "name" c)) (up:decode-update (u:hex->bytes (gethash "update" c))))) (gethash "cases" v)))))
+      (check "a judge: cosigned before there is a quorum" (not (nd::cosigned-on-p early nil)))
+      (check "a replica: the same" (not (nd::cosigned-p (lg:make-ledger) (op:update-op early) early))))
     (check "every row judged" (> n 180))))
 
 ;;; A custodian's first QuorumBegin is cosigned by those it seats, not by the quorum of the operator it won

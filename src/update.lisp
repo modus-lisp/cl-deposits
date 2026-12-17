@@ -209,7 +209,7 @@ when checking a disclosed PTLC secret against its point)."
                             (cosig-signature cosig))
        t))
 
-(defun verify-cosignatures (u &key quorum (threshold 0))
+(defun verify-cosignatures (u &key (quorum nil quorum-p) (threshold 0))
   "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
    is given) belong to it.  Returns (values ok-p reason)."
   (let ((seen '()))
@@ -217,7 +217,7 @@ when checking a disclosed PTLC secret against its point)."
       (when (member (cosig-pubkey c) seen :test #'equalp)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
       (push (cosig-pubkey c) seen)
-      (when (and quorum (not (member (cosig-pubkey c) quorum :test #'equalp)))
+      (when (and quorum-p (not (member (cosig-pubkey c) quorum :test #'equalp)))
         (return-from verify-cosignatures (values nil "cosigner not in quorum")))
       (unless (verify-cosignature u c)
         (return-from verify-cosignatures (values nil "bad cosignature"))))
