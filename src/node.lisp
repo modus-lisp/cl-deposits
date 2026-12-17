@@ -10258,11 +10258,16 @@
   "The manifest of the cut we take of ID-HEX's armers (LOTTERY-ARMERS)."
   (sort (mapcar (lambda (a) (list (first a) (sixth a) (eighth a))) (lottery-armers node id-hex)) #'bytes< :key #'first))
 
+(defun proposed-cut (node view id-hex)
+  "CUT-MANIFEST of VIEW without who floods NODE's reads (FLOODER-P): builder and voters stop at different points
+   of a flood, so neither counts its arm.  Its entry still gives the dispute its shape."
+  (remove-if (lambda (a) (flooder-p node id-hex (first a))) (cut-manifest view id-hex)))
+
 (defun dispute-to-confiscate (node id-hex)
   "The dispute we would confiscate now, (values view manifest): the arms our cut takes, in the
    dispute they chain to.  The cut is taken again there, since what a pledge must cover is read at
    its fork point, until it keeps every arm it names."
-  (let ((manifest (cut-manifest node id-hex)))
+  (let ((manifest (proposed-cut node node id-hex)))
     (loop (unless manifest (fail "no armer is a lottery participant"))
           (let* ((view (manifest-view node id-hex manifest)) (cut (cut-manifest view id-hex)))
             (when (equalp cut manifest) (return (values view manifest)))
@@ -10275,7 +10280,7 @@
   (let ((view (manifest-view node id-hex manifest)))
     (unless (= (length (cut-manifest view id-hex)) (length manifest))
       (fail "the proposal names ~a arms; ~a are participants" (length manifest) (length (cut-manifest view id-hex))))
-    (dolist (a (cut-manifest node id-hex) view)
+    (dolist (a (proposed-cut node node id-hex) view)
       (unless (find (first a) manifest :key #'first :test #'equalp)
         (fail "the proposal leaves out the armer ~a" (subseq (bytes->hex (first a)) 0 8))))))
 
