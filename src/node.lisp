@@ -1381,11 +1381,11 @@
     (bt:with-lock-held (*fork-locks-lock*)
       (or (gethash key *fork-locks*) (setf (gethash key *fork-locks*) (bt:make-recursive-lock "dispute-fork"))))))
 
-(defun try-fork-lock (lock)
-  "Take LOCK without waiting: T when taken (release it with RELEASE-FORK-LOCK), :HELD when this
-   thread already holds it (nothing to release), NIL when another thread does."
+(defun try-fork-lock (lock &key (wait 0))
+  "Take LOCK, waiting WAIT seconds at most: T when taken (release it with RELEASE-FORK-LOCK), :HELD
+   when this thread already holds it (nothing to release), NIL when another thread does."
   (cond ((sb-thread:holding-mutex-p lock) :held)
-        ((sb-thread:grab-mutex lock :waitp nil) t)
+        ((if (plusp wait) (sb-thread:grab-mutex lock :timeout wait) (sb-thread:grab-mutex lock :waitp nil)) t)
         (t nil)))
 
 (defun release-fork-lock (lock taken)
@@ -5999,6 +5999,10 @@
 (defvar *drive-queues* (make-hash-table :test #'equalp)
   "node pubkey -> live forks (id . record) waiting for a drive slot, in DRIVE-SCHEDULE
    order; (:dormant . pubkey) -> dormant ones.  Each watch pass replaces both.")
+(defvar *drive-lock-wait* 2
+  "Seconds a drive slot waits for a fork's lock.  The re-arm pass holds it for a moment, and a slot that
+   skipped the fork at once left a live dispute undriven until the next watch pass; a drive that holds
+   it runs long, and the slot goes on to the next fork.")
 (defvar *drive-fn* 'drive-dispute "What a drive slot runs on a fork (tests time it).")
 
 (defun in-rearm-round-p (node id)
@@ -6022,8 +6026,8 @@
            (let ((lock (drive-lock node rec)))
              (unwind-protect
                   ;; The slot takes the fork's lock itself (a mutex is released by its owner);
-                  ;; a fork DRIVE-DISPUTE-NOW holds is skipped, not waited on.
-                  (let ((taken (try-fork-lock lock)))
+                  ;; a fork DRIVE-DISPUTE-NOW goes on holding is skipped (*DRIVE-LOCK-WAIT*).
+                  (let ((taken (try-fork-lock lock :wait *drive-lock-wait*)))
                     (when taken
                       (unwind-protect (handler-case (funcall *drive-fn* node rec)
                                         (error (e) (let ((*driving-fork* rec)) (note-dispute node id "error: ~a" e))))

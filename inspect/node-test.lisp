@@ -1586,6 +1586,42 @@
   (let ((lg:+current-ruleset+ "yield-evidence-v9"))
     (%punitive-not-absorbed t)))
 
+(with-gate ("a drive slot waits a moment for a fork's lock, and leaves a fork whose lock stays taken")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111197) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222297) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:lockw" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (driven (sb-thread:make-semaphore)) (saved nd::*drive-fn*) (wait nd::*drive-lock-wait*) (pk (nd:node-pubkey b)))
+    (dolist (m (list* b (loop for k in '(33333333333333333397 44444444444444444497) collect (nd:make-node :priv (tk k) :bus bus :height-fn hf))))
+      (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d97")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100)
+    (let ((*height* (+ (lg:ledger-quorum-expiry (nd:record-ledger la)) 4)))
+      (nd:dispute-expired-quorums b :grace 3)
+      (let ((lock (nd::drive-lock b (nd:find-fork b id pk))))
+        (flet ((slots () (bt:with-lock-held (nd::*drive-threads-lock*) (gethash pk nd::*drive-threads* 0)))
+               (queued () (bt:with-lock-held (nd::*drive-threads-lock*) (length (gethash pk nd::*drive-queues*))))
+               (until (fn) (loop repeat 3000 until (funcall fn) do (sleep 0.1) finally (return (funcall fn)))))
+          (setf nd::*drive-fn* (lambda (node fork) (declare (ignore node fork)) (sb-thread:signal-semaphore driven)))
+          (unwind-protect
+               (progn
+                 (setf nd::*drive-lock-wait* 300)              ; no bound on the machine: released once the slot is at it
+                 (sb-thread:with-mutex (lock)
+                   (nd::drive-disputes b :parallel t :rearms nil)
+                   (check "a slot takes the fork off the queue" (until (lambda () (zerop (queued)))))
+                   (sleep 0.5)
+                   (check-equal "it does not drive while the lock is taken" (sb-thread:semaphore-count driven) 0))
+                 (check "released, the fork is driven in the same pass" (sb-thread:wait-on-semaphore driven :timeout 300))
+                 (check "the slot ends" (until (lambda () (zerop (slots)))))
+                 (setf nd::*drive-lock-wait* 0.2)
+                 (sb-thread:with-mutex (lock)
+                   (nd::drive-disputes b :parallel t :rearms nil)
+                   (check "a lock that stays taken does not keep the slot" (until (lambda () (zerop (slots))))))
+                 (check-equal "nor is that fork driven" (sb-thread:semaphore-count driven) 0)
+                 (nd::drive-disputes b :parallel t :rearms nil)
+                 (check "the next pass drives it" (sb-thread:wait-on-semaphore driven :timeout 300)))
+            (setf nd::*drive-fn* saved nd::*drive-lock-wait* wait)))))))
+
 (with-gate ("entering never waits for a running drive, whose fork then signs no more")
   ;; Drives run long: in the signet logs one held its ledger's lock 1617 s (CONFISCATE), on regtest
   ;; 1161 s (FORK-LOTTERY), and an entry behind it misses its arm window.  Here a drive of b's expiry
@@ -1616,10 +1652,10 @@
                                (sb-thread:signal-semaphore done)))
         (unwind-protect
              (progn
+               ;; The re-arm pass that follows takes each fork's lock for a moment.  A slot used to skip
+               ;; a fork whose lock was taken, so this drive never started in about half the runs
+               ;; (2026-12-16; read at first as a loaded machine's slow thread): the gate below.
                (nd::drive-disputes b :parallel t)
-               ;; These two waits are for a thread to get there, not a bound on anything: on a loaded
-               ;; machine a drive slot took over 20 s to start and the gate failed (2026-12-16, twice).
-               ;; What the gate times is the entry, below, and that bound stands.
                (check "a slot drives b's expiry fork" (sb-thread:wait-on-semaphore driving :timeout 300))
                (let* ((tip (first (nd:record-history la)))
                       (mk (lambda (tag)
