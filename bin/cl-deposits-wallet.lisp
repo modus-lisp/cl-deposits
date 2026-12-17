@@ -2,7 +2,15 @@
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
-;;;;   env: CLD_RELAYS
+;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT]
+;;;;            exit-cancel DEPOSIT REQUEST [HEIGHT] | migrate DEPOSIT MSAT TO-LEDGER [HEIGHT] [BLOCKS]
+;;;;   HEIGHT 0 or not given: the verified chain's newest block, or the operator's word if that is past it.
+;;;;   env: CLD_RELAYS, CLD_NETWORK (signet unless set)
+;;;;
+;;;;   One key file for each network.  Until ruleset v10 what a deposit signs does not say which ledger it is for, and
+;;;;   ledgers are public: a payment signed on one is valid wherever the same key has a deposit, and anybody can take
+;;;;   it there.  So this wallet has a key of its own for each ledger and network, made from the key file; but a deposit
+;;;;   opened before it did has the file's bare key, and works on with a warning, and the Nostr identity is one for all.
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
@@ -13,17 +21,24 @@
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
                    (cl-deposits.nostr-bus:make-nostr-bus (uiop:split-string (env "CLD_RELAYS" "ws://127.0.0.1:7777") :separator ","))))
-         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))))
+         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus)) :network (env "CLD_NETWORK" "signet")))
          ;; One process per command: operation nonces must still climb across
-         ;; invocations (an operator refuses a nonce it accepted within the expiry window).
+         ;; invocations (an operator refuses a nonce it accepted within the expiry window), two in the same
+         ;; second included: nanoseconds, as the reference's.
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy
-                   (setf (cl-deposits.node::wallet-nonce wal) (get-universal-time))))
+                   (setf (cl-deposits.node::wallet-nonce wal) (multiple-value-bind (sec usec) (sb-ext:get-time-of-day) (+ (* 1000 (+ (* 1000000 sec) usec)) (random 1000 (make-random-state t)))))))
          (hx #'cl-deposits.util:hex->bytes) (hex #'cl-deposits.util:bytes->hex)
          (*print-pretty* nil))
     (handler-case
+       (progn
+        ;; A deposit of the bare key signs for every ledger where that key has one.
+        (when (member action '("transfer" "pay" "exit" "exit-cancel" "migrate") :test #'string=)
+          (let ((why (cl-deposits.node:wallet-shared-key-warning wal ledger (funcall hx (first rest)))))
+            (when why (format t "~s~%" (list :warning why)))))
         (cond
-          ((string= action "pubkey") (format t "~s~%" (list :pubkey (funcall hex (cl-deposits.node:wallet-pubkey wal))
-                                                            :descriptor (cl-deposits.node::wallet-descriptor wal))))
+          ((string= action "pubkey") (format t "~s~%" (append (list :pubkey (funcall hex (cl-deposits.node:wallet-pubkey wal)))
+                                                                   (when (= (length ledger) 64)
+                                                                     (list :descriptor (cl-deposits.node::wallet-descriptor wal ledger))))))
           ((string= action "open") (format t "~s~%" (list :deposit (funcall hex (cl-deposits.node:wallet-open-deposit wal ledger)))))
           ((string= action "balance")
            (multiple-value-bind (b l) (cl-deposits.node:wallet-balance wal ledger (funcall hx (first rest)))
@@ -56,16 +71,19 @@
           ((string= action "migrate")   ; migrate DEPOSIT MSAT TO-LEDGER HEIGHT [BLOCKS-VALID]
            (multiple-value-bind (id offer)
                (cl-deposits.node:wallet-migrate wal ledger (funcall hx (first rest)) (parse-integer (second rest)) (third rest)
-                                                :height (parse-integer (fourth rest))
+                                                :height (parse-integer (or (fourth rest) "0"))
                                                 :blocks-valid (parse-integer (or (fifth rest) "288")))
              (format t "~s~%" (list :exit-request id :offer-id (cl-deposits.wire:jget offer "offer_id")
                                     :funding-address (cl-deposits.wire:jget offer "funding_address")
                                     :deadline (cl-deposits.wire:jget offer "deadline_block")))))
           ((string= action "offer")   ; offer MAX-SATS [BLOCKS-VALID] — a cosigned DEP-10 funding offer for our deposit
            (let ((offer (cl-deposits.node:wallet-make-offer wal ledger (parse-integer (first rest))
-                                                            :blocks-valid (parse-integer (or (second rest) "144")))))
+                                                            :blocks-valid (parse-integer (or (second rest) "144"))
+                                                            :deposit-id (and (third rest) (funcall hx (third rest))))))
              (format t "~s~%" (list :status :ok :funding-address (cl-deposits.wire:jget offer "funding_address")
-                                    :descriptor (cl-deposits.node::wallet-descriptor wal)
+                                    :descriptor (if (third rest)
+                                                    (nth-value 1 (cl-deposits.node::wallet-signer wal ledger (funcall hx (third rest))))
+                                                    (cl-deposits.node::wallet-descriptor wal ledger))
                                     :offer (cl-deposits.wire:json offer)))))
           ((string= action "complete-offer")   ; complete-offer OFFER-ID TXID VOUT  (LEDGER = the offer's ledger)
            (format t "~s~%" (list :status :ok :result (format nil "~a" (cl-deposits.node:wallet-complete-offer
@@ -95,7 +113,7 @@
                   (h (funcall hex (cl-deposits.node:wallet-request-hash wal ledger "transfer_lock" params)))
                   (res (cl-deposits.node:wallet-escalate wal member-ledger (funcall hx h) ledger operator)))
              (format t "~s~%" (list :status :ok :request-hash h :reply res))))
-          (t (error "unknown action ~a" action)))
+          (t (error "unknown action ~a" action))))
       (error (e) (format t "~s~%" (list :status :error :message (princ-to-string e)))))
     (when bus (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus bus)))
     (finish-output)))

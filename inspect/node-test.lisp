@@ -61,8 +61,8 @@
            (id (nd:record-id-hex la))
            (d1 (nd:wallet-open-deposit w1 id)) (d2 (nd:wallet-open-deposit w2 id)))
       (check-equal "deposit ids derive from pk() descriptors"
-                   (list d1 d2) (list (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w1))))
-                                      (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w2))))))
+                   (list d1 d2) (list (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (cdr (nd::wallet-ledger-key w1 id)))))
+                                      (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (cdr (nd::wallet-ledger-key w2 id)))))))
       (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "c0ffee")))
       (check-equal "balance after credit" (nd:wallet-balance w1 id d1) 100000)
       (multiple-value-bind (tid preimage) (nd:wallet-transfer w1 id d1 d2 40000 :height *height*)
@@ -106,7 +106,7 @@
                       :amount 500 :fee 0 :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "01"))))
                       :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '())))
-        (setf (getf o :witness) (d17:sign-operation o (tk (cl-deposits.node::wallet-priv w1))))
+        (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 id d1)))
         (let* ((params (w:json-object "operation" (u:base64-encode (op:encode-operation o))))
                (before (lg:ledger-sequence (nd:record-ledger la))))
           (multiple-value-bind (ok1 r1) (nd:wallet-request w1 id "transfer_lock" params)
@@ -120,7 +120,7 @@
           ;; A different operation on the same nonce is still refused.
           (let ((o2 (copy-list o)))
             (setf (getf o2 :amount) 501 (getf o2 :witness) '())
-            (setf (getf o2 :witness) (d17:sign-operation o2 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o2 :witness) (d17:sign-operation o2 (nd::wallet-signer w1 id d1)))
             (multiple-value-bind (ok3 r3 err3)
                 (nd:wallet-request w1 id "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o2))))
               (declare (ignore r3))
@@ -129,7 +129,7 @@
           ;; the operator never signs it.
           (let* ((o3 (copy-list o)) (tn3 (u:sha256 (hx "d0d1"))) (seq (lg:ledger-sequence (nd:record-ledger la))))
             (setf (getf o3 :transfer-nonce) tn3 (getf o3 :transfer-id) (u:sha256 (u:cat tn3 d1 d2)) (getf o3 :witness) '())
-            (setf (getf o3 :witness) (d17:sign-operation o3 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o3 :witness) (d17:sign-operation o3 (nd::wallet-signer w1 id d1)))
             (check "an operation whose nonce was taken while it waited is not appended"
                    (handler-case (progn (nd::append-operation a la o3) nil) (error (e) (search "NonceReplay" (princ-to-string e)))))
             (check-equal "and nothing was signed for it" (lg:ledger-sequence (nd:record-ledger la)) seq))))
@@ -779,7 +779,7 @@
                                          :destination-deposit-id ka :amount amount :fee 0 :completion-script "sha256(00)"
                                          :timeout-height (+ *height* 400) :transfer-id (u:sha256 (u:cat (u:int->be amount 8) d1))
                                          :nonce (+ 7000 amount) :expiry (+ *height* 400) :witness '())))
-                            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv w1)))
+                            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 ida d1)))
                             o)))
              (params (w:json-object "operation" (u:base64-encode (op:encode-operation (funcall sign-lock 100000)))))
              (h (nd:wallet-request-hash w1 ida "transfer_lock" params)))
@@ -837,7 +837,7 @@
                              :destination-deposit-id ka :amount 400000 :fee 0 :completion-script "sha256(00)"
                              :timeout-height (+ *height* 400) :transfer-id (u:sha256 (hx "d5"))
                              :nonce 9400 :expiry (+ *height* 400) :witness '())))
-              (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-priv w3)))
+              (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-signer w3 ida d3)))
               (nd:credit-onchain a la d3 500000 :txid (u:sha256 (hx "d3")))
               (let* ((p4 (w:json-object "operation" (u:base64-encode (op:encode-operation o4))))
                      (h4 (nd:wallet-request-hash w3 ida "transfer_lock" p4)))
@@ -976,7 +976,7 @@
              (o (list :type :transfer-lock :transfer-nonce nonce :source-deposit-id d1 :destination-deposit-id d2 :amount 10000 :fee 0
                       :completion-script (format nil "sha256(~a)" (u:bytes->hex hash)) :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '()))
-             (sig (first (d17:sign-operation o (nd::wallet-priv w1)))))
+             (sig (first (d17:sign-operation o (nd::wallet-signer w1 id d1)))))
         (multiple-value-bind (ok res err)
             (nd:wallet-request w1 id "transfer_lock"
                                (w:json-object "transfer_nonce" (u:bytes->hex nonce) "source_deposit_id" (u:bytes->hex d1) "destination_deposit_id" (u:bytes->hex d2)
@@ -1003,7 +1003,7 @@
       (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
     (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d5")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
     (let* ((w1 (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (w2 (nd:make-wallet :priv (tk 66666666666666666666) :bus bus))
-           (desc (format nil "wsh(and(pk(~a), amount_at_most(60000), blocks_since_open_at_least(5)))" (u:bytes->hex (nd:wallet-pubkey w1))))
+           (desc (format nil "wsh(and(pk(~a), amount_at_most(60000), blocks_since_open_at_least(5)))" (u:bytes->hex (cdr (nd::wallet-ledger-key w1 id)))))
            (d1 (nd:wallet-open-deposit w1 id :descriptor desc)) (d2 (nd:wallet-open-deposit w2 id)))
       (check-bytes "deposit id is the descriptor's hash" d1 (op:deposit-id desc))
       (nd:credit-onchain a la d1 200000 :txid (u:sha256 (hx "06")))
@@ -1018,6 +1018,47 @@
         (nd:wallet-open-deposit w2 id :descriptor "wsh(frob(1))")))))
 
 
+
+;;; A signature before ruleset v10 does not say which ledger it is for, and ledgers are public: what one key signs on
+;;; one is valid on every other where it has a deposit (2026-12-17).
+(with-gate ("wallet: a key of its own on each ledger and network")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (key (tk 55555555555555555777))
+         (op1 (nd:make-node :priv (tk 11111111111111111777) :bus bus :height-fn hf)) (op2 (nd:make-node :priv (tk 22222222222222222777) :bus bus :height-fn hf))
+         (l1 (nd:open-ledger op1 :reserves-id "genesis:k1" :reserves 15600000 :collateral 23400000)) (l2 (nd:open-ledger op2 :reserves-id "genesis:k2" :reserves 15600000 :collateral 23400000))
+         (id1 (nd:record-id-hex l1)) (id2 (nd:record-id-hex l2))
+         (w (nd:make-wallet :priv key :bus bus)) (other (nd:make-wallet :priv (tk 66666666666666666777) :bus bus))
+         (d1 (nd:wallet-open-deposit w id1)) (d2 (nd:wallet-open-deposit w id2))
+         (to1 (nd:wallet-open-deposit other id1)) (bare (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w)))))
+    (check "another key on another ledger" (not (equalp d1 d2)))
+    (check "and on another network" (not (equalp d1 (op:deposit-id (nd::wallet-descriptor (nd:make-wallet :priv key :bus bus :network "mainnet") id1)))))
+    (check-equal "the same one each time" (nd::wallet-descriptor (nd:make-wallet :priv key :bus bus) id1) (nd::wallet-descriptor w id1))
+    (check "neither is the bare key" (notany (lambda (d) (equalp d (op:deposit-id bare))) (list d1 d2)))
+    (nd:credit-onchain op1 l1 d1 100000 :txid (u:sha256 (hx "7701"))) (nd:credit-onchain op2 l2 d2 100000 :txid (u:sha256 (hx "7702")))
+    (let* ((shop-key (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey other))))      ; a payee with one key everywhere
+           (shop (nd:wallet-open-deposit other id1 :descriptor shop-key)) (old (nd:wallet-open-deposit w id1 :descriptor bare))
+           (pays (lambda (from)
+                   (nd:wallet-transfer w id1 from shop 4000 :height *height*)
+                   (op:decode-operation (up:update-message (first (nd:record-history l1)))))))
+      (nd:wallet-open-deposit other id2 :descriptor shop-key)
+      (check "(a deposit of the bare key has one id on both ledgers)" (equalp old (nd:wallet-open-deposit w id2 :descriptor bare)))
+      (nd:credit-onchain op1 l1 old 50000 :txid (u:sha256 (hx "7703"))) (nd:credit-onchain op2 l2 old 50000 :txid (u:sha256 (hx "7704")))
+      ;; the attack, with the one key: the payment made on the first ledger is taken on the second too
+      (nd:append-operation op2 l2 (funcall pays old))
+      (check-equal "the bare key's payment is taken twice" (multiple-value-list (nd:wallet-balance w id2 old)) '(50000 4000))
+      ;; and with a key for each ledger
+      (let ((taken (funcall pays d1)))
+        (check-signals "a payment signed on one ledger is no payment on another" error (nd:append-operation op2 l2 taken))
+        (setf (getf taken :source-deposit-id) d2)
+        (check-signals "nor with the deposit there put in" error (nd:append-operation op2 l2 taken)))
+      (check-equal "nothing is held there" (multiple-value-list (nd:wallet-balance w id2 d2)) '(100000 0))
+      (let ((why (nd:wallet-shared-key-warning w id1 old)))
+        (check "whoever uses the bare key is told which other ledger" (and why (search id2 why) (not (search id1 why))) why))
+      (check "a deposit with its own key has no warning" (null (nd:wallet-shared-key-warning w id1 d1))))
+    ;; with no height given it is the chain's, and the payment does not expire at block 144
+    (nd:wallet-transfer w id1 d1 to1 3000)
+    (let ((o (op:decode-operation (up:update-message (first (nd:record-history l1))))))
+      (check-equal "no height given: the chain's" (op:field o :expiry) (+ 144 (up:update-block-height (second (nd:record-history l1))))))
+    (check-signals "a deposit of neither key is not signed for" error (nd:wallet-transfer w id1 to1 d1 1000 :height *height*))))
 
 ;;; Signet cld7 (ea90aca): four identical QuorumExpired proofs re-broadcast every ~72 s pass, 43 per
 ;;; ledger per hour, because CHECK-EXPIRED-QUORUMS published on every pass where no fork of ours
@@ -2804,12 +2845,12 @@
             (setf (gethash (cons txid 1) chain) (list :value-sats (btx:txout-value out) :confirmations 2 :spk (btx:txout-script out)))
             (let ((r (nd:wallet-complete-offer w dst (w:jget offer "offer_id") (u:bytes->hex (reverse txid)) 1)))
               (check "the destination credits the migration on completion" r))
-            (let ((d2 (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w)))))
+            (let ((d2 (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w dst)))))
               (check-equal "with the output's value" (lg:deposit-balance d2) (* 1000 (- 1000 (* 2 (+ 9 34))))))
             (check-equal "and the source debited it" (lg:deposit-balance (lg:find-deposit (nd:record-ledger la) dep)) 2000000)
             (nd::complete-offer b lb (u:hex->bytes (w:jget offer "offer_id")) txid 1)
             (check-equal "a second completion credits nothing more"
-                         (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w))))
+                         (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w dst))))
                          (* 1000 (- 1000 (* 2 (+ 9 34)))))))))))
 
 (with-gate ("DEP-10 offer cosign digest of recorded offers: the shared vector (deposits-rust generated)")
@@ -2866,7 +2907,7 @@
                  (out (second (btx:tx-outputs tx))))
             (check-equal "the rotation pays the full balance to the deposit's key" (btx:txout-value out) 3000)
             (check-bytes "at the key-path P2TR of its pk() key"
-                         (btx:txout-script out) (lg:pk-key-path-spk (nd::wallet-descriptor w1)))
+                         (btx:txout-script out) (lg:pk-key-path-spk (nd::wallet-descriptor w1 id)))
             (let* ((u (nd:begin-quorum a la)) (o (op:decode-operation (up:update-message u))))
               (check-equal "the QuorumBegin records the spin-out" (op:field o :dormancy-outputs) (list (list d1 3000000 1)))
               (check-equal "the deposit is debited to zero" (lg:deposit-balance (lg:find-deposit (funcall ledger) d1)) 0)
@@ -4795,7 +4836,7 @@
           (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
                 (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
             (labels ((offer (by signed shown &key (operator op33) (key (tk #x0101010101010101010101010101010101010101010101010101010101010101)) (min 1) (max 5000) (deadline 400000000)
-                                                  (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal))))
+                                                  (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal id))))
                        ;; KEY the operator's (the vector's); SIGNED the address both signed, SHOWN the one the answer gives
                        (let* ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
                               (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6))

@@ -35,7 +35,7 @@
            #:find-record #:own-ledger
            #:open-ledger #:append-operation #:add-member #:trim-staged #:prepare-quorum #:begin-quorum #:credit-onchain
            #:node-chain-fn #:node-pledge-fn #:lottery-armers #:split-armers #:eligibility-floor-sats #:node-min-confs #:node-data-dir #:record-pinned #:height #:tip
-           #:node-error #:request #:wallet #:make-wallet #:wallet-pubkey #:wallet-request
+           #:node-error #:request #:wallet #:make-wallet #:wallet-pubkey #:wallet-shared-key-warning #:wallet-signer #:wallet-request
            #:wallet-open-deposit #:wallet-balance #:wallet-transfer #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
            #:wallet-make-invoice #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
@@ -6974,11 +6974,14 @@
   ;; chain hashes of updates whose signatures this wallet has checked
   (checked (make-hash-table :test #'equalp))
   ;; ledger id -> (newest-created-at . updates): what it has read under the ledger's tag
-  (read (make-hash-table :test #'equal)))
+  (read (make-hash-table :test #'equal))
+  ;; ledger id -> (priv . pubkey): WALLET-LEDGER-KEY
+  (network "signet") (keys (make-hash-table :test #'equal)))
 
-(defun make-wallet (&key priv bus)
+(defun make-wallet (&key priv bus (network "signet"))
+  "A wallet of the key PRIV on NETWORK.  Its deposits have a key of their own on each ledger (WALLET-LEDGER-KEY)."
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this wallet owns
-         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus) priv)))
+         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus :network network) priv)))
     (bus:bus-subscribe bus (flt:make-filter :kinds (list w:+kind-response+))
                        (lambda (event)
                          (let ((wt (gethash (w:event-request-id event) (wallet-pending wal))))
@@ -7001,6 +7004,79 @@
                                             (push (w:parse-json (ev:event-content event)) (waiter-responses wt)))
                                         (bt:condition-notify (waiter-cv wt))))))))
     wal))
+
+(defun wallet-ledger-key (wal ledger-id-hex)
+  "The key of WAL's deposit on a ledger, as (priv . pubkey): HMAC-SHA256 of the key file's secret over a tag, the
+   network and the ledger id.  What a deposit signs does not say which ledger it is for (before ruleset v10), and
+   ledgers are public: a payment signed on one is valid wherever the same key has a deposit, and anybody can take it
+   there.  One-way, so that no ledger's key tells another's."
+  (or (gethash ledger-id-hex (wallet-keys wal))
+      (let ((k (gossamer:acquire :octets 32)))
+        (natrium:hmac-sha256-into (wallet-priv wal)
+                                  (list (ascii->bytes "deposits/wallet-key/v1") (ascii->bytes (wallet-network wal)) (octets 0)
+                                        (hex->bytes ledger-id-hex))
+                                  k)
+        (let ((priv (w:even-y-privkey k)))
+          (gossamer:free k)
+          (gossamer:own wal priv)
+          (setf (gethash ledger-id-hex (wallet-keys wal)) (cons priv (up:compressed-pubkey priv)))))))
+
+(defun wallet-signer (wal ledger-id-hex deposit-id)
+  "The private key DEPOSIT-ID on this ledger is signed for with, and its descriptor: the ledger's own key, or the key
+   file's bare one, which deposits had that were opened before there was one for each ledger.  A descriptor that says
+   more than pk() is read off the ledger."
+  (let ((keys (list (wallet-ledger-key wal ledger-id-hex) (cons (wallet-priv wal) (wallet-pubkey wal)))))
+    (flet ((pk (key) (format nil "pk(~a)" (bytes->hex (cdr key)))))
+      (dolist (key keys)
+        (when (equalp deposit-id (op:deposit-id (pk key))) (return-from wallet-signer (values (car key) (pk key)))))
+      (let* ((deposit (loop for refresh in '(nil t)       ; opened since we read it
+                            for ledger = (wallet-ledger wal ledger-id-hex :refresh refresh)
+                            thereis (and ledger (gethash deposit-id (lg:ledger-deposits ledger)))))
+             (descriptor (and deposit (lg:deposit-descriptor deposit)))
+             (key (and descriptor (find-if (lambda (key) (search (bytes->hex (cdr key)) descriptor)) keys))))
+        (if key
+            (values (car key) descriptor)
+            (fail "deposit ~a on ledger ~a is of neither of this key file's keys there (network ~a)"
+                  (bytes->hex deposit-id) (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) (wallet-network wal)))))))
+
+(defun wallet-shared-key-warning (wal ledger-id-hex deposit-id)
+  "What to tell whoever signs for a deposit of the bare key, or NIL: it names the other ledgers where the relays show
+   a deposit of that key."
+  (when (equalp deposit-id (op:deposit-id (format nil "pk(~a)" (bytes->hex (wallet-pubkey wal)))))
+    (let* ((events (bus:bus-fetch (wallet-bus wal)
+                                  (flt:make-filter :kinds (list w:+kind-update+) :tags (list (cons "i" (list (bytes->hex deposit-id)))))))
+           (others (remove ledger-id-hex
+                           (remove-duplicates
+                            (loop for e in events for u = (ignore-errors (w:event->update e))
+                                  when (and u (up:authentic-p u)) collect (bytes->hex (up:update-ledger-id u)))
+                            :test #'string=)
+                           :test #'string=)))
+      (format nil "this deposit has the key file's bare key.  Whatever it signs on one ledger is valid on every other where that key has a deposit, and anybody can take it there: ~:[the relays asked show no other~;it is on ~:*~{~a~^, ~} too~].  Move it to a deposit opened now, which has a key of its own"
+              others))))
+
+(defun wallet-height (wal ledger-id-hex given)
+  "The height to sign at, and the last block the operation may be taken at (as the reference's clock).  The verified
+   chain's newest update is a floor: its quorum signed it near the tip.  Above it GIVEN, if the caller gives one, else
+   what the ledger's operator advertises.  Nothing is signed past the end of the quorum's term."
+  (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex)
+    (unless ledger (fail "ledger ~a is UNVERIFIED (~a): nothing signed" (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why))
+    (let* ((seen (up:update-block-height (first (last chain))))
+           (told (if (plusp given) given (wallet-advertised-height wal ledger-id-hex (first responders))))
+           (tip (max seen told)) (end (lg:ledger-quorum-expiry ledger)))
+      (when (zerop tip) (fail "nothing signed: the block height is not known; give it"))
+      (when (and end (plusp end) (>= tip end))
+        (fail "nothing signed: the ledger's quorum ended at block ~d and it is block ~d.  It takes no payment until its operator seats a quorum again" end tip))
+      (values tip (reduce #'min (remove nil (list (+ tip (min 144 (or (lg:ledger-max-op-expiry-blocks ledger) 144)))
+                                                  (and end (plusp end) end))))))))
+
+(defun wallet-advertised-height (wal ledger-id-hex operator-x)
+  (let ((ad (first (sort (remove-if-not (lambda (e) (string= (ev:event-pubkey e) operator-x))
+                                        (bus:bus-fetch (wallet-bus wal)
+                                                       (flt:make-filter :kinds (list w:+kind-advertisement+) :authors (list operator-x)
+                                                                        :tags (list (cons "d" (list ledger-id-hex))))))
+                         #'> :key #'ev:event-created-at))))
+    (let ((h (and ad (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "current_block")))))
+      (if (typep h '(integer 0)) h 0))))
 
 (defun wallet-ledger (wal ledger-id-hex &key refresh)
   "What WAL knows of a ledger, read off its relays and verified (VERIFIED-LEDGER):
@@ -7160,10 +7236,12 @@
   (declare (ignore wal ledger-id-hex action))
   (sha256 (ascii->bytes (w:json params))))
 
-(defun wallet-descriptor (wal) (format nil "pk(~a)" (bytes->hex (wallet-pubkey wal))))
+(defun wallet-descriptor (wal ledger-id-hex)
+  "What WAL opens a deposit under on that ledger."
+  (format nil "pk(~a)" (bytes->hex (cdr (wallet-ledger-key wal ledger-id-hex)))))
 
 (defun wallet-open-deposit (wal ledger-id-hex &key descriptor)
-  (multiple-value-bind (ok res err) (wallet-request wal ledger-id-hex "deposit_open" (w:json-object "descriptor" (or descriptor (wallet-descriptor wal))))
+  (multiple-value-bind (ok res err) (wallet-request wal ledger-id-hex "deposit_open" (w:json-object "descriptor" (or descriptor (wallet-descriptor wal ledger-id-hex))))
     (unless ok (fail "deposit_open: ~a" err))
     (hex->bytes (w:jget res "deposit_id"))))
 
@@ -7183,29 +7261,30 @@
 
 (defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
   "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
-  (let* ((preimage (or preimage (random-aux)))
-         (transfer-nonce (random-aux))
-         (transfer-id (sha256 (cat transfer-nonce from to)))
-         (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
-                  :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
-                  :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
-                  :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
-    (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err hash unverified heard)
-        ;; Both shapes: our operator takes the encoded operation; the reference
-        ;; operator wants the fields (and a 64-byte "signature" for the witness).
-        (wallet-request wal ledger-id-hex "transfer_lock"
-                        (w:json-object "operation" (base64-encode (op:encode-operation o))
-                                       "transfer_nonce" (bytes->hex transfer-nonce)
-                                       "source_deposit_id" (bytes->hex from) "destination_deposit_id" (bytes->hex to)
-                                       "amount" amount-msats "fee" fee
-                                       "completion_script" (getf o :completion-script) "timeout_height" (getf o :timeout-height)
-                                       "transfer_id" (bytes->hex transfer-id)
-                                       "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
-                                       "signature" (bytes->hex (first (getf o :witness)))))
-      (declare (ignore res hash unverified))
-      (unless ok (wallet-failed "transfer_lock" err heard (lock-unanswered (+ amount-msats fee) (getf o :timeout-height))))
-      (values transfer-id preimage))))
+  (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (let* ((preimage (or preimage (random-aux)))
+           (transfer-nonce (random-aux))
+           (transfer-id (sha256 (cat transfer-nonce from to)))
+           (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
+                    :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
+                    :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
+                    :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
+      (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex from)))
+      (multiple-value-bind (ok res err hash unverified heard)
+          ;; Both shapes: our operator takes the encoded operation; the reference
+          ;; operator wants the fields (and a 64-byte "signature" for the witness).
+          (wallet-request wal ledger-id-hex "transfer_lock"
+                          (w:json-object "operation" (base64-encode (op:encode-operation o))
+                                         "transfer_nonce" (bytes->hex transfer-nonce)
+                                         "source_deposit_id" (bytes->hex from) "destination_deposit_id" (bytes->hex to)
+                                         "amount" amount-msats "fee" fee
+                                         "completion_script" (getf o :completion-script) "timeout_height" (getf o :timeout-height)
+                                         "transfer_id" (bytes->hex transfer-id)
+                                         "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
+                                         "signature" (bytes->hex (first (getf o :witness)))))
+        (declare (ignore res hash unverified))
+        (unless ok (wallet-failed "transfer_lock" err heard (lock-unanswered (+ amount-msats fee) (getf o :timeout-height))))
+        (values transfer-id preimage)))))
 
 (defun address->spk (address)
   "The scriptPubKey of a segwit ADDRESS (any network: the hrp is read off the address)."
@@ -7216,36 +7295,39 @@
 (defun wallet-exit (wal ledger-id-hex deposit-id amount-msats address &key expires-at (height 0))
   "DEP-20 §3: request an exit of AMOUNT-MSATS from DEPOSIT-ID to ADDRESS at the next rotation.
    Returns the request id (the ExitRequest update's chain_hash, hex)."
-  (let ((o (append (list :type :exit-request :deposit-id deposit-id :amount amount-msats
-                         :exit-address (address->spk address))
-                   (when expires-at (list :expires-at-height expires-at))
-                   (list :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '()))))
-    (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err hash unverified heard)
-        (wallet-request wal ledger-id-hex "exit_request" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (declare (ignore hash unverified))
-      (unless ok
-        (wallet-failed "exit_request" err heard
-                       (format nil "The ledger may have taken it, or may until block ~d, and every request is paid: ask again only once that block is past and the balance, with what is locked of it, shows this one was not taken"
-                               (getf o :expiry))))
-      (w:jget res "exit_request_id"))))
+  (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (let ((o (append (list :type :exit-request :deposit-id deposit-id :amount amount-msats
+                           :exit-address (address->spk address))
+                     (when expires-at (list :expires-at-height expires-at))
+                     (list :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '()))))
+      (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex deposit-id)))
+      (multiple-value-bind (ok res err hash unverified heard)
+          (wallet-request wal ledger-id-hex "exit_request" (w:json-object "operation" (base64-encode (op:encode-operation o))))
+        (declare (ignore hash unverified))
+        (unless ok
+          (wallet-failed "exit_request" err heard
+                         (format nil "The ledger may have taken it, or may until block ~d, and every request is paid: ask again only once that block is past and the balance, with what is locked of it, shows this one was not taken"
+                                 (getf o :expiry))))
+        (w:jget res "exit_request_id")))))
 
-(defun wallet-make-offer (wal ledger-id-hex max-sats &key (min-sats 1) (blocks-valid 144))
-  "DEP-10: ask LEDGER-ID-HEX's operator for a cosigned funding offer crediting our pk() deposit.
+(defun wallet-make-offer (wal ledger-id-hex max-sats &key (min-sats 1) (blocks-valid 144) deposit-id)
+  "DEP-10: ask LEDGER-ID-HEX's operator for a cosigned funding offer crediting our pk() deposit there
+   (DEPOSIT-ID, for one of the bare key).
    Returns the response object (funding_address, deadline_block, offer_id, cosign...)."
   (multiple-value-bind (ok res err)
       ;; An offer waits on the operator's own cosign round with its quorum (DEP-10): give it
       ;; that round plus slack, not one cosign timeout (a reference operator took 14 s).
       (wallet-request wal ledger-id-hex "make_offer"
-                      (w:json-object "descriptor" (wallet-descriptor wal) "max_sats" max-sats
+                      (w:json-object "descriptor" (if deposit-id (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) (wallet-descriptor wal ledger-id-hex))
+                                     "max_sats" max-sats
                                      "min_sats" min-sats "blocks_valid" blocks-valid)
                       :timeout (* 4 *cosign-timeout*))
     (unless ok (fail "make_offer: ~a" err))
     (let ((offer (if (stringp res) (w:parse-json res) res)))
-      (wallet-check-offer wal ledger-id-hex offer :min-sats min-sats :max-sats max-sats)
+      (wallet-check-offer wal ledger-id-hex offer :min-sats min-sats :max-sats max-sats :deposit-id deposit-id)
       offer)))
 
-(defun wallet-check-offer (wal ledger-id-hex offer &key min-sats max-sats)
+(defun wallet-check-offer (wal ledger-id-hex offer &key min-sats max-sats deposit-id)
   "DEP-10: an offer's funding address is taken only if the operator the ledger's verified chain ends
    with signed exactly this offer, for our deposit and for payments of MIN-SATS to MAX-SATS, and a
    seated member cosigned it.  The answer alone is the word of whoever holds the operator's messaging
@@ -7259,7 +7341,7 @@
       (unless (equalp (bytes "operator_id" 33) operator) (refuse "it does not name this ledger's operator"))
       (multiple-value-bind (terms signature)
           (handler-case (offer-terms-digest ledger-id-hex offer operator) (node-error (e) (refuse e)))
-        (unless (equalp (bytes "deposit_id" 16) (op:deposit-id (wallet-descriptor wal))) (refuse "it is for another deposit"))
+        (unless (equalp (bytes "deposit_id" 16) (op:deposit-id (if deposit-id (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) (wallet-descriptor wal ledger-id-hex)))) (refuse "it is for another deposit"))
         (when (or (and min-sats (> (w:jget offer "min_sats") min-sats)) (and max-sats (< (w:jget offer "max_sats") max-sats)))
           (refuse (format nil "it credits ~a to ~a sats, not what was asked" (w:jget offer "min_sats") (w:jget offer "max_sats"))))
         (when (<= (w:jget offer "deadline_block") (reduce #'max chain :key #'up:update-block-height :initial-value 0))
@@ -7286,23 +7368,25 @@
   "DEP-20 §10: move AMOUNT-MSATS from DEPOSIT-ID on FROM-LEDGER-HEX to our deposit on
    TO-LEDGER-HEX: a cosigned offer there, then an exit here paying its address that is released
    if not settled 6 blocks before the offer's deadline.  Returns (values request-id offer)."
-  (let* ((sats (floor amount-msats 1000))
-         (offer (wallet-make-offer wal to-ledger-hex sats :min-sats 1 :blocks-valid blocks-valid))   ; the output is sats less its own cost
-         (address (or (w:jget offer "funding_address") (fail "offer without funding_address")))
-         (deadline (or (w:jget offer "deadline_block") (fail "offer without deadline_block"))))
-    (when (<= (- deadline 6) height) (fail "offer deadline ~a leaves no room to settle" deadline))
-    (values (wallet-exit wal from-ledger-hex deposit-id amount-msats address :expires-at (- deadline 6) :height height)
-            offer)))
+  (multiple-value-bind (height) (wallet-height wal from-ledger-hex height)
+    (let* ((sats (floor amount-msats 1000))
+           (offer (wallet-make-offer wal to-ledger-hex sats :min-sats 1 :blocks-valid blocks-valid))   ; the output is sats less its own cost
+           (address (or (w:jget offer "funding_address") (fail "offer without funding_address")))
+           (deadline (or (w:jget offer "deadline_block") (fail "offer without deadline_block"))))
+      (when (<= (- deadline 6) height) (fail "offer deadline ~a leaves no room to settle" deadline))
+      (values (wallet-exit wal from-ledger-hex deposit-id amount-msats address :expires-at (- deadline 6) :height height)
+              offer))))
 
 (defun wallet-exit-cancel (wal ledger-id-hex deposit-id request-id &key (height 0))
-  (let ((o (list :type :exit-cancel :deposit-id deposit-id :exit-request-id request-id
-                 :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
-    (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
-        (wallet-request wal ledger-id-hex "exit_cancel" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (declare (ignore res))
-      (unless ok (fail "exit_cancel: ~a" err))
-      t)))
+  (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (let ((o (list :type :exit-cancel :deposit-id deposit-id :exit-request-id request-id
+                   :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
+      (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex deposit-id)))
+      (multiple-value-bind (ok res err)
+          (wallet-request wal ledger-id-hex "exit_cancel" (w:json-object "operation" (base64-encode (op:encode-operation o))))
+        (declare (ignore res))
+        (unless ok (fail "exit_cancel: ~a" err))
+        t))))
 
 (defun wallet-complete-transfer (wal ledger-id-hex transfer-id preimage)
   (let ((o (list :type :transfer-complete :transfer-id transfer-id :script-witness (list preimage))))
@@ -7318,21 +7402,22 @@
 
 (defun wallet-pay-invoice (wal ledger-id-hex deposit-id bolt11 amount-msat &key (fee 0) (height 0))
   "InvoiceLock signed by us; the operator pays and settles.  Returns (values ok preimage error)."
-  (let* ((hash (ln:invoice-payment-hash bolt11))
-         (o (list :type :invoice-lock :deposit-id deposit-id :amount amount-msat :payment-id hash :sequence-number 0
-                  :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :fee fee :witness '())))
-    (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err req unverified heard)
-        (wallet-request wal ledger-id-hex "pay_invoice"
-                        (w:json-object "descriptor" (wallet-descriptor wal) "invoice" bolt11 "payment_hash" (bytes->hex hash)
-                                       "amount_msats" amount-msat "fee_msats" fee "nonce" (op:field o :nonce) "expiry" (op:field o :expiry)
-                                       "witness" (w:json-object "stack" (coerce (mapcar #'bytes->hex (op:field o :witness)) 'vector)))
-                        :timeout 40)
-      (declare (ignore req unverified))
-      (values ok (and ok (hex->bytes (w:jget res "preimage")))
-              (if (or ok heard) err
-                  (format nil "~a.  It may be paid, or may yet be until block ~d: pay it again, or another invoice for the same thing, only once that block is past and the balance shows this one was not"
-                          err (op:field o :expiry)))))))
+  (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (let* ((hash (ln:invoice-payment-hash bolt11))
+           (o (list :type :invoice-lock :deposit-id deposit-id :amount amount-msat :payment-id hash :sequence-number 0
+                    :nonce (incf (wallet-nonce wal)) :expiry expiry :fee fee :witness '())))
+      (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex deposit-id)))
+      (multiple-value-bind (ok res err req unverified heard)
+          (wallet-request wal ledger-id-hex "pay_invoice"
+                          (w:json-object "descriptor" (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) "invoice" bolt11 "payment_hash" (bytes->hex hash)
+                                         "amount_msats" amount-msat "fee_msats" fee "nonce" (op:field o :nonce) "expiry" (op:field o :expiry)
+                                         "witness" (w:json-object "stack" (coerce (mapcar #'bytes->hex (op:field o :witness)) 'vector)))
+                          :timeout 40)
+        (declare (ignore req unverified))
+        (values ok (and ok (hex->bytes (w:jget res "preimage")))
+                (if (or ok heard) err
+                    (format nil "~a.  It may be paid, or may yet be until block ~d: pay it again, or another invoice for the same thing, only once that block is past and the balance shows this one was not"
+                            err (op:field o :expiry))))))))
 
 ;;; Completion scripts (DEP-09/13): sha256(H) opened by a preimage, pointlock(P)
 ;;; opened by the scalar s with s*G = P.
@@ -7354,21 +7439,22 @@
 (defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point)
   "A TransferLock behind an externally chosen sha256 HASH, or a POINT (33 bytes)
    for a PTLC leg.  Returns the transfer id."
-  (let* ((transfer-nonce (random-aux))
-         (transfer-id (sha256 (cat transfer-nonce from to)))
-         (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
-                  :amount amount-msats :fee fee
-                  :completion-script (if point (format nil "pointlock(~a)" (bytes->hex point)) (format nil "sha256(~a)" (bytes->hex hash)))
-                  :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
-                  :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
-    (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err req unverified heard)
-        (wallet-request wal ledger-id-hex "transfer_lock" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (declare (ignore res req unverified))
-      (unless ok (wallet-failed "transfer_lock" err heard 
-                                 (format nil "The ledger may have taken it, or may until block ~d: it then holds ~d msats until block ~d, for whoever has the secret"
-                                         (getf o :expiry) (+ amount-msats fee) (getf o :timeout-height))))
-      transfer-id)))
+  (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (let* ((transfer-nonce (random-aux))
+           (transfer-id (sha256 (cat transfer-nonce from to)))
+           (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
+                    :amount amount-msats :fee fee
+                    :completion-script (if point (format nil "pointlock(~a)" (bytes->hex point)) (format nil "sha256(~a)" (bytes->hex hash)))
+                    :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
+                    :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
+      (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex from)))
+      (multiple-value-bind (ok res err req unverified heard)
+          (wallet-request wal ledger-id-hex "transfer_lock" (w:json-object "operation" (base64-encode (op:encode-operation o))))
+        (declare (ignore res req unverified))
+        (unless ok (wallet-failed "transfer_lock" err heard 
+                                   (format nil "The ledger may have taken it, or may until block ~d: it then holds ~d msats until block ~d, for whoever has the secret"
+                                           (getf o :expiry) (+ amount-msats fee) (getf o :timeout-height))))
+        transfer-id))))
 
 (defun wallet-pending-lock (node ledger-id-hex hash to-deposit &key point)
   "In a followed/replicated ledger, the pending TransferLock to TO-DEPOSIT behind HASH (or POINT), or NIL."

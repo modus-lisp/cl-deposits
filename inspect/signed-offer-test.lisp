@@ -17,7 +17,7 @@
 ;; own and for one between strangers.
 (with-gate ("no member convicts its operator with an offer the operator did not make")
   (multiple-value-bind (w a ms la) (offer-world "unsigned")
-    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar)) (m (second ms)) (key (nd::node-priv m)) (proofs '()))
+    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar (w-id w))) (m (second ms)) (key (nd::node-priv m)) (proofs '()))
 
       ;; an offer the operator did make, whose signature the member then puts on another
       (let ((real (nd:wallet-make-offer liar (w-id w) 7000)))
@@ -56,7 +56,7 @@
 ;; reads the record (forks recorded before 2026-12-16 hold unsigned ones); nothing pays it.
 (with-gate ("a record of an offer the operator did not sign adds nothing to a confiscation, nor to its residue")
   (multiple-value-bind (w a ms la) (offer-world "beside")
-    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar)) (m (second ms)) (owed (owe w 3000 "a1")) (small (owe w 300 "a2")) (lies '()))
+    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar (w-id w))) (m (second ms)) (owed (owe w 3000 "a1")) (small (owe w 300 "a2")) (lies '()))
       (loop for (seed sats) in '(("ee02" 9000) ("ee03" 310))
             do (multiple-value-bind (address txid block) (address-paid w seed 777777 sats)
                  (push (list (made-up-offer w a (nd::node-priv m) address :id seed :wallet liar) desc txid block sats) lies)))
@@ -96,7 +96,7 @@
                                       (hx (or (w:jget offer "operator_signature") (make-string 128 :initial-element #\0))))))
         (let (bad)
           (unwind-protect (flet ((raw (how) (setf (getf (nd::node-adversary a) :offer-signature) how)
-                                      (nth-value 1 (nd::wallet-request wallet (w-id w) "make_offer" (w:json-object "descriptor" (nd::wallet-descriptor wallet) "max_sats" 1000 "min_sats" 1 "blocks_valid" 144)
+                                      (nth-value 1 (nd::wallet-request wallet (w-id w) "make_offer" (w:json-object "descriptor" (nd::wallet-descriptor wallet (w-id w)) "max_sats" 1000 "min_sats" 1 "blocks_valid" 144)
                                                                        :timeout 8))))
                             (setf bad (raw :bad)))
             (sb-int:unencapsulate 'nd::offer-terms-digest 'blind))
@@ -130,7 +130,7 @@
 (with-gate ("an offer no member answered for is still the operator's, and credited")
   (multiple-value-bind (w a ms la) (offer-world "unanswered" :dirs t)
     (declare (ignore la))
-    (let* ((wallet (w-wallet w)) (asked '()) (dep (op:deposit-id (nd::wallet-descriptor wallet))) (nd:*cosign-timeout* 2))
+    (let* ((wallet (w-wallet w)) (asked '()) (dep (op:deposit-id (nd::wallet-descriptor wallet (w-id w)))) (nd:*cosign-timeout* 2))
       (sb-int:encapsulate 'nd::handle-cosign-offer 'mute (lambda (f node event params) (declare (ignore f node event)) (push params asked) nil))
       (unwind-protect (check "nobody cosigns" (handler-case (progn (nd:wallet-make-offer wallet (w-id w) 4000) nil) (nd:node-error (e) (search "no member cosigned" (princ-to-string e)))))
         (sb-int:unencapsulate 'nd::handle-cosign-offer 'mute))
@@ -147,14 +147,14 @@
           (loop repeat 85 do (nd::drive-offer-watch a) (mine w 1))
           (check-equal "and credits what it was paid" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)) 3000000)
           (setf (w-la w) (base a w))
-          (check "so the payment convicts nobody" (search "credited" (judged m w (offer-proof w offer (nd::wallet-descriptor wallet) txid block 3000)))))))))
+          (check "so the payment convicts nobody" (search "credited" (judged m w (offer-proof w offer (nd::wallet-descriptor wallet (w-id w)) txid block 3000)))))))))
 
 ;; Offers made before 2026-12-16 and open at the upgrade: stored with no signature, cosigned by a member
 ;; under the old digest.  The operator still credits what they are paid; if it does not, they prove nothing.
 (with-gate ("an unsigned offer open at the upgrade is credited, and convicts nobody")
   (multiple-value-bind (w a ms la) (offer-world "upgrade" :dirs t)
     (declare (ignore la))
-    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (dep (op:deposit-id desc)) (m (first ms))
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet (w-id w))) (dep (op:deposit-id desc)) (m (first ms))
            (real (nd:wallet-make-offer wallet (w-id w) 4000)) (rec (base a w)) (file (nd::offers-file a rec))
            (old (made-up-offer w a (nd::node-priv m) (w:jget real "funding_address") :deadline (w:jget real "deadline_block"))))
       ;; the store as the old build wrote it
