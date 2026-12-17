@@ -8355,9 +8355,8 @@
              args)))
 
 (defun verify-received-proof (node proof)
-  "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check; DEP-03 §Grounded
-   arms: its embedding is not asked for, the DisputeEnter that carries it being a signed, dated
-   update on a fork of the accused ledger): (values ok why), third value :UNKNOWN when we cannot
+  "Whether PROOF's evidence verifies (DEP-06 §Verification, the per-type check, the same one a member
+   enters on and a confiscation is built from): (values ok why), third value :UNKNOWN when we cannot
    judge it yet (evidence we do not hold)."
   (let* ((id (getf proof :ledger-id))
          (hob (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))))
@@ -12199,12 +12198,6 @@
     ;; Already disputing (another proof came first): an offer proof is still owed at confiscation.
     (when (and rec (not (record-owned-p rec)) (offer-proof-p proof) (live-fork node id (node-pubkey node)))
       (ignore-errors (note-obligation-proof node rec proof)))
-    ;; DEP-06 Entering a dispute: a type that needs an embedding is entered only on a verified one.
-    ;; We verify none (and have no lightning verifier), so we decline every such proof.
-    (when (and rec (fr:requires-embedding-p (getf proof :type)))
-      (log! node "fraud proof ~a on ~a: needs an embedding we do not verify; not disputing"
-            (getf proof :type) (subseq id 0 8))
-      (return-from handle-operator-fraud nil))
     (when (and rec (not (record-owned-p rec))
                (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired)))))

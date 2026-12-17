@@ -1391,15 +1391,14 @@
     (list :type type :accused (w:jget j "accused") :ledger-id (w:jget j "ledger_id") :evidence ev)))
 
 (defun requires-embedding-p (type)
-  "DEP-06 (Embedding): only a proof whose evidence is off the ledger and depends on when
-   something was known needs its hash embedded and causally chained: an uncredited lightning
-   payment, whose preimage does not say when the payment settled.  Every other type is itself
-   cryptographic evidence of non-conformity, and verifiers must not require one.  An uncredited
-   on-chain payment dates itself (its confirming block, and the accused's own update signed at
-   least service_response_blocks later without crediting it), so it needs none either; before
-   2026-11-04 the reference required one and refused disputes we entered on offer proofs.
-   The reference classifies the same way (FraudProofType::requires_embedding)."
-  (member type '(:uncredited-lightning-payment)))
+  "DEP-06 (Embedding): whether a broadcast of TYPE must say where its proof's hash was embedded.  None
+   must, and verifiers must not ask.  Every type is cryptographic evidence of non-conformity on its own,
+   dates itself (an uncredited on-chain payment, by its confirming block), or is dated by its verifier
+   (an uncredited Lightning payment, PAYMENT-KNOWN-HEIGHT: the hash must be embedded, but the broadcast's
+   word for where was never needed to find it, and a DisputeEnter's grounds carry none).  The reference
+   classifies the same way (FraudProofType::requires_embedding)."
+  (declare (ignore type))
+  nil)
 
 (defun dispute-fork-point (proof tip)
   "DEP-06 (Entering a dispute, where it forks): the last_valid_sequence of a dispute entered on
@@ -1461,12 +1460,7 @@
   "A self-evident proof goes out with no embedding key at all.  It used to carry a
    placeholder (sequence 0, field \"inline\"), which the reference rejected as
    'proof_hash not embedded' (docs/REDTEAM.md 9c)."
-  (w:json-object "proof" (proof->json proof)
-                 "embedding" (or embedding
-                                 (and (requires-embedding-p (getf proof :type))
-                                      ;; DEP-20 §8.3 migration evidence is self-evident (DEP-06)
-                                      (not (e proof :source-qb-update))
-                                      (w:json-object "ledger_id" (getf proof :ledger-id) "sequence" 0 "update_hash" "" "field" "inline")))
+  (w:json-object "proof" (proof->json proof) "embedding" embedding
                  "causal_chain" (coerce causal-chain 'vector)))
 
 (defun json->broadcast (j) (values (json->proof (w:jget j "proof")) (w:jget j "embedding") (w:jget j "causal_chain")))

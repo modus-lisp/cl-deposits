@@ -2138,8 +2138,8 @@
              (proof (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) fault)))
         (check "a self-evident proof is broadcast without an embedding"
                (null (nth-value 1 (gethash "embedding" (fr:broadcast->json proof)))))
-        (check "an off-ledger proof whose timing needs one still carries one"
-               (nth-value 1 (gethash "embedding" (fr:broadcast->json (list :type :uncredited-lightning-payment :accused "00" :ledger-id id :evidence '())))))
+        (check "nor an uncredited Lightning payment's, which its verifier dates from the ledger"
+               (null (w:jget (fr:broadcast->json (list :type :uncredited-lightning-payment :accused "00" :ledger-id id :evidence '())) "embedding")))
         ;; DEP-06 §Embedding (2026-11-04): an offer proof dates itself, so it goes out bare too.
         (check "an uncredited on-chain payment proof is broadcast without an embedding"
                (null (nth-value 1 (gethash "embedding" (fr:broadcast->json (list :type :uncredited-onchain-payment :accused "00" :ledger-id id :evidence '())))))))
