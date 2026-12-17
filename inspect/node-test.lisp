@@ -878,8 +878,12 @@
                            (error (e) (princ-to-string e)))
               do (check-equal (format nil "fee limit: ~a" (w:jget case "name")) says
                               (unless (eq (w:jget case "allowed") t)
-                                (format nil "nothing sent: to pay ~d sats would cost ~d sats (1 for the bridge, 2 for the ledger), and the most allowed is ~d. :max-fee ~d allows it."
-                                        (floor pays 1000) cost most cost))))
+                                (format nil "nothing sent: to pay ~d sats would cost ~d sats (1 for the bridge, 2 for the ledger), and the most allowed is ~d. ~@?"
+                                        (floor pays 1000) cost most
+                                        (if (eq (w:jget case "dear") t)
+                                            "That is far too much: the ledger asks for more than anybody should pay. Try another."
+                                            ":max-fee ~d allows it.")
+                                        cost))))
         (cr:courier-serve k ida ka kwa)
         (multiple-value-bind (leg1 preimage forward) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*)
           (check-equal "forward amount = amount - fee" forward (- 100000 600))
@@ -959,9 +963,20 @@
             (check-equal "and its lock is held" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
             (check-equal "the poller does not settle what is still in flight" (nd:settle-pending-payments a) '())
             (check-equal "the lock is still held" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
+            ;; One secret opens every lock behind its hash: the user who tries again must not lock twice.
+            (check "paying it again sends the same request" (search "pending" (or (nth-value 2 (nd:wallet-pay-invoice w1 id d1 bolt11 4000 :height *height*)) "")))
+            (check-equal "and locks nothing more" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
+            (let ((restored (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)))
+              (check "nor does a wallet with the same key and no list of what it sent"
+                     (search "holds 4000 msats of ours" (or (nth-value 2 (nd:wallet-pay-invoice restored id d1 bolt11 4000 :height *height*)) "")))
+              (check "nor by a lock to a bridge behind the same hash"
+                     (handler-case (progn (nd:wallet-lock-to w1 id d1 d2 4000 hash :height *height*) nil)
+                       (nd:node-error (e) (search "another lock behind this hash" (princ-to-string e))))))
             (ln:mock-ln-resolve hash :succeeded)
             (check-equal "once it succeeds, the poller settles it" (nd:settle-pending-payments a) (list hash))
             (check-equal "debited, nothing locked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65898 0))
+            (dolist (w (list w1 (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)))
+              (check "what is paid is not paid again" (search "paid already" (or (nth-value 2 (nd:wallet-pay-invoice w id d1 bolt11 4000 :height *height*)) ""))))
             (check-equal "with an InvoiceFulfill" (op:operation-type (op:decode-operation (up:update-message (first (nd:record-history la))))) :invoice-fulfill)))
         (multiple-value-bind (bolt11 hash) (ln:mock-ln-external-invoice mock-ln 3000)
           (ln:mock-ln-hold hash)
@@ -969,7 +984,10 @@
           (check-equal "a second held payment is locked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65898 3000))
           (ln:mock-ln-resolve hash :failed)
           (check-equal "a definitive failure releases it" (nd:settle-pending-payments a) (list hash))
-          (check-equal "unlocked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65896 0))))
+          (check-equal "unlocked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65896 0))
+          ;; returned on the chain: that one has come to nothing, and the next is signed anew
+          (nd:wallet-pay-invoice w1 id d1 bolt11 3000 :height *height*)
+          (check-equal "a payment the ledger returned may be tried again" (mapcar #'length (list (remove-if-not (lambda (u) (eq (op:operation-type (op:decode-operation (up:update-message u))) :invoice-fail)) (nd:record-history la)))) '(3))))
       ;; Reference-shaped transfer_lock / transfer_complete (field by field, signature).
       (let* ((preimage (u:sha256 (hx "77"))) (hash (u:sha256 preimage)) (nonce (u:sha256 (hx "88")))
              (tid (u:sha256 (u:cat nonce d1 d2)))
@@ -988,7 +1006,28 @@
             (nd:wallet-request w2 id "transfer_complete" (w:json-object "transfer_id" (u:bytes->hex tid) "preimage" (u:bytes->hex preimage)))
           (declare (ignore res))
           (check "reference-shaped transfer_complete accepted" ok err))
-        (check-equal "balances after the field-by-field transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(55896 10000))))))
+        (check-equal "balances after the field-by-field transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(55894 10000)))
+      ;; One command for each payment: the file beside the key is what the next one knows.
+      (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory)))) (hash (u:sha256 (hx "5e47")))
+             (command (lambda (nonce) (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
+                                        (setf (nd::wallet-nonce w) nonce) w)))
+             (locks (lambda () (count-if (lambda (u) (let ((o (op:decode-operation (up:update-message u))))
+                                                       (and (eq (op:operation-type o) :transfer-lock) (search (u:bytes->hex hash) (op:field o :completion-script)))))
+                                         (nd:record-history la)))))
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
+        (let ((nd::*cosign-timeout* 1/2))
+          (check-signals "the bridge's ledger says nothing" nd:node-error (nd:wallet-lock-to (funcall command 70001) id d1 d2 1000 hash :height *height*)))
+        (check-equal "what was signed is kept for the user alone" (logand #o777 (sb-posix:stat-mode (sb-posix:stat file))) #o600)
+        (setf (nd:node-ignore-actions a) '())
+        (let ((two (list (nd:wallet-lock-to (funcall command 70002) id d1 d2 1000 hash :height *height*)
+                         (ignore-errors (nd:wallet-lock-to (funcall command 70003) id d1 d2 1000 hash :height *height*)))))
+          (check "another command sends the first one's lock" (first two))
+          (check-equal "once on the ledger" (funcall locks) 1)
+          (check "by the first one's nonce" (find-if (lambda (u) (eql (op:field (op:decode-operation (up:update-message u)) :nonce) 70002)) (nd:record-history la)))
+          (nd:wallet-complete-transfer w2 id (first two) (hx "5e47")))
+        (check "paid: no further command signs it" (handler-case (progn (nd:wallet-lock-to (funcall command 70004) id d1 d2 1000 hash :height *height*) nil)
+                                                     (nd:node-error (e) (search "paid already" (princ-to-string e)))))
+        (mapc (lambda (f) (ignore-errors (delete-file f))) (list file (format nil "~a.lock" file)))))))
 
 
 
@@ -1268,7 +1307,11 @@
              (nd:completion-satisfied-p (format nil "pointlock(~a)" (u:bytes->hex (up:compressed-pubkey (tk 4242)))) (list (u:int->be 4242 32))))
       (check "pointlock completion rejects a wrong scalar"
              (not (nd:completion-satisfied-p (format nil "pointlock(~a)" (u:bytes->hex (up:compressed-pubkey (tk 4242)))) (list (u:int->be 4243 32)))))
-      (multiple-value-bind (leg1 s forward point-p) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t)
+      (check "a wallet takes no such route: not every operator takes the scalar"
+             (handler-case (progn (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t) nil)
+               (error (e) (search "switched off" (princ-to-string e)))))
+      (multiple-value-bind (leg1 s forward point-p)
+          (let ((cr:*ptlc-routes* t)) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t))
         (declare (ignore leg1))
         (let ((leg2 (nd:wallet-pending-lock kn ide nil d2 :point point-p)))
           (check "leg 2 locked to P itself on the destination ledger" (and leg2 t))

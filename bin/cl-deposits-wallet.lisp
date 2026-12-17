@@ -13,7 +13,9 @@
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
                    (cl-deposits.nostr-bus:make-nostr-bus (uiop:split-string (env "CLD_RELAYS" "ws://127.0.0.1:7777") :separator ","))))
-         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))))
+         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))
+                                              ;; beside the key: an invoice is signed for once, whichever command does it
+                                              :sent-file (format nil "~a.sent" keyfile)))
          ;; One process per command: operation nonces must still climb across
          ;; invocations (an operator refuses a nonce it accepted within the expiry window).
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy
