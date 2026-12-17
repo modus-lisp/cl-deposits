@@ -32,7 +32,7 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 83)))
+    (check-equal "every case" n 94)))
 
 (with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
   (let ((n 0))
