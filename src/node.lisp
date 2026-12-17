@@ -240,6 +240,7 @@
   ;; (accused spent-ledger spend-tx governing-seq) -> (universal-time ok why): one theft yields a proof
   ;; per signer, key parity and operated ledger, and verifying fetches the spent ledger's history
   (vault-spend-verdicts (make-hash-table :test (quote equal) :synchronized t))
+  (view-read-passes (make-hash-table :test (quote equalp) :synchronized t))   ; entry -> passes that read their fill (*VIEW-READ-LIMIT*)
   (derelict-watch (make-hash-table :test (quote equal) :synchronized t))
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))
   ;; drive-migration-watch / drive-obligation-watch: watch key -> the tips (EQ) of the histories a
@@ -2835,6 +2836,54 @@
 ;;; Following a ledger we are not a member of (couriers, watchers): bootstrap a
 ;;; replica from what the relays hold, then keep it current like any replica.
 
+(defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
+(defmacro with-whole-reads (&body body)
+  "BODY's values, a proof's (ok why unknown), or (NIL why :UNKNOWN) when a relay read in it was cut short or
+   failed: no verdict yet.  So is whatever rests on it: a confiscation not rebuilt from half a ledger is not
+   one nobody can rebuild."
+  (let ((v (gensym)) (cut (gensym)))
+    `(let* ((,cut nil)
+            (,v (unwind-protect (let ((*cut-read* nil))
+                                  (unwind-protect (multiple-value-list (progn ,@body)) (setf ,cut *cut-read*)))
+                  (when ,cut (setf *cut-read* t)))))     ; also when an error leaves it
+       (if ,cut (values nil "not judged yet: a relay read was cut short or not made" :unknown) (values-list ,v)))))
+(defvar *view-reads* nil
+  "While a judge's view judges a member's ground: the other ledgers it has read for it, a table.")
+(defparameter *view-read-limit* 16
+  "The ledgers one entry's proof may have a judge read in its first pass that follows none of them, those
+   its nested disputes rest on among them.  Past it the ground is not judged yet, and the next pass may
+   read twice as many (VIEW-READS-ALLOWED): a limit on a pass, never on the verdict.  One on the verdict
+   would be a rule of cl's alone: deposits-rust judges a proof however many ledgers it rests on.")
+(defvar *view-reads-allowed* 0 "The ledgers the ground being judged may have read in this pass.")
+
+(defun root-node (node) (loop while (node-parent node) do (setf node (node-parent node))) node)
+(defun view-reads-allowed (node key)
+  "How many ledgers the entry KEY (its chain hash) may have NODE read in this pass."
+  (ash *view-read-limit* (gethash key (node-view-read-passes (root-node node)) 0)))
+
+(defun relay-bus (node &optional id-hex)
+  "NODE's relays, or, of a judge's view (DISPUTE-VIEW), those of the node it is a view of, to read ID-HEX
+   by.  A ground may rest on another ledger (a vault spend, an obligation, a migration): with no relay to
+   read it from, a judge that did not follow the disputed ledger found every such ground \"not judged
+   yet\", and the honest confiscation unexcused (regtest b19e890e and others, 2026-12-16).  Only for a
+   seated member's entry, and so many ledgers for each in a pass (*VIEW-READ-LIMIT*, ARM-GROUNDS): anyone
+   can enter, with a proof naming one huge ledger after another."
+  (cond ((node-bus node))
+        ((or (null *view-reads*) (null (node-parent node))) (fail "no relay to read ~a from" (subseq (or id-hex "it") 0 (min 8 (length (or id-hex "it"))))))
+        (t (when (and id-hex (not (gethash id-hex *view-reads*)))
+             (when (>= (hash-table-count *view-reads*) *view-reads-allowed*)
+               (setf (gethash :past *view-reads*) t)
+               (fail "its proof rests on more than ~a ledgers we do not follow: the next pass reads on" *view-reads-allowed*))
+             (setf (gethash id-hex *view-reads*) t))
+           (relay-bus (node-parent node)))))
+
+(defun relay-read (node id-hex filter)
+  "BUS-FETCH for ID-HEX; a read the relays did not finish, or that failed, sets *CUT-READ*."
+  (multiple-value-bind (events cut) (handler-bind ((error (lambda (e) (declare (ignore e)) (setf *cut-read* t))))
+                                      (bus:bus-fetch (relay-bus node id-hex) filter))
+    (when cut (setf *cut-read* t))
+    events))
+
 (defun ledger-updates-from-relays (node id-hex &key from to)
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO (the `n` tag every update event carries).
@@ -2844,8 +2893,8 @@
    an update with a junk signature naming an honest key as its signer changed a confiscation
    judge's verdict (reader-poison gate, \"a junk-signed update on the relay\").  As deposits-rust's
    fetchers (decode_authentic)."
-  (let ((events (bus:bus-fetch (node-bus node)
-                               (flt:make-filter :kinds (list w:+kind-update+)
+  (let ((events (relay-read node id-hex
+                            (flt:make-filter :kinds (list w:+kind-update+)
                                                 :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
                                                               (when (and from to)
                                                                 (list (cons "n" (loop for i from from to to collect (princ-to-string i))))))))))
@@ -8060,7 +8109,7 @@
                 for lvs = (op:field (op:update-op cur) :last-valid-sequence)
                 do (dolist (u updates)
                      (when (and (equalp (up:update-operator-id u) (up:update-operator-id cur))
-                                (equalp (up:content-hash u) (up:content-hash cur)) (> (up:update-seq u) lvs))
+                                (equalp (up:content-hash u) (up:content-hash cur)))
                        (setf (gethash u keep) t)))
                    ;; the chain CUR is on, from its first entry (a continuation shares its fork's)
                    (let ((mine (remove-if-not (lambda (u) (equalp (up:update-operator-id u) (up:update-operator-id cur))) updates)))
@@ -8486,7 +8535,15 @@
               (case class
                 (:expiry (values :grounded why))
                 (:ungrounded (values :ungrounded why))
-                (t (multiple-value-bind (ok vwhy unknown) (verify-received-proof judge class)
+                (t (multiple-value-bind (ok vwhy unknown)
+                       (let* ((who (up:x-only (up:update-operator-id u)))
+                              (outer *view-reads*)        ; a nested dispute's reads count for the entry being judged
+                              (*view-reads-allowed* (if outer *view-reads-allowed* (view-reads-allowed judge key)))
+                              (*view-reads* (and l (member who (lg:ledger-quorum-members l) :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp)
+                                                 (or outer (make-hash-table :test #'equal)))))
+                         (multiple-value-prog1 (with-whole-reads (verify-received-proof judge class))
+                           (when (and *view-reads* (not outer) (gethash :past *view-reads*))
+                             (incf (gethash key (node-view-read-passes (root-node judge)) 0)))))
                      (cond (ok (values :grounded "its proof verifies"))
                            (unknown (values :unknown vwhy))
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))
@@ -9425,9 +9482,14 @@
               do (let ((enter (find :dispute-enter mine :key #'op:update-type)))
                    (when enter
                      (let* ((lvs (op:field (op:update-op enter) :last-valid-sequence))
-                            (fork (make-view brec (min lvs (up:update-seq top)) :fork-p t :fork-operator op :ledger (lg:make-ledger))))
+                            ;; A member whose node was behind entered below the sequence it named: its fork
+                            ;; starts where its entry chains to.  Counting only what is past the
+                            ;; sequence named lost the entry, and its arm with it, where deposits-rust
+                            ;; counts both (regtest b19e890e: the confiscation it built, 2026-12-16).
+                            (from (min lvs (up:update-seq top) (1- (up:update-seq enter))))
+                            (fork (make-view brec from :fork-p t :fork-operator op :ledger (lg:make-ledger))))
                        (dolist (u mine)                     ; ascending
-                         (when (> (up:update-seq u) lvs) (record-push fork u)))
+                         (when (or (eq u enter) (> (up:update-seq u) lvs)) (record-push fork u)))
                        (setf (gethash (fork-key id-hex op) (node-ledgers s)) fork)))))
       (when confiscated-at (setf (gethash id-hex (node-confiscation-heights s)) confiscated-at))
       (when every-enter (setf (gethash :every-enter (node-dispute-notes s)) t))
@@ -11454,7 +11516,7 @@
    returns its newest few hundred, so each of PARTIES is asked for by name: a stranger's flood hid
    an honest signer's."
   (flet ((take (limit &rest author)
-           (dolist (e (ignore-errors (bus:bus-fetch (node-bus node)
+           (dolist (e (ignore-errors (relay-read node id-hex
                                                     (flt:make-filter :kinds (list w:+kind-challenge-answer+) :authors author :limit limit
                                                                      :tags (list (cons "d" (list (subseq id-hex 0 16))))))))
              ;; a fetch, unlike a subscription, hands over what the relay said unchecked
@@ -11975,7 +12037,7 @@
   "Seconds a spend's verdict is reused: long enough to absorb one theft's proof storm, short
    enough that a QuorumBegin or confiscation learned later changes the answer.")
 
-(defun vault-spend-proof-verdict (node proof)
+(defun %vault-spend-proof-verdict (node proof)
   "Whether the UnauthorizedVaultSpend PROOF verifies as a received proof does: (values ok why),
    third value :UNKNOWN when it cannot be judged yet.  Cached per proof for a while."
   (let* ((ev (getf proof :evidence)) (spent-id (getf ev :spent-ledger-id)))
@@ -12000,6 +12062,8 @@
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
                   (when lapsed (refresh-spend-answers node spent-id))
+                  (when (and (null history) *view-reads*)
+                    (return-from %vault-spend-proof-verdict (values nil "not judged yet: the spent ledger is not on our relays" :unknown)))
                   (multiple-value-bind (ok why unknown)
                       (handler-case
                           (fr:verify-unauthorized-vault-spend
@@ -12014,12 +12078,14 @@
                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts)))))
                            :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq))
                            :output-in-block (chain-outputs node))
-                        (error (e) (return-from vault-spend-proof-verdict
+                        (error (e) (return-from %vault-spend-proof-verdict
                                      (values nil (format nil "not judged yet: ~a" e) :unknown))))
                     (if unknown
                         (values nil why :unknown)
-                        (progn (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why))
+                        (progn (unless *cut-read* (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
                                (values ok why)))))))))
+
+(defun vault-spend-proof-verdict (node proof) (with-whole-reads (%vault-spend-proof-verdict node proof)))
 
 (defun handle-vault-spend-fraud (node proof)
   "An UnauthorizedVaultSpend against a ledger the accused operates: if we cosign it, verify

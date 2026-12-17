@@ -574,6 +574,76 @@
               (check-equal (format nil "~a: of the entry's own branch" name) (governs chain 6) (up:chain-hash real))))))
       (check-equal "every one" n 19))))
 
+;;; inspect/vectors/entry_chains.txt: which of two branches a member stands on, by an entry that chains to
+;;; the update it names, and that one the operator's and cosigned.  Every other says nothing.
+(with-gate ("DEP-03 which QuorumBegin governs: entries on it, beside it and on no chain at all (shared vector)")
+  (let ((ups '()) (n 0))
+    (dolist (l (uiop:read-file-lines (vector-path "entry_chains.txt")))
+      (let ((w (uiop:split-string l :separator " ")))
+        (cond ((string= (first w) "update") (push (up:decode-update (hx (second w))) ups))
+              ((string= (first w) "case")
+               (incf n)
+               (let ((late (mapcar (lambda (h) (up:decode-update (hx h))) (uiop:split-string (fourth w) :separator ","))))
+                 (dolist (us (list (append (reverse ups) late) (append (reverse late) ups)))
+                   (check-equal (format nil "~a: the QuorumBegin governing at 7" (second w))
+                                (let ((q (nd::custody-quorum-begin-at (nd::custody-of us) us 7))) (and q (up:update-seq q)))
+                                (parse-integer (third w)))))))))
+    (check-equal "every case" n 17)))
+
+;;; inspect/vectors/confiscation_appended_entry.txt: the confiscation of regtest ledger b19e890e as it
+;;; confirmed, by a member of its second QuorumBegin, with every update the relay held.  Its node was
+;;; behind: its entry names 12 and chains to 9, and DISPUTE-VIEW lost it, made at or below the sequence it
+;;; names.  (It fails without that fix, not without entry_chains.txt's rule: two others entered on 12.)  The entries' proofs
+;;; rest on ledgers the vector does not hold: a judge that had them found every one good
+;;; (inspect/recorded-spends.lisp judges the same spend with them).
+(with-gate ("DEP-06 authorised confiscation: an entry that does not chain to the update it names (regtest b19e890e)")
+  (let ((verify #'nd::verify-received-proof))
+    (unwind-protect (progn (setf (fdefinition 'nd::verify-received-proof) (constantly t))
+                           (authorised-confiscation-vector "confiscation_appended_entry.txt"))
+      (setf (fdefinition 'nd::verify-received-proof) verify))))
+
+;;; A judge that does not follow the disputed ledger reads the ledgers its members' proofs rest on from its
+;;; node's relays: theirs only, so many for each, and never a verdict on half a read.
+(defclass counting-bus (bus:mock-bus) ((asked :initform 0 :accessor asked) (cut :initarg :cut :accessor cut)))
+(defmethod bus:bus-fetch ((b counting-bus) filter) (declare (ignore filter)) (incf (asked b)) (if (cut b) (values '() :cut) '()))
+(with-gate ("DEP-03 grounds: what a judge reads for an entry's proof, and that half a read is no verdict")
+  (let* ((ups (loop for l in (uiop:read-file-lines (vector-path "confiscation_appended_entry.txt"))
+                    when (uiop:string-prefix-p "update " l) collect (up:decode-update (hx (subseq l 7)))))
+         (entry (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (op:field (op:update-op u) :fraud-proof))) ups))
+         (stranger (let* ((k (w:even-y-privkey (tk 66666666666666666666)))
+                          (u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id (up:update-ledger-id entry) :seq (up:update-seq entry)
+                                                    :prev-hash (up:update-prev-hash entry) :block-height (up:update-block-height entry)
+                                                    :block-hash (u:sha256 (hx "01")) :message (up:update-message entry))))
+                     (up:sign-operator u k) u))
+         (id (u:bytes->hex (up:update-ledger-id entry))))
+    (flet ((judge (who &key cut (limit nd::*view-read-limit*))
+             "(verdict why fetches) of WHO's entry, by a node that holds no ledger at all."
+             (let* ((bus (make-instance 'counting-bus :cut cut)) (nd::*view-read-limit* limit)
+                    (node (nd:make-node :priv (tk 424242) :bus bus :network "regtest" :height-fn (lambda () 60000)))
+                    (view (nd::dispute-view node id (cons stranger ups))))
+               (multiple-value-bind (verdict why) (nd::arm-grounds view id (nd::find-fork view id (up:update-operator-id who)))
+                 (list verdict (and why (search "cut short" why) t) (plusp (asked bus)))))))
+      (check-equal "a member's proof is read; the ledger is nowhere: no verdict" (judge entry) '(:unknown nil t))
+      (check-equal "a read cut short: no verdict, whatever was read" (judge entry :cut t) '(:unknown t t))
+      (check-equal "past the limit nothing more is read: no verdict" (judge entry :limit 0) '(:unknown t nil))
+      ;; a proof that rests on 17 ledgers where 2 may be read: deposits-rust judges it, so must we
+      (let* ((node (nd:make-node :priv (tk 424242) :bus (make-instance 'counting-bus :cut nil) :network "regtest" :height-fn (lambda () 60000)))
+             (verify #'nd::verify-received-proof) (nd::*view-read-limit* 2))
+        (unwind-protect
+             (progn (setf (fdefinition 'nd::verify-received-proof)
+                          (lambda (n proof) (declare (ignore proof))
+                            (handler-case (dotimes (i 17 t) (nd::ledger-updates-from-relays n (format nil "~64,'0x" i)))
+                              (error (e) (values nil (princ-to-string e) :unknown)))))
+                    (check-equal "past the limit, each pass reads twice as far, until it is judged"
+                                 (loop repeat 5 collect (let ((v (nd::dispute-view node id ups))) (values (nd::arm-grounds v id (nd::find-fork v id (up:update-operator-id entry))))))
+                                 '(:unknown :unknown :unknown :unknown :grounded)))
+          (setf (fdefinition 'nd::verify-received-proof) verify)))
+      (check-equal "a stranger's entry makes nobody read anything" (judge stranger) '(:unknown t nil)))
+    (check-equal "half a read under another judgement is none of either"
+                 (multiple-value-list (nd::with-whole-reads (nd::with-whole-reads (setf nd::*cut-read* t) t) t))
+                 (list nil "not judged yet: a relay read was cut short or not made" :unknown))
+    (check-equal "a whole one is itself" (multiple-value-list (nd::with-whole-reads (values t "why"))) (list t "why"))))
+
 ;;; inspect/vectors/confiscation_past_fault.txt: the base ends at the dispute's last fork point
 ;;; (DEP-06), from the signet soak's ledger 6056fb38: the operator's chain carries on past it with
 ;;; the fault, and a rebuild that replayed the fault never recognised the honest rung 1.
