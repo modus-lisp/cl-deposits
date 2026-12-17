@@ -32,7 +32,10 @@
 test integer (or already such a buffer, returned as is).  Tests only."
   (if (integerp k) (gossamer:pooled-copy (u:int->be k 32)) k))
 
-(defun hx (s) (u:hex->bytes (remove-if (lambda (ch) (member ch '(#\Space #\Newline))) s)))
+(defun hx (s)
+  "The bytes S spells, spaces aside.  The odd last digit of a seed such as \"f00d2\" counts for nothing, as it did
+   in U:HEX->BYTES when the vectors were written."
+  (let ((s (remove-if (lambda (ch) (member ch '(#\Space #\Newline))) s))) (u:hex->bytes (subseq s 0 (* 2 (floor (length s) 2))))))
 
 (defun vector-path (name)
   (merge-pathnames (concatenate 'string "inspect/vectors/" name)
