@@ -3158,6 +3158,7 @@
 (with-gate ("DEP-06 proof 11: a member disputes the new operator, however it holds the chain")
   ;; The shared proof-11 vector's ledger: member 3 holds it as a replica (the reference's shape)
   ;; or, as cl does after a custody change, as the original chain plus the winner's fork.
+  ;; (The vector's QuorumBegins carry no cosignatures, which is not what is judged here: :UNDER-COSIGNED NIL.)
   (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil))
     (with-open-file (in (vector-path "unhonoured_obligation.txt"))
       (loop for line = (read-line in nil) while line
@@ -3182,17 +3183,17 @@
                                 (eq (op:operation-type (op:decode-operation (up:update-message u))) :dispute-enter)))))
            (as-replica (lambda (n)
                          (setf (gethash id (nd:node-ledgers n))
-                               (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
+                               (nd::make-record :under-cosigned nil :id-hex id :ledger (lg:replay history) :history (reverse history)))))
            (as-fork (lambda (n)
                       ;; cl's shape: the base stops before the custody change; the winner's fork holds the rest
                       (let* ((base (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire))) history))
                              (l (lg:replay history)))
                         (setf (gethash id (nd:node-ledgers n))
-                              (nd::make-record :id-hex id :ledger (lg:replay base) :history (reverse base)))
+                              (nd::make-record :under-cosigned nil :id-hex id :ledger (lg:replay base) :history (reverse base)))
                         (setf (lg:ledger-quorum-at-fork l) (lg:ledger-quorum-members l)
                               (lg:ledger-quorum-members l) '() (lg:ledger-next-quorum-members l) '())
                         (setf (gethash (nd::fork-key id winner) (nd:node-ledgers n))
-                              (nd::make-record :id-hex id :ledger l :history (reverse history) :fork-p t :fork-of id
+                              (nd::make-record :under-cosigned nil :id-hex id :ledger l :history (reverse history) :fork-p t :fork-of id
                                                :fork-operator winner))))))
       (dolist (shape (list (cons "a replica" as-replica) (cons "the winner's fork" as-fork)
                            ;; as the fold leaves it live: the fork's DisputeEnter cleared its

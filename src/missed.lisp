@@ -19,6 +19,9 @@
                                          '(:quorum-begin :dispute-enter :dispute-acquire :dispute-yield :dispute-armed))
   "The updates read for a dispute; what its forks hold between them, CATCH-UP-FORK fetches by number.")
 (defparameter +dispute-ops+ (cons "t" +dispute-op-types+))
+(defparameter +judged-ops+ (list* "t" (princ-to-string (op:discriminant :ledger-open)) (princ-to-string (op:discriminant :obligation-record))
+                                  +dispute-op-types+)
+  "And those a judge rebuilds a dispute from, which has no fork of it to catch up.")
 (defparameter *missed-pages* 400 "Most pages of one read: past it the read is not finished.")
 (defparameter *missed-pages-of-others* 20
   "Most pages read of everyone at once for one dispute.  Its parties are read by name, so past it what is
@@ -96,11 +99,12 @@
   "Members asked by name whom only a QuorumBegin read in a flood seats: any member can sign one that names as many
    as it likes.  Those our replica knows are asked first.")
 
-(defun read-whole-ledger (node id-hex take window)
+(defun read-whole-ledger (node id-hex take window &optional parties)
   "Call TAKE on the updates the relays hold of ID-HEX, those tagged WINDOW if given; whether they finished.  When
    there is more than *LEDGER-PAGES* of them, or a second more than a page, on what the ledger's parties
    published by their names, of a whole ledger what a dispute or a rotation is read from: nobody's flood hides
-   another's.  A party's own hides only its own, and holds off nobody."
+   another's.  A party's own hides only its own, and holds off nobody.  PARTIES are asked besides those our replica
+   names."
   (let ((bus (handler-bind ((error (lambda (e) (declare (ignore e)) (setf *cut-read* t)))) (relay-bus node id-hex)))
         (d (cons "d" (list (tag-of id-hex)))) (seated '()))
     (labels ((seats (p e)
@@ -110,18 +114,94 @@
                    (dolist (k (op:field (op:update-op u) :quorum-members)) (pushnew (bytes->hex (up:x-only k)) seated :test #'string=)))))
              (by-name (p)
                (read-pages bus (lambda (es) (dolist (e es) (seats p e)) (funcall take es)) (list w:+kind-update+)
-                           (cons d (or window (list +dispute-ops+)))
+                           (cons d (or window (list +judged-ops+)))
                            :unchecked t :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*)))
       (case (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :pages *ledger-pages*)
         ((t) t)
         ((nil) nil)
-        (t (let* ((ask (ledger-parties node id-hex)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
+        (t (let* ((ask (union parties (ledger-parties node id-hex) :test #'string=)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
              (loop while (and ask (< (length asked) most))
                    do (let ((p (pop ask)))
                         (push p asked)
                         (unless (by-name p) (setf whole nil))
                         (setf ask (append ask (remove-if (lambda (k) (or (member k ask :test #'string=) (member k asked :test #'string=))) (shiftf seated '()))))))
              whole))))))
+
+;;; What a judge reads of a ledger it may hold no replica of.  A confiscation is rebuilt from the dispute's own
+;;; updates and from every update of the ledger up to the fork point (what it owes its depositors is replayed from
+;;; them).  With one of those missing the rebuild fails, and "no confiscation" then accuses honest signers.  So the
+;;; dispute is read first, each party's by name, then the ledger's chain by sequence, from its start, and whatever is
+;;; not read is said to be missing.  A long ledger takes several calls: each goes on from where the last one stopped.
+;;; The same in deposits-rust (judge_read.rs).
+
+(defparameter *judge-window* 200 "Sequences asked for at once.")
+(defparameter *judge-budget* 30 "Seconds one call reads.")
+(defparameter *judge-chains-kept* 4 "Ledgers whose chain is kept between calls, the last judged.")
+(defvar *judge-chains* (make-hash-table :test #'equal :synchronized t) "(node key . ledger id) -> (last asked for . updates), read so far.")
+
+(defun chain-lacks (updates)
+  "The sequences of the ledger's chain up to the fork point of its dispute that UPDATES lack, and the last they
+   have.  Only a seated member's entry names a fork point, and only one that is there."
+  (let ((custody (custody-of updates)))
+    (if (null custody)
+        (values (list 0) 0)
+        (let ((have (make-hash-table)) (last 0) (named 0))
+          (dolist (u updates)
+            (when (custody-on-chain-p custody u) (setf (gethash (up:update-seq u) have) t last (max last (up:update-seq u)))))
+          (dolist (u updates)
+            (when (eq (%op-type u) :dispute-enter)
+              (let ((lvs (op:field (op:update-op u) :last-valid-sequence)))
+                (when (and (> lvs named) (or (not (custody-changed-p custody)) (and (custody-disputant-p custody u) (>= lvs (custody-start custody))))
+                           (custody-seated-p custody updates u lvs))
+                  (setf named lvs)))))
+          ;; what is past the last we have is asked for a window at a time: a member may name any number
+          (values (loop for s from 0 to (min named (+ last *judge-window*)) unless (gethash s have) collect s) last)))))
+
+(defun updates-for-judge (node id-hex &key (budget *judge-budget*))
+  "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no
+   verdict (a match still excuses), and the next call reads on."
+  (let* ((whole t) (asked 0) (start (get-internal-real-time)) (absent (make-hash-table)) (key (cons (node-pubkey-hex node) id-hex))
+         (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
+         (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
+    (labels ((take (us)
+               (loop for u in us for h = (up:chain-hash u)
+                     unless (gethash h seen) do (setf (gethash h seen) t) (push u relay) (push u all) and count t))
+             (from-relays (&rest keys)
+               (let ((*cut-read* nil))
+                 (let ((us (apply #'ledger-updates-from-relays node id-hex keys)))
+                   (values (take us) (not *cut-read*))))))
+      (unless (nth-value 1 (from-relays :judged t)) (setf whole nil))
+      (take (cdr (gethash key *judge-chains*)))
+      (when whole
+        (when rec (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))
+        (setf whole
+              (block fill
+                (loop
+                  (multiple-value-bind (lacks last) (chain-lacks all)
+                    (let ((ask (remove-if (lambda (s) (gethash s absent)) lacks)))
+                      ;; The relays finished and do not have these.  Past the last there is, the ledger ends.  Below it
+                      ;; one is lost: a judge with a replica has what there is, another cannot say.
+                      (when (null ask) (return-from fill (or (and rec t) (every (lambda (s) (> s last)) lacks))))
+                      (loop while ask
+                            ;; at least one a call, or a slow relay would have us start over for good
+                            do (when (and (plusp asked) (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second)))
+                                 (return-from fill nil))
+                               (incf asked)
+                               (let ((some (loop repeat *judge-window* while ask collect (pop ask))) (there (make-hash-table)))
+                                 (multiple-value-bind (came finished) (from-relays :numbers some :parties (ledger-parties node id-hex all))
+                                   (unless finished (return-from fill nil))
+                                   (when (plusp came) (dolist (u all) (setf (gethash (up:update-seq u) there) t)))
+                                   (dolist (s some) (unless (gethash s there) (setf (gethash s absent) t)))))))))))
+        (let ((custody (custody-of relay)))
+          (when custody
+            (setf (gethash key *judge-chains*)
+                  (cons (get-internal-real-time) (remove-if-not (lambda (u) (custody-on-chain-p custody u)) relay)))
+            (loop while (> (hash-table-count *judge-chains*) *judge-chains-kept*)
+                  do (let ((oldest nil))
+                       (maphash (lambda (k v) (when (or (null oldest) (< (car v) (cdr oldest))) (setf oldest (cons k (car v))))) *judge-chains*)
+                       (remhash (car oldest) *judge-chains*))))))
+      (unless whole (setf *cut-read* t))
+      (sort all #'< :key #'up:update-seq))))
 
 (defun read-missed-updates (node bus d ids what &rest keys &key &allow-other-keys)
   "READ-PAGES of the updates tagged WHAT of the ledgers IDS (D, their tag), taken in by sequence once all are

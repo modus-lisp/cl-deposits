@@ -3207,9 +3207,10 @@
     (when cut (setf *cut-read* t))
     events))
 
-(defun ledger-updates-from-relays (node id-hex &key from to)
+(defun ledger-updates-from-relays (node id-hex &key from to numbers judged parties)
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
-   them, or just sequences FROM..TO (the `n` tag every update event carries).
+   them, or just sequences FROM..TO or those in NUMBERS (the `n` tag every update event carries),
+   or (JUDGED) what a judge reads a dispute from.
    A gap is usually one or two updates; fetching a 6000-update history to fill
    it took 3 s a time and put the replica lane into a spiral.
    Only the authentic ones (remembered, AUTHENTIC-MEMO-P): anyone can publish under the tag, and
@@ -3222,7 +3223,10 @@
    of its disputes and rotations.  Not finished: *CUT-READ*."
   (let ((events '()))
     (unless (read-whole-ledger node id-hex (lambda (es) (setf events (append es events)))
-                               (when (and from to) (list (cons "n" (loop for i from from to to collect (princ-to-string i))))))
+                               (cond ((and from to) (list (cons "n" (loop for i from from to to collect (princ-to-string i)))))
+                                     (numbers (list (cons "n" (mapcar #'princ-to-string numbers))))
+                                     (judged (list +judged-ops+)))
+                               parties)
       (setf *cut-read* t))
     ;; Dedup through a hash table: REMOVE-DUPLICATES on a 6000-update list was
     ;; quadratic in EQUALP on 300-byte vectors and took minutes per ledger.
@@ -10991,7 +10995,7 @@
     (let* ((part nil)                   ; the relays did not give all of them: no miss is a verdict
            (updates (judged-updates (or updates
                                         (let ((*cut-read* nil))
-                                          (prog1 (or (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))
+                                          (prog1 (or (and updates-fn (funcall updates-fn)) (updates-for-judge node id-hex))
                                             (setf part *cut-read*))))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
@@ -12964,7 +12968,7 @@
                                                                  ;; (regtest confiscation-answer, 2026-11-04).
                                                                  (distinct-updates
                                                                   (append (unless (relay-blind-p node id-hex)
-                                                                            (ledger-updates-from-relays node id-hex))
+                                                                            (updates-for-judge node id-hex))
                                                                           (let ((r (find-record node id-hex)))
                                                                             (and r (not (record-fork-p r)) (record-history r)))
                                                                           updates))))
