@@ -20,15 +20,16 @@
   "FN on each page, newest first, of the stored events matching FILTER, flt:make-filter's arguments, each event
    once: a relay answers one request with its newest few hundred, and whoever publishes more than that of a kind
    anyone may publish hides the rest.  Returns NIL at the end of them, :CUT after PAGES requests, :SHORT when an
-   answer was cut short by time."
-  (let ((seen (make-hash-table :test #'equal)) (until nil) (cut nil))
-    (dotimes (i pages (or cut :cut))
+   answer was cut short by time; second, the UNTIL to go on from: of the first answer cut short (NIL: that was the
+   first), or after PAGES."
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (cut nil) (from nil))
+    (dotimes (i pages (if cut (values cut from) (values :cut until)))
       (multiple-value-bind (events short) (bus-fetch bus (apply #'flt:make-filter (append (and until (list :until until)) filter)))
-        (when short (setf cut :short))
+        (when (and short (not cut)) (setf cut :short from until))
         (let ((fresh (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)))
           (dolist (e fresh) (setf (gethash (ev:event-id e) seen) t))
           (when fresh (funcall fn fresh))
-          (when (null events) (return cut))
+          (when (null events) (return (values cut from)))
           ;; a page of nothing new lies within one second: step past it
           (let ((oldest (reduce #'min events :key #'ev:event-created-at)))
             (setf until (if fresh oldest (1- oldest)))))))))

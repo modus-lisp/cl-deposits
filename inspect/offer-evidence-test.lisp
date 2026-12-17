@@ -198,9 +198,10 @@
               (sb-int:unencapsulate 'nd::migration-source-updates 'test) (sb-int:unencapsulate 'lg:migration-evidence 'test))))))))
 
 ;; A relay that answers with its newest few, as relays do.
-(defclass capped-bus (bus:mock-bus) ((cap :initform 10 :reader cap)))
+(defclass capped-bus (bus:mock-bus) ((cap :initform 10 :reader cap)
+                                      (short :initform nil :accessor short-in)))   ; the answer, so many from now, that is cut short
 (defmethod bus:bus-fetch ((b capped-bus) filter)
-  (let ((all (stable-sort (copy-list (call-next-method)) #'< :key #'cl-nostr.event:event-created-at))) (last all (cap b))))
+  (let ((all (stable-sort (copy-list (call-next-method)) #'< :key #'cl-nostr.event:event-created-at))) (if (and (short-in b) (zerop (decf (short-in b)))) (values (last all 2) :cut) (last all (cap b)))))
 
 (with-gate ("false proofs crowd a true one out of nobody's reach")
   (multiple-value-bind (w a ms la) (offer-world "crowd")
@@ -231,7 +232,7 @@
 ;; Anybody can make a key, a ledger, and a proof that names it.
 (with-gate ("proofs that come faster than they are judged take bounded room, and a true one among them is found")
   (multiple-value-bind (w a ms la) (offer-world "queue")
-    (let* ((owed (owe w 3000 "a1")) (m (first ms)) (id (w-id w)) (relay (make-instance 'capped-bus)) (nd::*fraud-event-pages* 200)
+    (let* ((owed (owe w 3000 "a1")) (m (first ms)) (id (w-id w)) (relay (make-instance 'capped-bus))
            (comes (cdr (find-if (lambda (s) (eq (cdr s) (nd::node-subscription m))) (bus::subscriptions (nd::node-bus m)))))
            (stuck (bt:make-thread (lambda () (sleep 600)))))
       (mine w 80)
@@ -257,10 +258,21 @@
         (setf (nd::node-worker m) (bt:make-thread (lambda () (nd::worker-loop m))))
         (loop repeat 600 while (or (nd::node-inbox m) (nd::node-busy m)) do (sleep 0.05))
         (check-equal "the queue is worked off, and the true one was not in it" (list (nd::node-fraud-queued m) (nd::node-fraud-queued-bytes m) (and (fork-of-ours w m) t)) '(0 0 nil))
-        (nd::rejudge-parked-proofs m (get-universal-time))
-        (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05))
+        ;; three pages at a time, and the eighth answer is cut short
+        (let ((pages nd::*fraud-event-pages*)
+              (reread (lambda ()
+                        (nd::rejudge-parked-proofs m (get-universal-time))
+                        (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05)))))
+          (unwind-protect
+               (progn
+                 (setf nd::*fraud-event-pages* 3 (short-in relay) 8)
+                 (funcall reread)
+                 (check "cut short, the rest is yet to be read" (and (nd::node-fraud-unread m) (not (fork-of-ours w m))))
+                 (check "from where it was cut, not from the newest" (< 1800000300 (cdr (nd::node-fraud-unread m)) 1800000399))
+                 (funcall reread))
+            (setf nd::*fraud-event-pages* pages)))
         (check "read on the relays, the member disputes on it" (fork-of-ours w m))
-        (check "nothing is missed any more" (null (nd::node-fraud-missed m)))
+        (check "nothing is missed any more" (not (or (nd::node-fraud-missed m) (nd::node-fraud-unread m))))
         (bt:destroy-thread (nd::node-worker m))
         (setf (nd::node-worker m) nil)))))
 

@@ -150,6 +150,7 @@
   (log '()) (log-dropped 0)   ; newest first, and how many older ones LOG! let go
   data-dir
   (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
+  (fraud-unread nil)   ; (since . until): what of those REREAD-DROPPED-PROOFS has yet to read
   (inbox '()) (inbox-lock (bt:make-lock "inbox")) (inbox-cv (bt:make-condition-variable)) (worker nil) (busy nil)
   ;; The replica lane: other operators' updates and their cosign requests, in
   ;; arrival order.  Neither ever waits on anyone, but an operator request does
@@ -12623,12 +12624,12 @@
   (if set (setf (gethash id (node-parked-proofs node)) set) (remhash id (node-parked-proofs node))))
 
 (defparameter *fraud-event-pages* 40 "Relay pages read for the fraud broadcasts about one ledger.")
-(defun map-fraud-events (node id fn &key since)
+(defun map-fraud-events (node id fn &key since until)
   "FN on each page of the fraud broadcasts about ledger ID, or about any, on the relays, newest page first.  Anyone may publish
    them, so no more than a page is held at a time.  :SHORT when a relay did not answer in full, :CUT when there
-   were more pages than *FRAUD-EVENT-PAGES*, else NIL."
+   were more pages than *FRAUD-EVENT-PAGES*, else NIL; second, the UNTIL to go on from."
   (apply #'bus:bus-map-pages (node-bus node) *fraud-event-pages* fn
-         :kinds (list w:+kind-fraud-proof+) (append (and id (list :tags (list (cons "d" (list (subseq id 0 16)))))) (and since (list :since since)))))
+         :kinds (list w:+kind-fraud-proof+) (append (and id (list :tags (list (cons "d" (list (subseq id 0 16)))))) (and since (list :since since)) (and until (list :until until)))))
 
 (defun cosigned-by-us-p (node rec)
   (and (not (record-owned-p rec)) (not (record-fork-p rec))
@@ -12662,23 +12663,30 @@
 
 (defun reread-dropped-proofs (node)
   "Read again, off the worker and no faster than it judges, the proofs that found no room in its queue
-   (ENQUEUE-FRAUD).  More may be missed meanwhile, and a relay may not answer: then the next pass does it again."
+   (ENQUEUE-FRAUD): all of them, however many came since, *FRAUD-EVENT-PAGES* at a time.  More may be missed
+   meanwhile, and a relay may not answer: then the next pass goes on from there."
   (let ((key "missed proofs"))
-    (when (and (node-fraud-missed node) (not (gethash key (node-proof-catch-ups node))))
-      (let ((since (bt:with-lock-held ((node-inbox-lock node)) (shiftf (node-fraud-missed node) nil))))
-        (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
-          (setf (gethash key (node-proof-catch-ups node))
-                (bt:make-thread
-                 (lambda ()
-                   (unwind-protect
-                        (progn
-                          (log! node "more fraud proofs came than are judged: reading them on the relays")
-                          (when (eq :short (handler-case (map-fraud-events node nil (lambda (page) (judge-page node page)) :since since)
-                                             (error () :short)))
-                            (bt:with-lock-held ((node-inbox-lock node))
-                              (setf (node-fraud-missed node) (min since (or (node-fraud-missed node) since))))))
-                     (remhash key (node-proof-catch-ups node))))
-                 :name "cld-missed-proofs")))))))
+    (when (and (or (node-fraud-missed node) (node-fraud-unread node)) (not (gethash key (node-proof-catch-ups node))))
+      (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
+        (setf (gethash key (node-proof-catch-ups node))
+              (bt:make-thread
+               (lambda ()
+                 (unwind-protect
+                      (progn
+                        (log! node "more fraud proofs came than are judged: reading them on the relays")
+                        (loop
+                          (unless (node-fraud-unread node)
+                            (let ((since (bt:with-lock-held ((node-inbox-lock node)) (shiftf (node-fraud-missed node) nil))))
+                              (unless since (return))
+                              (setf (node-fraud-unread node) (cons since nil))))
+                          (destructuring-bind (since . until) (node-fraud-unread node)
+                            (multiple-value-bind (cut from)
+                                (handler-case (map-fraud-events node nil (lambda (page) (judge-page node page)) :since since :until until)
+                                  (error () (values :short nil)))
+                              (setf (node-fraud-unread node) (and cut (cons since (or from until))))
+                              (when (eq cut :short) (return))))))
+                   (remhash key (node-proof-catch-ups node))))
+               :name "cld-missed-proofs"))))))
 
 (defun reread-crowded-proofs (node now)
   "Anyone can fill a ledger's set of parked proofs with false ones that cannot be judged yet either, and a true
