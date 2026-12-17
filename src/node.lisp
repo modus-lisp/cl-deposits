@@ -6377,6 +6377,7 @@
   ledger                 ; the state after it, until the last branch on it takes it over
   todo                   ; the updates that may come next and are not folded yet
   acquire-p              ; it is a DisputeAcquire
+  (place 0)              ; its place among the updates given that stand beside it: the first wins a tie
   best (acq nil) (length 0))   ; the best branch on it: its first step, whether it carries an acquire, its length
 
 (defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p))
@@ -6390,42 +6391,54 @@
    (Until 2026-12 the walk chose first and judged after.  It looked for the acquire down the first child
    alone, so one DisputeEnter that anybody can publish on the winner's chain hid it; and it gave up past
    64 refusals, so 65 forged custody changes left a reader with the deposed operator.)"
-  (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step)))
+  (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step))
+         (on (make-hash-table :test #'equalp)))   ; chain hash -> how many updates stand on it, refused or not
     (dolist (u updates)
       (when (and (equalp (up:update-ledger-id u) id) (funcall authentic u))
         (incf n) (push u (gethash (up:update-prev-hash u) by-prev))))
     (maphash (lambda (k v) (setf (gethash k by-prev) (nreverse v))) by-prev)
+    ;; the last written first: an update's hash covers the one below it
+    (when (loop for v being the hash-values of by-prev thereis (cdr v))
+      (dolist (u (sort (loop for v being the hash-values of by-prev append v) #'> :key #'up:update-seq))
+        (incf (gethash (up:update-prev-hash u) on 0) (incf (gethash (up:chain-hash u) on 0)))))
     (labels ((next (ledger u)
                ;; of each chain hash one.  The parity byte of an update's operator key and of its
                ;; cosigners' is in no hash and under no signature: a copy with one flipped verifies but
                ;; names a key nobody seated, and the one the state takes is the update (review, 2026-12-16)
-               (let ((took '()) (seen '()) (after (up:update-operator-id u)))
-                 (dolist (c (gethash (up:chain-hash u) by-prev) (nreverse took))
-                   (let ((h (up:chain-hash c)))
-                     (when (and (not (member h seen :test #'equalp)) (= (up:update-seq c) (1+ (up:update-seq u)))
-                                (ignore-errors (null (chain-may-follow ledger after c))))
-                       (push h seen) (push c took))))))
+               ;; (place . update), the one with the most on it last: it takes the state over, so of n
+               ;; updates at most log2(n) states are kept at a time (a member can enter a dispute at
+               ;; every update of a long ledger, and each would have kept one)
+               (let ((took '()) (seen (make-hash-table :test #'equalp)) (after (up:update-operator-id u)))
+                 (loop for c in (gethash (up:chain-hash u) by-prev) for place from 0 for h = (up:chain-hash c)
+                       do (when (and (not (gethash h seen)) (= (up:update-seq c) (1+ (up:update-seq u)))
+                                     (ignore-errors (null (chain-may-follow ledger after c))))
+                            (setf (gethash h seen) t) (push (cons place c) took)))
+                 (setf took (nreverse took))
+                 (if (cdr took) (stable-sort took #'< :key (lambda (c) (gethash (up:chain-hash (cdr c)) on 0))) took)))
              (refused (ledger after u)
                (handler-case
                    (or (up:header-violation after u (lg:signed-header-applies-p ledger u))
                        (cf:violation ledger (op:decode-operation (up:update-message u)) (up:update-block-height u))
                        (progn (lg:apply-update ledger u) nil))
                  (error (e) (princ-to-string e))))
-             (better-p (acq length s) (or (null (cs-best s)) (and acq (not (cs-acq s))) (and (eq acq (cs-acq s)) (> length (cs-length s))))))
+             (better-p (acq length place s)
+               (or (null (cs-best s)) (and acq (not (cs-acq s)))
+                   (and (eq acq (cs-acq s)) (or (> length (cs-length s))
+                                                (and (= length (cs-length s)) (< place (cs-place (cs-best s)))))))))
       (setf (cs-ledger root) (lg:make-ledger)
-            (cs-todo root) (remove-if-not (lambda (u) (fr:update-opens-ledger-p u id)) (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev)))
+            (cs-todo root) (mapcar (lambda (u) (cons 0 u)) (remove-if-not (lambda (u) (fr:update-opens-ledger-p u id)) (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev))))
       (unless (cs-todo root)
         (return-from verified-ledger
           (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" n))))
       (loop with at = root
-            do (let ((u (pop (cs-todo at))))
+            do (destructuring-bind (&optional (place 0) . u) (pop (cs-todo at))
                  (cond (u
                         (let ((ledger (if (cs-todo at) (lg:copy-ledger (cs-ledger at)) (shiftf (cs-ledger at) nil))))
                           (unless (refused ledger (cs-u at) u)
-                            (setf at (make-chain-step :u u :below at :ledger ledger :todo (next ledger u) :acquire-p (eq (%op-type u) :dispute-acquire))))))
+                            (setf at (make-chain-step :u u :below at :place place :ledger ledger :todo (next ledger u) :acquire-p (eq (%op-type u) :dispute-acquire))))))
                        ((eq at root) (return))
                        (t (let ((acq (and (or (cs-acquire-p at) (cs-acq at)) t)) (length (1+ (cs-length at))) (below (cs-below at)))
-                            (when (better-p acq length below)
+                            (when (better-p acq length (cs-place at) below)
                               (setf (cs-best below) at (cs-acq below) acq (cs-length below) length))
                             (setf at below))))))
       (let* ((chain (loop for s = (cs-best root) then (cs-best s) while s collect s))
