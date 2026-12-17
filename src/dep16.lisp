@@ -338,6 +338,21 @@
           (:if (list (second term) (third term) (fourth term)))
           (:match (append (mapcar #'cdr (third term)) (list (fourth term)))))))
 
+(defun count-violation (text start end)
+  "The word TEXT[START, END) calls for a count, and the integer it is given is not 0 to 2^32 - 1.  The
+   reference keeps the low bits of any other: multi(2^64 + 1, ...) was one signature there, and one no
+   number of keys could reach here."
+  (flet ((skip (i) (loop while (and (< i (length text)) (member (char-code (char text i)) '(32 9 10 11 12 13))) do (incf i)) i))
+    (when (member (subseq text start end) '("thresh" "multi" "pk_threshold" "price_schema") :test #'string=)
+      (let ((open (skip end)))
+        (when (and (< open (length text)) (char= (char text open) #\())
+          (let* ((from (skip (1+ open)))
+                 (to (or (position-if-not #'digit-char-p text :start (min (length text) (if (and (< from (length text)) (char= (char text from) #\-)) (1+ from) from)))
+                         (length text)))
+                 (n (ignore-errors (parse-integer text :start from :end to))))
+            (when (and n (not (typep n '(unsigned-byte 32))))
+              (format nil "`~a` takes a count of 0 to 2^32 - 1" (subseq text start end)))))))))
+
 (defun descriptor-violation (text)
   "NIL if TEXT is a valid descriptor (DEP-16 §Descriptor validity), else the reason it is not."
   (let ((bad (find-if-not #'descriptor-char-ok-p text)))
@@ -349,7 +364,7 @@
           do (if (word-char-p (char text i))
                  (let ((start i))
                    (loop while (and (< i n) (word-char-p (char text i))) do (incf i))
-                   (let ((v (key-word-violation (subseq text start i))))
+                   (let ((v (or (key-word-violation (subseq text start i)) (count-violation text start i))))
                      (when v (return-from descriptor-violation v))))
                  (incf i))))
   (handler-case

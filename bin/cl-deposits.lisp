@@ -45,6 +45,7 @@
                 :pledge-fn (and cli (cl-deposits.daemon:bitcoin-cli-pledge-fn cli))
                 :spender-fn (and cli (cl-deposits.daemon:bitcoin-cli-spender-fn cli))
                 :feerate-fn (and cli (cl-deposits.daemon:bitcoin-cli-feerate-fn cli))
+                :chain-state-fn (and cli (cl-deposits.daemon:bitcoin-cli-chain-state-fn cli))
                 :tx-confs-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-confs-fn cli))
                 :tx-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-fn cli))
                 :tx-height-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-height-fn cli))

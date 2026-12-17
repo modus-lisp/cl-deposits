@@ -18,6 +18,7 @@
 (defparameter +dispute-op-types+ (mapcar (lambda (op) (princ-to-string (op:discriminant op)))
                                          '(:quorum-begin :dispute-enter :dispute-acquire :dispute-yield :dispute-armed))
   "The updates read for a dispute; what its forks hold between them, CATCH-UP-FORK fetches by number.")
+(defparameter +dispute-ops+ (cons "t" +dispute-op-types+))
 (defparameter *missed-pages* 400 "Most pages of one read: past it the read is not finished.")
 (defparameter *missed-pages-of-others* 20
   "Most pages read of everyone at once for one dispute.  Its parties are read by name, so past it what is
@@ -28,38 +29,62 @@
 
 (defun unix-now () (- (get-universal-time) 2208988800))
 
+(defparameter *first-page* 8
+  "Events asked for first: four times as many each time a page comes quickly, a quarter, and no more than that
+   again, after one that did not finish.  A page of 500 events of a megabyte each never does, and whoever published them kept a quorum from
+   confiscating.  Small first, since a relay goes on sending a page we gave up on.")
+(defparameter *largest-page* 500)
+(defparameter *least-cap* 100 "No relay gives fewer than this of what it has.")
+
+(defun worse-read (a b) "The worse of two ends of READ-PAGES."
+  (let ((order '(t :crowded :more nil))) (if (> (position a order) (position b order)) a b)))
+
 (defun read-pages (bus take kinds tags &key since authors (pages *missed-pages*))
   "Call TAKE on each page of the stored events of KINDS, TAGS and AUTHORS since SINCE as it arrives, newest
    first, its events new and authentic: a stranger's large ones are not all held at once.  A relay answers
    with its newest few hundred: ask again up to the oldest second seen, until nothing is new.  T when the
-   relays finished giving them, :MORE when PAGES were not enough, NIL when a page was cut short or failed."
+   relays finished giving them; :CROWDED when they did, but one second held more than a relay gives at once
+   (anyone can date as many as it likes beside another's, and what is hidden there was not seen); :MORE when
+   PAGES were not enough; NIL when a page was cut short or failed."
   (let ((all (make-hash-table :test #'equal)) (end t))
     (dolist (relay (bus:bus-each bus) end)
-      (case (%read-pages relay take all kinds tags since authors pages)
-        ((nil) (return nil))
-        (:more (setf end :more))))))
+      (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages)))
+      (unless end (return nil)))))
 
 (defun %read-pages (bus take all kinds tags since authors pages)
-  (let ((seen (make-hash-table :test #'equal)) (until nil))
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil))
     (loop repeat pages
-          do (multiple-value-bind (events cut)
-                 (handler-case (bus:bus-fetch bus (flt:make-filter :kinds kinds :tags tags :since since :until until :authors authors))
-                   (error () (values nil :failed)))
-               (when cut (return nil))
-               (let ((new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)))
-                 (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
-                 ;; a fetch, unlike a subscription, hands over what the relay said unchecked
-                 (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
-                   (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
-                 (cond (new (setf until (reduce #'min new :key #'ev:event-created-at)))
-                       ;; a second that fills a page shows nothing new: go on below it
-                       ((and events until (> (length events) 1) (every (lambda (e) (= (ev:event-created-at e) until)) events))
-                        (decf until))
-                       (t (return t)))))
+          do (let ((asked page) (start (get-internal-real-time)))
+               (multiple-value-bind (events cut)
+                   (handler-case (bus:bus-fetch bus (flt:make-filter :kinds kinds :tags tags :since since :until until :authors authors :limit asked))
+                     (error () (values nil :failed)))
+                 (if cut
+                     (progn (cond ((and growing until (plusp until))     ; more of that second than fits in the time
+                                   (setf end :crowded) (decf until))
+                                  ((= asked 1) (return nil)))
+                            (setf growing nil page (if (<= asked *first-page*) 1 (floor asked 4)) ceiling page))
+                     (let* ((new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)) (n (length events))
+                            (one-second (and until (plusp n) (every (lambda (e) (= (ev:event-created-at e) until)) events))))
+                       (setf growing nil)
+                       (when (< (* 8 (- (get-internal-real-time) start)) (* bus:*fetch-timeout* internal-time-units-per-second))
+                         (setf page (min ceiling (* 4 asked))))
+                       (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
+                       ;; a fetch, unlike a subscription, hands over what the relay said unchecked
+                       (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
+                         (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
+                       (cond (new (setf until (reduce #'min new :key #'ev:event-created-at)))
+                             ;; that second fills the page: ask for more of it, and go on below it when the
+                             ;; relay gives no more
+                             ((and one-second (>= n asked) (< asked *largest-page*))
+                              (setf page (min *largest-page* (* 4 asked)) growing t))
+                             ((and one-second (> n 1) (plusp until))
+                              (when (>= n *least-cap*) (setf end :crowded))
+                              (decf until))
+                             (t (return end)))))))
           finally (return :more))))
 
-(defun read-missed-updates (node bus d ids &rest keys &key &allow-other-keys)
-  "READ-PAGES of the dispute updates of the ledgers IDS (D, their tag), taken in by sequence once all are
+(defun read-missed-updates (node bus d ids what &rest keys &key &allow-other-keys)
+  "READ-PAGES of the updates tagged WHAT of the ledgers IDS (D, their tag), taken in by sequence once all are
    read, whether or not we saw an event of one before: one that came before the chain it continues was
    dropped then.  Only what is an authentic update of such a ledger is kept meanwhile."
   (let* ((held '())
@@ -69,7 +94,7 @@
                           (let ((u (and (not (string= (ev:event-pubkey e) (k:public-hex (node-keypair node)))) (ignore-errors (w:event->update e)))))
                             (when (and u (member (bytes->hex (up:update-ledger-id u)) ids :test #'string=) (authentic-memo-p u))
                               (push (cons (up:update-seq u) e) held)))))
-                      (list w:+kind-update+) (list d (cons "t" +dispute-op-types+)) keys)))
+                      (list w:+kind-update+) (list d what) keys)))
     (dolist (e (mapcar #'cdr (sort held #'< :key #'car)) done)
       (handler-case (handle-update node e)
         (error (c) (log! node "missed update ~a: ~a" (subseq (ev:event-id e) 0 8) c))))))
@@ -80,7 +105,7 @@
   (flet ((take (events) (dolist (e (sort (copy-list events) #'< :key #'ev:event-created-at)) (handle-event node e))))
     (let ((rest (apply #'read-pages bus #'take +dispute-kinds+ (list d) keys))
           (reveals (apply #'read-pages bus #'take (list w:+kind-lottery-reveal+) (list (cons "l" ids)) keys)))
-      (cond ((not (and rest reveals)) nil) ((eq rest t) reveals) (t rest)))))
+      (worse-read rest reveals))))
 
 (defun tag-of (id-hex) (subseq id-hex 0 16))
 
@@ -108,11 +133,14 @@
                ;; READER of everyone; when that takes more pages than we read, of each party by name
                (case (funcall reader everyone)
                  ((t) t)
-                 (:more (every (lambda (p) (eq t (funcall reader (list :authors (list p))))) (ledger-parties node id-hex))))))
+                 ;; a party's own crowd hides only its own
+                 ((:more :crowded) (every (lambda (p) (member (funcall reader (list :authors (list p))) '(t :crowded))) (ledger-parties node id-hex))))))
         (let ((*cut-read* nil))
-          (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids keys))) (setf whole nil))
+          (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-ops+ keys))) (setf whole nil))
           ;; a fork we already hold may go on past what its types name
-          (dolist (f (forks-of node id-hex)) (unless (record-owned-p f) (catch-up-fork node f)))
+          (dolist (f (forks-of node id-hex))
+            (let ((past (cons "n" (loop with tip = (lg:ledger-sequence (record-ledger f)) for i from 1 to 200 collect (princ-to-string (+ tip i))))))
+              (unless (or (record-owned-p f) (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids past keys)))) (setf whole nil))))
           (unless (read-all (lambda (keys) (apply #'read-missed-rest node bus d ids keys))) (setf whole nil))
           (when *cut-read* (setf whole nil))))
       (cond (whole (when (getf state :waiting-since)
@@ -176,7 +204,7 @@
           while batch
           do (setf ids (nthcdr (length batch) ids))
              (let ((d (cons "d" (mapcar #'tag-of batch))) (bus (node-bus node)) (since (and mark (max 0 (- mark *missed-overlap*)))))
-               (unless (eq t (read-missed-updates node bus d batch :since since)) (setf whole nil))
+               (unless (eq t (read-missed-updates node bus d batch +dispute-ops+ :since since)) (setf whole nil))
                (unless (eq t (read-missed-rest node bus d batch :since since)) (setf whole nil))))
     (cond (whole (when (and mark (not (node-missed-whole-p node))) (log! node "read what was published since ~a" (when-said mark)))
                  (setf (node-missed-mark node) now (node-missed-whole-p node) t)

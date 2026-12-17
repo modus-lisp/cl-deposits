@@ -47,6 +47,9 @@ lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
+lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
+lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
+lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate missed inspect/missed-test.lisp
@@ -58,6 +61,9 @@ lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
+lisp_gate deposit-depth inspect/deposit-depth-test.lisp
+lisp_gate fault-search inspect/fault-search-test.lisp
+lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate forge inspect/forge-test.lisp
