@@ -16,26 +16,15 @@ run_gate () {
 }
 lisp_gate () {  # name, then test files
   local name="$1"; shift
-  local args=(--non-interactive --eval '(require :asdf)' --eval '(handler-bind ((warning #'"'"'muffle-warning)) (asdf:load-system "cl-deposits"))'
-              --eval "(let ((d (namestring (truename (asdf:system-source-directory \"cl-deposits\"))))) (unless (string= d \"$ROOT/\") (format t \"~&gate loaded cl-deposits from ~a, not $ROOT/~%\" d) (uiop:quit 3)))"
-              --load inspect/harness.lisp)
+  local args=(--non-interactive --load bin/load.lisp --load inspect/harness.lisp)   # built as a node builds it, from this tree
   for f in "$@"; do args+=(--load "$f"); done
   # A file that forgets its (report) exits 0 whatever failed in it: six gates could not fail (2026-12-16).
   args+=(--eval '(cl-deposits.test::report)')
   run_gate "$name" "$SBCL" "${args[@]}"
 }
-# A fresh compile of our own systems must not warn of an undefined variable: one is a stray form
-# (Nov 5: a docstring that quoted a phrase with bare double quotes became code, and the soak's
-# build raised "variable A is unbound" in the vault-spend verifier while this suite, compiled
-# differently, passed).
-compile_gate () {
-  local out; out=$("$SBCL" --non-interactive --eval '(require :asdf)' --eval '(asdf:load-system "cl-deposits" :force (list "cl-deposits"))' 2>&1)
-  if grep -E 'undefined variable: (CL-DEPOSITS|COMMON-LISP:)' <<<"$out"; then return 1; fi
-  grep -q 'compilation unit' <<<"$out" || grep -q . <<<"$out"
-}
 bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
 echo "== cl-deposits offline gate suite =="
-run_gate compile compile_gate
+run_gate compile bash inspect/compile-gate.sh
 lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
@@ -55,6 +44,7 @@ lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate short-read-node inspect/acquire-world.lisp inspect/short-read-node-test.lisp
+lisp_gate nostr-bus inspect/nostr-bus-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp

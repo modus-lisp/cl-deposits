@@ -6,9 +6,8 @@
 ;;;;   CLD_BITCOIN_CLI   e.g. "bitcoin-cli -signet -datadir=/x"  (chain height + outpoint checks)
 ;;;;   CLD_MIN_CONFS     confirmations a cosigner requires on a QuorumBegin outpoint (default 1)
 ;;;;   CLD_LN_CONTROL    host:port of a cl-payments daemon's control socket (the Lightning rail)
-(require :asdf)
 (require :sb-posix)
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((dir (uiop:ensure-directory-pathname (or (env "CLD_DIR") (error "set CLD_DIR"))))
        (keyfile (merge-pathnames "node.key" dir)))

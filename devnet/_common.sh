@@ -20,6 +20,11 @@ CLD_SRC="${CLD_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 # balance as 0.  Quicklisp's tree first settles it; the vendored deps/ still come first.
 CLD_QL_SOFTWARE="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"
 cld_registry() { echo "(:source-registry (:tree \"${1:-$CLD_SRC}\")$([ -d "$CLD_QL_SOFTWARE" ] && echo " (:tree \"$CLD_QL_SOFTWARE\")") :inherit-configuration)"; }
+compile_cl() {   # compile_cl SRC — build a tree as its nodes load it; a build from before bin/load.lisp silences its warnings
+  local how=(--load bin/load.lisp)
+  [ -f "$1/bin/load.lisp" ] || how=(--eval '(require :asdf)' --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "cl-deposits"))')
+  ( cd "$1" && CL_SOURCE_REGISTRY="$(cld_registry "$1")" "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --dynamic-space-size 8192 --non-interactive "${how[@]}" >/dev/null )
+}
 MINER_WALLET="${MINER_WALLET:-miner}"
 case "$CLD_CHAIN" in
   signet)
