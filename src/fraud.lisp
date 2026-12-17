@@ -721,6 +721,16 @@
     (let ((vs (loop for m in members for v = (gethash m declared) when v collect v)))
       (if vs (reduce #'max vs) +default-service-response-blocks+))))
 
+(defconstant +credit-margin-blocks+ 6
+  "Blocks an operator has at least to credit a payment once it is deep enough: as many as a
+   cosigner's tip may lag or lead the update it signs (DEP-02).")
+
+(defun credit-terms (terms depth)
+  "DEP-06 §The payment: the blocks after its confirming block that an offer's payment must be credited
+   within, on a ledger whose governing service_response_blocks is TERMS: those, but never fewer than
+   the DEPTH it is credited at and +CREDIT-MARGIN-BLOCKS+."
+  (max terms (+ depth +credit-margin-blocks+)))
+
 ;;; DEP-06 §The payment, §The cosigner.  An uncredited payment is the one fault whose evidence is not
 ;;; the accused's own signature, so whoever sends it may have made all of it up: the payment is read
 ;;; from our own chain, and its offer counts only when one of the accused's own quorum signed it.
@@ -1082,10 +1092,6 @@
                                       (hex->bytes (e proof :cosign-signature)))
         (error "invoice cosignature does not verify")))))
 
-(defconstant +least-lightning-terms+ 6
-  "DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is known,
-   whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).")
-
 (defun payment-known-height (proof history pu)
   "DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 PROOF is shown to
    have been made: the lowest signed height of an update below PU that the accused signed on this ledger
@@ -1108,7 +1114,7 @@
    hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
    ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
    sign with, and a member an invoice its operator never made); the accused signed PROOF-SEQUENCE, at
-   least the ledger's service_response_blocks, and +LEAST-LIGHTNING-TERMS+, above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
+   least CREDIT-TERMS of the ledger's service_response_blocks and no depth above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
    before it.  Who pays an invoice can cite any update before the credit: the dating is what makes an
    uncredited one out of it."
   (handler-case
@@ -1119,7 +1125,8 @@
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
         ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
-        (let ((terms (max (governing-service-response-blocks history seq) +least-lightning-terms+)))
+        ;; no depth to wait for: a preimage settles the payment
+        (let ((terms (credit-terms (governing-service-response-blocks history seq) 0)))
           (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) terms)
             (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" terms)))
         ;; Only the credit that was promised answers: of the signed deposit, for the signed amount or
