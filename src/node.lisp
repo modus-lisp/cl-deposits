@@ -5872,10 +5872,11 @@
                                       (note-dispute node id "~a" (hold-reason skipped txid vout))))
                                   ;; The vault there now is one a re-establishment made after our fork
                                   ;; point, or a late rotation the operator may still follow up: no
-                                  ;; pledge is tied up for it meanwhile.
-                                  (let ((off (and (eq status :named) (null conf)
-                                                  (or (confiscation-off-ground node id)
-                                                      (and (dispute-respectful-p node id) (expiry-wait node base))))))
+                                  ;; pledge is tied up for it meanwhile.  A dispute over misconduct
+                                  ;; arms as ever (it proposes and signs nothing against that vault):
+                                  ;; the rotation may yet not confirm, and its vault be the old one.
+                                  (let ((off (and (eq status :named) (null conf) (dispute-respectful-p node id)
+                                                  (or (confiscation-off-ground node id) (expiry-wait node base)))))
                                     (when off (return-from %drive-dispute (note-dispute node id "waiting: ~a" off))))
                                   (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))))))
             (cond
@@ -7675,9 +7676,11 @@
 (defun arm-dispute (node fork &key seed replacement (round 1))
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
-  (let ((held (or (confiscation-held-p node (record-id-hex fork)) (confiscation-off-ground node (record-id-hex fork))
+  (let ((held (or (confiscation-held-p node (record-id-hex fork))
                   (let ((o (nth-value 1 (fork-op fork :dispute-enter))))
-                    (and o (expiry-reason-p (op:field o :reason)) (expiry-wait node (find-record node (record-id-hex fork))))))))
+                    (and o (expiry-reason-p (op:field o :reason))
+                         (or (confiscation-off-ground node (record-id-hex fork))
+                             (expiry-wait node (find-record node (record-id-hex fork)))))))))
     (when held (fail "~a" held)))
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
@@ -8638,7 +8641,7 @@
    dispute's fork point, never one a later QuorumBegin created.  DISPUTED-RESERVES names the vault
    that holds the reserves now, so once a re-establishment's rung reaches the mempool that is the
    vault it just made, while the dispute it answers stands until the rung confirms (DEP-05 §\"When a
-   quorum_expired dispute ends\").  In between we arm, propose and sign nothing.  A string saying
+   quorum_expired dispute ends\").  In between we propose and sign nothing, nor arm on the expiry ground.  A string saying
    why, or NIL."
   (let* ((rec (find-record node id-hex))
          (qb (and rec (not (record-fork-p rec)) (record-latest rec :quorum-begin)))
