@@ -916,6 +916,10 @@ ref3 committed 794553 at 05:55:12 and logged it as published. The relay's refusa
 | A relay that says yes and keeps nothing, or refuses for good | **bounded (both)**: 100 updates a pass, 500 unsettled at a time, each again after 10 minutes, doubling to 6 hours | 3 days against such a relay |
 | A relay that lets go of old events, or was wiped | **kept as it was (Rust), new (cl)**: the first 100 sequences are asked for every hour; one missing there has all of the ledger checked. A loss in the middle of a part already found whole, with the beginning still there, is **not** found | `a_relay_that_lets_go_of_the_oldest_gets_them_back` |
 
+Measured (Rust) on D's 795,268 recorded updates, against a local test relay: 499 s of reading in nine passes of at
+most 60 s, so about 40 minutes at one pass in 5; two events sent, 794553 and 794558; the pass after that took 37 ms
+and sent nothing. cl's was not measured on a ledger of that length.
+
 Open:
 
 - Only ledger updates are kept until confirmed. Proofs, challenges, answers, manifests and rotation rungs are
