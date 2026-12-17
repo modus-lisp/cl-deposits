@@ -1108,3 +1108,18 @@ updates back to the entry. It loses its place by waiting, which a threshold of s
 
 **Recommended:** both parts together in v10, or neither. Until then the SHOULD in DEP-06 §Residue, and a
 depositor's proof that reaches every member.
+
+## A build with a call to nothing in it (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A name our pinned library does not have is only a warning to the compiler, and every start, every gate and the deploy scripts silenced warnings. cl's `merge9` had two such names in `bus-each` from batch 1 on: the build loaded, and reading what was missed while away and sending kept arm manifests again would have failed on every real relay | **fixed**. One way to build, `bin/load.lisp`, for nodes, wallet, deploy scripts and gates. A build of ours with a call to nothing, an unbound variable or a wrong keyword is not started; its compiled files are deleted, and files that were compiled with warnings silenced are not used | gate `compile` (compiled from nothing, the pins only, every warning of our own files, under the gates' SBCL 2.6.8 and the nodes' 2.2.9); it fails on c57c366 |
+| A special variable bound above its `defvar` is a lexical one: `*entering-again*`, since 2255b3e (batch 2). A member whose second entry was appended to its own fork (every build before 2026-12-16) never entered again, and stayed out of the draw | **fixed**; found by the same gate | `fork-point`: without it 2 of 3 may win, not 3 |
+| With two relays, one of them gone, every `bus-fetch` of cl failed instead of reading the other; a subscription made meanwhile reached only the relays before it | **fixed**. A read is of the relays that are there, as in `bus-each`; one that goes during it, or none, makes it a cut one | gate `nostr-bus`, over sockets to two `devnet/relay.py` |
+| `bus-unsubscribe` did nothing on a real relay (only `stop-node` calls it) | **fixed** | the same gate |
+
+No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe, fetch with a relay connected,
+`bus-each`, `bus-ready-p` and `wait-for-bus`. The soak had, with one relay.
+
+Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
+`bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
