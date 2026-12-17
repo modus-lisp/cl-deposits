@@ -76,8 +76,29 @@
         (dolist (m ms)
           (check-equal "and all three may win" (length (nd::armers-of (nd::dispute-in-force m id) id)) 3))))))
 
+(with-gate ("DEP-03 where a dispute starts: one that entered again by appending to its fork, as we did, enters again from the tip")
+  (multiple-value-bind (ms id a low tip) (fp-world "genesis:fp2b")
+    (declare (ignore a))
+    (destructuring-bind (b c d) ms
+      (let ((*height* (+ *height* 104)))
+        ;; D had not armed yet.  With an arm its appended entry is at the sequence its new one gets, where the
+        ;; lower hash counts (DEP-03 "The dispute"), and with more arms past it, where the old one always does.
+        (nd::enter-dispute d (fp-base d id) low :reason "quorum_expired") (fp-enter b id tip) (fp-enter c id tip)
+        (let ((old (fp-fork d id)))
+          (nd::commit-update d old (nd::new-update d old (nd::punitive-enter-op tip "quorum_expired" nil nil nil nil)))
+          (check-equal "its entry names the tip, its fork starts low" (list (nd::dispute-fork-point-of old) (nd::fork-starts-at old)) (list tip low))
+          (nd::enter-again d (fp-base d id) old)
+          (check "a fork of its own from there" (not (eq (fp-fork d id) old)))
+          (check-equal "which starts at the tip" (nd::fork-starts-at (fp-fork d id)) tip)
+          (check-equal "it noted once that it was left behind, when it saw it"
+                       (loop for v being the hash-values of (nd::node-outrun d) collect (mapcar #'cdr v)) (list (list *height*)))
+          (check "and, entered again, it waits for nothing" (null (nd::outrun-hold d id (nth-value 1 (nd::dispute-in-force d id))))))
+        (fp-arm d id)
+        (dolist (m ms)
+          (check-equal "and all three may win" (length (nd::armers-of (nd::dispute-in-force m id) id)) 3))))))
+
 (with-gate ("DEP-03 where a dispute starts: an outrun member is given time to enter again, twice at most")
-  (let ((dir (uiop:ensure-directory-pathname (format nil "~afp-~a/" (uiop:temporary-directory) (random (expt 2 60))))))
+  (let ((dir (uiop:ensure-directory-pathname (format nil "~afp-~a-~a/" (uiop:temporary-directory) (sb-posix:getpid) (random (expt 2 60))))))
    (ensure-directories-exist dir)
    (unwind-protect
     (multiple-value-bind (ms id a low tip) (fp-world "genesis:fp3" :data-dir dir)

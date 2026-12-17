@@ -446,19 +446,6 @@
                    (string-trim '(#\Newline #\Space) (uiop:read-file-string (rpc-endpoint-cookie e))))))
     (base64-encode (sb-ext:string-to-octets creds :external-format :utf-8))))
 
-(defun base64-encode (bytes)
-  (let ((abc "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
-    (with-output-to-string (o)
-      (loop for i from 0 below (length bytes) by 3
-            do (let* ((n (length bytes))
-                      (b (logior (ash (aref bytes i) 16)
-                                 (if (< (+ i 1) n) (ash (aref bytes (+ i 1)) 8) 0)
-                                 (if (< (+ i 2) n) (aref bytes (+ i 2)) 0))))
-                 (write-char (char abc (ldb (byte 6 18) b)) o)
-                 (write-char (char abc (ldb (byte 6 12) b)) o)
-                 (write-char (if (< (+ i 1) n) (char abc (ldb (byte 6 6) b)) #\=) o)
-                 (write-char (if (< (+ i 2) n) (char abc (ldb (byte 6 0) b)) #\=) o))))))
-
 (defun rpc-read-response (stream)
   "Status and body of one HTTP/1.1 response on the byte STREAM."
   (let ((head (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
