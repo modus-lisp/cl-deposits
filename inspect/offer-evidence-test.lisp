@@ -390,7 +390,6 @@
               (check "and again, for the same outpoint, as ledgers were seeded" (nd:credit-onchain a la dep 1000 :txid seed))
               (check-equal "both on every replica" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) dep)) 4002000))))))))
 
-(report)
 
 (with-gate ("a spoiled copy of a proof ends no wait of the true one, whichever came first")
   ;; every field of the evidence that the proof's hash leaves out, a member for each
@@ -407,3 +406,5 @@
                    (incf n))
           (setf left (- (length tries) n)))))
     (check "there are some" (>= n 6))))
+
+(report)
