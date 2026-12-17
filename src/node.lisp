@@ -6371,110 +6371,69 @@
                        (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
                      (unless ok why)))))))))
 
-(defun chain-continues-p (parent child genesis-operator)
-  "CHILD may be linked after PARENT (NIL: as the genesis, by GENESIS-OPERATOR): operator continuity."
-  (flet ((op-of (u) (ignore-errors (op:decode-operation (up:update-message u)))))
-    (cond ((null parent) (equalp (up:update-operator-id child) genesis-operator))
-          ((equalp (up:update-operator-id child) (up:update-operator-id parent)) t)
-          ((let ((o (op-of child))) (and o (eq (op:operation-type o) :dispute-enter))) t)
-          (t (let ((o (op-of parent)))
-               (and o (eq (op:operation-type o) :dispute-acquire)
-                    (equalp (op:field o :new-custodian) (up:update-operator-id child))))))))
-
-(defun best-chain (updates banned genesis-operator)
-  "The chain from genesis over UPDATES less those whose chain hash is in BANNED (a hash table): at
-   a fork the branch that carries a DisputeAcquire, else the deeper."
-  (let ((by-prev (make-hash-table :test #'equalp)) (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-        (known (make-hash-table :test #'eq)))
-    (dolist (u updates)
-      (unless (gethash (up:chain-hash u) banned) (push u (gethash (up:update-prev-hash u) by-prev))))
-    (maphash (lambda (k v) (setf (gethash k by-prev) (reverse v))) by-prev)
-    (labels ((children (parent)
-               (remove-if-not (lambda (c) (chain-continues-p parent c genesis-operator))
-                              (gethash (if parent (up:chain-hash parent) zero) by-prev)))
-             (acquire-p (u) (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
-                              (and o (eq (op:operation-type o) :dispute-acquire))))
-             ;; (has-acquire . depth) of the branch from CHILD, by every continuing update on it: by the
-             ;; first child alone, one DisputeEnter that anyone can publish on the winner's chain below
-             ;; its acquire hid that acquire, and a reader went on with the deposed operator's branch
-             (reach (child)
-               (loop with todo = (list (list child))
-                     while todo
-                     do (destructuring-bind (u . below-known-p) (pop todo)
-                          (unless (gethash u known)
-                            (let ((next (children u)))
-                              (cond (below-known-p
-                                     (let ((below (mapcar (lambda (c) (gethash c known)) next)))
-                                       (setf (gethash u known) (cons (and (or (acquire-p u) (some #'car below)) t)
-                                                                     (1+ (reduce #'max below :key #'cdr :initial-value 0))))))
-                                    (t (push (cons u t) todo)
-                                       (dolist (c next) (push (list c) todo))))))))
-               (gethash child known)))
-      (loop with chain = '()
-            for kids = (children (first chain))
-            while kids
-            do (push (if (null (rest kids))
-                         (first kids)
-                         (let (best best-acq (best-depth 0))
-                           (dolist (c kids best)
-                             (destructuring-bind (acq . depth) (reach c)
-                               (when (or (null best) (and acq (not best-acq)) (and (eq (and acq t) (and best-acq t)) (> depth best-depth)))
-                                 (setf best c best-acq acq best-depth depth))))))
-                     chain)
-            finally (return (nreverse chain))))))
-
-(defparameter +chain-max-exclusions+ 64)
-
-(defun parity-copies (updates)
-  "chain hash -> the updates of UPDATES that share it, where more than one distinct update does.
-   The parity byte of an update's operator key and of its cosigners' keys is in no hash and under
-   no signature: a copy with one flipped has the update's content hash and chain hash and
-   verifies, but names a key nobody seated.  Whoever keeps, bans or deduplicates by hash lets the
-   copy stand in for the update (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
-  (let ((groups (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)))
-    (dolist (u updates)
-      (let ((k (up:encode-update u)))
-        (unless (gethash k seen) (setf (gethash k seen) t) (push u (gethash (up:chain-hash u) groups)))))
-    (maphash (lambda (h us) (if (rest us) (setf (gethash h groups) (reverse us)) (remhash h groups))) groups)
-    groups))
+;;; A branch of the updates published under a ledger's tag, as VERIFIED-LEDGER walks it.
+(defstruct (chain-step (:conc-name cs-))
+  u below                ; the update, and the step it stands on (both NIL below the genesis)
+  ledger                 ; the state after it, until the last branch on it takes it over
+  todo                   ; the updates that may come next and are not folded yet
+  acquire-p              ; it is a DisputeAcquire
+  best (acq nil) (length 0))   ; the best branch on it: its first step, whether it carries an acquire, its length
 
 (defun verified-ledger (updates id-hex &key (authentic #'up:authentic-p))
   "The ledger ID-HEX as UPDATES prove it: (values ledger chain), the fold and the updates of the
    best valid chain from the LedgerOpen that derives the id; or (values NIL NIL why).  AUTHENTIC
-   judges each update's signatures (a reader that has checked some before passes its memory)."
-  (let* ((id (hex->bytes id-hex))
-         (mine (remove-if-not (lambda (u) (and (equalp (up:update-ledger-id u) id) (funcall authentic u))) updates))
-         (open (find-if (lambda (u) (fr:update-opens-ledger-p u id)) mine))
-         (banned (make-hash-table :test #'equalp))
-         (copies (parity-copies mine)))
-    (unless open
-      (return-from verified-ledger
-        (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" (length mine)))))
-    (loop for excluded from 0
-          do (let ((ledger (lg:make-ledger)) (taken '()) (bad nil))
-               (dolist (u (best-chain mine banned (up:update-operator-id open)))
-                 ;; Where the state refuses U's signers, a copy of U with other parity bytes is
-                 ;; asked in its place (PARITY-COPIES): the refusal that stands is of them all.
-                 (let* ((after (and taken (up:update-operator-id (first taken))))
-                        (u (if (ignore-errors (null (chain-may-follow ledger after u)))
-                               u
-                               (or (find-if (lambda (c) (ignore-errors (null (chain-may-follow ledger after c))))
-                                            (gethash (up:chain-hash u) copies))
-                                   u)))
-                        (why (handler-case
-                                (or (chain-may-follow ledger after u)
-                                    (up:header-violation (first taken) u (lg:signed-header-applies-p ledger u))
-                                    (cf:violation ledger (op:decode-operation (up:update-message u)) (up:update-block-height u))
-                                    (progn (lg:apply-update ledger u) nil))
-                              (error (e) (princ-to-string e)))))
-                   (when why (setf bad u) (return))
-                   (push u taken)))
-               (cond ((null bad) (return (values ledger (nreverse taken))))
-                     ((>= excluded +chain-max-exclusions+)
-                      ;; what came before the next refusal; folded afresh, BAD may have half applied
-                      (let ((chain (nreverse taken)))
-                        (return (values (lg:replay chain) chain))))
-                     (t (setf (gethash (up:chain-hash bad) banned) t)))))))
+   judges each update's signatures (a reader that has checked some before passes its memory).
+   At a fork that is the branch that carries a DisputeAcquire, else the longer.  Every branch is
+   folded from genesis, each update judged once on the state below it: by whoever may write it there,
+   cosigned at its tier, applying, breaking no rule.  One refused is absent, with what stands on it: it
+   neither counts towards a branch's length nor lends it an acquire, and any number cost one look each.
+   (Until 2026-12 the walk chose first and judged after.  It looked for the acquire down the first child
+   alone, so one DisputeEnter that anybody can publish on the winner's chain hid it; and it gave up past
+   64 refusals, so 65 forged custody changes left a reader with the deposed operator.)"
+  (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step)))
+    (dolist (u updates)
+      (when (and (equalp (up:update-ledger-id u) id) (funcall authentic u))
+        (incf n) (push u (gethash (up:update-prev-hash u) by-prev))))
+    (maphash (lambda (k v) (setf (gethash k by-prev) (nreverse v))) by-prev)
+    (labels ((next (ledger u)
+               ;; of each chain hash one.  The parity byte of an update's operator key and of its
+               ;; cosigners' is in no hash and under no signature: a copy with one flipped verifies but
+               ;; names a key nobody seated, and the one the state takes is the update (review, 2026-12-16)
+               (let ((took '()) (seen '()) (after (up:update-operator-id u)))
+                 (dolist (c (gethash (up:chain-hash u) by-prev) (nreverse took))
+                   (let ((h (up:chain-hash c)))
+                     (when (and (not (member h seen :test #'equalp)) (= (up:update-seq c) (1+ (up:update-seq u)))
+                                (ignore-errors (null (chain-may-follow ledger after c))))
+                       (push h seen) (push c took))))))
+             (refused (ledger after u)
+               (handler-case
+                   (or (up:header-violation after u (lg:signed-header-applies-p ledger u))
+                       (cf:violation ledger (op:decode-operation (up:update-message u)) (up:update-block-height u))
+                       (progn (lg:apply-update ledger u) nil))
+                 (error (e) (princ-to-string e))))
+             (better-p (acq length s) (or (null (cs-best s)) (and acq (not (cs-acq s))) (and (eq acq (cs-acq s)) (> length (cs-length s))))))
+      (setf (cs-ledger root) (lg:make-ledger)
+            (cs-todo root) (remove-if-not (lambda (u) (fr:update-opens-ledger-p u id)) (gethash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0) by-prev)))
+      (unless (cs-todo root)
+        (return-from verified-ledger
+          (values nil nil (format nil "no LedgerOpen that derives this ledger's id among the ~a authentic updates read" n))))
+      (loop with at = root
+            do (let ((u (pop (cs-todo at))))
+                 (cond (u
+                        (let ((ledger (if (cs-todo at) (lg:copy-ledger (cs-ledger at)) (shiftf (cs-ledger at) nil))))
+                          (unless (refused ledger (cs-u at) u)
+                            (setf at (make-chain-step :u u :below at :ledger ledger :todo (next ledger u) :acquire-p (eq (%op-type u) :dispute-acquire))))))
+                       ((eq at root) (return))
+                       (t (let ((acq (and (or (cs-acquire-p at) (cs-acq at)) t)) (length (1+ (cs-length at))) (below (cs-below at)))
+                            (when (better-p acq length below)
+                              (setf (cs-best below) at (cs-acq below) acq (cs-length below) length))
+                            (setf at below))))))
+      (let* ((chain (loop for s = (cs-best root) then (cs-best s) while s collect s))
+             (us (mapcar #'cs-u chain)))
+        ;; the tip's own state, unless an update that did not apply was tried on it
+        (if chain
+            (values (or (cs-ledger (first (last chain))) (lg:replay us)) us)
+            (values nil nil "its LedgerOpen does not apply"))))))
 
 (defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
