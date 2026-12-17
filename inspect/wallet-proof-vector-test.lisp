@@ -1,0 +1,16 @@
+;;;; inspect/wallet-proof-vector-test.lisp — vector wallet_proof.json, shared with deposits-rust: the proof a
+;;;; depositor's wallet makes of an offer and its payment (DEP-06 type 1), and when it makes none.
+(in-package #:cl-deposits.test)
+(with-gate ("wallet_proof.json: the same offer and payment make the same proof")
+  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "wallet_proof.json")))) (p (w:jget v "payment")) (offer (w:jget v "offer"))
+         (history (map 'list (lambda (u) (up:decode-update (u:hex->bytes u))) (w:jget v "updates")))
+         (paid (list :vout (w:jget p "vout") :sats (w:jget p "sats") :address (w:jget p "address") :block (reverse (u:hex->bytes (w:jget p "block_hash"))) :height (w:jget p "height"))))
+    (flet ((made (history offer &optional (paid paid))
+             (handler-case (w:json (fr:proof->json (nd::payment-proof (w:jget v "ledger_id") history offer (w:jget v "descriptor") (reverse (u:hex->bytes (w:jget p "txid"))) paid)))
+               (nd:node-error (e) (princ-to-string e))))
+           (without (key) (let ((o (w:parse-json (w:json offer)))) (remhash key o) o)))
+      (check-equal "the proof, byte for byte" (made history offer) (w:json (w:jget v "proof")))
+      (check "too early, before the operator signed one past its time" (search "too early" (made (butlast history) offer)))
+      (check "an offer its operator did not sign" (search "did not sign" (made history (without "operator_signature"))))
+      (check "an offer no member cosigned" (search "no member" (made history (without "cosign_signature"))))
+      (check "more than was signed for is still owed, less than the minimum is not" (search "minimum" (made history offer (list* :sats 0 paid)))))))

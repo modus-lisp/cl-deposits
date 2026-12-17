@@ -21,7 +21,8 @@
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
            #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
-           #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof))
+           #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof
+           #:credit-terms #:governing-service-response-blocks #:address-deposit-depth))
 (in-package #:cl-deposits.fraud)
 
 (defparameter +types+
