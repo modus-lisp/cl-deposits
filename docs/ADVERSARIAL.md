@@ -1120,6 +1120,36 @@ updates back to the entry. It loses its place by waiting, which a threshold of s
 **Recommended:** both parts together in v10, or neither. Until then the SHOULD in DEP-06 §Residue, and a
 depositor's proof that reaches every member.
 
+## Updates a relay refused or lost (2026-12-17)
+
+Signet's relay lacked seq 794553 and 794558 of ledger D (217f620a), and five of its 264 ledgers had such
+gaps. Whoever read D without a replica stopped at 794552, with no word of why. Read in signet's logs: from
+05:52:25 UTC on 2026-12-12 the soak's network chaos had the relay refuse 17% of ref3's events for 809 s;
+ref3 committed 794553 at 05:55:12 and logged it as published. The relay's refusal was not looked at.
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A relay refuses an update, or the connection goes before it is through: it was counted as published and never sent again (both) | **fixed (both)**. Kept until each relay confirms it and sent again, the same event, after 5 s, 10 s ... 1 h; at most 2,000 and 16 MB for a relay | `outbox` gate, `outbox.rs`; a relay that loses a sixth of the events and refuses a sixth: 120 updates, 40 to 45 not taken, all there 5 s after it stops, each once. cl also over a websocket against `devnet/relay.py` with a drop rule (by hand, not in the gate) |
+| What was lost before that, or while the node was down | **fixed (both)**. The operator asks each relay by sequence, 100 at a time, at the start and every 5 minutes, remembers on disk how far it is whole, and sends what is missing to that relay alone | `relay-gaps` gate, `heal.rs` `gap_tests`: the two of D go out once, nothing else does, and what was found whole is not read again |
+| Rust's hourly heal read back the newest 500 pages. Of D, 249,000 updates: it took the 545,000 older ones for missing and published the oldest 500 of them again every hour, for good. It never came to the two that were missing | **removed** | `only_what_is_missing_goes_out_and_once`. What it published is still on signet's relay |
+| A read that was cut short taken for "the relay has nothing": a slow relay has the node publish everything again | **closed (both)**. Nothing is sent that was not missing from two finished reads. cl: a subscription the relay CLOSED is not a finished one. Rust: the library can end a read early without saying so, when its queue overflows | a read cut at each of 12 places: no copy goes out |
+| A stranger, or the old heal's copies, fill a relay's answer, and what is behind them seems missing | **closed (both)**, at the cost of one copy for an update somebody else published under a heap of events: asked by sequence alone and by our own key, then published once | `a_full_answer_is_not_the_whole` |
+| A relay that says yes and keeps nothing, or refuses for good | **bounded (both)**: 100 updates a pass, 500 unsettled at a time, each again after 10 minutes, doubling to 6 hours | 3 days against such a relay |
+| A relay that lets go of old events, or was wiped | **kept as it was (Rust), new (cl)**: the first 100 sequences are asked for every hour; one missing there has all of the ledger checked. A loss in the middle of a part already found whole, with the beginning still there, is **not** found | `a_relay_that_lets_go_of_the_oldest_gets_them_back` |
+
+Measured (Rust) on D's 795,268 recorded updates, against a local test relay: 499 s of reading in nine passes of at
+most 60 s, so about 40 minutes at one pass in 5; two events sent, 794553 and 794558; the pass after that took 37 ms
+and sent nothing. cl's was not measured on a ledger of that length.
+
+Open:
+
+- A member's dispute fork has no gap search. Its entry and arms are kept until confirmed, across a restart too
+  ("What is sent once", below); what else it signs there is kept while the node runs.
+- The gap search is the operator's. One that is gone, or wants its ledger unread, leaves the gap; a member that is
+  asked to cosign past it asks for it, a wallet can only say so.
+- `deposits-node archive`'s backfill still compares with a whole read of the relay and takes a cut one for an answer
+  (read, not tried). It runs by hand only.
+
 ## A build with a call to nothing in it (2026-12-17)
 
 | What goes wrong | Now | How it is held |
@@ -1132,5 +1162,24 @@ depositor's proof that reaches every member.
 No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe, fetch with a relay connected,
 `bus-each`, `bus-ready-p` and `wait-for-bus`. The soak had, with one relay.
 
-Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
-`bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
+Both open ends of this section (an answer on a relay that is gone; a relay not there at the start) are closed below.
+
+## What is sent once (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| **One lost event convicted an honest member.** The relay refuses a member's `DisputeEnter` once; it counted as published; every judge that had not heard it took the member for derelict, and its own vault could be confiscated | **fixed (both)**. Entries, arms, proofs, reveals, rotation rungs, challenges, answers and manifests are kept until each relay confirms them, on disk, also for a relay that is not there | shown convicting in both (Rust: merge9; cl: the same send as merge9's, in the gate), and not with the fix: `lasting-events` gate, `an_entry_the_relay_refused_once_convicts_nobody`; a relay that refuses 20 and loses 20 of 120 of every kind |
+| An answer waits behind a backlog of updates | **fixed (both)**: what has a deadline first, then other events sent once, then updates; the same order backwards for what falls out when too much waits | 2,000 updates waiting, all due |
+| An answer lost once, where the public record alone does not excuse the signer | **fixed (both)**. It took a second loss to convict: the judge has to lack the `QuorumBegin`, an arm or the manifest as well | `a_signer_whose_first_answer_is_refused_is_not_convicted`; cl's side is the same send, and not run over a whole confiscation |
+| A challenge lost once: nobody who could answer heard it, and it lapsed all the same | **fixed (both)**: sent until confirmed, and its window counts from a relay's confirmation | gate `lasting-events`; Rust by reading and the watch's own test |
+| A verdict on somebody's silence while a relay that may hold its answer is gone | **fixed (both)**: it waits, at most half of our own `dispute_response_blocks` for each verdict, and says for which relay. One gone for longer is named once a day, and nothing waits for it | vector `relays_gone.json`; over sockets in both |
+| cl: a relay that was not there when the node started was never tried again (Rust's library does) | **fixed**: every minute | both, with the relay coming up last |
+
+Open:
+
+- **A challenger that never publishes its challenge.** Nothing in a lapsed proof shows that anybody could hear the
+  challenge. The accused hears the proof itself, and neither implementation answers that. Read, not tried.
+- A relay that is connected and never finishes a read, or drops the connection at each question, holds off every
+  verdict on silence for good, as before: the wait above is only for one that is gone.
+- A confiscation grounded on such a verdict waits with it.
+- A command line tool still waits for one relay's word and keeps nothing.

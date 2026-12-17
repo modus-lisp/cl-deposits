@@ -35,31 +35,29 @@
                     (push (list round txid json) (gethash id (node-kept-manifests node)))
                     (handle-challenge-answer node (ev:json->event json) (list (node-author node))))))))))
 
-(defun send-kept-manifests (node id-hex &key txid-hex except)
+(defun send-kept-manifests (node id-hex &key txid-hex except (bus (node-bus node)))
   "Publish our kept manifests of ID-HEX again, of the spend TXID-HEX alone if given, but those whose
-   event ids are in EXCEPT.  Returns how many."
+   event ids are in EXCEPT; on BUS, perhaps one relay.  (One still on its way there is not sent twice:
+   outbox.lisp.)  Returns how many."
   (loop for (nil txid json) in (gethash id-hex (node-kept-manifests node))
         for event = (and (or (null txid-hex) (equal txid txid-hex)) (ev:json->event json))
         when (and event (not (member (ev:event-id event) except :test #'equal)))
-          do (bus:bus-publish (node-bus node) event) and count t))
+          do (bus:bus-publish bus event) and count t))
 
 (defun mend-manifests (node &key force)
-  "Once an hour: what each relay holds of our own manifests, and again to the relays what one has not.
+  "Once an hour: what each relay holds of our own manifests, and again what it has not.
    A read a relay did not finish says nothing about what it lacks.  Returns how many were sent."
   (let ((now (get-universal-time)) (sent 0))
     (when (or force (> (- now (node-manifests-mended node)) *manifest-mend-interval*))
       (setf (node-manifests-mended node) now)
       (dolist (id (loop for k being the hash-keys of (node-kept-manifests node) collect k))
-        (let ((held :none))
-          (dolist (relay (bus:bus-each (node-bus node)))
-            (let* ((has '())
-                   (end (%read-pages relay (lambda (es) (dolist (e es) (push (ev:event-id e) has))) (make-hash-table :test #'equal)
-                                     (list w:+kind-challenge-answer+) (list (cons "d" (list (subseq id 0 16))))
-                                     nil (list (node-author node)) *missed-pages*)))
-              ;; held: what every relay that finished has
-              (when (eq end t) (setf held (if (eq held :none) has (intersection held has :test #'equal))))))
-          (unless (eq held :none)
-            (let ((n (send-kept-manifests node id :except held)))
-              (when (plusp n) (incf sent n)
-                (log! node "~a of our arm manifests of ~a were missing from a relay: sent again" n (subseq id 0 8))))))))
+        (dolist (relay (bus:bus-each (node-bus node)))
+          (let* ((has '())
+                 (end (%read-pages relay (lambda (es) (dolist (e es) (push (ev:event-id e) has))) (make-hash-table :test #'equal)
+                                   (list w:+kind-challenge-answer+) (list (cons "d" (list (subseq id 0 16))))
+                                   nil (list (node-author node)) *missed-pages*)))
+            (when (eq end t)
+              (let ((n (send-kept-manifests node id :except has :bus relay)))
+                (when (plusp n) (incf sent n)
+                  (log! node "~a of our arm manifests of ~a were missing from a relay: sent again" n (subseq id 0 8)))))))))
     sent))
