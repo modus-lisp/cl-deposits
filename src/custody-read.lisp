@@ -520,10 +520,13 @@
                         (relays-unread () (return-from %extend-kept-chain nil))))
                (newest (mapcar (lambda (h) (up:decode-update (hex->bytes h))) (getf kept :newest))))
           (multiple-value-bind (ledger more) (verified-ledger fresh id-hex :authentic (constantly t) :base base :last last)
-            (let* ((chain (append newest more)) (on (make-hash-table :test #'equalp)) (top (lg:ledger-sequence ledger)))
+            (let ((chain (append newest more)) (tried (make-hash-table :test #'equalp)) (on (make-hash-table :test #'equalp)) (top (lg:ledger-sequence ledger)))
               (dolist (u chain) (setf (gethash (up:chain-hash u) on) t))
-              ;; one of a key the ledger seated, off the chain, that may carry a branch past it, or a gap
-              (when (notany (lambda (u) (and (not (gethash (up:chain-hash u) on)) (or (eql (%update-kind u) 55) (>= (up:update-seq u) top)))) fresh)
+              ;; what stands on the kept end, or on what came after it, was judged just now
+              (dolist (u (cons last more)) (setf (gethash (up:chain-hash u) tried) t))
+              (dolist (u (sort (copy-list fresh) #'< :key #'up:update-seq)) (when (gethash (up:update-prev-hash u) tried) (setf (gethash (up:chain-hash u) tried) t)))
+              ;; another of a key the ledger seated may carry a branch past its end, or tell of a gap
+              (when (notany (lambda (u) (let ((h (up:chain-hash u))) (and (not (gethash h on)) (not (gethash h tried)) (or (eql (%update-kind u) 55) (>= (up:update-seq u) top))))) fresh)
                 (%keep-chain wal id-hex ledger chain (append (getf kept :passed) fresh) now
                              (remove-duplicates (append (mapcar #'hex->bytes (getf kept :seats)) (%chain-seats more)) :test #'equalp))
                 (values ledger (last chain +custody-newest+))))))))))
