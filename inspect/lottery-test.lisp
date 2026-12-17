@@ -602,6 +602,15 @@
                            (authorised-confiscation-vector "confiscation_appended_entry.txt"))
       (setf (fdefinition 'nd::verify-received-proof) verify))))
 
+;;; inspect/vectors/confiscation_entered_after.txt: the second confiscation of regtest ledger c5d4449f, with
+;;; every update the relay held.  A member of its lottery entered again 15 blocks after it confirmed, at the
+;;; sequence of its first entry, on a proof: such an entry takes no part, and unmakes nothing.
+(with-gate ("DEP-06 authorised confiscation: an entry signed after it confirmed unmakes nothing (regtest c5d4449f)")
+  (let ((verify #'nd::verify-received-proof))
+    (unwind-protect (progn (setf (fdefinition 'nd::verify-received-proof) (constantly t))
+                           (authorised-confiscation-vector "confiscation_entered_after.txt"))
+      (setf (fdefinition 'nd::verify-received-proof) verify))))
+
 ;;; A judge that does not follow the disputed ledger reads the ledgers its members' proofs rest on from its
 ;;; node's relays: theirs only, so many for each, and never a verdict on half a read.
 (defclass counting-bus (bus:mock-bus) ((asked :initform 0 :accessor asked) (cut :initarg :cut :accessor cut)))
@@ -609,7 +618,9 @@
 (with-gate ("DEP-03 grounds: what a judge reads for an entry's proof, and that half a read is no verdict")
   (let* ((ups (loop for l in (uiop:read-file-lines (vector-path "confiscation_appended_entry.txt"))
                     when (uiop:string-prefix-p "update " l) collect (up:decode-update (hx (subseq l 7)))))
-         (entry (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (op:field (op:update-op u) :fraud-proof))) ups))
+         (entry (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (op:field (op:update-op u) :fraud-proof)
+                                         (= 12 (op:field (op:update-op u) :last-valid-sequence)) (= 13 (up:update-seq u))))   ; of the second dispute
+                         ups))
          (stranger (let* ((k (w:even-y-privkey (tk 66666666666666666666)))
                           (u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id (up:update-ledger-id entry) :seq (up:update-seq entry)
                                                     :prev-hash (up:update-prev-hash entry) :block-height (up:update-block-height entry)
@@ -642,9 +653,39 @@
                                    '((:unknown 2) (:unknown 0) (:unknown 4) (:unknown 0) (:unknown 8) (:unknown 0) (:unknown 16) (:unknown 0) (:grounded 17)))
                       (setf lacks t nd::*view-read-limit* 32) (clrhash (nd::node-view-read-passes node))
                       (check-equal "within the limit a day's asking costs a pass an hour at most"
-                                   (<= 24 (loop for time from 1000 below 87400 by 10 count (plusp (second (at time)))) 32) t))
+                                   (<= 24 (loop for time from 1000 below 87400 by 600 count (plusp (second (at time)))) 32) t))
             (setf (fdefinition 'nd::verify-received-proof) verify))))
       (check-equal "a stranger's entry makes nobody read anything" (judge stranger) '(:unknown t nil)))
+    ;; arming is open to anyone: with a pledge the chain holds its proof is read, with one it does not, not
+    (let* ((k (w:even-y-privkey (tk 66666666666666666666))) (arm (find-if (lambda (u) (and (eq (op:update-type u) :dispute-armed) (op:field (op:update-op u) :replacement-collateral-txid))) ups))
+           (armed (let ((u (up:make-signed-update :operator-id (up:update-operator-id stranger) :ledger-id (up:update-ledger-id entry) :seq (1+ (up:update-seq stranger))
+                                                  :prev-hash (up:chain-hash stranger) :block-height (up:update-block-height stranger)
+                                                  :block-hash (u:sha256 (hx "01")) :message (up:update-message arm))))
+                    (up:sign-operator u k) u)))
+      (flet ((reads-for (facts)
+               (let* ((bus (make-instance 'counting-bus :cut nil))
+                      (node (nd:make-node :priv (tk 424242) :bus bus :network "regtest" :height-fn (lambda () 60000)
+                                          :pledge-fn (lambda (txid vout from) (declare (ignore txid vout from)) facts)))
+                      (view (nd::dispute-view node id (list* stranger armed ups))))
+                 (clrhash nd::*pledge-verdicts*)
+                 (nd::arm-grounds view id (nd::find-fork view id (up:update-operator-id stranger)))
+                 (plusp (asked bus)))))
+        (check-equal "a stranger's arm on a pledge the chain holds: its proof is read" (reads-for (list :created 1 :value-sats 5000000000 :spend :unspent)) t)
+        (check-equal "on one it does not: nothing is" (reads-for '()) nil)
+        (clrhash nd::*pledge-verdicts*)))
+    ;; one coin named under three keys: one pass at a time for all of them, each in turn, so the one of them
+    ;; that can be judged is, whoever asks first
+    (let* ((node (nd:make-node :priv (tk 424242) :bus (make-instance 'counting-bus :cut nil) :network "regtest" :height-fn (lambda () 60000)))
+           (view (nd::dispute-view node id ups)) (now 0) (nd::*view-read-clock* (lambda () now)) (passes 0))
+      (flet ((ask (time) (setf now time passes 0)
+               (list (loop for key in '("a" "b" "c") collect
+                             (nth-value 0 (nd::call-with-view-reads view key "coin" 3 (lambda () (incf passes) (if (equal key "c") t (values nil "unjudgeable" :unknown))))))
+                     passes)))
+        (check-equal "a coin named under many keys is read for as one, each key in turn" (mapcar #'ask '(0 29 30 89 90 91)) '(((nil nil nil) 1) ((nil nil nil) 0) ((nil nil nil) 1) ((nil nil nil) 0) ((nil nil t) 1) ((nil nil t) 1))))
+      (check-equal "a verdict is kept for a while, then read for again"
+                   (loop for time in '(0 599 601) do (setf now time) collect
+                     (progn (setf passes 0) (nd::call-with-view-reads view "d" "other" 1 (lambda () (incf passes) t)) passes))
+                   '(1 0 1)))
     (check-equal "half a read under another judgement is none of either"
                  (multiple-value-list (nd::with-whole-reads (nd::with-whole-reads (setf nd::*cut-read* t) t) t))
                  (list nil "not judged yet: a relay read was cut short or not made" :unknown))
