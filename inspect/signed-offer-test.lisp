@@ -108,6 +108,23 @@
       (setf (getf (nd::node-adversary a) :offer-signature) nil)
       (check "an honest operator's it takes" (w:jget (nd:wallet-make-offer wallet (w-id w) 1000) "operator_signature")))))
 
+;; Whoever has a copy of the ledger may answer a request to cosign, a member it had before among them.
+(with-gate ("an operator takes an offer's cosignature from a member alone")
+  (multiple-value-bind (w a ms la) (offer-world "former")
+    (declare (ignore ms la))
+    (let ((former (tk 606060606060606060)) (nd:*cosign-timeout* 2) (first-of-all 0))
+      (sb-int:encapsulate 'nd::handle-cosign-offer 'former
+                          (lambda (f node event params)
+                            (multiple-value-bind (terms signature) (nd::offer-terms-digest (w-id w) params (nd:node-pubkey a))
+                              (incf first-of-all)
+                              (nd::respond node event t :result (w:json-object "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey former)) "member_ledger_hash_hex" (u:bytes->hex (u:sha256 (hx "02")))
+                                                                               "signature_hex" (u:bytes->hex (secp:schnorr-sign former (lg:signed-offer-cosign-digest terms (nd:node-pubkey a) signature (u:sha256 (hx "02")))
+                                                                                                                                (nd::random-aux))))))
+                            (funcall f node event params)))
+      (unwind-protect (check "the wallet gets one it takes" (handler-case (nd:wallet-make-offer (w-wallet w) (w-id w) 1000) (nd:node-error (e) (format t "~a~%" e) nil)))
+        (sb-int:unencapsulate 'nd::handle-cosign-offer 'former))
+      (check "though another answered first" (plusp first-of-all)))))
+
 ;; The operator's signature leaves it with the request to cosign.  Whoever it seats can cosign that offer
 ;; later, answered or not, so the operator keeps the offer from the moment it signs.
 (with-gate ("an offer no member answered for is still the operator's, and credited")

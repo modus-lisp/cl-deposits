@@ -4455,18 +4455,19 @@
                     :created (- deadline blocks-valid) :by-owner by-owner :signature sig))
         (save-offers node rec)
         (when (eq (lg:ledger-quorum-state (record-ledger rec)) :active)
-          (let* ((r (first (send-request node id "cosign_offer" (apply #'w:json-object terms) :want 1 :successes-only t)))
-                 (res (and r (w:jget r "result"))))
-            (when (stringp res) (setf res (w:parse-json res)))
-            (unless res (fail "no member cosigned the offer"))
-            (let ((pk (hex->bytes (w:jget res "cosigner_pubkey"))) (cosig (hex->bytes (w:jget res "signature_hex")))
-                  (mlh (hex->bytes (w:jget res "member_ledger_hash_hex"))))
-              (unless (schnorr:schnorr-verify (up:x-only pk) (lg:signed-offer-cosign-digest
-                                                              (lg:offer-digest id offer-id deposit-id address deadline min-sats max-sats)
-                                                              (node-pubkey node) sig mlh)
-                                              cosig)
-                (fail "offer cosignature does not verify"))
-              (setf cosign res))))
+          ;; Whoever holds a copy of the ledger may answer: a member it had before and whose copy is behind
+          ;; still thinks it sits (signet copy, 2026-12-17), and a wallet refuses that one's signature.
+          (let ((members (lg:ledger-quorum-members (record-ledger rec)))
+                (digest (lg:offer-digest id offer-id deposit-id address deadline min-sats max-sats)))
+            (flet ((cosigned (r)
+                     (ignore-errors
+                      (let* ((res (w:jget r "result")) (res (if (stringp res) (w:parse-json res) res)) (pk (hex->bytes (w:jget res "cosigner_pubkey"))))
+                        (and (member pk members :key #'lg:member-pubkey :test #'equalp)
+                             (schnorr:schnorr-verify (up:x-only pk) (lg:signed-offer-cosign-digest digest (node-pubkey node) sig (hex->bytes (w:jget res "member_ledger_hash_hex")))
+                                                     (hex->bytes (w:jget res "signature_hex")))
+                             res)))))
+              (setf cosign (some #'cosigned (send-request node id "cosign_offer" (apply #'w:json-object terms) :want 1 :successes-only t :counts #'cosigned)))
+              (unless cosign (fail "no member cosigned the offer")))))
         (apply #'w:json-object
                (append terms
                        (list "credit_confirmations" (deposit-depth node) "cosign_required" (and cosign t))
