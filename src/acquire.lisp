@@ -1233,8 +1233,8 @@
     (unless rec (return-from handle-acquisition-sign nil))
     (when (record-owned-p rec) (return-from handle-acquisition-sign nil))
     (handler-case
-        (let* ((want (w:jget params "ledger_sequence")) (ledger (record-ledger rec)))
-          (when (and (integerp want) (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
+        (let* ((want (asked-sequence params)) (ledger (record-ledger rec)))
+          (when (and want (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
           (unless (custody-acquired-p rec) (fail "its custody did not change, or its custodian has begun a quorum"))
           (let* ((operator (lg:ledger-operator-key ledger)) (acq (record-latest rec :dispute-acquire)) (h (height node))
                  (tx (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))
