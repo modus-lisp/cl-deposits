@@ -1393,11 +1393,11 @@
     (bt:with-lock-held (*fork-locks-lock*)
       (or (gethash key *fork-locks*) (setf (gethash key *fork-locks*) (bt:make-recursive-lock "dispute-fork"))))))
 
-(defun try-fork-lock (lock)
-  "Take LOCK without waiting: T when taken (release it with RELEASE-FORK-LOCK), :HELD when this
-   thread already holds it (nothing to release), NIL when another thread does."
+(defun try-fork-lock (lock &key (wait 0))
+  "Take LOCK, waiting WAIT seconds at most: T when taken (release it with RELEASE-FORK-LOCK), :HELD
+   when this thread already holds it (nothing to release), NIL when another thread does."
   (cond ((sb-thread:holding-mutex-p lock) :held)
-        ((sb-thread:grab-mutex lock :waitp nil) t)
+        ((if (plusp wait) (sb-thread:grab-mutex lock :timeout wait) (sb-thread:grab-mutex lock :waitp nil)) t)
         (t nil)))
 
 (defun release-fork-lock (lock taken)
@@ -6257,11 +6257,47 @@
 (defvar *drive-queues* (make-hash-table :test #'equalp)
   "node pubkey -> live forks (id . record) waiting for a drive slot, in DRIVE-SCHEDULE
    order; (:dormant . pubkey) -> dormant ones.  Each watch pass replaces both.")
+(defvar *drive-lock-wait* 2
+  "Seconds a drive slot waits for a fork's lock.  The re-arm pass holds it for a moment, and a slot that
+   skipped the fork at once left a live dispute undriven until the next watch pass; a drive that holds
+   it runs long, and the slot goes on to the next fork.")
+(defvar *drive-missed* (make-hash-table :test #'equalp)
+  "(node pubkey . fork id) -> the fork whose drive gave way to a re-arm pass that kept its lock longer
+   than *DRIVE-LOCK-WAIT* (a chain walk, a slow node): the pass has it driven when it lets go.")
 (defvar *drive-fn* 'drive-dispute "What a drive slot runs on a fork (tests time it).")
 
 (defun in-rearm-round-p (node id)
   "Round 2 or later: DRIVE-REARM drives it, and DRIVE-DISPUTE would only say so."
   (find-if (lambda (r) (> (getf r :round) 1)) (rearm-rounds node id)))
+
+(defun take-drive-lock (node fork)
+  "FORK's DRIVE-LOCK for a drive of it, as TRY-FORK-LOCK; NIL when another keeps it, and the fork is
+   then in *DRIVE-MISSED*.  Tried again once it is there: a re-arm pass looks there after it lets go
+   (DRIVE-MISSED), so one of the two sees the other."
+  (let ((lock (drive-lock node fork)) (key (cons (node-pubkey node) (record-id-hex fork))))
+    (or (try-fork-lock lock :wait *drive-lock-wait*)
+        ;; given up and no longer in flight in one step: queued again, it is not taken for running
+        (let* ((ours (bt:with-lock-held (*drive-threads-lock*)
+                       (setf (gethash key *drive-missed*) fork)
+                       (when (eq (gethash key *drive-inflight*) fork) (remhash key *drive-inflight*))))
+               (taken (try-fork-lock lock)))
+          (when taken
+            (bt:with-lock-held (*drive-threads-lock*)
+              (remhash key *drive-missed*)
+              (when ours (setf (gethash key *drive-inflight*) fork))))
+          taken))))
+
+(defun drive-missed (node fork)
+  "Our re-arm pass let go of FORK: drive it, if a drive gave way to us meanwhile."
+  (let* ((pk (node-pubkey node)) (key (cons pk (record-id-hex fork))))
+    (when (bt:with-lock-held (*drive-threads-lock*)
+            (when (eq (gethash key *drive-missed*) fork)
+              (remhash key *drive-missed*)
+              (push (cons (record-id-hex fork) fork) (gethash pk *drive-queues*))
+              ;; with every slot taken, the first to end a drive takes it
+              (when (< (gethash pk *drive-threads* 0) *max-drive-threads*)
+                (incf (gethash pk *drive-threads* 0)))))
+      (bt:make-thread (lambda () (drive-worker node pk pk)) :name "drive-dispute"))))
 
 (defun drive-worker (node pk key)
   "One drive slot: drive the forks queued under KEY, one after another, until none is left.
@@ -6280,8 +6316,8 @@
            (let ((lock (drive-lock node rec)))
              (unwind-protect
                   ;; The slot takes the fork's lock itself (a mutex is released by its owner);
-                  ;; a fork DRIVE-DISPUTE-NOW holds is skipped, not waited on.
-                  (let ((taken (try-fork-lock lock)))
+                  ;; a fork DRIVE-DISPUTE-NOW goes on holding is skipped (*DRIVE-LOCK-WAIT*).
+                  (let ((taken (take-drive-lock node rec)))
                     (when taken
                       (unwind-protect (handler-case (funcall *drive-fn* node rec)
                                         (error (e) (let ((*driving-fork* rec)) (note-dispute node id "error: ~a" e))))
@@ -6377,7 +6413,7 @@
    handler)."
   (let ((lock (drive-lock node fork)))
     (flet ((drive ()
-             (let ((taken (try-fork-lock lock)))
+             (let ((taken (if *drive-dispute-async* (take-drive-lock node fork) (try-fork-lock lock))))
                (when taken
                  (unwind-protect (handler-case (drive-dispute node fork)
                                    (error (e) (let ((*driving-fork* fork)) (note-dispute node (record-id-hex fork) "error: ~a" e))))
@@ -10604,7 +10640,8 @@
          (lock (and fork (drive-lock node fork))) (taken (and lock (try-fork-lock lock))))
     (when taken
       (unwind-protect (let ((*driving-fork* fork)) (%drive-rearm node id-hex fork))
-        (release-fork-lock lock taken)))))
+        (release-fork-lock lock taken)
+        (drive-missed node fork)))))
 
 (defun %drive-rearm (node id-hex &optional (fork (find-fork node id-hex (node-pubkey node))))
   "One pass of the re-arm round for ID-HEX (DEP-06 Phase 4, strict-lottery-v8): follow a spent
