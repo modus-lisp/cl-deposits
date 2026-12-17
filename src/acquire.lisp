@@ -226,8 +226,9 @@
 (defun relay-updates-of-type (node id-hex type)
   "The updates of TYPE the relays hold of ID-HEX, whoever signed them (the signatures verified)."
   (remove-if-not
-   (lambda (u) (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (eq (%op-type u) type) (up:verify-operator-signature u)))
-   (mapcar #'w:event->update
+   (lambda (u) (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (eq (%op-type u) type)
+                    (ignore-errors (up:verify-operator-signature u))))
+   (mapcar (lambda (e) (ignore-errors (w:event->update e)))
            (bus:bus-fetch (node-bus node)
                           (flt:make-filter :kinds (list w:+kind-update+)
                                            :tags (list (cons "d" (list (subseq id-hex 0 16)))
