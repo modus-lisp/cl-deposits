@@ -416,7 +416,8 @@
 (defun vault-collateral (node operator qb)
   "The msats of collateral behind the QuorumBegin QB of a ledger OPERATOR operates, as our chain view
    shows it: a rung of it is confirmed and unspent at the script OPERATOR's key and QB's own fields give,
-   and what it holds beyond the reserves, at most the collateral QB declares.  0 when any of that fails."
+   and what it holds beyond the reserves, at most the collateral QB declares.  0 when any of that fails.
+   Second value: that output, (txid vout)."
   (let ((spk (rs:reserves-spk (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
                                                  :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
                                                  :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")
@@ -425,27 +426,39 @@
           for info = (funcall (node-chain-fn node) txid (op:field qb :new-outpoint-vout))
           when info
             return (if (and (equalp (getf info :spk) spk) (>= (or (getf info :confirmations) 0) (acquisition-min-confs node)))
-                       (max 0 (min (op:field qb :collateral-amount) (- (* 1000 (getf info :value-sats)) (op:field qb :amount))))
+                       (values (max 0 (min (op:field qb :collateral-amount) (- (* 1000 (getf info :value-sats)) (op:field qb :amount))))
+                               (list txid (op:field qb :new-outpoint-vout)))
                        0)
           finally (return 0))))
 
 (defun operator-collateral (node operator &optional except)
   "The msats OPERATOR has at stake on ledgers of its own (DEP-05 min_member_collateral): the sum of
    VAULT-COLLATERAL over the newest QuorumBegin of each ledger we hold that it operates, or that the
-   relays advertise as its (then read from the relays: its signature, and the chain).  Not EXCEPT's."
-  (let ((ids '()))
+   relays advertise as its, whose chain then has to prove that QuorumBegin (VERIFIED-LEDGER): its
+   operator's signature alone let it declare depositors' reserves to be its own stake, in a QuorumBegin of
+   a ledger that does not exist copied from the real one.  A vault counts once, however many ledgers name
+   it, at the least any of them shows.  Not EXCEPT's."
+  (let ((ids '()) (vaults (make-hash-table :test #'equalp)))
     (loop for r being the hash-values of (node-ledgers node)
           when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) operator))
             do (pushnew (record-id-hex r) ids :test #'string=))
     (dolist (a (advertised-ledgers node)) (when (equalp (car a) operator) (pushnew (cdr a) ids :test #'string=)))
-    (loop for id in (remove except ids :test #'equal)
-          for held = (find-record node id)
-          for qu = (if held
-                       (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin))
-                       (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
-                                                   (ignore-errors (relay-updates-of-type node id :quorum-begin)))
-                                    #'> :key #'up:update-seq)))
-          when qu sum (or (ignore-errors (vault-collateral node operator (op:update-op qu))) 0))))
+    (flet ((at-stake (qu) (if qu (handler-case (vault-collateral node operator (op:update-op qu)) (error () 0)) 0)))
+      (loop for id in (remove except ids :test #'equal)
+            for held = (find-record node id)
+            do (multiple-value-bind (msats vault)
+                   (if held
+                       (at-stake (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin)))
+                       ;; its whole chain is read only where the newest it signed shows something at stake
+                       (if (plusp (at-stake (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+                                                                        (ignore-errors (relay-updates-of-type node id :quorum-begin)))
+                                                         #'> :key #'up:update-seq))))
+                           (multiple-value-bind (l chain) (ignore-errors (verified-ledger (ledger-updates-from-relays node id) id))
+                             (at-stake (and l (equalp (lg:ledger-operator-key l) operator)
+                                            (find :quorum-begin chain :key #'%op-type :from-end t))))
+                           0))
+                 (when vault (setf (gethash vault vaults) (min msats (gethash vault vaults msats)))))))
+    (loop for msats being the hash-values of vaults sum msats)))
 
 (defun outsider-collateral-floor (claim-sats)
   "DEP-05 min_member_collateral for a seat in the quorum that will hold CLAIM-SATS: the operator's own
@@ -599,22 +612,38 @@
 ;;; of residue froze a ledger for good).  Every step reads what is owed from the chain and the records
 ;;; again and leaves out what is credited, so one cut short anywhere is simply taken again.
 
-(defun obligation-records (node rec acquire)
+(defun obligation-records (node rec acquire &key relays)
   "The proofs of uncredited payments (JSON texts) on record for the custody change ACQUIRE made on REC's
-   chain: on that chain since the QuorumBegin whose vault was confiscated, and on the forks of the other
-   participants of that dispute, below their arms."
-  (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1)))
-    (remove-duplicates
-     (append (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record)))
-             (loop for f in (forks-of node (record-id-hex rec))
-                   unless (eq f rec)
-                     append (fr::fork-recorded-payments (loop for ty in '(:dispute-enter :obligation-record :dispute-armed) append (fork-own-updates f ty)) qb aseq)))
-     :test #'string= :from-end t)))
+   chain (DEP-06 §Residue): on that chain since the QuorumBegin whose vault was confiscated, and on the forks of
+   the others its lottery counted, beneath their arms.  Second value: what else the members recorded, which
+   binds nobody.  RELAYS: read theirs too, as a judge must, who may hold one of two forks a member signed.
+   Signals CHAIN-UNREAD while a member's record turns on a claim our chain has not shown."
+  (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1))
+         (own (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record))))
+         (forks (append (loop for f in (forks-of node (record-id-hex rec)) unless (eq f rec) append (fork-own-segment f))
+                        (and relays (ledger-updates-from-relays node (record-id-hex rec)))))
+         (noted (set-difference (fr::noted-payments forks qb) own :test #'string=))
+         (counted (and noted (fr::fork-recorded-payments forks qb aseq (claimed-members node acquire)))))
+    (flet ((once (l) (remove-duplicates l :test #'string= :from-end t)))
+      (let ((records (once (append own counted)))) (values records (once (set-difference noted records :test #'string=)))))))
+
+(defvar *claimed-members* (make-hash-table :test #'equalp :synchronized t) "claim txid -> (LOT:CLAIM-MEMBERS), once confirmed.")
+
+(defun claimed-members (node acquire)
+  "The arms the lottery ACQUIRE's claim settled drew among (LOT:CLAIM-MEMBERS), from the claim on our chain."
+  (let ((txid (op:field (op:update-op acquire) :claim-txid)))
+    (multiple-value-bind (held found) (gethash txid *claimed-members*)
+      (if found
+          held
+          (multiple-value-bind (tx confs why) (and (node-tx-fn node) (funcall (node-tx-fn node) txid))
+            (unless (and tx confs (plusp confs))
+              (chain-unread "the claim ~a, which says whose records bind its winner, is not on our chain~@[: ~a~]" (txid-hex txid) why))
+            (setf (gethash txid *claimed-members*) (lot:claim-members (first (coerce (btx:tx-witnesses tx) 'list)))))))))
 
 (defun held-obligation-records (node id-hex)
   "OBLIGATION-RECORDS of the last custody change of ID-HEX's ledger, for a judge of a proof 11."
   (let* ((rec (and id-hex (ledger-chain-record node id-hex))) (acquire (and rec (record-latest rec :dispute-acquire))))
-    (and acquire (obligation-records node rec acquire))))
+    (and acquire (values (obligation-records node rec acquire :relays t)))))
 
 (defun residue-confiscation (node rec acquire)
   "The confiscation ACQUIRE names, or NIL when it names none (an earlier release's).  Signals while our
@@ -685,13 +714,16 @@
    (a list of reasons) is what the chain cannot say yet.  OWN-ONLY: what REC's own chain has on record, the
    same for everyone who holds it."
   (let* ((id (record-id-hex rec)) (aseq (up:update-seq acquire)) (history nil) (prefix nil)
-         (items '()) (undecided '()) (seen '())
-         (records (obligation-records node rec acquire))
-         (jsons (if own-only records (append records (gethash id (node-obligation-proofs node))))))
+         (items '()) (undecided '()) (seen '()) (records '()) (jsons '()))
+    (unless own-only
+      (multiple-value-bind (binding noted)
+          (handler-case (obligation-records node rec acquire)
+            (chain-unread (c) (push (detail c) undecided) (values '() '())))
+        (setf records binding jsons (append binding noted (gethash id (node-obligation-proofs node))))))
     (multiple-value-bind (m unsaid) (residue-migration node rec acquire conf own-only)
       (when m (push m items))
       (when unsaid (push unsaid undecided)))
-    (when jsons
+    (when (or jsons (and own-only (record-updates-of rec :obligation-record)))
       (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
       (when own-only (setf jsons (fr::recorded-payments history aseq))))
     (loop for json in jsons for i from 0
@@ -771,6 +803,12 @@
 (defvar *residue-state* (make-hash-table :test #'equalp :synchronized t)
   "(node pubkey . ledger id) -> (stamp . msats still to credit): what DRIVE-RESIDUE last found.")
 
+(defun noted-count (node rec acquire)
+  "How many payments the chains of REC's ledger we hold have on record: no look at our chain or the relays."
+  (+ (length (record-updates-of rec :obligation-record))
+     (length (fr::noted-payments (loop for f in (forks-of node (record-id-hex rec)) unless (eq f rec) append (fork-own-updates f :obligation-record))
+                                 (record-latest rec :quorum-begin :below (up:update-seq acquire))))))
+
 (defun residue-stamp (node rec)
   "What the residue REC owes us to credit follows from, or NIL when it owes none: its custody is ours by an
    acquire that names a confiscation, and it has a quorum since."
@@ -779,7 +817,7 @@
          (not (custody-acquired-p rec))
          ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
          (not (getf (node-adversary node) :withhold-residue))
-         (list (up:chain-hash acq) (length (obligation-records node rec acq)) (length (gethash (record-id-hex rec) (node-obligation-proofs node)))))))
+         (list (up:chain-hash acq) (noted-count node rec acq) (length (gethash (record-id-hex rec) (node-obligation-proofs node)))))))
 
 (defun residue-pending-p (node rec)
   (let ((stamp (residue-stamp node rec)) (st (gethash (acquisition-key node (record-id-hex rec)) *residue-state*)))
@@ -1005,9 +1043,39 @@
     (multiple-value-bind (tx fee) (acquisition-spend node fork plan (acquisition-feerate node) (if replaces (getf replaces :fee) 0))
       (save-acquisition-plan node id (list* :fee fee :txs (list (bytes->hex (btx:serialize-tx tx))) plan)))))
 
+(defvar *kept-claims* (make-hash-table :test #'equalp :synchronized t)
+  "(node pubkey . claim txid) -> the claim, for a node without a data dir.")
+
+(defun claim-file (node txid)
+  (and (node-data-dir node) (merge-pathnames (format nil "lottery_claim_~a.hex" (txid-hex txid)) (node-data-dir node))))
+
+(defun keep-claim (node tx)
+  "Keep TX, a lottery claim of ours, durably before it is broadcast: our acquire names its txid."
+  (let ((f (claim-file node (btx:tx-txid tx))))
+    (if f
+        (progn
+          (ensure-directories-exist f)
+          (with-open-file (out f :direction :output :if-exists :supersede)
+            (write-string (bytes->hex (btx:serialize-tx tx)) out)
+            (fsync-stream out))
+          (fsync-dir (node-data-dir node)))
+        (setf (gethash (cons (node-pubkey node) (btx:tx-txid tx)) *kept-claims*) (btx:serialize-tx tx)))))
+
+(defun resend-claim (node txid)
+  "Send our claim TXID again: it is not in a block.  We are done with a lottery once our acquire is
+   signed, so a claim that fell out of the mempool was gone for good, and the vault with it."
+  (let* ((f (claim-file node txid))
+         (tx (if f
+                 (and (probe-file f) (hex->bytes (string-trim '(#\Newline #\Space) (uiop:read-file-string f))))
+                 (gethash (cons (node-pubkey node) txid) *kept-claims*))))
+    (when (and tx (node-broadcast-fn node))
+      (handler-case (funcall (node-broadcast-fn node) tx) (error () nil)))))
+
 (defun claim-output-sats (node claim)
-  "The value of our confirmed, unspent claim output, or a signalled reason."
+  "The value of our confirmed, unspent claim output, or a signalled reason.  An unconfirmed claim is
+   sent again."
   (let ((info (funcall (node-chain-fn node) claim 0)) (ours (lot:key-path-spk (up:x-only (node-pubkey node)))))
+    (unless (and info (plusp (or (getf info :confirmations) 0))) (resend-claim node claim))
     (unless info (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim)))
     (unless (plusp (or (getf info :confirmations) 0)) (fail "the claim ~a is not confirmed yet" (txid-hex claim)))
     (when (and (getf info :spk) (not (equalp (getf info :spk) ours)))
@@ -1233,8 +1301,8 @@
     (unless rec (return-from handle-acquisition-sign nil))
     (when (record-owned-p rec) (return-from handle-acquisition-sign nil))
     (handler-case
-        (let* ((want (w:jget params "ledger_sequence")) (ledger (record-ledger rec)))
-          (when (and (integerp want) (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
+        (let* ((want (asked-sequence params)) (ledger (record-ledger rec)))
+          (when (and want (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
           (unless (custody-acquired-p rec) (fail "its custody did not change, or its custodian has begun a quorum"))
           (let* ((operator (lg:ledger-operator-key ledger)) (acq (record-latest rec :dispute-acquire)) (h (height node))
                  (tx (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))

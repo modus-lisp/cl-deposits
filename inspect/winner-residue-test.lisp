@@ -25,11 +25,11 @@
     (check-equal "the slack" nd::*repeat-credit-slack-msat* (gethash "slack" v))
     (check-equal "every case" n 32)))
 
-(defun residue-world (name &key (dust '(300)) dirs other unproven (then (lambda (w win) (declare (ignore w)) win)))
+(defun residue-world (name &key (dust '(300)) dirs other unproven told (then (lambda (w win) (declare (ignore w)) win)))
   "A ledger whose operator left 3000 sats uncredited (spliced out of its confiscation) and payments of DUST
    sats that are not, to the wallet's deposit or (OTHER) another wallet's: (values world winner
    dust-proofs), its winner's claim confirmed and its acquire the last thing on the chain.  UNPROVEN: the
-   dust is proven to nobody.  THEN, of the world and the winner, gives the winner to go on with."
+   dust is proven to nobody, or to the one member TOLD (its place) names.  THEN, of the world and the winner, gives the winner to go on with."
   (multiple-value-bind (w a ms la) (offer-world name :dirs dirs)
     (let* ((big (owe w 3000 "a1")) (to (if other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)) (w-wallet w)))
            (small (loop for sats in dust for i from 0 collect (owe w sats (format nil "a~a" (+ 2 i)) :wallet to))))
@@ -37,6 +37,7 @@
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
       (let* ((small (mapcar (lambda (o) (apply #'offer-proof w o)) small)) (proofs (cons (apply #'offer-proof w big) (and (not unproven) small))))
         (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
+        (when told (dolist (p small) (push (w:json (fr:proof->json p)) (gethash (w-id w) (nd::node-obligation-proofs (nth told ms))))))
         (dolist (p proofs) (dolist (m ms) (nd::dispatch-fraud m p)))
         (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
         (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
@@ -133,6 +134,66 @@
         (let ((m (find win (members-of w win) :test-not #'eq))) (nd::drive-obligation-watch m)
           (check "and a member of its quorum says so" (last-log m "UNHONOURED OBLIGATION")))
         (setf (getf (nd::node-adversary win) :withhold-residue) nil)))))
+
+;; The records a winner must honour are those beneath the arms its lottery drew among (ruled 2026-12-16): any
+;; member could sign a fork dated back, with a payment on it, and convict a winner that never saw it.
+(defun loser-told-world (name)
+  "RESIDUE-WORLD whose dust one member that did not win has on record, and nobody else: (values world winner dust member)."
+  (loop for i below 3
+        do (multiple-value-bind (w win dust) (residue-world (format nil "~a-~a" name i) :unproven t :told i :other t)
+             (let ((m (nth (1+ i) (w-nodes w)))) (unless (eq m win) (return (values w win dust m)))))))
+(defun signed-again (w m payment &key (arm t))
+  "A second fork M signs: its entry, PAYMENT (a JSON text) on record, then, with ARM, its own arm as it was."
+  (let* ((f (nd:find-fork m (w-id w) (nd:node-pubkey m))) (enter (nd::fork-op f :dispute-enter)) (armed (nd::fork-op f :dispute-armed)) (prev nil))
+    (flet ((sign (op height)
+             (let ((u (up:make-signed-update :operator-id (nd:node-pubkey m) :ledger-id (hx (w-id w)) :seq (if prev (1+ (up:update-seq prev)) (up:update-seq enter))
+                                             :prev-hash (if prev (up:chain-hash prev) (up:update-prev-hash enter)) :message (op:encode-operation op)
+                                             :block-height height :block-hash (up:update-block-hash enter))))
+               (up:sign-operator u (nd::node-priv m)) (setf prev u))))
+      (remove nil (list (sign (op:update-op enter) (up:update-block-height enter))
+                        (sign (list :type :obligation-record :uncredited-proof (u:ascii->bytes payment)) (up:update-block-height enter))
+                        (and arm (sign (op:update-op armed) (up:update-block-height armed))))))))
+(defun judged-records (w win) (nd::held-obligation-records (find win (w-nodes w) :test-not #'eq) (w-id w)))
+
+(with-gate ("a winner owes what is beneath the arms its lottery counted, and no more")
+  (multiple-value-bind (w win dust member) (loser-told-world "counted")
+    (let ((json (w:json (fr:proof->json (first dust)))) (rec (chain-of w win)))
+      (check "one that lost has it on record, the winner has not" (and member (not (member json (fr::recorded-payments (reverse (nd:record-history rec)) most-positive-fixnum) :test #'string=))))
+      (check "a judge counts it" (member json (judged-records w win) :test #'string=))
+      (check "and so does the winner, as its duty" (find-if (lambda (i) (and (eq (getf i :kind) :payment) (getf i :duty)))
+                                                            (nd::residue-owed win rec (nd::record-latest rec :dispute-acquire) (nd::residue-confiscation win rec (nd::record-latest rec :dispute-acquire)))))
+      (setf (getf (nd::node-adversary win) :withhold-residue) t)
+      (drive-all w 10) (mine w 90) (new-update-of w win)
+      (check "left uncredited, it convicts the winner" (proof-11 w win (first dust) :records (judged-records w win)))
+      ;; the member, whose arm was counted, signs another fork without the record
+      (dolist (u (signed-again w member "{}")) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair member) u)))
+      (check "until the one that recorded it signs the same arm on a fork without it" (not (member json (judged-records w win) :test #'string=)))))
+  (multiple-value-bind (w win dust) (residue-world "backdated" :unproven t :other t)
+    (let* ((json (w:json (fr:proof->json (first dust)))) (member (find win (rest (w-nodes w)) :test-not #'eq)) (rec (chain-of w win)))
+      (dolist (u (signed-again w member json)) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair member) u)))
+      (check "a second fork under the arm's own commitment adds no duty" (not (member json (judged-records w win) :test #'string=)))
+      (check "the winner is told of it all the same"
+             (member json (nth-value 1 (nd::obligation-records win rec (nd::record-latest rec :dispute-acquire) :relays t)) :test #'string=))
+      (let ((txs (w-txs w)) (claim (op:field (op:update-op (nd::record-latest rec :dispute-acquire)) :claim-txid)))
+        (clrhash nd::*claimed-members*)
+        (let ((held (gethash claim txs)))
+          (remhash claim txs)
+          (check-equal "a claim our chain does not show: no verdict, never no duty"
+                       (handler-case (judged-records w win) (nd::chain-unread () :unread)) :unread)
+          (setf (gethash claim txs) held))))))
+
+;; One that armed and did not reveal is not named by the claim, so what it alone has on record binds nobody.  The
+;; depositor of that payment did nothing wrong: our own winner pays it.
+(with-gate ("what only an arm the claim does not name has on record is no duty, and our winner credits it")
+  (multiple-value-bind (w win dust member) (loser-told-world "silent")
+    (let* ((json (w:json (fr:proof->json (first dust)))) (rec (chain-of w win)) (acquire (nd::record-latest rec :dispute-acquire))
+           (named (nd::claimed-members win acquire)) (silent (up:x-only (nd:node-pubkey member))))
+      (check "its arm was among them" (find silent named :key #'car :test #'equalp))
+      ;; as the claim of those that did reveal names them
+      (setf (gethash (op:field (op:update-op acquire) :claim-txid) nd::*claimed-members*) (remove silent named :key #'car :test #'equalp))
+      (check "no judge counts the record" (not (member json (judged-records w win) :test #'string=)))
+      (drive-all w 10)
+      (check "and the winner credits the payment" (credited-p w win (first dust))))))
 
 (with-gate ("a payment proven only after the rotation convicts nobody, and is credited while there is room")
   (multiple-value-bind (w win dust) (residue-world "proven-late" :other t :unproven t :dust '(300 2500))
