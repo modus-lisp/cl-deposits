@@ -177,6 +177,23 @@
           (check-equal "it confiscates over the two" (lottery-size m w) 2)
           (check "and a judge that reads past the flood excuses it" (and tx (let ((*page* nil)) (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) (w-id w) tx :spend-height *height*)))))))))
 
+;;; The limit on one member's events counts what that key published, not who signed the update inside.
+(with-gate ("missed: copies of a member's arm that a stranger publishes count against nobody")
+  (deaf-world "copies"
+    (lambda (w m o)
+      (let* ((now (nd::unix-now)) (stranger (cl-nostr.keys:generate-keypair)) (nd::*most-of-one* 1200) (*page* 500)
+             (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                            (let ((u (ignore-errors (w:event->update e))))
+                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (equalp (up:update-operator-id u) (nd:node-pubkey m)))))))
+                           (bus:mock-bus-events (w-bus w)))))
+        (check "there is another's arm to copy" arm)
+        (dotimes (i 12000)
+          (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (cl-nostr.event:event-content arm)
+                                                                 :tags (append (cl-nostr.event:event-tags arm) (list (list "x" (princ-to-string i)))) :created-at (+ now 10 (floor i 600)))))
+        (check "the read is whole" (nd:read-dispute m (w-id w)))
+        (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
+        (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
+
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
 ;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
 ;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
