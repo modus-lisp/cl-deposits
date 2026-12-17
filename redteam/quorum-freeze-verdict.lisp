@@ -53,7 +53,10 @@
                                  after))
          (c (first credits)) (last (car (last after))))
     (flet ((bad (fmt &rest args) (push (apply #'format nil fmt args) out)))
-      (unless (some (lambda (j) (cl-deposits.fraud::record-names-payment-p j txid vout)) records)
+      (unless (some (lambda (j) (ignore-errors
+                                 (let ((p (cl-deposits.fraud:json->proof (cl-deposits.wire:parse-json j))))
+                                   (and (equalp (u:hex->bytes (cl-deposits.fraud::e p :txid)) txid) (eql (cl-deposits.fraud::e p :vout) vout)))))
+                    records)
         (bad "NO RECORD of the residue payment before the DisputeAcquire"))
       (cond ((null c) (if (< (up:update-block-height last) due)
                           (bad "no OnchainCredit of the residue yet, due at ~a" due)
