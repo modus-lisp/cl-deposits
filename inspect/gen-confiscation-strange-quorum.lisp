@@ -42,6 +42,20 @@
           (line out "stranger_on_an_update" (list aside (enters (first socks) aside)))
           (line out "strangers_on_an_update" (cons aside (mapcar (lambda (k) (enters k aside)) socks)))
           (line out "member_on_an_update" (list aside (enters (first seats) aside))))
+        ;; anyone's copies of the chain's own updates with a cosigner's parity byte flipped: same hashes,
+        ;; every signature still verifies
+        (line out "parity_copies"
+              (loop for seq from 4 to 6
+                    collect (let ((c (up:decode-update (up:encode-update (funcall at seq)))))
+                              (dolist (x (up:update-cosignatures c)) (setf (up:cosig-pubkey x) (let ((k (copy-seq (up:cosig-pubkey x)))) (setf (aref k 0) (logxor 1 (aref k 0))) k)))
+                              (assert (and (up:update-cosignatures c) (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash (funcall at seq)))))
+                              c)))
+        ;; and of the disputants' updates, with their author's
+        (line out "parity_copies_of_the_entries"
+              (loop for u in ups unless (equalp (up:update-operator-id u) op)
+                    collect (let ((c (up:decode-update (up:encode-update u)))) (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                              (assert (and (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash u))))
+                              c)))
         (line out "member_on_an_update_past" (list update (enters (first seats) update)))
         (line out "member_on_a_quorum_past" (list past (enters (first seats) past)))
         (line out "member_on_a_quorum" (list at-fork (enters (first seats) at-fork)))
