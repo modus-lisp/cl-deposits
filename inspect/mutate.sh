@@ -8,6 +8,7 @@ ROOT="$(pwd -P)"; SBCL="${SBCL:-sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""   # ahead of ~: see cld_registry in devnet/_common.sh
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
 export PROPERTY_SEED=31337
+bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
 OUT="${MUTATE_OUT:-/tmp/cl-deposits-mutants.txt}"; : > "$OUT"
 gate() { "$SBCL" --non-interactive --eval '(require :asdf)' --eval '(handler-bind ((warning #'"'"'muffle-warning)) (asdf:load-system "cl-deposits"))' --load inspect/harness.lisp "$@" >/tmp/mutant.log 2>&1; }
 ONLY="${MUTATE_ONLY:-}"

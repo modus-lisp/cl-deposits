@@ -233,8 +233,43 @@
             (check-equal "the window is the receiver's own terms" window 72)
             (dolist (m ms) (nd::dispatch-fraud m proof))
             (check "they judge it, and do not enter yet" (and (first (verdict (first ms) la proof)) (notany (lambda (m) (disputing-p m w)) ms)))
+            ;; a copy that anybody can spoil (the chain it carries is no part of its hash) ends nothing, before it or after
+            (dolist (m ms)
+              (dolist (copy (spoiled proof))
+                (check "the copy has its hash" (equalp (fr:proof-hash copy) (fr:proof-hash proof)))
+                (ignore-errors (nd::dispatch-fraud m copy))))
+            (check "the proof still waits for its answer" (every (lambda (m) (= 1 (hash-table-count (nd::accusations m)))) ms))
+            ;; one unpaid migration is accused once, however many updates the accused signs after it
+            (incf *height* 10)
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f2")))
+            (let ((later (migration-proof la a real (second (gethash txid (w-txs w))))))
+              (check "a later update makes another proof" (not (equalp (fr:proof-hash later) (fr:proof-hash proof))))
+              (dolist (m ms)
+                (nd::dispatch-fraud m later)
+                (check-equal "of one accusation, whose window is the first one's"
+                             (loop for a being the hash-values of (nd::accusations m) collect (getf a :until)) (list (+ from window)))))
             (setf *height* (+ from window -1)) (s3-drive ms)
             (check "nor a block before the window closes" (notany (lambda (m) (disputing-p m w)) ms))
+            ;; one that was down, or could not judge, past the time it is kept once judged still has it
+            (unless answers
+              (let ((m (first ms)))
+                (setf *height* (+ from window 200))
+                (let ((*chain-read* nil)) (s3-drive (list m)))
+                (check "not judged, it is held" (= 1 (hash-table-count (nd::accusations m))))
+                (check "and nothing entered" (not (disputing-p m w)))
+                ;; nor when its source cannot be read, and the proof held brings none of it
+                (let ((held (gethash sid (nd::node-ledgers m))))
+                  (remhash sid (nd::node-ledgers m))
+                  (sb-int:encapsulate 'nd::ledger-updates-from-relays 'unread
+                                      (lambda (f node id &rest keys) (if (string-equal id sid) (error "the relays do not answer") (apply f node id keys))))
+                  (unwind-protect
+                       (progn (check "the proof held brings no source" (notany (lambda (a) (fr::carried-source-chain (fr:json->proof (w:parse-json (getf a :proof)))))
+                                                                               (loop for a being the hash-values of (nd::accusations m) collect a)))
+                              (s3-drive (list m))
+                              (check "its source not read: no verdict, and it is held" (= 1 (hash-table-count (nd::accusations m))))
+                              (check "still nothing entered" (not (disputing-p m w))))
+                    (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'unread)
+                    (when held (setf (gethash sid (nd::node-ledgers m)) held))))))
             ;; a member that restarts remembers when it saw it first
             (when answers
               (nd::dispatch-fraud a (fr:with-source-chain proof (reverse (nd:record-history sl))))
@@ -246,6 +281,32 @@
                 (progn
                   (check "unanswered, every member disputes it" (every (lambda (m) (disputing-p m w)) ms))
                   (check-signals "and cosigns no credit after it" error (nd::dormancy-credit a la sid))))))))))
+
+(with-gate ("the window is the receiver's own terms, though memory holds its ledger's newest update alone")
+  (sb-int:encapsulate 'nd:append-operation 'terms
+                      (lambda (f node rec o &rest more) (apply f node rec (if (eq (op:operation-type o) :quorum-add-member) (append o (list :service-response-blocks 160)) o) more)))
+  (unwind-protect
+       (multiple-value-bind (w a ms la) (offer-world "s3-cold" :dirs t)
+         (multiple-value-bind (s sl) (add-source w ms)
+           (setf (w-nodes w) (append (w-nodes w) (list s)))
+           (multiple-value-bind (dep txid) (migrate w s sl ms a la)
+             (declare (ignore dep))
+             (mine w 170)
+             (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+             (let ((proof (migration-proof la a (pair-of w sl) (second (gethash txid (w-txs w))))) (from *height*) (m (first ms)))
+               (dolist (m ms)
+                 (let ((rec (base m w)) (nd::*history-retain* 1) (nd::*compact-threshold* 0))
+                   (nd::save-record m rec)
+                   (nd::compact-record rec (merge-pathnames (nd::record-file-name rec) (nd:node-data-dir m)) :force t)
+                   (check-equal "a member holds the newest update alone" (length (nd::record-hot rec)) 1)))
+               (check-equal "of itself that says nothing of the terms" (fr:answer-window proof (nd::record-hot (base m w))) 72)
+               (dolist (m ms) (nd::dispatch-fraud m proof))
+               (check-equal "the accused has its own 160 blocks" (loop for x being the hash-values of (nd::accusations m) collect (getf x :until)) (list (+ from 160)))
+               (setf *height* (+ from 159)) (s3-drive ms)
+               (check "nobody disputes it before" (notany (lambda (m) (disputing-p m w)) ms))
+               (setf *height* (+ from 160)) (s3-drive ms)
+               (check "and then all do" (every (lambda (m) (disputing-p m w)) ms))))))
+    (sb-int:unencapsulate 'nd:append-operation 'terms)))
 
 (with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)
@@ -264,11 +325,14 @@
   (multiple-value-bind (w a ms la) (offer-world "s3-restart" :dirs t)
     (declare (ignore a))
     (let* ((m (first ms)) (proof (list :type :uncredited-onchain-payment :accused "02" :ledger-id (w-id w) :evidence (list :source-notice-update "" :source-qb-update "00" :proof-update "" :confirmed-at-block-hash (w-block 1)))))
-      (setf (gethash "k" (nd::accusations m)) (list :until 5000 :mine nil :proof (w:json (fr:proof->json proof))))
+      ;; an older build filed them by proof: of two about one migration the first window counts
+      (setf (gethash "j" (nd::accusations m)) (list :until 5020 :mine nil :proof (w:json (fr:proof->json proof)))
+            (gethash "k" (nd::accusations m)) (list :until 5000 :mine nil :proof (w:json (fr:proof->json proof))))
       (nd::save-accusations m)
       (setf (nd::node-accusations m) nil)
-      (check-equal "its window" (getf (gethash "k" (nd::accusations m)) :until) 5000)
-      (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf (gethash "k" (nd::accusations m)) :proof)))) (fr:proof-hash proof)))))))
+      (let* ((all (loop for a being the hash-values of (nd::accusations m) collect a)) (a (first all)))
+        (check-equal "one of them, and its window" (mapcar (lambda (a) (getf a :until)) all) '(5000))
+        (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf a :proof)))) (fr:proof-hash proof))))))))
 
 (with-gate ("a seated member's offer names a payment between strangers")
   ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address

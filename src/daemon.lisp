@@ -19,7 +19,7 @@
   (:local-nicknames (#:nd #:cl-deposits.node) (#:lg #:cl-deposits.ledger) (#:up #:cl-deposits.update)
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
-  (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
+  (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:bitcoin-cli-mempool-spend-fn #:run-cli
            #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn #:bitcoin-cli-chain-state-fn))
 (in-package #:cl-deposits.daemon)
 
@@ -446,19 +446,6 @@
                    (string-trim '(#\Newline #\Space) (uiop:read-file-string (rpc-endpoint-cookie e))))))
     (base64-encode (sb-ext:string-to-octets creds :external-format :utf-8))))
 
-(defun base64-encode (bytes)
-  (let ((abc "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
-    (with-output-to-string (o)
-      (loop for i from 0 below (length bytes) by 3
-            do (let* ((n (length bytes))
-                      (b (logior (ash (aref bytes i) 16)
-                                 (if (< (+ i 1) n) (ash (aref bytes (+ i 1)) 8) 0)
-                                 (if (< (+ i 2) n) (aref bytes (+ i 2)) 0))))
-                 (write-char (char abc (ldb (byte 6 18) b)) o)
-                 (write-char (char abc (ldb (byte 6 12) b)) o)
-                 (write-char (if (< (+ i 1) n) (char abc (ldb (byte 6 6) b)) #\=) o)
-                 (write-char (if (< (+ i 2) n) (char abc (ldb (byte 6 0) b)) #\=) o))))))
-
 (defun rpc-read-response (stream)
   "Status and body of one HTTP/1.1 response on the byte STREAM."
   (let ((head (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
@@ -556,12 +543,14 @@
   "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
    its error contains a string of ABSENT, with which it says that there is no such thing.  Any other
    failure signals NODE:CHAIN-UNREAD: one read as \"no such thing\" dropped honest armers, made vaults
-   spent, and let a block with a theft in it pass unread (found 2026-12-16)."
-  (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
-    (cond ((plusp (length out)) (if (char= (char out 0) #\{) (js:parse out) out))
-          ((null err) nil)
-          ((some (lambda (a) (search a err)) absent) nil)
-          (t (nd::chain-unread "~a: ~a" (first args) err)))))
+   spent, and let a block with a theft in it pass unread (found 2026-12-16).  Such a failure within two
+   seconds is asked again first, up to three times: a vote rests on some forty answers."
+  (loop for wait in '(0.05 0.2 0.5 nil) for asked = (get-internal-real-time)
+        do (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+             (cond ((plusp (length out)) (return (if (char= (char out 0) #\{) (js:parse out) out)))
+                   ((or (null err) (some (lambda (a) (search a err)) absent)) (return nil))
+                   ((and wait (< (- (get-internal-real-time) asked) (* 2 internal-time-units-per-second))) (sleep wait))
+                   (t (nd::chain-unread "~a: ~a" (first args) err))))))
 
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
 ;;; costs ~175 ms (docs/TRUST-MODEL.md, the Q = 7 soak).  The cosign path asks for
@@ -581,7 +570,7 @@
     (lambda ()
       (let ((mine nil))
         (bt:with-lock-held (lock)
-          (when (and (> (- (get-universal-time) at) *height-ttl-seconds*) (not refreshing))
+          (when (and (or nd::*fresh-height* (> (- (get-universal-time) at) *height-ttl-seconds*)) (not refreshing))
             (setf refreshing t mine t)))
         (when mine
           (unwind-protect
@@ -631,6 +620,15 @@
       (when tx
         (let ((c (gethash "confirmations" tx)))
           (if (integerp c) c 0))))))
+
+(defun bitcoin-cli-mempool-spend-fn (cli)
+  "(txid vout) -> the unconfirmed transaction that spends it (gettxspendingprevout), or NIL."
+  (let ((tx-fn (bitcoin-cli-tx-fn cli)))
+    (lambda (txid vout)
+      (let* ((out (run-cli cli "gettxspendingprevout" (format nil "[{\"txid\":\"~a\",\"vout\":~a}]" (txid-hex txid) vout)))
+             (j (and (plusp (length out)) (char= (char out 0) #\[) (js:parse out)))
+             (by (and (plusp (length j)) (gethash "spendingtxid" (elt j 0)))))
+        (and (stringp by) (values (funcall tx-fn (txid-bytes by))))))))
 
 (defun bitcoin-cli-tx-fn (cli)
   "txid (wire bytes) -> (values the parsed transaction, its confirmations (0 in the mempool)), or

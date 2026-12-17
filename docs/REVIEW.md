@@ -326,3 +326,190 @@ answer", DEP-05 §Cosignature Threshold, DEP-18 §strict-lottery-v8.
 answer"; that stays true of every judge that is not v8-aware, and the floor is what the operator
 records at anyway.  Proofs already published against C's signers stay published; the oracle rows for
 them stay resolved.
+
+## 15. A lone armer's lottery (found 2026-12-16; open; a design for v10, nothing built)
+
+**The fault.** From `quorum_expiry + 720` one signature spends a vault whose quorum has two to four members,
+and from + 4032 any vault. DEP-03 §Arm manifests excuses a lottery over any valid set of arms, so the one
+member who signs may name only itself, and wins. Run in cl on 2026-12-16: three members armed, one
+confiscated over its own arm, and both a fellow armer and an outsider that read all three arms off the relay
+excused it. The rule is both implementations' (`case subset` of `authorised_confiscation.txt`).
+
+Nothing makes the thief wait, either. Of a dispute entered at + 760, the first honest builder proposed at
++ 769: the arm window (six blocks), then three more for the proposer whose turn it is. The thief confiscated
+at + 760, in the block it armed in, and was excused. A dispute that starts at + 4, as an expiry does while
+its members are up, leaves a majority some 700 blocks to confiscate with everyone in first.
+
+Making omission a fault again does not close it: an arm's height is its signer's own word, so one signed
+afterwards and dated before would convict an honest builder (entry 12).
+
+**Direction 2 (recommended): announce the set, and let who was left out add itself.** For a spend signed by
+less than a majority of the quorum:
+
+1. *Announcement.* A builder puts on chain, after the arm window has closed, a commitment to the arms its
+   lottery will name. Relay times prove nothing to a later judge; a block does.
+2. *Objection.* Within W blocks an armer left out puts its own arm on chain, whole. It does not undo the
+   announcement: **it adds the arm to it.** One per armer, for the round; a member already named has none.
+3. *The set* is then fixed: the announced arms and the added ones, through the same pledge cut as today. Any
+   armer may spend over it. A judge excuses such a spend only over that set, confirmed more than W blocks
+   after the announcement. No second wait.
+
+| Case | What happens |
+|---|---|
+| An objector who backdates its arm | It gets into the lottery, as anyone who armed in time would. It can't undo anything: past W no arm is added, whatever its date, and nobody is convicted over one |
+| One who objects to every set | It has one objection, and it adds an arm. There is no second announcement to object to, and a pledge that fails the cut is dropped as it is today |
+| A builder who announces and vanishes | The announcement is nobody's. Any armer spends over the set after W |
+| A thief who announces only itself | Each armer left out adds itself, at the price of a transaction. One that is down for all of W still loses its chance |
+| Two announcements | The first confirmed one that is valid counts. One that names an arm nobody holds is not valid |
+| Relays that hold an objection back | The objection is on chain, with the whole arm in it: were it only a digest, an honest builder could be refused over an arm it was never able to read |
+| A thief who skips the announcement | The vault is gone, as with any theft by a threshold of one, and the spend is now proof against it on every ledger it operates |
+
+*Costs:* W blocks more before a minority's confiscation, on chain fees for the announcement and for each
+objection, a new message and a new judge's rule. *Open:* W (it must outlast an ordinary outage, so nearer 144
+than 6); whether the arm fits cheaply in a witness; who pays when fees pass the lottery's worth; what a judge
+does when a reorganisation moves an announcement.
+
+**Direction 1: two signatures for longer.** The vault's leaves can read the height, not who armed. "Two
+signers while two have armed" can be a judge's rule, and then a second member's backdated arm convicts an
+honest lone builder; or the leaves can ask for two signatures until a later height. With two until, say,
++ 8064, a quorum with one member left waits 56 days where a quorum of three now waits five, and at + 8064
+the operator's own leaf opens. It holds only for vaults made after it, and two members that agree still take
+the lottery between them.
+
+| | 2: announce | 1: two signatures |
+|---|---|---|
+| Closes the theft by one | yes, for armers that are up during W | yes, until the later height |
+| By two that agree | yes | no |
+| One member left | W blocks later | weeks later |
+| Vaults already made | a judge's rule, under a new ruleset | no |
+| New on chain | an announcement, and objections | nothing |
+
+## 16. The vault's spending tiers in ruleset v10 (open, 2026-12-17: nothing built; ruling 29)
+
+**Why.** Two things the tiers of today allow (docs/ADVERSARIAL.md "After an expiry: who can take the vault,
+and when"), found by running them:
+
+- The operator's key is in the script of every tier, though DEP-03 says it is excluded from Tiers 0-2.
+  With up to three members its signature alone spends the vault from `quorum_expiry + 720`, with more from
+  `+ 4032`.
+- One silent member of three keeps the other two short of a majority (3 of 4 voters), and at + 720 its own
+  signature is enough. It is a race that it can win, and no judge faults it.
+
+More generally, the members that can withhold a majority are always as many as the tier at + 720 asks for.
+
+**The options.** `m` members, `n = m + 1` voters, `maj = floor(m/2) + 1` (2 of 3, 3 of 5, 4 of 7). Each
+keeps "one member at + 4032" and "the operator alone at + 8064". Heights are counted from `quorum_expiry`.
+
+| | Tier 0, at any time | Next tier | Operator's key |
+|---|---|---|---|
+| **Today** | `floor(n/2) + 1` voters | `max(1, ceil(n/2) - 1)` voters at + 720 | in all |
+| **1.** Key out of the later tiers, majority of members | as today | `maj` members at + 720 | Tier 0 only |
+| **2.** Members only | `maj` members | `m - maj` members, at least 1, at + 720 | + 8064 only |
+| **3.** The operator counts before the expiry, members alone after it | as today | `maj` members at **+ 144** | Tier 0 only |
+
+**Who can steal, and when** (signatures needed; "O" is the operator; computed from the leaves):
+
+| Members | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 1 | O + 1 any time; O alone or the member alone + 720 | O + 1 any time; the member + 720 | **the member any time** | O + 1 any time; the member + 144 |
+| 2 | O + 1 or 2 any time; O alone or 1 + 720 | O + 1 or 2 any time; 1 + 4032 | 2 any time; 1 + 720 | as 1 |
+| 3 | O + 2 or 3 any time; O alone or 1 + 720 | O + 2 or 3 any time; 2 + 720; 1 + 4032 | **2 any time**; 1 + 720 | O + 2 or 3 any time; 2 + 144; 1 + 4032 |
+| 5 | O + 3 or 4 any time; O + 1 or 2 + 720; O alone or 1 + 4032 | O + 3 or 4 any time; 3 + 720; 1 + 4032 | **3 any time**; 2 + 720; 1 + 4032 | O + 3 or 4 any time; 3 + 144; 1 + 4032 |
+| 7 | O + 4 or 5 any time; O + 2 or 3 + 720; O alone or 1 + 4032 | O + 4 or 5 any time; 4 + 720; 1 + 4032 | **4 any time**; 3 + 720; 1 + 4032 | O + 4 or 5 any time; 4 + 144; 1 + 4032 |
+
+**Silent or dead members, the operator gone: from when the others can confiscate.** "Race" means that
+the silent ones, if they act together, can spend at that height too.
+
+| Members, silent | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 2, one | + 720, race | + 4032, race | + 720, race | + 4032, race |
+| 3, one | **+ 720, race** | + 720, no race | any time | + 144, no race |
+| 3, two | + 720, race | + 4032; two silent spend first | + 720; two silent spend first | + 4032; two silent spend first |
+| 5, one | any time | any time | any time | any time |
+| 5, two | + 720, race | + 720, no race | any time | + 144, no race |
+| 7, two | any time | any time | any time | any time |
+| 7, three | + 720, race | + 720, no race | any time | + 144, no race |
+
+So with an honest majority of the members answering, all three options end the race. Without one, none does,
+and where the dishonest are themselves a majority the race becomes a certain loss. One
+dishonest member and one gone for good, of three: the vault is stuck until + 4032 under 1 and 3, which is
+3,312 blocks or about 23 days longer than today, and then the honest member races. Under 2 it races at
++ 720, as today.
+
+**Seated outsiders.** A lottery winner with one consenting former member fills the other two of three seats
+with outsiders (DEP-06 "Whom it seats"), and both may be one attacker. An outsider is a member to every tier,
+so it counts as a possible silent thief above. Each seat takes a third of the claim as collateral; the thief
+keeps that money, so it is capital and not a loss. Three members, the rest honest:
+
+| Silent outsiders | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| One, everybody else answers | the operator rotates with the other two; if the operator is gone, race at + 720 | the operator rotates; if it is gone, the two confiscate at + 720, no race | the two can act any time | the operator rotates; if it is gone, the two confiscate at + 144, no race |
+| One, and one former member is down | one signature forced: + 720, race | forced: + 4032, race | forced: + 720, race | forced: + 4032, race |
+| **Two, one attacker** | the operator and the honest member have 2 of 3 and cannot rotate: + 720, **race** | **they take the vault at + 720, no race**; the honest member alone could not before + 4032 | **they take it at any time** | **they take it at + 144, no race** |
+
+So no option helps against two, and each makes it worse: every threshold that lets an honest majority of the
+members act without the operator lets a dishonest one do so too. What has to hold is that outsiders are a
+minority of the seats: at most one of three. Decision 30 (may a winner seat more than one outsider?) asks
+exactly that. Its price: a winner that finds only one former member seats nobody, and holds the claim under
+its own key until a second consents. With five or seven members, of whom one or two are outsiders and the
+rest honest, options 1 to 3 never come to one signature; today two of five do (+ 720, when the operator is
+gone). But DEP-06 seats outsiders only in quorums of three, so three is the case that counts.
+
+**A stalled majority counts as a silent one.** Whatever keeps the members from signing together until one
+signature is enough pays whoever confiscates first there, over its own arm alone (DEP-03 §Arm manifests, 4).
+One such stall, a member that floods the relays so that builder and voters hold different arms, is being
+closed on branch `arms-exchange`; it protects the blocks before that tier, not the tier. Today a stall has to
+last until + 720 with up to three members. Under options 1 and 3 it has to last until + 4032 with two or more,
+under 2 until + 720 with two or three. (From the spec and the code, not run.)
+
+**A late but honest operator** re-establishes through Tier 0, which never closes:
+
+| Members | Today | 1 and 3 | 2 |
+|---|---|---|---|
+| 1, 2 | one member | one member | one, or both of two |
+| 3 | two members; one from + 720 | two members; one from + 4032 | two members; one from + 720 |
+| 5 | three; two from + 720; one from + 4032 | three; one from + 4032 | three; two from + 720; one from + 4032 |
+| 7 | four; three from + 720; one from + 4032 | four; one from + 4032 | four; three from + 720; one from + 4032 |
+
+The off-chain thresholds of DEP-05 §Lifecycle follow the script. An operator that can reach only a minority
+of its members waits until + 4032 under 1 and 3.
+
+**Routine rotations.** Unchanged under 1 and 3: the operator and half its members, rounded down. Under 2 the
+operator's signature no longer counts: three, five and seven members need as many members as today, two
+members need both instead of one.
+
+**Punishing a live operator that cheats, with one member of three silent.** Today, and under 1 and 3, the
+two others cannot: before the expiry they need all three. They can from + 720 today and under 1, and from
++ 144 under 3. Under 2 they can at once. This is what 2 does better than 3. Requiring the operator's
+signature before the expiry would be worse than any of them: it would veto its own punishment.
+
+**The price of 2** is the theft it opens on a ledger that is healthy: any two of three members, at any time,
+instead of all three or two with the operator.
+
+**What none of them solves.** One or two members. With two, one honest and one dishonest member are alike to
+any threshold; it can only choose when they race. With one, that member is the quorum. At + 4032 one
+signature is enough for every size, so a vault still unclaimed there is raced for.
+
+**Recommendation: option 3, at least three members, and outsiders never a majority of the seats** (at most one
+of three, decision 30). The three belong together: if a winner may go on seating two outsiders, options 1 to 3
+should not be adopted for such a vault, because today's race is better than a certain loss.
+
+- It has the thresholds of 1, and its members can act from + 144 instead of + 720. The operator's day of
+  grace is then in the script, where no setting and no early entrant can shorten it against a minority;
+  a Tier 0 majority of the members alone (three of three) could still act before.
+- It asks of thieves what today's Tier 0 asks while the ledger is live.
+- Odd sizes: four members tolerate one silent member, as three do, and six tolerate two, as five do. Even
+  sizes stay allowed.
+- Three at least, because the guarantee does not exist below. The cost: an operator must find three members
+  with collateral, and a ledger whose quorum shrinks to two must find a third before it can rotate under
+  v10. Ledgers of one and two members can stay under their present ruleset, with a warning of what that means.
+
+**What it needs.** A new tier table in the ruleset (`tiers-for`, `tier_config_factory`), the operator's key
+left out of the leaves of Tiers 1 and 2, and the same counts in the off-chain thresholds and in who may
+answer a spend challenge. The scripts differ, so a ledger moves to it by a rotation on chain, not by a
+`QuorumUpgrade`. The members' wait becomes the script's 144 and their arm window falls after it. Vaults made
+before keep the old tiers until they rotate.
+
+**Not checked.** The options, and the theft by outsiders, are computed from the leaves, not run; only today's tiers were run with whole
+nodes, for three members. Whether a ledger may be refused a rotation because it has too few members, or must
+be let past its expiry on the old ruleset, is part of the ruling.

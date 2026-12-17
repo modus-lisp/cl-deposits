@@ -39,7 +39,9 @@
       (drive-all w 6)
       (check "and its own rotation seats a quorum" (and second-winner (settled-p w second-winner)))
       (check-equal "two custody changes" (length (nd::record-updates-of (base second-winner w) :dispute-acquire)) 2)
-      (check-equal "the depositor's balance came through" (nd:wallet-balance (w-wallet w) id (w-dep w)) *credit*)
+      ;; with the credit the custodian signed a second version of (CHEAT-AND-ARM): a depositor keeps what
+      ;; the quorum cosigned (ruling 13, DEP-03 "Where a dispute starts"); that version used to erase it
+      (check-equal "the depositor's balance came through" (nd:wallet-balance (w-wallet w) id (w-dep w)) (+ *credit* 1000))
       (check "which rotates too" (rotate-again w second-winner))
       (check "everyone follows" (followers-agree-p w (remove win (w-nodes w)))))))
 

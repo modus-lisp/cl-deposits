@@ -13,6 +13,13 @@
                                            (lambda () (intern (string-upcase (w:jget c "vault")) :keyword)))
                           (intern (substitute #\- #\Space (string-upcase (w:jget c "then"))) :keyword)))))
 
+(with-gate ("the two waits together stay within the bound on the first")
+  (let ((waits (w:jget (w:parse-json (uiop:read-file-string (vector-path "expired_replica.json"))) "waits")))
+    (check-equal "cases" (length waits) 9)
+    (loop for c across waits
+          for members = (loop for b across (w:jget c "declared_arm_blocks") collect (lg::make-quorum-member :dispute-arm-blocks (and (integerp b) b)))
+          do (check-equal (w:jget c "name") (nd::late-after (w:jget c "wait") lg:+current-ruleset+ members) (w:jget c "late")))))
+
 (with-gate ("an operator does not sign its expiry dispute away")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (vault (u:sha256 (hx "f00db"))) (chain :unspent)
          (cf (lambda (txid vout &optional (mempool t)) (declare (ignore vout mempool))
@@ -53,6 +60,11 @@
                                 (one (nd:node-pubkey b) (nd::node-priv b) (1+ seq) (up:chain-hash tip))
                                 (one op nil (+ seq 5000000) nowhere t)))
           (check-equal "nobody else puts it off: not a stranger, a member, nor a signature that is not the operator's" (disputing due) 3)
+          ;; nor does anyone's proof of the expiry: our copy is old, and only our own watch asks
+          (forget) (begin (list (one op op-priv (1+ seq) (up:chain-hash tip))))
+          (let ((*height* (+ expiry nd:*expiry-grace-blocks* 1)))
+            (dolist (m ms) (nd::handle-operator-fraud m (fr:make-quorum-expired-proof op (u:hex->bytes id) (make-array 32 :element-type '(unsigned-byte 8)) expiry)))
+            (check-equal "a stranger's proof of the expiry has nobody dispute on an old copy" (count-if (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) ms) 0))
           (forget) (begin '()) (setf chain :unread)
           (check-equal "the relays show nothing past us and the chain does not answer: no dispute" (list (disputing due) (disputing late)) '(0 0))
           (forget) (begin (list (one op op-priv (+ seq 5000000) nowhere)))
