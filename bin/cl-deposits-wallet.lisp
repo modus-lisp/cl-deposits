@@ -2,10 +2,14 @@
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
-;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT]
+;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT] [--again]
 ;;;;            exit-cancel DEPOSIT REQUEST [HEIGHT] | migrate DEPOSIT MSAT TO-LEDGER [HEIGHT] [BLOCKS]
+;;;;   --again: one more exit of the same amount to the same address, while the first is open.
 ;;;;   HEIGHT 0 or not given: the verified chain's newest block, or the operator's word if that is past it.
 ;;;;   env: CLD_RELAYS, CLD_NETWORK (signet unless set)
+;;;;
+;;;;   Each payment is signed once, and kept in KEYFILE.sent before it is sent: the same command again sends the same
+;;;;   request.  Keep that file with the key file.
 ;;;;
 ;;;;   One key file for each network.  Until ruleset v10 what a deposit signs does not say which ledger it is for, and
 ;;;;   ledgers are public: a payment signed on one is valid wherever the same key has a deposit, and anybody can take
@@ -16,12 +20,16 @@
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
-       (ledger (second args)) (action (third args)) (rest (cdddr args)))
+       (ledger (second args)) (action (third args))
+       (again (member "--again" args :test #'string=)) (rest (remove "--again" (cdddr args) :test #'string=)))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
                    (cl-deposits.nostr-bus:make-nostr-bus (uiop:split-string (env "CLD_RELAYS" "ws://127.0.0.1:7777") :separator ","))))
-         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus)) :network (env "CLD_NETWORK" "signet")))
+         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))
+                                              ;; beside the key: an invoice is signed for once, whichever command does it
+                                              :network (env "CLD_NETWORK" "signet")
+                                              :sent-file (format nil "~a.sent" keyfile)))
          ;; One process per command: operation nonces must still climb across
          ;; invocations (an operator refuses a nonce it accepted within the expiry window), two in the same
          ;; second included: nanoseconds, as the reference's.
@@ -67,7 +75,7 @@
            (format t "~s~%" (list :exit-request
                                   (cl-deposits.node:wallet-exit wal ledger (funcall hx (first rest)) (parse-integer (second rest))
                                                                 (third rest) :height (parse-integer (or (fourth rest) "0"))
-                                                                :expires-at (and (fifth rest) (parse-integer (fifth rest)))))))
+                                                                :expires-at (and (fifth rest) (parse-integer (fifth rest))) :again again))))
           ((string= action "migrate")   ; migrate DEPOSIT MSAT TO-LEDGER HEIGHT [BLOCKS-VALID]
            (multiple-value-bind (id offer)
                (cl-deposits.node:wallet-migrate wal ledger (funcall hx (first rest)) (parse-integer (second rest)) (third rest)

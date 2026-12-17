@@ -39,6 +39,7 @@ lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/h
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
 lisp_gate chaos    inspect/chaos-test.lisp
+lisp_gate wallet-kill inspect/wallet-kill-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
