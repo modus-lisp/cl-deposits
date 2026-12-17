@@ -1484,14 +1484,17 @@
    The reference classifies the same way (FraudProofType::requires_embedding)."
   (member type '(:uncredited-lightning-payment)))
 
-(defun dispute-fork-point (proof tip)
+(defun dispute-fork-point (proof tip &key cosigned)
   "DEP-06 (Entering a dispute, where it forks): the last_valid_sequence of a dispute entered on
    PROOF from a replica whose tip is TIP.  A faulty update forks from the update before the fault;
    an omission or a lapse forks from the tip, keeping the valid update the proof cites as evidence.
+   An equivocation forks from the tip too when every update of our chain carries its cosignatures
+   (COSIGNED) and it reaches the sequence signed twice: the sibling nobody cosigned is the
+   operator's lie, and the deposits its quorum cosigned are the ledger's.
    Vector: dispute_entry.txt (forkpoint rows)."
   (let ((ev (getf proof :evidence)))
     (min tip (case (getf proof :type)
-               (:equivocation (1- (getf ev :sequence)))
+               (:equivocation (if (and cosigned (>= tip (getf ev :sequence))) tip (1- (getf ev :sequence))))
                (:non-conforming-update (1- (getf ev :fault-sequence)))
                (t tip)))))
 

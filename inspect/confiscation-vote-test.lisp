@@ -30,7 +30,7 @@
     (dolist (x ups) (bus:bus-publish bus (w:update-event (nd::node-keypair node) x)))
     node))
 
-(with-gate ("DEP-03 arm manifests: a confiscation deposits-rust proposed, over entries naming 6, 8 and 8")
+(with-gate ("DEP-03 arm manifests: a confiscation deposits-rust proposed, over entries naming 6, 8 and 8, the first again at 8")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v))
          (req (gethash "request" v)) (heard '()))
     ;; each member that did not propose it signs it
@@ -40,7 +40,7 @@
                                                 (declare (ignore f node request)) (setf answer (list success result error))))
         (unwind-protect (nd::handle-confiscation-sign n (w:request-event (nd::node-keypair n) id "confiscation_sign" req) req)
           (sb-int:unencapsulate 'nd::respond 'ear))
-        (check (format nil "member ~a, entered at ~a, signs it" m (if (zerop m) 6 8)) (first answer) (third answer))
+        (check (format nil "member ~a, entered at 8~:[~; after 6~], signs it" m (zerop m)) (first answer) (third answer))
         (when (first answer)
           (check "its signature is over the proposer's own sighash"
                  (secp:schnorr-verify (up:x-only (nd:node-pubkey n)) (cv-hex (gethash "sighash" req))
@@ -60,10 +60,109 @@
         (sb-int:unencapsulate 'nd::send-request 'ear))
       (let ((ours (cdr (assoc "confiscation_sign" heard :test #'string=))))
         (check "we propose it too" ours)
+        (when (and ours (uiop:getenv "WRITE_PROPOSAL"))     ; the same with our request, for deposits-rust to vote on
+          (setf (gethash "note" v) "confiscation_proposal.json, with the request a cl-deposits member made of the same state (inspect/confiscation-vote-test.lisp)."
+                (gethash "request" v) ours)
+          (with-open-file (o (uiop:getenv "WRITE_PROPOSAL") :direction :output :if-exists :supersede) (format o "~a~%" (w:json v)))
+          (setf (gethash "request" v) req))
         (when ours
           (dolist (k '("sighash" "unsigned_tx" "unsigned_rungs" "tier_index"))
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
+
+;;; The block a spend confirms in lies above the tip it is built at, and a judge counts the entries up to it.
+;;; Those of this dispute are dated 1011: while they are at most six blocks ahead and change what is read,
+;;; nobody builds or signs.  The same five tips in deposits-rust's named_dispute_tests.rs.
+(with-gate ("DEP-03 an entry dated a few blocks above our tip is waited for, and one further ahead is not")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v)))
+    (loop for (tip waits) in '((1004 nil) (1005 t) (1010 t) (1011 nil) (1013 nil))
+          do (setf (gethash "height" v) tip)
+             (let ((n (cv-node v 0 (bus:make-mock-bus))) (m (w:manifest-arms-of (gethash "arms" (gethash "request" v)))))
+               (check-equal (format nil "at ~a" tip) (and (nd::entry-ahead n id) t) waits)
+               (when waits
+                 (dolist (f (list (lambda () (nd::dispute-to-confiscate n id)) (lambda () (nd::dispute-proposed n id m))))
+                   (check "neither builds nor signs" (handler-case (progn (funcall f) nil) (error (e) (search "not yet" (princ-to-string e)))))))))))
+
+;;; A builder's anchor and the sum it pays are read at one sequence.  Over a member's older entry with no
+;;; proof, naming 6, and two at 8, a deposits-rust build of November took the anchor at 6 and the sum at
+;;; 8, which no judge rebuilds (regtest c25946c6, 8f85e70f).
+(with-gate ("DEP-03 where a dispute starts: an unproved lower entry moves neither the anchor nor the sum")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_unproved_entry.json")))) (id (gethash "ledger" v))
+         (req (gethash "request" v)) (heard '()) (answer nil)
+         (n (cv-node v 1 (bus:make-mock-bus))) (voter (cv-node v 2 (bus:make-mock-bus)))
+         (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+         (opener (up:update-operator-id (find 0 ups :key #'up:update-seq)))
+         (anchor (lambda (seq) (nd::fork-point-anchor (find-if (lambda (u) (and (= seq (up:update-seq u)) (equalp opener (up:update-operator-id u)))) ups)))))
+    (sb-int:encapsulate 'nd::send-request 'ear (lambda (f node id-hex action params &rest r)
+                                                 (declare (ignore f node id-hex r)) (push (cons action params) heard) nil))
+    (unwind-protect (ignore-errors (nd::confiscate n id :respectful t))
+      (sb-int:unencapsulate 'nd::send-request 'ear))
+    (let* ((ours (cdr (assoc "confiscation_sign" heard :test #'string=)))
+           (tx (and ours (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (elt (w:jget ours "unsigned_rungs") 0)))))))
+      (check "we propose it" ours)
+      (when tx
+        (check-equal "the anchor is 8's, not 6's" (list (equalp (cl-deposits.rotation:anchor-of tx) (funcall anchor 8)) (equalp (cl-deposits.rotation:anchor-of tx) (funcall anchor 6))) '(t nil))
+        (check-equal "and so is the sum" (btx:txout-value (elt (btx:tx-outputs tx) 0)) 8000)
+        (check-equal "over the two with grounds" (length (w:jget ours "arms")) 2)
+        (dolist (k '("sighash" "unsigned_tx" "unsigned_rungs" "tier_index"))
+          (check-equal (format nil "deposits-rust's ~a" k) (w:jget ours k) (gethash k req)))
+        (check-equal "its arms" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req)))))
+    (sb-int:encapsulate 'nd::respond 'ear (lambda (f node request success &key result error)
+                                            (declare (ignore f node request)) (setf answer (list success result error))))
+    (unwind-protect (nd::handle-confiscation-sign voter (w:request-event (nd::node-keypair voter) id "confiscation_sign" req) req)
+      (sb-int:unencapsulate 'nd::respond 'ear))
+    (check "a voter signs it" (first answer) (third answer))))
+
+;;; What a node from before 2026-12-16 proposes, over entries naming 6, 8 and 8, at the lowest.
+(with-gate ("DEP-03 where a dispute starts: a proposal from before the rule is excused but not signed")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal_before.json")))) (id (gethash "ledger" v))
+         (req (gethash "request" v)) (arms (w:manifest-arms-of (gethash "arms" req))) (h (gethash "height" v))
+         (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+         (n (cv-node v 2 (bus:make-mock-bus))))
+    (check "a member that entered at 8 does not sign it"
+           (handler-case (progn (nd::dispute-proposed n id arms) nil) (error (e) (search "participants" (princ-to-string e)))))
+    (let ((views (nd::named-views n id ups arms :closes h)))
+      (loop for rung across (gethash "unsigned_rungs" req)
+            for tx = (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex rung)))
+            do (check-equal "only the reading before the rule rebuilds it"
+                            (loop for view in views when (nd::rebuild-matches-p view id tx :manifest arms)
+                                  collect (nd::reading-supported-p (gethash :reading (nd::node-dispute-notes view))))
+                            '(nil))))))
+
+;;; A confiscation from before arms were named by digest: the only manifest published for it has none.
+;;; Challenged, a member publishes the arms again by digest, and an armer that then signs another arm
+;;; at the sequence named takes nothing from it.  Without the answer that arm convicts the signers.
+(with-gate ("DEP-03 arm manifests: a challenge brings an old manifest back by digest")
+  (dolist (answered '(t nil))
+    (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v))
+           (h (1+ (gethash "height" v))) (bus (bus:make-mock-bus)) (member (cv-node v 1 bus)) (judge (cv-node v 0 bus))
+           (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+           (tx (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (aref (gethash "unsigned_rungs" (gethash "request" v)) 0)))))
+           (txid (u:bytes->hex (btx:tx-txid tx))) (arms (w:manifest-arms-of (gethash "arms" (gethash "request" v))))
+           (anchor (make-string 64 :initial-element #\a)) (guilty (tk (parse-integer (aref (gethash "member_keys" v) 2) :radix 16)))
+           (arm (find-if (lambda (u) (and (equalp (up:update-operator-id u) (up:compressed-pubkey guilty)) (eq :dispute-armed (op:update-type u)))) ups))
+           (late (loop for n from 0 below 256
+                       for op = (let ((o (copy-list (op:update-op arm)))) (setf (getf o :commitment-hash) (make-array 20 :element-type '(unsigned-byte 8) :initial-element n)) o)
+                       for u = (up:make-signed-update :operator-id (up:compressed-pubkey guilty) :ledger-id (u:hex->bytes id) :seq (up:update-seq arm)
+                                                      :prev-hash (up:update-prev-hash arm) :block-height (up:update-block-height arm)
+                                                      :block-hash (up:update-block-hash arm) :message (op:encode-operation op))
+                       do (up:sign-operator u guilty)
+                       when (u:bytes< (up:operator-digest u) (up:operator-digest arm)) return u)))
+      (setf (nd::node-tx-fn member) (lambda (x) (and (equalp x (btx:tx-txid tx)) (values tx 1))))
+      (bus:bus-publish bus (w:challenge-answer-event (nd::node-keypair member) id txid anchor '() :arms (mapcar (lambda (a) (subseq a 0 2)) arms)))
+      (when answered
+        (nd::handle-spend-challenge member (w:spend-challenge-event (nd::node-keypair judge) id txid anchor "")))
+      (check-equal (format nil "the arms ~:[are not~;are~] published by digest" answered)
+                   (and (member arms (nd::arm-manifests-of judge id 1 :refresh t) :test #'equalp) t) answered)
+      (check "the third member signs another arm at the sequence named" (and late (= (up:update-seq late) (up:update-seq arm))))
+      ;; a relay returns the two arms in either order; with no digest the verdict may hang on it
+      (check-equal (format nil "a judge ~:[no longer ~;~]excuses the spend" answered)
+                   (loop for updates in (list (append ups (list late)) (cons late ups))
+                         always
+                     (loop for m in (nd::arm-manifests-of judge id 1 :refresh t)
+                           thereis (loop for view in (ignore-errors (nd::named-views judge id updates m :closes h))
+                                         thereis (and (ignore-errors (nd::rebuild-matches-p view id tx :manifest m)) t))))
+                   answered))))
 
 ;;; A relay that answers with its newest LIMIT events, and never more than CAP.
 (defclass capped-bus (bus:mock-bus) ())
@@ -232,3 +331,5 @@
     (check-equal "and below 64 MB of a stranger's" (funcall found) 1)
     (setf (rate bus) 10)
     (check-equal "a relay too slow: no answer, and nothing is signed on it" (funcall found) :cut)))
+
+(report)

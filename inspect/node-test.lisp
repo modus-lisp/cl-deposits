@@ -1399,10 +1399,11 @@
 
 ;; DEP-03 "The dispute": the fork a member holds for a disputant is a function of the SET of that
 ;; disputant's updates, never of the order they arrived in.  b enters (fork A) and arms, the operator
-;; moves on, b enters again and arms: as a continuation of A (A live: ENTER-DISPUTE appends to it),
-;; or, A yielded first, on a new fork B that supersedes A.  A fresh member is handed b's updates in
+;; moves on, b enters again and arms: on a new fork B that supersedes A, whether A yielded first or
+;; not; or (CONTINUED) as a continuation appended to A, as ENTER-DISPUTE wrote it while A was live
+;; until 2026-12-16 (it chains to no update its entry names, so it names no fork point now).  A fresh member is handed b's updates in
 ;; every order and must end on the fork holding b's later entry and its arm.
-(defun %arrival-order-gate (yield-first tag)
+(defun %arrival-order-gate (yield-first tag &key continued)
   (let ((lg:+current-ruleset+ "yield-evidence-v9"))
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111194) :bus bus :height-fn hf))
@@ -1425,13 +1426,16 @@
                      (nd::commit-update b fa (nd::new-update b fa (list :type :dispute-yield :lost-to (u:sha256 (hx "c1a9")))))
                      (own fa :dispute-yield))))
           (nd:add-member a la (nd:node-pubkey d) :member-ledger-id (nd::node-member-ledger-hex d))
-          (let* ((fb (nd::enter-dispute b (nd:find-record b id) (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))) :reason "quorum_expired"))
+          (let* ((tip (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))))
+                 (fb (if continued
+                         (progn (nd::commit-update b fa (nd::new-update b fa (nd::punitive-enter-op tip "quorum_expired" nil nil nil nil))) fa)
+                         (nd::enter-dispute b (nd:find-record b id) tip :reason "quorum_expired")))
                  (e2 (progn (arm fb 2) (own fb :dispute-enter))) (a2 (own fb :dispute-armed))
                  (four (remove nil (list e1 a1 y1 e2 a2)))
                  (base (nd:find-record c id)) (hist (nd::record-history base))
                  (wrong 0) (orders 0))
             (check "b's updates: two entries, two arms" (and e1 a1 e2 a2 (not (eq e1 e2))))
-            (check "the second entry is on a new fork iff A yielded first" (eq (null yield-first) (eq fa fb)))
+            (check "the second entry is on a new fork, unless it was appended" (eq (and continued t) (eq fa fb)))
             (labels ((perms (l) (if (null l) (list nil) (loop for x in l append (mapcar (lambda (p) (cons x p)) (perms (remove x l)))))))
               (dolist (ord (perms four))
                 (let ((m (nd:make-node :priv (tk 55555555555555555594) :bus (bus:make-mock-bus) :height-fn hf)))
@@ -1449,7 +1453,9 @@
             (check-equal "every order ends on the later entry's fork, with its arm" wrong 0))))))))
 
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a continuation (DEP-03)")
-  (%arrival-order-gate nil "genesis:ao"))
+  (%arrival-order-gate nil "genesis:ao" :continued t))
+(with-gate ("a member's fork of a disputant is the same in every arrival order: a new fork past a live one (DEP-03)")
+  (%arrival-order-gate nil "genesis:aq"))
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a superseding fork (DEP-03)")
   (%arrival-order-gate t "genesis:ap"))
 

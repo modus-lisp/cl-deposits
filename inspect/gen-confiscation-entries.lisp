@@ -30,12 +30,14 @@
                                   (sort (copy-list arms) #'u:bytes< :key #'up:update-operator-id))))
 (defparameter *ge-format*
   '("# `arms <case> <armer:seq:digest,...>`: the manifest that case was built from; a case without one"
-    "# is judged by `exact`'s. `entry <name> <n> <m> <update,...>`: updates one member signed after the"
-    "# confiscation confirmed, dated before it, added to the rest (before them, and after them). Judged"
-    "# by its manifest, every case holds as written, at fork point n. Without one, the lowest sequence a"
-    "# counted entry names is m, and the cases hold only where m is n (`-`: not stated, since then the"
-    "# answer depends on which of two arms at one sequence a judge takes). `open <name> <update,...>`: an"
-    "# open hole, pinned: with these, no case is excused, by its manifest or without (docs/ADVERSARIAL.md)."))
+    "# is judged by `exact`'s. `entry <name> <n> <m> <w> <update,...>`: updates one member signed after"
+    "# the confiscation confirmed, dated before it, added to the rest (before them, and after them)."
+    "# Judged by its manifest, every case holds as written, at fork point n. Read without one, the"
+    "# dispute forks from m, the highest sequence an entry names on a chain its quorum stands behind, and"
+    "# the cases hold as written (w 1) or none is excused (w 0: that member's latest entry is below the"
+    "# fork point, so its arm no longer counts); `-`: not stated, since then the answer depends on which"
+    "# of two arms at one sequence a judge takes. `open <name> <update,...>`: an open hole, pinned: with"
+    "# these, no case is excused, by its manifest or without (docs/ADVERSARIAL.md)."))
 
 (defun ge-entries ()
   (let* ((lines (uiop:read-file-lines (vector-path "authorised_confiscation.txt")))
@@ -66,17 +68,17 @@
       (format o "#   arms_below_the_named: four arms beside its own chain, below the named arm.~%")
       (dolist (l body) (format o "~a~%" l))
       (format o "arms exact ~a~%arms subset ~a~%" (ge-manifest arms) (ge-manifest (subseq sorted 0 2)))
-      (loop for (name n m us)
-              in (list (list "lower_before_own" lvs lvs (list (funcall late lvs (1- lvs))))
-                       (list "lower_after_own" lvs (1- lvs) (list after))
-                       (list "lower_after_own_armed" lvs (1- lvs)
+      (loop for (name n m w us)
+              in (list (list "lower_before_own" lvs lvs 1 (list (funcall late lvs (1- lvs))))
+                       (list "lower_after_own" lvs lvs 0 (list after))
+                       (list "lower_after_own_armed" lvs lvs 0
                              (list after (ge-update enter key :seq (1+ (up:update-seq after)) :prev (up:chain-hash after) :height h :op (ge-arm-op (first arms)))))
-                       (list "arm_at_the_named_sequence" lvs "-"
+                       (list "arm_at_the_named_sequence" lvs "-" "-"
                              (list (ge-update enter key :seq (up:update-seq (first arms)) :prev (up:update-prev-hash (first arms)) :height h :op (ge-arm-op (first arms) "a late coin"))))
-                       (list "arms_below_the_named" lvs "-"
+                       (list "arms_below_the_named" lvs "-" "-"
                              (loop for i below 4 collect (ge-update enter key :seq (1+ (up:update-seq enter)) :prev (up:chain-hash enter) :height h
                                                                               :op (ge-arm-op (first arms) (format nil "low ~a" i))))))
-            do (format o "entry ~a ~a ~a ~{~a~^,~}~%" name n m (mapcar #'ge-hex us))))
+            do (format o "entry ~a ~a ~a ~a ~{~a~^,~}~%" name n m w (mapcar #'ge-hex us))))
     (format t "~&ENTRIES written: named arm ~a/~a~%" (subseq (u:bytes->hex me) 0 8) (up:update-seq (first arms)))))
 
 (defun ge-newcomer ()
@@ -133,9 +135,9 @@
             (format o "pledge ~a 0 10000000 1~%" (u:bytes->hex (u:sha256 (u:ascii->bytes "newcomer"))))
             (format o "case exact 1 ~a~%case a_sat_short 0 ~a~%" (u:bytes->hex (nd::unsigned-bytes tx)) (u:bytes->hex (nd::unsigned-bytes short)))
             (format o "arms exact ~a~%" (ge-manifest arms))
-            (format o "entry newcomer_lower ~a ~a ~a~%" tip low (ge-hex e))
-            (format o "entry newcomer_lower_armed ~a ~a ~a,~a~%" tip low (ge-hex e) (ge-hex arm))
-            (format o "entry late_punitive_unproven ~a ~a ~a~%" tip tip (ge-hex (funcall punitive)))
+            (format o "entry newcomer_lower ~a ~a 1 ~a~%" tip tip (ge-hex e))
+            (format o "entry newcomer_lower_armed ~a ~a 1 ~a,~a~%" tip tip (ge-hex e) (ge-hex arm))
+            (format o "entry late_punitive_unproven ~a ~a 1 ~a~%" tip tip (ge-hex (funcall punitive)))
             (format o "open late_punitive ~a,~a~%" (ge-hex e2) (ge-hex arm2)))
           (format t "~&NEWCOMER written: ~a arms, outputs ~a~%" (length arms) (mapcar #'btx:txout-value (btx:tx-outputs tx))))))))
 

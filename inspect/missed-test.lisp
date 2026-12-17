@@ -177,6 +177,120 @@
           (check-equal "it confiscates over the two" (lottery-size m w) 2)
           (check "and a judge that reads past the flood excuses it" (and tx (let ((*page* nil)) (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) (w-id w) tx :spend-height *height*)))))))))
 
+;;; A judge counts nothing dated above the spend's block.  A builder and a voter did: one member whose arm was
+;;; dated ahead of the chain was in the lottery, no judge could rebuild the spend, and its honest signers were
+;;; convicted at the lapse (found 2026-12-17, live until then).
+(defun hand-armed (w m o ahead)
+  "The third member's entry and arm, signed again AHEAD blocks above the chain, take the place of those the
+   relay holds; M, which had heard neither, reads them.  The member's key."
+  (let* ((id (w-id w)) (c (find-if-not (lambda (n) (or (eq n m) (eq n o))) (rest (w-nodes w)))) (k (nd::node-priv c))
+         (fork (nd:find-fork o id (nd:node-pubkey c))) (arm (nd::record-latest fork :dispute-armed)) (enter (nd::record-latest fork :dispute-enter))
+         (prev (up:update-prev-hash enter)) (at (+ *height* ahead)))
+    (setf (bus:mock-bus-events (w-bus w))
+          (remove-if (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                                   (and u (equalp (up:update-operator-id u) (nd:node-pubkey c)) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed)))))
+                     (bus:mock-bus-events (w-bus w))))
+    (dolist (u (list enter arm))
+      (let ((op (copy-list (op:update-op u))))
+        ;; an arm of its own, or the first would stand in for it
+        (when (eq u arm) (setf (getf op :commitment-hash) (subseq (u:sha256 (hx "c0")) 0 20)))
+        (let ((v (up:make-signed-update :operator-id (nd:node-pubkey c) :ledger-id (u:hex->bytes id) :seq (up:update-seq u) :prev-hash prev
+                                        :block-height at :block-hash (w-block at) :message (op:encode-operation op))))
+          (up:sign-operator v k)
+          (setf prev (up:chain-hash v))
+          (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair c) v)))))
+    (nd:read-dispute m id)
+    (nd:node-pubkey c)))
+
+(with-gate ("DEP-03 nothing dated above our tip is in what we build or sign")
+  (dolist (ahead '(0 2000))
+    (deaf-world (format nil "ahead~a" ahead)
+      (lambda (w m o)
+        (let* ((id (w-id w)) (c (hand-armed w m o ahead)) (in (lambda (n) (and (find c (nd::proposed-cut n (nd::dispute-in-force n id) id) :key #'first :test #'equalp) t))))
+          (check-equal (format nil "~a ahead: its arm counts" ahead) (funcall in m) (zerop ahead))
+          (let ((*height* (+ *height* ahead))) (check-equal (format nil "~a ahead: once the chain is there" ahead) (funcall in m) t))
+          ;; what a build from before proposed
+          (let ((all (sort (mapcar (lambda (a) (list (first a) (sixth a) (eighth a))) (nd::armers-of m id)) #'u:bytes< :key #'first)))
+            (check-equal "three arms are held" (length all) 3)
+            (check-equal (format nil "~a ahead: a voter signs a proposal naming it" ahead) (and (ignore-errors (nd::dispute-proposed m id all)) t) (zerop ahead)))
+          (alone-tier w) (nd:drive-disputes m) (nd:drive-disputes m) (mine w 1)
+          (let ((tx (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations m))))))
+            (check-equal (format nil "~a ahead: the lottery is over" ahead) (lottery-size m w) (if (zerop ahead) 3 2))
+            (check (format nil "~a ahead: a judge excuses the spend" ahead)
+                   (and tx (eq t (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) id tx :spend-height *height*))))))))))
+
+;;; The operator signs one more update past the dispute's fork point, with nobody's cosignature.  In
+;;; deposits-rust every voter took it for the chain's tip and found the entries stale (found 2026-12-17).
+(with-gate ("an update the operator signs alone stops no confiscation")
+  (deaf-world "lone"
+    (lambda (w m o)
+      (let* ((id (w-id w)) (op (first (w-nodes w))) (rec (nd:find-record op id)) (tip (nd::record-update-at rec (lg:ledger-sequence (nd::record-ledger rec))))
+             (u (up:make-signed-update :operator-id (nd:node-pubkey op) :ledger-id (u:hex->bytes id) :seq (1+ (up:update-seq tip)) :prev-hash (up:chain-hash tip)
+                                       :block-height *height* :block-hash (w-block *height*) :message (up:update-message (nd::record-latest rec :quorum-begin)))))
+        (up:sign-operator u (nd::node-priv op))
+        (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair op) u))
+        (dolist (n (list m o)) (check "the dispute is read whole" (nd:read-dispute n id)))
+        (let ((arms (nd::proposed-cut m (nd::dispute-in-force m id) id)))
+          (check-equal "every arm is in it" (length arms) 3)
+          (check "and a voter signs it" (handler-case (nd::dispute-proposed o id arms) (error (e) (print e) nil))))))))
+
+;;; The limit on one member's events counts what that key published, not who signed the update inside.
+(with-gate ("missed: copies of a member's arm that a stranger publishes count against nobody")
+  (deaf-world "copies"
+    (lambda (w m o)
+      (let* ((now (nd::unix-now)) (stranger (cl-nostr.keys:generate-keypair)) (nd::*most-of-one* 1200) (*page* 500)
+             (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                            (let ((u (ignore-errors (w:event->update e))))
+                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (equalp (up:update-operator-id u) (nd:node-pubkey m)))))))
+                           (bus:mock-bus-events (w-bus w)))))
+        (check "there is another's arm to copy" arm)
+        (dotimes (i 12000)
+          (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (cl-nostr.event:event-content arm)
+                                                                 :tags (append (cl-nostr.event:event-tags arm) (list (list "x" (princ-to-string i)))) :created-at (+ now 10 (floor i 600)))))
+        (check "the read is whole" (nd:read-dispute m (w-id w)))
+        (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
+        (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
+
+;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
+;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
+;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
+;;; answers this judge convicts them: docs/ADVERSARIAL.md.
+(with-gate ("missed: a flood that hides the dispute from a judge convicts nobody who answered")
+  (deaf-world "flood-judge"
+    (lambda (w m o)
+      (let* ((id (w-id w)) (ms (rest (w-nodes w))) (flooder (find-if-not (lambda (n) (or (eq n m) (eq n o))) ms)) (now (nd::unix-now)) (nd::*most-of-one* 1200)
+             (stranger (cl-nostr.keys:generate-keypair)))
+        (flet ((junk (key kind i at &rest tags)
+                 (bus:bus-publish (w-bus w) (cl-nostr.event:build-event key kind (format nil "{\"junk\":~a}" i)
+                                                                        :tags (cons (list "d" (subseq id 0 16)) tags) :created-at (+ now at (floor i 600))))))
+          ;; of every type and sequence of the dispute, so that a read by either is full of it
+          (dotimes (i 3000)
+            (apply #'junk (nd::node-keypair flooder) w:+kind-update+ i 10
+                   (append (loop for op in '("54" "55" "56" "57") collect (list "t" op)) (loop for q from 7 to 40 collect (list "n" (princ-to-string q))))))
+          (let ((*page* 500)) (nd:read-dispute m id) (nd:read-dispute o id))
+          (alone-tier w)
+          (let ((*page* 500)) (nd:drive-disputes m) (nd:drive-disputes m))
+          (mine w 1)
+          (let* ((conf (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations m)))))
+                 (h *height*) (real (w-block h)) (late (u:sha256 (hx "1a7e")))
+                 (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u)))) (btx:tx-inputs conf)))
+                 (signer (find-if (lambda (n) (member (up:x-only (nd:node-pubkey n)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
+                 (accuser (w:even-y-privkey (tk 77777777777777777771))))
+            (bus:bus-publish (w-bus w) (w:spend-challenge-event (cl-nostr.keys:generate-keypair) id (u:bytes->hex (btx:tx-txid conf)) (u:bytes->hex (rot:anchor-of conf)) ""))
+            (dotimes (i 3000) (junk (if (evenp i) (nd::node-keypair flooder) stranger) w:+kind-challenge-answer+ i 100))
+            (let* ((judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
+                                        :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
+                                        :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                                        :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout)) :output-in-block (w-output w)))
+                   (u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5")) :seq 7 :prev-hash (u:sha256 (hx "7e")) :block-height 1 :block-hash (u:sha256 (hx "02"))
+                                             :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id) :challenged-txid (btx:tx-txid conf) :challenged-anchor (rot:anchor-of conf)))))
+                   (proof (progn (up:sign-operator u accuser)
+                                 (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) (up:update-seq (nd::record-latest (nd:find-record m id) :quorum-begin)) conf prevouts real :challenge-update u :lapse-block-hash late))))
+              (setf (gethash id (nd::node-ledgers judge)) (nd:find-record (first (w-nodes w)) id))
+              (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+              (check-equal "a judge on a capped relay, the dispute and the answers flooded"
+                           (let ((*page* 500)) (multiple-value-list (nd::vault-spend-proof-verdict judge proof))) (list nil "the spend is answered")))))))))
+
 (with-gate ("missed: a challenge of a confiscation it signed, sent while it was deaf, is answered")
   (deaf-world "challenge"
     (lambda (w m o)
