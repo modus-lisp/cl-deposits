@@ -1327,6 +1327,8 @@
   (run-hooks node rec update)
   update)
 
+(defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
+
 ;;; A DisputeYield of ours is signed at most once per sequence.  The relays may already hold one
 ;;; our disk does not (killed between the publish and the save, or a node that broadcast without
 ;;; recording: the Rust loser path until b758991, regtest 1120-next4's ref6), and signing another
@@ -1334,12 +1336,22 @@
 
 (defun our-updates-at (node rec seq)
   "Our own updates of REC's ledger at SEQ as the relays hold them: signed by us and verifying,
-   distinct by bytes.  A failed query signals."
-  (let ((out '()))
-    (dolist (u (ledger-updates-from-relays node (record-id-hex rec) :from seq :to seq) out)
-      (when (and (= (up:update-seq u) seq) (equalp (up:update-operator-id u) (node-pubkey node))
-                 (ignore-errors (up:verify-operator-signature u)))
-        (pushnew u out :test #'equalp :key #'up:encode-update)))))
+   distinct by bytes.  Signals when the query failed or was cut short: that is not \"none there\".  Those we
+   published ourselves are asked for by our name, so that nobody's large ones under the tag cut them off;
+   what others published of ours is added, as far as it comes."
+  (let ((out '()) (id (record-id-hex rec)))
+    (flet ((ours (u)
+             (when (and u (= (up:update-seq u) seq) (equalp (up:update-operator-id u) (node-pubkey node))
+                        (string= (bytes->hex (up:update-ledger-id u)) id) (up:authentic-p u))
+               (pushnew u out :test #'equalp :key #'up:encode-update))))
+      (let ((*cut-read* nil))
+        (dolist (e (relay-read node id (flt:make-filter :kinds (list w:+kind-update+) :authors (list (node-author node))
+                                                        :tags (list (cons "d" (list (subseq id 0 16))) (cons "n" (list (princ-to-string seq)))))))
+          (ours (ignore-errors (w:event->update e))))
+        (when *cut-read* (fail "the relays did not finish giving our own updates at seq ~a" seq)))
+      (let ((*cut-read* nil))
+        (mapc #'ours (ledger-updates-from-relays node id :from seq :to seq))))
+    out))
 
 (defun adopt-update (node rec update)
   "Record UPDATE, already signed and published by us, on REC: apply, record, persist.  No
@@ -2905,7 +2917,6 @@
 ;;; Following a ledger we are not a member of (couriers, watchers): bootstrap a
 ;;; replica from what the relays hold, then keep it current like any replica.
 
-(defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
 (defmacro with-whole-reads (&body body)
   "BODY's values, a proof's (ok why unknown), or (NIL why :UNKNOWN) when a relay read in it was cut short or
    failed: no verdict yet.  So is whatever rests on it: a confiscation not rebuilt from half a ledger is not
@@ -11816,19 +11827,35 @@
                    (> (incf (gethash who n 0)) (if who cap others))))
                list)))
 
+(defparameter *large-answer* 250000 "An answer longer than this (characters) is no honest one: the longest on record has 98 kB.")
+
 (defun refresh-spend-answers (node id-hex &optional (parties (ledger-parties node id-hex)))
   "Read the answers (Kind 9112) the relays hold to challenges of ID-HEX's spends into our store, so
    a judgement sees every answer published, not only those our subscription delivered.  A relay
    returns its newest few hundred, so each of PARTIES is asked for by name: a stranger's flood hid
-   an honest signer's."
-  (flet ((take (limit &rest author)
-           (dolist (e (ignore-errors (relay-read node id-hex
-                                                    (flt:make-filter :kinds (list w:+kind-challenge-answer+) :authors author :limit limit
-                                                                     :tags (list (cons "d" (list (subseq id-hex 0 16))))))))
-             ;; a fetch, unlike a subscription, hands over what the relay said unchecked
-             (when (ev:valid-event-p e) (handle-challenge-answer node e parties)))))
-    (take *answers-of-others*)
-    (dolist (p parties) (take *answers-per-member* p))))
+   an honest signer's.  T when the relays finished giving each party's; else NIL, and *CUT-READ*: a
+   judge that takes a cut read for \"nobody answered\" accuses a signer that did.
+   Large answers take long, and a relay goes on sending what we gave up on: a party is asked for a
+   few, then for more, and one whose answers are too large to be read is at its own loss: a thief's
+   flood holds off no verdict.  Everyone else's come last, as far as they do."
+  (labels ((read-answers (limit &rest author)     ; (values whole count large-p)
+             (let* ((*cut-read* nil)
+                    (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list w:+kind-challenge-answer+) :authors author :limit limit
+                                                                                :tags (list (cons "d" (list (subseq id-hex 0 16)))))))))
+               ;; a fetch, unlike a subscription, hands over what the relay said unchecked
+               (dolist (e es) (when (ev:valid-event-p e) (handle-challenge-answer node e parties)))
+               (values (not *cut-read*) (length es)
+                       (and (some (lambda (e) (and (> (length (ev:event-content e)) *large-answer*) (ev:valid-event-p e))) es) t))))
+           (party (p) (let ((bus:*fetch-timeout* (* 2 bus:*fetch-timeout*)) (flooding nil))
+                        (loop for limit = 4 then (min *answers-per-member* (* limit 4))
+                              do (multiple-value-bind (whole n large) (read-answers limit p)
+                                   (setf flooding (or flooding large))
+                                   (cond ((not whole) (return flooding))
+                                         ((or (< n limit) (>= limit *answers-per-member*)) (return t))))))))
+    (let ((whole t))
+      (dolist (p parties) (unless (party p) (setf whole nil *cut-read* t)))
+      (read-answers *answers-of-others*)
+      whole)))
 
 (defun answers-readable-p (node id-hex gseq)
   "DEP-06 §Spend challenge: whether we can read the places answers to a challenge of ID-HEX's spend
@@ -12286,6 +12313,7 @@
                        ;; DEP-06 "Verify before publishing": a lapse is judged afresh, never from a
                        ;; cached miss of the confiscation rebuild, and over every answer the relays
                        ;; hold now (re-read, not only what our subscription delivered).
+                       (let ((*cut-read* nil))
                        (when lapse
                          (remhash (btx:tx-txid tx) *rebuilt-misses*)
                          (refresh-spend-answers node (getf e :id)))
@@ -12300,12 +12328,13 @@
                        ;; where answers go can say.  One that cannot reaches no verdict and judges again
                        ;; later; the entry stays owed (regtest confiscation-answer, 2026-11-04: a judge
                        ;; blind to the relay proved an honest lottery participant).
-                       (when (and lapse (not (answers-readable-p node (getf e :id) (getf e :qb))))
+                       ;; Nor can one whose reads were cut short (here or in the rebuild above).
+                       (when (and lapse (or (not (answers-readable-p node (getf e :id) (getf e :qb))) *cut-read*))
                          (unless (getf e :unreadable-logged)
                            (log! node "the challenge of ~a's spend ~a has lapsed, but we cannot read where its answers go: no verdict"
                                  (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                            (setf (getf e :unreadable-logged) t changed t))
-                         (setf lapse nil)))
+                         (setf lapse nil))))
                      (when (or (eq (getf e :form) :unanchored) lapse)
                        (dolist (xh (getf e :signers))
                          (let ((x (hex->bytes xh)))
