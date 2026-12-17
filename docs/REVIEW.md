@@ -604,9 +604,10 @@ Only B1 changes the third row, and it alone decides where the money goes.
 - It can take the lottery output today. If one of its own armers withholds its reveal, the claim needs its
   attestation. It refuses, and 144 blocks after the confiscation its own signatures spend the output, to anywhere.
   If that spend is not the next round, it convicts them. If it is, it is a lawful redraw.
-- So what B1 adds is the redraw for free: today it costs an armer that withholds its reveal its part in that draw,
-  and its share where the ruleset pays shares. And they may repeat it until one of them wins, without a proof
-  against any of them.
+- B1 makes that cheaper, but not by much. Today the one that withholds can be the last to reveal: it sees that it
+  has lost, and gives up a draw that was worth nothing to it. What it pays is its share, where the confiscation
+  pays shares. Under B1 they all reveal and pay nothing, and nobody has to be last. The time is the same, 144
+  blocks a round. They may repeat it until one of them wins, then as today, and no proof accuses them.
 - It is not quite "a majority can spend the vault anyway". The lottery counts the members without the accused:
   two of three. The vault asks for three of four until + 720, so two members need the operator's key as well.
 
@@ -625,6 +626,18 @@ the recovery leaves that ask for fewer signatures (1008, 4032, 8064).
 *What an honest winner loses:* time. It needs its new members and a majority of the old ones before it can
 claim, and where the old ones are silent it waits seven days. One that has no members after 144 blocks may lose
 the draw. Its claim's fee is fixed when they sign, so a higher one needs new signatures.
+
+*How long to look for members.* 144 blocks, as today's recovery leaf has it, are too few. The reveals may take 72 of
+them, so the winner has about half a day. And a quorum of three always needs a stranger: its winner does not seat
+itself, so two former members are left for three seats. The stranger has to be found among those with collateral
+at stake, checked on the chain, and online. How often a day is too short on mainnet nobody has measured; with
+three members I would expect it to be common. From five members up, the former members can fill the three seats.
+
+Proposed: the voters' leaf opens at **432** blocks (three days) and the winner's own at **1296** (nine days). That
+gives the thief nothing, since what stops it is the voters' time between the two, and that stays 864 blocks. It
+costs two days more in every lottery that is drawn again, also where somebody withheld its reveal, and two more for
+an honest winner whose voters are gone. The heights are in the script, so no judge has to ask whether a redraw came
+too early. Where this entry says 144 and 1008, read these two.
 
 *The script is small enough.* Counted with cl's `build-lottery` for seven armers and seven voters, four to sign:
 today it has 131 leaves, and the 126 for a part of the armers already hold the voters' check. The full leaf gets it
