@@ -912,6 +912,15 @@ failed for the same reason as merge9's.
 | A hostile relay for one ledger: REQs answered CLOSED, one member's events reordered, one member censored | have (2026-12) | `check-hostile-relay.sh` (scenario `hostile-relay`). Beacon fault rules gained REQ refusal (`req`, `tagval`, `p`, `kind`, `until`): the matching REQ is answered `["CLOSED", sub, msg]`. PASS = >= 80% of transfers commit in each phase, and full recovery within 300 s. cl-nostr f05d1c1: a CLOSED fetch ends at once (it waited out its 5 s timeout) and a CLOSED live subscription is reopened on the next 20 s sweep (it stayed dead until reconnect). **Open, Rust**: nostr-relay-pool 0.37 ignores CLOSED, so a fetch still waits its full timeout; the 60 s global subscription refresh bounds the live case. The regtest relay must be restarted to load the REQ rules; the scenario refuses to run ("proves nothing") against a relay that ignores them |
 | Cosign-request amplification: requests one to four updates ahead of every member, from a stranger key | have (2026-12), fixed | `check-catchup-amplify.sh` (`catchup-amplify`), driver `redteam/catchup-spam.lisp`. Each request ahead was one relay fetch on the member's cosign lane in both implementations (cl: any gap, after a tip-wait of up to 10 s; Rust eb7bbb0: 1-4 ahead, its cooldown reset by every still-stale request). Fixed in both: fetch only when 1 <= gap <= 4, one fetch per ledger at a time, one per 2 s per ledger; cl no longer waits for a tip more than 6 above its own. DEP-05 §Cosign Rounds "Catching up to answer", vector `catchup_gate.json` (cl node gate + Rust test). Requests cannot be authenticated before the update is checked: Rust operators publish under DEP-04 delegate keys, so the Nostr author proves nothing |
 | Deeper invalid sibling branches for a live ledger | have (2026-12) | `check-invalid-branch.sh` (`invalid-branch`), `redteam/invalid-branch.lisp`: 20 stranger-signed branches, 12 deep, each opening with a DepositOpen of an open deposit, plus one forged under the operator's key; ref7 restarted so it reimports past them. cl takes none (operator signature + cosign threshold per update). Rust's reimport walk (`best_chain_from_genesis`) linked by previous_hash alone and excluded at most 16 failing updates (`REIMPORT_MAX_EXCLUSIONS`), so 17+ branches exhausted it every cycle. Fixed in Rust: signature-failing updates are dropped before the walk, and a child must share its parent's operator unless it is a DisputeEnter. **Residual**: a stranger's own DisputeEnter + DisputeAcquire branch is still linked (the walk prefers acquire branches); whether its author is a member is not checked there |
+| **Large events hide an honest signer's challenge answer, and it is accused of theft** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | 32 answers of a stranger's, or the thief's own flood, outlast the time a read has. deposits-rust asked for everyone's answers in one request and took what came in 10 s for all there is. Here the strangers' were read first and a cut read of a member's was passed over: the watch pass then accused; a judge of someone else's proof reached no verdict, so a stranger could hold off every one. Now each party's are read by themselves and to the end, or there is no verdict; a party's own flood is its own loss |
+| An update of ours hidden the same way, and we sign another at its sequence | **fixed, both (gate, tests)** | Before a yield both nodes ask the relays what we signed there, and took a cut read for "nothing there"; so did deposits-rust's ten recovery commands that sign, which ask the first configured relay alone |
+| **An honest signer's own answers bury the one that matters** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | A judge read the newest 64 answers of each signer, about whatever spend. A stranger challenges it over 70 old spends (deposits-rust answers each once), or over one 65 times (here every repeat was answered): an event each. An answer now carries its spend in a tag `x`, a judge reads those to its spend apart, and a repeat with nothing new to say is answered once an hour here |
+| A stranger publishes a signer's own old updates as "answers" | **fixed, both (gate, test)** | What was kept was counted by who signed the updates, so these pushed the signer's real answer out of the bound. Counted by who published them now. On the old cl code the order a judge read in saved it, but not one that heard them live. Vector `challenge_answer_tags.json`: a tag missing, wrong, and on an answer in parts |
+| A signer is flooded with challenges and never hears the one it must answer | **fixed, deposits-rust (test)** | One read of 10 s; now read to the end, from the last read on, at most 4096 open ones kept. cl hears challenges live; those published while it was away: `manifest-kept` reads them after a restart |
+| A co-member is accused of sitting out a dispute it entered | **fixed, both (gate `nodes`, test)** | deposits-rust took a cut read for "did not act"; cl went by what it had heard itself and never asked. Both ask the relays for the accused's DisputeEnter and DisputeArmed by its operator key, under which a node now publishes its own (DEP-19; deposits-rust used its messaging key), and accuse nobody while that does not finish; what the accused heaps on top hides only its own. **So does whoever judges the report:** a judge that had not heard the entry convicted too; now it asks, and has no verdict until it knows. A flood by the accused, or by anyone else, holds off no verdict (gates: both). deposits-rust publishes every update of its own under its operator key now, and once, at its first start, every entry and arm it signed before and the newest `QuorumBegin` of each ledger it operates (DEP-04). **Left:** until a deposits-rust node has started on that build, a flood can hide its entry: upgrade every node |
+| `deposits-signer` signs whatever the daemon hands it | **open, found 2026-12-17 (read, not attacked); older than the release, for the one after** | The operator's key never leaves the signer (DEP-04), but the signer is sent a bare 32-byte digest and the daemon's word for what it is. See §The remote signer, below |
+| A colluder's many arm manifests push an honest signer's updates out of its bound | **fixed (cl; gate `confiscation-vote`)** | A set that also names arms the cut drops rebuilds the same spend, so a disputant with a few such arms can make any number; cl answered each challenge with every one it held, under its own key, 64 of which hid its updates from a judge. It publishes one. deposits-rust builds its own set and publishes that. **Many challenges of one spend,** each with another anchor: cl answers by spend and content, once an hour; deposits-rust once. When a hostile disputant adds an update between challenges, each answer holds all the earlier ones held, so the newest is enough (100 in the gate) |
+| A lapsed quorum is disputed on a read cut short | **fixed, both (gate `nodes`, test)**; the sequence these trust is reworked on `sweep-5` | A stranger's large updates hid the operator's next one, so it was "not behind". deposits-rust reads what is at the next sequence to the end, however many passes it takes, and past 2,000 events or 32 MB judges on those |
 | A relay withholding challenge answers or DEP-14 revocations | idea | Data-availability limit; check that the windows absorb outages |
 | Relay spam / DoS (flood of valid-looking events) | idea | |
 | Eclipsing one node's bitcoind (feed it a stale or forked chain) | idea | |
@@ -926,3 +935,50 @@ failed for the same reason as merge9's.
 | A watch pass skips the drive of a dispute it queued | fixed (cl, branch `drive-race`; cause proved, not an attack) | `drive-disputes :parallel` queues a fork for a drive slot and then runs `drive-rearms` on its own thread, which takes the same drive lock; a slot that came just then found it held and dropped the fork until the next pass, a minute later (3 of 23 runs of the gate "entering never waits for a running drive" on a busy machine; branch `no-ledger-no-verdict` saw it 8 times in about 100, the lock held by the pass in `drive-rearms` each time it was traced, and 0 in 120 with `:rearms nil`). Now a slot waits up to `*drive-lock-wait*` (2 s; the commit of branch `fork-point`, carried unchanged), and one that still finds the lock taken leaves the fork marked: whoever re-armed it queues it again when it lets go, so no length of re-arm costs a pass. Gate "a drive slot waits a moment for a fork's lock, and leaves a fork whose lock stays taken": on the old code it fails every time (3 of 3 runs), and the old flaky gate passes 120 of 120. A drive that finds another DRIVE at work on the fork still leaves it, as before: that one is doing the work |
 | Identity fork after an enclave handoff | idea | DEP-21 §8 |
 | Endorsing one codebase under two source names to dodge `max_per_source` | idea | DEP-21 open question 6 |
+
+## The remote signer: what it protects, and what it could (note, 2026-12-17; read, not attacked)
+
+**What a hijacked daemon can do today.** `deposits-signer` keeps the seed. It answers whoever completes the
+handshake on its socket, and a hijacked daemon does.
+
+- Any BIP-340 signature under the operator's key. `SignOp::Bip340` carries a 32-byte digest; the role and the
+  purpose beside it are the daemon's word. So: any Nostr event, any cosignature, any offer or delegation, a
+  rung of a confiscation, and a second update at a sequence already signed, which costs the operator its
+  collateral. The one rule the signer has, no sequence at or below the last, is asked only of a request
+  that calls itself an update or a cosignature. One that says `NoLedger` passes.
+- Any ECDSA signature: `SignOp::Ecdsa` takes any sighash for a wallet key, so the wallet can be emptied.
+- Read what is sent to the operator's key (`Ecdh`, `Nip04SharedKey`), take the delegate key
+  (`IssueNostrSecret`), and learn a dispute's lottery preimage before its reveal (`DeriveLotteryPreimage`).
+
+It can't take the key. Once the daemon is clean again nobody else can sign, but everything signed meanwhile stands.
+
+**What the signer would have to be sent.** The thing itself, from which it makes the digest:
+
+| Asked for | Sent |
+|---|---|
+| an update of its own | the update without its signature; the signer makes `operator_digest` |
+| a cosignature | the operator's signed update and the member's own ledger hash |
+| a Nostr event | kind, tags, content, time; it makes the id, and refuses a kind it doesn't know |
+| an offer, a delegation, an invoice attestation, consent | the structure, under its own tag |
+| a vault or wallet input | the transaction, the input's number, every prevout, the leaf |
+
+No request with a bare digest is left, or the rest is worth nothing. This changes the signer's wire format, so
+the daemon and the signer have to be upgraded together.
+
+**What it could then enforce by itself,** from a small file of its own:
+
+1. **Never a second update at one sequence of one chain.** It keeps, for each chain it signs on, the last
+   sequence and digest: the same digest again is signed, another one is not. This is the rule that makes a
+   separate signer worth having: equivocation is the fault that costs everything and that nobody else can commit
+   for the operator. Two things to settle first. A member's dispute fork is a chain of its own, and one
+   member may rightly hold several forks of one ledger with updates at the same sequences, so the rule goes by the chain
+   (the update before, by hash), and what two forks of one member may share has to be written down from DEP-06. And the file must survive a restore: from an old copy
+   the signer would sign a sequence again, so it has to refuse until it has caught up.
+2. The same of cosignatures: one update cosigned at each sequence of another's ledger.
+3. Never an update that enters a dispute on a ledger it operates (DEP-06 §Enter).
+4. Only the kinds of event it knows, and a Kind 9100 only around an update it would sign or has signed.
+5. Wallet spends: a limit for each day, and a change output checked to be its own.
+
+It still couldn't judge what needs the chain or other ledgers: whether an update's balances are right, whether a
+confiscation is the one the rules rebuild, whether a payment came in. For those a hijacked daemon can still have
+it sign one wrong thing at each sequence, though never two.

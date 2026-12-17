@@ -2473,13 +2473,19 @@
             (nd:enter-dispute c (nd:find-record c id) (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence)
                               :reason "non_conforming_update" :fraud-proof-hash (fr:proof-hash original)))
           (let* ((before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+            (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; b was offline when c entered
+            (let ((*height* (+ *height* 21)) (read (fdefinition 'nd::relay-read)))
+              (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+              (unwind-protect (nd::drive-dereliction b) (setf (fdefinition 'nd::relay-read) read)))
+            (check-equal "a read cut short: nobody is reported yet"
+                         (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) before)
             (let ((*height* (+ *height* 21))) (nd::drive-dereliction b))
             (let* ((after (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))
                    (der (remove-if-not (lambda (p) (eq :dispute-dereliction (getf p :type)))
                                        (mapcar (lambda (e) (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))) (subseq after before))))
                    (pd (find (nd:node-pubkey-hex d) der :key (lambda (p) (getf p :accused)) :test #'string=))
                    (dhist (lambda (n) (reverse (nd::record-history (nd:find-record b (nd::node-member-ledger-hex n))))))
-                   (all (nd::updates-of-ledger b id))
+                   (all (append (nd::updates-of-ledger b id) (nd::dispute-acts-on-relays b id '())))
                    (verify (lambda (p n) (fr:verify-dispute-dereliction p (funcall dhist n) hob :defrauded-updates all)))
                    (mut (lambda (p &rest kvs) (let ((q (copy-tree p))) (loop for (k v) on kvs by #'cddr do (setf (getf (getf q :evidence) k) v)) q))))
               (check "drive-dereliction reports d, which saw the fraud and stayed active past its window" pd)
@@ -2530,6 +2536,29 @@
                     (destructuring-bind (name p expect n) k
                       (multiple-value-bind (ok why) (funcall verify p n)
                         (check (format nil "~a: ~:[rejected~;verifies~]~@[ (~a)~]" name expect (and (not expect) why)) (eq (and ok t) expect)))))
+                  ;; b, a judge that never heard c enter, asks the relays before it convicts
+                  (flet ((judged (p n) (multiple-value-list (nd::dereliction-verdict b p (nd:find-record b (nd::node-member-ledger-hex n)) hob))))
+                    (let ((against-c (second (car (last cases)))) (read (fdefinition 'nd::relay-read)))
+                      (check "a judge that missed the accused's entry acquits it" (null (first (judged against-c c))))
+                      (check "and convicts the one that sat idle" (first (judged pd d)))
+                      ;; large entries a relay cannot give in time: a stranger's hide c's from nobody, and the
+                      ;; idle one's own hold off no verdict on it
+                      (flet ((flooded-by (who p n)
+                               (setf (fdefinition 'nd::relay-read)
+                                     (lambda (node id-hex filter)
+                                       (let ((by (cl-nostr.filter::filter-authors filter)))
+                                         (if (or (null by) (equal by (list (nd::node-author who))))
+                                             (progn (setf nd::*cut-read* t)
+                                                    (list (cl-nostr.event:build-event (nd::node-keypair who) w:+kind-update+ (make-string 300000 :initial-element #\A)
+                                                                                      :tags (list (list "d" (subseq id 0 16)) (list "t" "54")))))
+                                             (funcall read node id-hex filter)))))
+                               (unwind-protect (let ((v (judged p n))) (list (and (first v) t) (third v))) (setf (fdefinition 'nd::relay-read) read))))
+                        (check-equal "a stranger floods: c is acquitted" (flooded-by o against-c c) '(nil nil))
+                        (check-equal "a stranger floods: d is convicted" (flooded-by o pd d) '(t nil))
+                        (check-equal "d floods: it is convicted all the same" (flooded-by d pd d) '(t nil)))
+                      (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+                      (unwind-protect (check-equal "with the read cut short: no verdict" (let ((v (judged against-c c))) (list (first v) (third v))) '(nil :unknown))
+                        (setf (fdefinition 'nd::relay-read) read))))
                   ;; the shared vector: every case, the histories, and the block heights
                   (let ((path (vector-path "dereliction.json"))
                         (doc (w:json-object
@@ -4926,6 +4955,10 @@
       (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
                    (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
       (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
+      (let ((read (fdefinition 'nd::relay-read)))
+        (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (prog1 (apply read a) (setf nd::*cut-read* t))))
+        (unwind-protect (check-equal "a lookup cut short may lack the operator's next: unknown" (nd::replica-currency b (nd:find-record b id)) :unknown)
+          (setf (fdefinition 'nd::relay-read) read)))
       ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
       ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
       (let* ((rc (nd:find-record c id))
