@@ -112,6 +112,22 @@
       (cr:courier-tick (cw-k w))
       (check-equal "and lands" (list (courier-has w) (route-state w hash)) '(1000000 :done)))))
 
+(with-gate ("courier: a claim does not wait for the disk")
+  (with-courier-world (w)
+    (let* ((s (u:sha256 (hx "79"))) (hash (u:sha256 s)) (save #'cr::save-routes) (owed '()))
+      (courier-asked w hash) (leg1 w hash)
+      (unwind-protect
+           (progn
+             (setf (fdefinition 'cr::save-routes)
+                   (lambda (c)
+                     (when (and (eq (route-state w hash) :claiming) (zerop (courier-has w))) (push :unclaimed owed))
+                     (funcall save c)))
+             (nd:wallet-complete-transfer (cw-w2 w) (cw-ide w) (first (first (leg2s w))) s)
+             (cr:courier-tick (cw-k w)))
+        (setf (fdefinition 'cr::save-routes) save))
+      (check-equal "leg 1 is claimed before the route is written" (list (courier-has w) owed) '(1000000 ()))
+      (check-equal "and the route is done" (route-state w hash) :done))))
+
 (with-gate ("courier: a leg 1 that does not cover leg 2 is not forwarded")
   (with-courier-world (w)
     (flet ((h (n) (u:sha256 (u:int->be n 32))))

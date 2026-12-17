@@ -242,10 +242,12 @@
 
 (defun step-route (c route resend)
   "Take ROUTE as far as the two ledgers allow.  RESEND: send again what was sent and has not landed."
-  (let* ((node (courier-node c)) (dest (getf route :dest)) (source (getf route :source)) (key (route-key route)))
-    (labels ((keep (&rest fields)                  ; the plist's head may move: put it back
+  (let* ((node (courier-node c)) (dest (getf route :dest)) (source (getf route :source)) (key (route-key route)) (unsaved nil))
+    (labels ((note (&rest fields)                  ; the plist's head may move: put it back
                (loop for (k v) on fields by #'cddr do (setf (getf route k) v))
-               (setf (gethash key (courier-routes c)) route)
+               (setf (gethash key (courier-routes c)) route))
+             (keep (&rest fields)
+               (apply #'note fields)
                (save-routes c))
              (wallet (id) (getf (gethash id (courier-ledgers c)) :wallet))
              (try-send (thunk)                      ; what came of it, the ledger says
@@ -276,7 +278,9 @@
           (case at
             (:completed
              (if (leg1-opening route revealed)
-                 (keep :state :claiming :preimage revealed :sent nil)
+                 ;; The claim does not wait for the disk, which can take a minute, or be full: the
+                 ;; chain keeps what was revealed.
+                 (progn (note :state :claiming :preimage revealed :sent nil) (setf unsaved t))
                  (nd::log! node "courier: leg 2 ~a was completed by what does not open leg 1" (bytes->hex (getf route :leg2)))))
             (:failed (keep :state :failed))
             ;; Too late for it to land, unless its operator back-dates: watched while there is a leg 1.
@@ -289,7 +293,8 @@
           (:completed (keep :state :done))
           (:failed (nd::log! node "courier: LOST ~a msat: leg 1 ~a was refunded while we claimed it"
                              (getf route :forward) (bytes->hex (getf route :leg1)))
-           (keep :state :failed)))))))
+           (keep :state :failed))
+          (t (when unsaved (save-routes c))))))))
 
 (defun carry (c key &key resend)
   "STEP-ROUTE on the route at KEY, one thread at a time.  What moves it while a step waits for an
