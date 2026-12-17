@@ -1006,14 +1006,31 @@
                                       (hex->bytes (e proof :cosign-signature)))
         (error "invoice cosignature does not verify")))))
 
+(defun payment-known-height (proof history pu)
+  "DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 PROOF is shown to
+   have been made: the lowest signed height of an update below PU that the accused signed on this ledger
+   and that holds the proof's hash, which the preimage is part of (a transfer's nonce, or a
+   DeliveryEmbed's request; neither can be in a batch).  Signals when there is none.  Nothing else dates
+   a Lightning payment.  The reference's payment_known_height."
+  (let* ((hash (proof-hash proof))
+         (heights (loop for u in history
+                        for o = (and (< (up:update-seq u) (up:update-seq pu)) (equalp (up:update-operator-id u) (up:update-operator-id pu))
+                                     (ignore-errors (op:decode-operation (up:update-message u))))
+                        when (and o (case (op:operation-type o)
+                                      (:transfer-lock (equalp (op:field o :transfer-nonce) hash))
+                                      (:delivery-embed (equalp (op:field o :request-hash) hash))))
+                          collect (up:update-block-height u))))
+    (unless heights (error "the proof's hash is in no earlier update of the accused's: nothing dates the payment"))
+    (reduce #'min heights)))
+
 (defun verify-uncredited-lightning (proof history)
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
    hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
    ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
-   sign with, and a member an invoice its operator never made); the accused signed
-   PROOF-SEQUENCE; and no credit of the payment at or before it.  Entering a dispute on one also
-   needs its embedding, which we verify nowhere and so decline (HANDLE-OPERATOR-FRAUD); grounds
-   carried by a DisputeEnter are this evidence alone (DEP-03 §Grounded arms)."
+   sign with, and a member an invoice its operator never made); the accused signed PROOF-SEQUENCE, at
+   least the ledger's service_response_blocks above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
+   before it.  Who pays an invoice can cite any update before the credit: the dating is what makes an
+   uncredited one out of it."
   (handler-case
       (let* ((hash (hex->bytes (e proof :payment-hash))) (cosigner (hex->bytes (e proof :cosigner-pubkey)))
              (seq (e proof :proof-sequence)) (pu (find seq history :key #'up:update-seq)))
@@ -1021,6 +1038,10 @@
         (check-invoice-signatures proof)
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
+        ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
+        (let ((srb (governing-service-response-blocks history seq)))
+          (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) srb)
+            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" srb)))
         (labels ((hit (o) (case (op:operation-type o)
                             (:invoice-credit (equalp (op:field o :payment-hash) hash))
                             (:invoice-fulfill (equalp (sha256 (op:field o :preimage)) hash))

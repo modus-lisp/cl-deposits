@@ -175,30 +175,91 @@
    (list "credited" "credited" (offer-case) (paid) :invalid)
    (list "credited by the txid as displayed" "credited, as displayed" (offer-case) (paid) :invalid)
    (list "credited in a batch" "credited in a batch" (offer-case) (paid) :invalid)
-   (list "another output credited, and this one only after the proof update" "credited another output" (offer-case) (paid) 9000)
-   ;; lightning
-   (list "an invoice a member cosigned" "plain" (invoice-case) nil t)
-   (list "an invoice a stranger cosigned" "plain" (invoice-case :signer *stranger*) nil :invalid)
-   (list "an invoice by a member since replaced" "replaced its member at 90" (invoice-case) nil t)
-   (list "an invoice by a member only the former operator had" "changed hands at 200" (invoice-case :accused *b* :seq 8) nil :invalid)
-   (list "an invoice, against the former operator after the custody change" "changed hands at 200" (invoice-case :seq 8) nil :invalid)
-   (list "an invoice, the preimage not its own" "plain" (invoice-case :hash (u:sha256 (hx "01"))) nil :invalid)
+   (list "another output credited, and this one only after the proof update" "credited another output" (offer-case) (paid) 9000)))
+
+;;; Lightning (DEP-06 §Uncredited Lightning payments).  A proof's own hash dates its payment, so the
+;;; histories hold the hash of every case judged on them: (name base verdict &key known at . invoice-case's
+;;; arguments), KNOWN the height the hash is embedded at (NIL: nowhere), BY-B that its update is the next
+;;; operator's, AT the proof update's.  The terms are 72 blocks.
+(defun o-embed (who height hash)
+  (list who height (list :type :delivery-embed :request-hash hash :target-ledger-id *lid* :target-operator (opub who))))
+(defun o-nonce (who height hash)
+  (list who height (list :type :transfer-lock :transfer-nonce hash :source-deposit-id (op:deposit-id *desc*) :destination-deposit-id (op:deposit-id *desc*) :amount 1000 :fee 0
+                         :completion-script "" :timeout-height 900 :transfer-id (oblock 4) :nonce 1 :expiry 400 :witness '())))
+(defun o-paid (who height &key (hash (u:sha256 (u:sha256 (hx "9e")))) (deposit (op:deposit-id *desc*)) (amount 9000000))
+  (list who height (list :type :invoice-credit :payment-hash hash :deposit-id deposit :amount amount :invoice-id "bolt11:lntb1x" :sequence-number 1)))
+
+(defun invoice-bases ()
+  (let ((start (list (o-open) (o-add *a* *m1* 55) (o-quorum *a* 60 *m1*))))
+    (list (list "invoice" (append start (list (o-any *a* 100) (o-any *a* 200) (o-any *a* 300))))
+          (list "invoice, short terms" (list (o-open) (o-add *a* *m1* 55 10) (o-quorum *a* 60 *m1*) (o-any *a* 200)))
+          (list "invoice, from 2 on" (list '(:from 2) (o-quorum *a* 60 *m1*) (o-any *a* 200)))
+          (list "invoice, replaced its member at 90" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200))))
+          (list "invoice, changed hands at 250" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200) (o-acquire 250) (o-any *b* 350) (o-any *b* 480))))
+          (list "invoice, credited at 150" (append start (list (o-any *a* 100) (o-any *a* 140) (o-paid *a* 150) (o-any *a* 200) (o-any *a* 300))))
+          (list "invoice, credited after" (append start (list (o-any *a* 200) (o-paid *a* 210)))))))
+
+(defun invoice-cases ()
+  (list
+   (list "an invoice never credited" "invoice" t)
+   (list "an invoice, its proof's hash the nonce of a transfer" "invoice" t :with #'o-nonce :preimage (u:sha256 (hx "9f")))
+   (list "an invoice a stranger cosigned" "invoice" :invalid :signer *stranger*)
+   (list "an invoice by a member since replaced" "invoice, replaced its member at 90" t)
+   (list "an invoice by a member only the former operator had" "invoice, changed hands at 250" :invalid :accused *b* :known 350 :at 480)
+   (list "an invoice by the member it inherited" "invoice, changed hands at 250" t :accused *b* :signer *m2* :known 350 :at 480)
+   (list "an invoice, against the former operator after the custody change" "invoice, changed hands at 250" :invalid :at 480)
+   (list "an invoice, the preimage not its own" "invoice" :invalid :hash (u:sha256 (hx "01")))
+   (list "an invoice, the ledger's chain not held from its start" "invoice, from 2 on" :unknown)
    ;; its signatures
-   (list "an invoice its operator never signed" "plain" (invoice-case :by nil) nil :invalid)
-   (list "an invoice signed by the member that cosigned it" "plain" (invoice-case :by *m1*) nil :invalid)
-   (list "an invoice signed by a stranger" "plain" (invoice-case :by *stranger*) nil :invalid)
-   (list "the former operator's invoice, against the new one" "changed hands at 200" (invoice-case :accused *b* :signer *m2* :by *a* :seq 8) nil :invalid)
-   (list "a stranger's cosignature in a member's name" "plain" (invoice-case :signer *stranger* :says *m1*) nil :invalid)
-   (list "an invoice its operator signed for another payment" "plain" (invoice-case :signed (list :hash (oblock 1))) nil :invalid)
-   (list "an invoice its operator signed for another deposit" "plain" (invoice-case :signed (list :dep (op:deposit-id "pk(x)"))) nil :invalid)
-   (list "an invoice its operator signed for less" "plain" (invoice-case :signed (list :amount 8999999)) nil :invalid)
-   (list "an invoice its operator signed for another ledger of its own" "plain" (invoice-case :signed (list :lid (oh (oblock 9)))) nil :invalid)
-   (list "an invoice of another ledger" "plain" (invoice-case :lid (oh (oblock 9))) nil :invalid)
-   (list "the member cosigned another signature than the invoice's" "plain" (invoice-case :cosigned (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) nil :invalid)
-   (list "the member signed the old statement beside the operator's signature on an invoice" "plain" (invoice-case :cosigned :old) nil :invalid)
-   (list "an invoice, the operator's signature left out" "plain" (invoice-case :edit (without :operator-signature)) nil :invalid)
-   (list "an invoice, an empty signature" "plain" (invoice-case :by nil :edit (lambda (ev) (append ev (list :operator-signature "")))) nil :invalid)
-   (list "an invoice, the ledger's chain not held from its start" "from 2 on" (invoice-case) nil :unknown)))
+   (list "an invoice its operator never signed" "invoice" :invalid :by nil)
+   (list "an invoice signed by the member that cosigned it" "invoice" :invalid :by *m1*)
+   (list "an invoice signed by a stranger" "invoice" :invalid :by *stranger*)
+   (list "the former operator's invoice, against the new one" "invoice, changed hands at 250" :invalid :accused *b* :signer *m2* :by *a* :known 350 :at 480)
+   (list "a stranger's cosignature in a member's name" "invoice" :invalid :signer *stranger* :says *m1*)
+   (list "an invoice its operator signed for another payment" "invoice" :invalid :signed (list :hash (oblock 1)))
+   (list "an invoice its operator signed for another deposit" "invoice" :invalid :signed (list :dep (op:deposit-id "pk(x)")))
+   (list "an invoice its operator signed for less" "invoice" :invalid :signed (list :amount 8999999))
+   (list "an invoice its operator signed for another ledger of its own" "invoice" :invalid :signed (list :lid (oh (oblock 9))))
+   (list "an invoice of another ledger" "invoice" :invalid :lid (oh (oblock 9)))
+   (list "the member cosigned another signature than the invoice's" "invoice" :invalid :cosigned (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7))
+   (list "the member signed the old statement beside the operator's signature on an invoice" "invoice" :invalid :cosigned :old)
+   (list "an invoice, the operator's signature left out" "invoice" :invalid :edit (without :operator-signature))
+   (list "an invoice, an empty signature" "invoice" :invalid :by nil :edit (lambda (ev) (append ev (list :operator-signature ""))))
+   ;; when its payment was known
+   (list "an invoice, nothing dates its payment" "invoice" :invalid :known nil :preimage (u:sha256 (hx "a0")))
+   (list "an invoice, its payment known a block less than the terms before" "invoice" :invalid :known 129 :preimage (u:sha256 (hx "a1")))
+   (list "and proven by a later update" "invoice" t :known 129 :at 300 :preimage (u:sha256 (hx "a1")))
+   (list "an invoice, its payment known only after the proof update" "invoice" :invalid :known 290 :preimage (u:sha256 (hx "a2")))
+   (list "an invoice, dated by the proof update itself" "invoice" :invalid :known 200 :at :known :preimage (u:sha256 (hx "a3")))
+   (list "an invoice, under the ledger's own shorter terms" "invoice, short terms" t :known 190)
+   (list "an invoice, and a block less than those" "invoice, short terms" :invalid :known 191 :preimage (u:sha256 (hx "a4")))
+   (list "an invoice, dated only by the next operator's update" "invoice, changed hands at 250" :invalid :signer *m2* :known 350 :by-b t :preimage (u:sha256 (hx "a5")))
+   ;; credited
+   (list "an invoice credited" "invoice, credited at 150" :invalid)
+   (list "an invoice credited, and an update from before the credit cited" "invoice, credited at 150" :invalid :known 160 :at 140)
+   (list "an invoice credited only after the proof update" "invoice, credited after" t)))
+
+(defun invoice-world ()
+  "(values cases histories), as CASES and HISTORIES give them."
+  (let ((embeds '()) (bases (invoice-bases)) (specs (invoice-cases)))
+    (flet ((proof-of (args &optional (seq 0))
+             (apply #'invoice-case :seq seq (loop for (k v) on args by #'cddr unless (member k '(:known :at :by-b :with)) append (list k v)))))
+      (loop for (nil base nil . args) in specs
+            for known = (getf args :known 128)
+            when known
+              do (pushnew (list base known (fr:proof-hash (proof-of args)) (if (or (getf args :by-b) (eql (getf args :accused) *b*)) *b* *a*) (getf args :with #'o-embed)) embeds :test #'equalp))
+      (let ((chains (loop for (base updates) in bases
+                          collect (let* ((from (and (eq (caar updates) :from) (list (pop updates))))
+                                         (ours (loop for (b height hash who with) in (reverse embeds) when (string= b base) collect (append (funcall with who height hash) (list hash)))))
+                                    (list base from (stable-sort (append (copy-list updates) ours) #'< :key #'second))))))
+        (values
+         (loop for (name base verdict . args) in specs
+               collect (destructuring-bind (from us) (cdr (assoc base chains :test #'string=))
+                         (let* ((at (getf args :at 200)) (hash (fr:proof-hash (proof-of args)))
+                                (seq (+ (if from (cadar from) 0)
+                                        (position-if (lambda (u) (if (eq at :known) (equalp (fourth u) hash) (and (= (second u) at) (null (fourth u))))) us))))
+                           (list name base (proof-of args seq) nil verdict))))
+         (loop for (base from us) in chains collect (list base (chain-of (append from (mapcar (lambda (u) (subseq u 0 3)) us))))))))))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
 ;;; offer, and the chain the rest.
@@ -222,7 +283,8 @@
               (list "migration" history)))))
 
 (multiple-value-bind (migrations migration-history) (migration-cases)
-  (let ((hs (append (histories) (list migration-history))) (cs (append (cases) migrations)))
+  (multiple-value-bind (invoices invoice-histories) (invoice-world)
+  (let ((hs (append (histories) invoice-histories (list migration-history))) (cs (append (cases) invoices migrations)))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_evidence.json") :direction :output :if-exists :supersede)
       (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
               (mapcar (lambda (h) (format nil "~a: ~a" (w:json (first h)) (w:json (map 'vector (lambda (u) (oh (up:encode-update u))) (second h))))) hs)
@@ -232,4 +294,4 @@
                                   (w:json name) (w:json history) (if chain (w:json chain) "null")
                                   (w:json (case verdict (:invalid "invalid") (:unknown "no verdict") (t "proven"))) (if (integerp verdict) verdict "null")
                                   (oh (fr:proof-hash proof)) (w:json (fr:proof->json proof)))))
-                      cs)))))
+                      cs))))))
