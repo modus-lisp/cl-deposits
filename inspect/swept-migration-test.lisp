@@ -57,7 +57,7 @@
     (setf (nd::node-pledge-fn n)
           (lambda (txid vout from) (declare (ignore from))
             (let ((u (gethash (okey txid vout) (w-utxos w))) (by (gethash (okey txid vout) (w-spent w))))
-              (and u (list :created (second (gethash txid (w-txs w))) :value-sats (second u)
+              (and u (list :created (second (gethash txid (w-txs w))) :value-sats (second u) :script (third u)
                            :spend (if by (list by (or (second (gethash by (w-txs w))) (1+ *height*))) :unspent))))))))
 (defun spender-of (w txid vout) (first (gethash (gethash (okey txid vout) (w-spent w)) (w-txs w))))
 (defun names-confiscation-p (w n tx) (equalp (btx:tx-txid tx) (op:field (op:update-op (nd::record-latest (chain-of* w n) :dispute-acquire)) :confiscation-txid)))

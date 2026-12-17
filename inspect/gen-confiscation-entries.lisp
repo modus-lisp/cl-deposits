@@ -81,7 +81,7 @@
 
 (defun ge-newcomer ()
   (let* ((*height* 1000) (bus (bus:make-mock-bus)) (hf (lambda () *height*))
-         (pf (lambda (txid vout from) (declare (ignore txid vout from)) (list :created 1 :value-sats 10000000 :spend :unspent)))
+         (pf (lambda (txid vout from) (declare (ignore vout from)) (list :created 1 :value-sats 10000000 :script (members-coin-spk txid) :spend :unspent)))
          (mk (lambda (k) (nd:make-node :priv (tk k) :bus bus :height-fn hf :pledge-fn pf)))
          (a (funcall mk 11111111111111111111))
          (ms (mapcar mk '(22222222222222222222 33333333333333333333 44444444444444444444 12121212121212121212 13131313131313131313)))

@@ -738,7 +738,7 @@
       (nreverse found))))
 
 (defun bitcoin-cli-pledge-fn (cli)
-  "(txid vout scan-from) -> (:created h :value-sats n :spend s) for the DEP-03 cut, read from
+  "(txid vout scan-from) -> (:created h :value-sats n :script spk :spend s) for the DEP-03 cut, read from
    the confirmed chain only and without -txindex.  S is :unspent (in the confirmed UTXO set;
    a mempool-only spend is unspent), (:at h) for a spend confirmed in blocks SCAN-FROM..tip
    (getblock verbosity 3 gives the input's prevout height and value), or :before when the
@@ -750,6 +750,7 @@
   ;; (an unconfirmed output also reads :before, but cannot become confirmed-at-the-snapshot
   ;; later).  An unspent output is one gettxout.
   (let ((known (make-hash-table :test #'equal)) (lock (bt:make-lock "pledge-fn")))
+   (flet ((script (out) (hex->bytes (gethash "hex" (gethash "scriptPubKey" out)))))
     (lambda (txid vout scan-from)
       (block pledge
         (let* ((hex (txid-hex txid))
@@ -769,7 +770,7 @@
                      (utxo (list :created (let ((best (funcall json (run-cli cli "getblockheader" (gethash "bestblock" utxo)))))
                                             ;; heights from gettxout's own bestblock: a block between two calls cannot skew it
                                             (and best (- (gethash "height" best) (1- (gethash "confirmations" utxo)))))
-                                 :value-sats (round (* (gethash "value" utxo) 100000000)) :spend :unspent))
+                                 :value-sats (round (* (gethash "value" utxo) 100000000)) :script (script utxo) :spend :unspent))
                      ((null tip) nil)
                      (t (or (loop for h from scan-from to tip
                                   for bhash = (string-trim '(#\Newline #\Space) (run-cli cli "getblockhash" (princ-to-string h)))
@@ -780,7 +781,7 @@
                                                                    for pv = (gethash "prevout" i)
                                                                    thereis (and pv (equal (gethash "txid" i) hex) (eql (gethash "vout" i) vout)
                                                                                 (list :created (gethash "height" pv)
-                                                                                      :value-sats (round (* (gethash "value" pv) 100000000))
+                                                                                      :value-sats (round (* (gethash "value" pv) 100000000)) :script (script pv)
                                                                                       :spend (list :at h)))))))
                             (list :created 0 :value-sats most-positive-fixnum :spend :before))))))
             (let ((spend (getf result :spend)))
@@ -791,7 +792,7 @@
               ;; then), so kept for exactly that SCAN-FROM.
               (when (and (eq spend :before) tip (>= tip (+ scan-from 5)))
                 (bt:with-lock-held (lock) (setf (gethash (list hex vout scan-from) known) result))))
-            result))))))
+            result)))))))
 
 (defun bitcoin-cli-feerate-fn (cli)
   "Height -> the block's feerate, floor(4 x total fee / total weight) over its non-coinbase

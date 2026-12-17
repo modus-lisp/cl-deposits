@@ -5969,7 +5969,7 @@
                                                  (outpoint-key (first (fourth ours)) (second (fourth ours))) (subseq id 0 8))
                                            t))
                                (and (node-pledge-fn node)
-                                    (dstep :pledge-check (pledge-failure (node-pledge-fn node) (fourth ours) (height node) 0 nil)))))))
+                                    (dstep :pledge-check (pledge-failure (node-pledge-fn node) (first ours) (fourth ours) (height node) 0 nil)))))))
                (unless (drive-replaced-p node)
                  (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
                                         (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp))))
@@ -8350,16 +8350,22 @@
     (+ (ceiling (floor (* (lg:total-obligations l) (lg:ledger-collateral-amount l)) reserves) 1000)
        *claim-fee-floor-sats*)))
 
-(defvar *pledge-verdicts* (make-hash-table :test #'equal) "(txid vout amount E) -> NIL or a reason, once E is buried.")
+(defvar *pledge-verdicts* (make-hash-table :test #'equal) "(armer txid vout amount E) -> NIL or a reason, once E is buried.")
 (defvar *pledge-verdicts-lock* (bt:make-lock "pledge-verdicts"))
 
-(defun pledge-failure (pledge-fn coll snapshot floor-sats tip)
-  "Why the pledge COLL = (txid vout sats) fails the cut at SNAPSHOT, or NIL.  PLEDGE-FN
+(defun own-address-p (pubkey33 spk)
+  "SPK is PUBKEY33's own address: its x-only key's P2TR key path with no script tree, or its P2WPKH.
+   An armer pledges a coin it can spend without anybody else (DEP-03 §Eligibility snapshot)."
+  (and spk (or (equalp spk (lot:key-path-spk (up:x-only pubkey33)))
+               (equalp spk (concatenate 'octets #(0 20) (lot::hash160 pubkey33))))))
+
+(defun pledge-failure (pledge-fn pubkey33 coll snapshot floor-sats tip &optional any-script)
+  "Why PUBKEY33's pledge COLL = (txid vout sats) fails the cut at SNAPSHOT, or NIL.  PLEDGE-FN
    is a node's pledge-fn; without one only the declaration is checked."
   (destructuring-bind (txid vout sats) coll
     (when (< sats floor-sats) (return-from pledge-failure (format nil "declared ~a sats, below the floor ~a" sats floor-sats)))
     (unless pledge-fn (return-from pledge-failure nil))
-    (let ((key (list (bytes->hex txid) vout sats snapshot)))
+    (let ((key (list (if any-script :any (bytes->hex pubkey33)) (bytes->hex txid) vout sats snapshot)))
       (multiple-value-bind (hit found) (bt:with-lock-held (*pledge-verdicts-lock*) (gethash key *pledge-verdicts*))
         (when found (return-from pledge-failure hit)))
       (let* ((facts (funcall pledge-fn txid vout (1+ snapshot)))
@@ -8369,6 +8375,9 @@
                             ((null created) "pledge is unconfirmed")
                             ((> created snapshot) (format nil "pledge confirmed at ~a, after the snapshot ~a" created snapshot))
                             ((< value sats) (format nil "pledge holds ~a sats, less than the ~a declared" value sats))
+                            ;; spent before the snapshot: the facts give no script, and it fails anyway
+                            ((eq spend :before) (format nil "pledge spent, unconfirmed or unknown at the snapshot ~a" snapshot))
+                            ((not (or any-script (own-address-p pubkey33 (getf facts :script)))) "pledge is not at the armer's own address")
                             ((eq spend :unspent) nil)
                             ((and (consp spend) (> (second spend) snapshot)) nil)
                             (t (format nil "pledge spent, unconfirmed or unknown at the snapshot ~a" snapshot)))))
@@ -8376,7 +8385,7 @@
           (bt:with-lock-held (*pledge-verdicts-lock*) (setf (gethash key *pledge-verdicts*) verdict)))
         verdict))))
 
-(defun split-armers (armers floor-sats pledge-fn &key tip confiscated-at)
+(defun split-armers (armers floor-sats pledge-fn &key tip confiscated-at any-script)
   "The DEP-03 cut over ARMERS (armers-of entries): (values participants excluded snapshot),
    participants sorted by key, EXCLUDED ((entry . reason) ...).  Once the confiscation has
    confirmed in block CONFISCATED-AT, an arm above it does not count (DEP-03 \"When the set
@@ -8386,7 +8395,10 @@
          (snapshot (reduce #'max armers :key #'fifth :initial-value 0))
          (in '()) (out '()))
     (dolist (a armers)
-      (let ((why (if (fourth a) (pledge-failure pledge-fn (fourth a) snapshot floor-sats tip) "declared no replacement collateral")))
+      (let ((why (cond ((null (fourth a)) "declared no replacement collateral")
+                       ;; one key, one share: a quorum that seats both parities of a key gives it one
+                       ((and (not any-script) (find (up:x-only (first a)) in :key (lambda (x) (up:x-only (first x))) :test #'equalp)) "its key is in the lottery already")
+                       (t (pledge-failure pledge-fn (first a) (fourth a) snapshot floor-sats tip any-script)))))
         (if why (push (cons a why) out) (push a in))))
     (values (nreverse in) (nreverse out) snapshot)))
 
@@ -8574,6 +8586,22 @@
           (if held (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'equalp)) forks) forks))
         forks)))
 
+(defun members-lottery-p (node id-hex)
+  "Whether a judge convicts for a lottery with a stranger's arm, or a pledge not at its armer's own
+   address (proposed, with confirmed-vault-v10).  Builders and voters refuse both under every ruleset:
+   their cut is one of a subset of the arms, which every judge accepts.  Before it, honest signers drew
+   among both (13 recorded confiscations of v8 and v9 ledgers with a member their last QuorumBegin left out)."
+  (equal (ruleset-at-fork-point node id-hex) "confirmed-vault-v10"))
+
+(defun seated-armers (node id-hex armers)
+  "ARMERS (armers-of entries) whose key the disputed vault's QuorumBegin seats, as it lists it, its parity
+   too (DEP-03 §\"Only a member's arm counts\"): (values kept excluded).  Anybody can sign an arm:
+   strangers' arms outnumbered the members' in a lottery and took the vault (found 2026-12-16)."
+  (multiple-value-bind (members held) (disputed-members node id-hex)
+    (let ((in '()) (out '()))
+      (dolist (a armers (values (nreverse in) (nreverse out)))
+        (if (or (not held) (member (first a) members :test #'equalp)) (push a in) (push (cons a "no member of the disputed vault's quorum") out))))))
+
 (defun dispute-accused-keys (node id-hex)
   "DEP-03 §Lottery: the x-only keys the dispute's own grounds convict: the operator at the fork
    point, and every key the proof each counted DisputeEnter carries (TLV 345) convicts
@@ -8621,7 +8649,8 @@
   (let ((floor-sats (eligibility-floor-sats node id-hex))
         (c (confiscation-height node id-hex)))
     (multiple-value-bind (in out snapshot)
-        (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex (armers-of node id-hex :until c))
+       (multiple-value-bind (seated strangers) (seated-armers node id-hex (armers-of node id-hex :until c))
+        (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex seated)
           ;; DEP-03 §Lottery: a key the dispute's grounds convict never wins.  Dropped before the cut,
           ;; so the lottery is the cut of a subset of the arms, which every judge already accepts.
           ;; ADVERSARY :lottery-include-accused — a builder that keeps the accused in its lottery (the
@@ -8632,7 +8661,7 @@
                                                       (accused-cut grounded (dispute-accused-keys node id-hex)))
             (multiple-value-bind (in out snapshot)
                 (split-armers grounded floor-sats (node-pledge-fn node) :tip (height node) :confiscated-at c)
-              (values in (append ungrounded accused out) snapshot))))
+              (values in (append strangers ungrounded accused out) snapshot)))))
       (dolist (x out)
         (log! node "armer ~a excluded from ~a's lottery: ~a" (subseq (bytes->hex (first (car x))) 0 8) (subseq id-hex 0 8) (cdr x)))
       ;; Comparable with the reference's "lottery participants of" line: the set and E.
@@ -9490,7 +9519,9 @@
          (ti (position (btx:tx-locktime tx) tiers :key #'rs:tier-locktime))
          (c (confiscation-height view id-hex))
          (named (and manifest (manifest-arms (%all-arms view id-hex) manifest 1 -1 (or c most-positive-fixnum))))
-         (all (sort (copy-list (grounded-armers view id-hex (if manifest named (armers-of view id-hex :until c))))
+         (members (members-lottery-p view id-hex))
+         (seats (lambda (arms) (if members (values (seated-armers view id-hex arms)) arms)))
+         (all (sort (copy-list (grounded-armers view id-hex (funcall seats (if manifest named (armers-of view id-hex :until c)))))
                     #'bytes< :key #'first))
          (floor-sats (eligibility-floor-sats view id-hex))
          (respectful (view-respectful-p view id-hex))
@@ -9505,7 +9536,7 @@
                (if manifest (= (length all) (length manifest)) (<= (length all) 8)))
       (loop for mask from (1- (ash 1 (length all))) downto (if manifest (1- (ash 1 (length all))) 1)
             for arms = (loop for a in all for i from 0 when (logbitp i mask) collect a)
-            thereis (multiple-value-bind (in out snapshot) (split-armers arms floor-sats (node-pledge-fn view) :tip (height view))
+            thereis (multiple-value-bind (in out snapshot) (split-armers arms floor-sats (node-pledge-fn view) :tip (height view) :any-script (not members))
                       (declare (ignore out))
                       (let ((key (mapcar #'first in)))
                         (when (and in (not (member key tried :test #'equalp))
@@ -10072,10 +10103,11 @@
    same grounds, accused exclusion and eligibility cut as round 1.  (values participants excluded)."
   (let* ((arms (round-arms node (%all-arms node id-hex) round opens closes))
          (floor-sats (eligibility-floor-sats node id-hex)))
-    (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex arms)
+   (multiple-value-bind (seated strangers) (seated-armers node id-hex arms)
+    (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex seated)
       (multiple-value-bind (grounded accused) (accused-cut grounded (dispute-accused-keys node id-hex))
         (multiple-value-bind (in out) (split-armers grounded floor-sats (node-pledge-fn node) :tip (height node) :confiscated-at closes)
-          (values in (append ungrounded accused out)))))))
+          (values in (append strangers ungrounded accused out))))))))
 
 (defun rearm-round-window-of (node id-hex round opens closes &optional (tip (height node)))
   "Round ROUND's window as of TIP (DEP-06 Phase 4 step 3, recurring windows): OPENS/CLOSES is the
@@ -10117,7 +10149,7 @@
                           for (wo wc) = (multiple-value-list (lot:rearm-window-nth opens w j))
                           while (<= wc spend-height)
                           thereis (let ((named (manifest-armers node id-hex m round wo wc)))
-                                    (and named
+                                    (and named (or (not (members-lottery-p node id-hex)) (null (nth-value 1 (seated-armers node id-hex named))))
                                          (let ((l (ignore-errors
                                                    (lot:build-lottery (loop for (pk c target) in named
                                                                             collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target))

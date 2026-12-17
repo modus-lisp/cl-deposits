@@ -405,21 +405,26 @@
     (loop for case across (gethash "cases" v)
           do (let ((facts (make-hash-table :test #'equalp)) (names (make-hash-table :test #'equalp)) (armers '()))
                (loop for a across (gethash "armers" case) for i from 1
-                     for pk = (let ((b (make-array 33 :element-type '(unsigned-byte 8) :initial-element i))) (setf (aref b 0) 2) b)
+                     for pk = (up:compressed-pubkey (tk i))
                      for p = (gethash "pledge" a)
+                     for at = (and (hash-table-p p) (gethash "at" p))
+                     for spk = (cond ((null at) (lot:key-path-spk (up:x-only pk)))
+                                     ((string= at "own p2wpkh") (concatenate '(vector (unsigned-byte 8)) #(0 20) (lot::hash160 pk)))
+                                     ((string= at "another's") (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 99)))))
+                                     (t (concatenate '(vector (unsigned-byte 8)) #(0 32) (u:sha256 pk))))
                      for txid = (make-array 32 :element-type '(unsigned-byte 8) :initial-element i)
                      for num = (lambda (k h) (let ((x (gethash k h))) (and (integerp x) x)))
                      do (setf (gethash pk names) (gethash "id" a))
                         (when (hash-table-p p)
-                          (setf (gethash txid facts) (list (funcall num "created" p) (funcall num "value" p) (funcall num "spent_at" p))))
+                          (setf (gethash txid facts) (list (funcall num "created" p) (funcall num "value" p) (funcall num "spent_at" p) spk)))
                         (push (list pk (make-array 20 :element-type '(unsigned-byte 8) :initial-element i) "t"
                                     (and (hash-table-p p) (list txid 0 (gethash "declared" a)))
                                     (gethash "arm_height" a) 1)
                               armers))
                (let ((pledge-fn (lambda (txid vout scan-from)
                                   (declare (ignore vout))
-                                  (destructuring-bind (&optional created value spent) (gethash txid facts)
-                                    (list :created created :value-sats value
+                                  (destructuring-bind (&optional created value spent spk) (gethash txid facts)
+                                    (list :created created :value-sats value :script spk
                                           :spend (cond ((null spent) :unspent) ((>= spent scan-from) (list :at spent)) (t :before)))))))
                  (multiple-value-bind (in out snapshot)
                      (nd:split-armers armers (gethash "required_sats" case) pledge-fn
@@ -433,6 +438,11 @@
 ;;; inspect/vectors/authorised_confiscation.txt: DEP-06 "Authorised confiscation", shared with
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
+(defun armers-spk (updates txid)
+  "The P2TR address of the armer in UPDATES that pledges TXID: where a vector's pledge is, unless its line says."
+  (let ((u (find-if (lambda (u) (and (eq (ignore-errors (op:update-type u)) :dispute-armed) (equalp (op:field (op:update-op u) :replacement-collateral-txid) txid))) updates)))
+    (and u (lot:key-path-spk (up:x-only (up:update-operator-id u))))))
+
 (defun authorised-confiscation-vector (file)
   (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()) (arms (make-hash-table :test #'equal)))
     (with-open-file (in (vector-path file))
@@ -441,7 +451,7 @@
               do (let ((w (uiop:split-string line :separator " ")))
                    (cond ((string= (first w) "update") (push (up:decode-update (u:hex->bytes (second w))) updates))
                          ((string= (first w) "pledge")
-                          (setf (gethash (u:hex->bytes (second w)) pledges) (list (parse-integer (fifth w)) (parse-integer (fourth w)))))
+                          (setf (gethash (u:hex->bytes (second w)) pledges) (list (parse-integer (fifth w)) (parse-integer (fourth w)) (and (sixth w) (u:hex->bytes (sixth w))))))
                          ((string= (first w) "case") (push (rest w) cases))
                          ;; an update the accused signed beside its chain: every case again with it added
                          ((string= (first w) "sibling") (push (cons (second w) (mapcar (lambda (u) (up:decode-update (u:hex->bytes u))) (uiop:split-string (third w) :separator ","))) siblings))
@@ -466,7 +476,7 @@
                                 :pledge-fn (lambda (txid vout scan-from)
                                              (declare (ignore vout scan-from))
                                              (let ((f (gethash txid pledges)))
-                                               (and f (list :created (first f) :value-sats (second f) :spend :unspent))))))
+                                               (and f (list :created (first f) :value-sats (second f) :script (or (third f) (armers-spk updates txid)) :spend :unspent))))))
            (id (gethash "ledger" kv)))
      ;; A stranger's own DisputeEnter naming the sequence below the fork point, chained to the
      ;; chain's update there, is judged like a sibling: it changes no verdict.  (It moved

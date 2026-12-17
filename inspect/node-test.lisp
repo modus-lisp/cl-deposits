@@ -585,7 +585,7 @@
                  (judge (nd:make-node :priv (tk 88888888888888888886) :bus bus :height-fn hf
                                       :pledge-fn (lambda (txid vout from) (declare (ignore from))
                                                    (let ((k (find-if (lambda (p) (and (equalp (first p) txid) (eql (second p) vout))) known)))
-                                                     (and k (list :created 1 :value-sats (third k) :spend :unspent))))))
+                                                     (and k (list :created 1 :value-sats (third k) :script (members-coin-spk txid) :spend :unspent))))))
                  (relay (nd::ledger-updates-from-relays judge id))
                  (manifest (nd::lottery-manifest b id lottery))
                  (armer (find-if (lambda (m) (equalp (nd:node-pubkey m) (first (first manifest)))) (list b c d)))
@@ -1135,7 +1135,7 @@
          ;; The DEP-03 cut's view: confirmed at block 1, unspent while on the mock chain.
          (pf (lambda (txid vout scan-from) (declare (ignore scan-from))
                (let ((v (gethash (cons (coerce txid 'list) vout) chain)))
-                 (list :created 1 :value-sats (or v 1) :spend (if v :unspent :before)))))
+                 (list :created 1 :value-sats (or v 1) :script (members-coin-spk txid) :spend (if v :unspent :before)))))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
          (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
          (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
@@ -2908,7 +2908,7 @@
   (let* ((h 100) (pledge (list (u:sha256 (hx "a1")) 0 1000000))
          (node (nd:make-node :priv (tk 66666666666666666666) :bus (bus:make-mock-bus) :height-fn (lambda () h)
                              :pledge-fn (lambda (txid vout from) (declare (ignore txid vout from))
-                                          (list :created 101 :value-sats 1000000 :spend :unspent))))
+                                          (list :created 101 :value-sats 1000000 :script (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 66666666666666666666)))) :spend :unspent))))
          (nd::*pledge-height-wait-seconds* 1))
     (check "with the node's height behind the pledge, arming refuses"
            (handler-case (progn (nd::await-pledge-height node pledge) nil) (error () t)))
@@ -2916,7 +2916,7 @@
     (check "once the height reaches the pledge's block, arming proceeds"
            (handler-case (progn (nd::await-pledge-height node pledge) t) (error () nil)))
     (check "and the cut includes the armer at that snapshot"
-           (null (nd::pledge-failure (nd:node-pledge-fn node) pledge 101 1000 101)))))
+           (null (nd::pledge-failure (nd:node-pledge-fn node) (nd:node-pubkey node) pledge 101 1000 101)))))
 
 
 (defclass flaky-bus (bus:mock-bus) ((failures :initarg :failures :accessor flaky-failures)))
@@ -3134,7 +3134,7 @@
              (cf (lambda (txid vout) (let ((v (gethash (cons (coerce txid 'list) vout) chain))) (and v (list :value-sats v :confirmations 3)))))
              (pf (lambda (txid vout scan-from) (declare (ignore scan-from))
                    (let ((v (gethash (cons (coerce txid 'list) vout) chain)))
-                     (list :created 1 :value-sats (or v 1) :spend (if v :unspent :before)))))
+                     (list :created 1 :value-sats (or v 1) :script (members-coin-spk txid) :spend (if v :unspent :before)))))
              (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
              (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
              (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
@@ -3203,7 +3203,7 @@
          (cf (lambda (txid vout) (let ((v (gethash (cons (coerce txid 'list) vout) chain))) (and v (list :value-sats v :confirmations 3)))))
          (pf (lambda (txid vout scan-from) (declare (ignore scan-from))
                (let ((v (gethash (cons (coerce txid 'list) vout) chain)))
-                 (list :created 1 :value-sats (or v 1) :spend (if v :unspent :before)))))
+                 (list :created 1 :value-sats (or v 1) :script (members-coin-spk txid) :spend (if v :unspent :before)))))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
          (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
          (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf :chain-fn cf :pledge-fn pf))
