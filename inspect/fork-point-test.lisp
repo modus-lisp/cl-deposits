@@ -69,6 +69,8 @@
           (check "the others are not left behind" (notany (lambda (m) (nd::entry-outrun m id)) (list b c)))
           (check "d is" (nd::entry-outrun d id))
           (check "d enters again" (nd::enter-again d (fp-base d id) old))
+          (check-equal "and the others wait for it from now on, not from the first proposal, after the arm window"
+                       (loop for v being the hash-values of (nd::node-outrun d) collect (cdr (first v))) (list *height*))
           (fp-arm d id))
         (check-equal "at the tip, owing all that was cosigned" (fp-would-win d id) (list tip 8000))
         (dolist (m ms)
