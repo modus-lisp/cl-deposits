@@ -391,3 +391,19 @@
               (check-equal "both on every replica" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) dep)) 4002000))))))))
 
 (report)
+
+(with-gate ("a spoiled copy of a proof ends no wait of the true one, whichever came first")
+  ;; every field of the evidence that the proof's hash leaves out, a member for each
+  (let ((left 1) (n 0))
+    (loop while (plusp left) for round from 0 do
+      (multiple-value-bind (w a ms la) (offer-world (format nil "spoiled-~a" round))
+        (let* ((owed (owe w 3000 "a1")) (proof (progn (mine w 80) (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1"))) (apply #'offer-proof w owed)))
+               (tries (loop for c in (spoiled proof) collect (list :after proof c) collect (list :before c proof)))
+               (now (get-universal-time)))
+          (loop for m in ms for (order . proofs) in (nthcdr n tries)
+                do (let ((*chain-read* nil)) (dolist (p proofs) (nd::dispatch-fraud m p)))
+                   (nd::rejudge-parked-proofs m (+ now 90))
+                   (check (format nil "copy ~a, come ~(~a~) the true one: the member disputes" (floor n 2) order) (fork-of-ours w m))
+                   (incf n))
+          (setf left (- (length tries) n)))))
+    (check "there are some" (>= n 6))))
