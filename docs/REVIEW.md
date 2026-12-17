@@ -578,7 +578,7 @@ revealed. In v10 every claim needs it:
 |---|---|
 | The winner wants to keep the money | The voters do not sign. It has no other way to the output until 5 |
 | 5. The old quorum is gone, or won't answer | A second leaf: the winner alone, 1008 blocks after the lottery confirmed. Without it, dead voters would lock the money. From there it is trusted, as today |
-| A majority of the voters refuses an honest winner, to draw again | It must not pay. Today a majority may re-arm an unclaimed lottery after 144 blocks. Where everybody revealed, that must not open before the winner's own leaf has been open for a while, so 1152 or later |
+| A majority of the voters refuses an honest winner, to draw again | It must not pay. Today a majority may re-arm an unclaimed lottery after 144 blocks. Where everybody revealed, that must not be allowed before the winner's own leaf has been open for a while, so 1152 or later. The script can't tell, so it is a judge's rule: an earlier re-arm spend convicts its signers |
 | The winner does not claim at all | The others re-arm it, but from 1152 and not from 144 |
 | A majority of the voters and the winner agree to steal | They can, as they can spend the vault today. All who signed are known and can be proven against |
 
