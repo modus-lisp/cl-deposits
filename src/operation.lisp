@@ -352,6 +352,9 @@
              (when bad (format nil "operation ~a may not be carried in a Batch" (discriminant (operation-type bad))))))))
 
 (defun decode-kind (kind bytes name)
+  ;; A list of none is said by leaving the field out, so an operation has one encoding (DEP-02).
+  (when (and (member kind '(:ledger-ids :exit-outputs :manifest)) (zerop (length bytes)))
+    (error 'op-error :detail (format nil "~a: a list of none" name)))
   (ecase kind
     (:batch-ops (decode-batch-ops bytes))
     (:u8 (%int bytes 1 name)) (:u16 (%int bytes 2 name)) (:u32 (%int bytes 4 name)) (:u64 (%int bytes 8 name))

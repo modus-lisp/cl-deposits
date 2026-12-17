@@ -84,8 +84,10 @@
 
 (with-gate ("which bytes are an operation, and which an update: the shared record_forms vector")
   (let ((cases (gethash "cases" (json-simple:parse (uiop:read-file-string (vector-path "record_forms.json"))))))
-    (check "every case is here" (>= (length cases) 59))
+    (check "every case is here" (>= (length cases) 69))
     (loop for c across cases for b = (hx (gethash "hex" c))
+          when (gethash "id" c)
+            do (check-equal (format nil "~a" (gethash "name" c)) (u:bytes->hex (u:sha256 (op:encode-operation (op:decode-operation b)))) (gethash "id" c))
           do (check-equal (format nil "~a: ~a" (gethash "what" c) (gethash "name" c))
                           (handler-case (progn (if (string= (gethash "what" c) "operation") (op:decode-operation b) (up:decode-update b)) t)
                             (error () nil))
