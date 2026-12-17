@@ -491,7 +491,7 @@
                      (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third c)))))
                             (known (gethash (btx:txin-prev-hash (first (btx:tx-inputs tx))) pledges))
                             (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
-                       (and (funcall fn tx) t)))))
+                       (eq t (funcall fn tx))))))             ; :UNKNOWN, while outcomes are tried, excuses nothing
        (when (plusp (hash-table-count arms))
          (dolist (e (cons (list "nothing" nil nil '() nil) (reverse entries)))
            (destructuring-bind (which fork every late bare) e
@@ -511,7 +511,7 @@
                    (when (integerp fork)
                      (check-equal (format nil "the fork point of the manifest's dispute, with ~a" which) (nd::dispute-last-valid-seq view id) fork))
                    (check-equal (format nil "~a, by its manifest, with ~a" (first c) which)
-                                (funcall judge c (lambda (tx) (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views)))
+                                (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
                                 (and (string= (second c) "1") (not (eq fork :open)))))))))))
      (dolist (sib (cons nil (reverse siblings)))
       (dolist (c (reverse cases))
