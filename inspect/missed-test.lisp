@@ -66,6 +66,26 @@
         (let ((*fetch-fault* (lambda (f) (declare (ignore f)) (incf fetches) nil))) (nd:read-missed m))
         (check-equal "nothing is read again until the interval is over" fetches 0)))))
 
+(with-gate ("missed: a connection that drops and comes back, with no restart")
+  ;; the member's read has finished once, hours ago; then it hears nothing while the others enter and arm
+  (deaf-world "dropped"
+    (lambda (w m o)
+      (declare (ignore o))
+      (setf (nd::node-missed-mark m) (- (nd::unix-now) 7200) (nd::node-missed-whole-p m) t)
+      (let ((asked nil))
+        ;; still down: a watch pass reads nothing whole and keeps the mark
+        (let ((*fetch-fault* (lambda (f) (declare (ignore f)) (setf asked t) :cut)) (mark (nd::node-missed-mark m)))
+          (nd::watch-pass m)
+          (check "while it is down each pass tries" asked)
+          (check-equal "and the mark stays" (nd::node-missed-mark m) mark))
+        (check-equal "it has only its own arm" (armers m w) 1))
+      ;; back: nobody tells the node, its next pass finds out
+      (nd::watch-pass m)
+      (check-equal "the first pass after it is back holds every arm" (armers m w) 3)
+      (alone-tier w)
+      (nd:drive-disputes m)
+      (check-equal "and it confiscates over all three" (lottery-size m w) 3))))
+
 (with-gate ("missed: a read the relays did not finish: nothing is proposed, nothing signed, and the log says since when")
   (deaf-world "cut"
     (lambda (w m o)

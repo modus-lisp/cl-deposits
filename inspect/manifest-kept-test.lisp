@@ -78,3 +78,17 @@
           (check-equal "with them there it sends nothing" (nd::mend-manifests m :force t) 0)
           (lose-manifests w)
           (check-equal "nor does it look again within the hour" (nd::mend-manifests m) 0))))))
+
+(with-gate ("manifest kept: where one signature is enough no voter publishes it: the builder does, before its spend can be seen")
+  (catch 'stop
+    (acquired-world "alone" :dirs t
+      :before-confiscation
+      (lambda (w ms)
+        (let* ((m (first ms)) (send (nd::node-broadcast-fn m)) (seen '()))
+          (setf *height* (+ (w-expiry w) 760)
+                (nd::node-broadcast-fn m) (lambda (b) (push (list (manifests-on w) (and (gethash (w-id w) (nd::node-kept-manifests m)) t)) seen) (funcall send b)))
+          (loop repeat 12 until seen do (nd:drive-disputes m) (mine w 1))
+          (check "it confiscates" seen)
+          (check "its manifest was on the relay" (plusp (first (car (last seen)))))
+          (check "and on its disk" (second (car (last seen))))
+          (throw 'stop nil))))))
