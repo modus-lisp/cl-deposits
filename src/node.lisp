@@ -8617,7 +8617,9 @@
          :output-in-block (chain-outputs node)
          :source-chains (source-chains-fn node)
          (if (and (eq (getf proof :type) :unhonoured-obligation) (not (getf args :records)))
-             (list* :records (held-obligation-records node (getf proof :ledger-id)) args)
+             (list* :records (handler-case (held-obligation-records node (getf proof :ledger-id))
+                               (chain-unread (c) (return-from verify-proof-here (values nil (detail c) :unknown))))
+                    args)
              args)))
 
 (defun verify-received-proof (node proof)
@@ -12242,10 +12244,11 @@
                      (when (and a (not (getf a :resolved)) (getf a :source))
                        (multiple-value-bind (nu qu) (migration-source-updates node a (bytes->hex (getf a :source)))
                          (when qu (push (list (format nil "obligation:~a:migration" (record-id-hex rec)) :notice-update nu :qb-update qu) candidates))))
-                     (dolist (json (obligation-records node rec au))
-                       (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (ascii->bytes json))))
-                                   :uncredited-proof json :records (obligation-records node rec au))
-                             candidates))
+                     (loop with records = (values (obligation-records node rec au))
+                           for json in records
+                           do (push (list (format nil "obligation:~a:~a" (record-id-hex rec) (bytes->hex (sha256 (ascii->bytes json))))
+                                          :uncredited-proof json :records records)
+                                    candidates))
                      (dolist (c candidates)
                        (destructuring-bind (key &rest args) c
                          (unless (or (gethash key (node-migrations-watched node))
