@@ -3211,8 +3211,19 @@
   (sb-thread:with-recursive-lock ((record-apply-lock fork)) (%catch-up-fork node fork upto)))
 
 (defun %catch-up-fork (node fork upto)
-  (let* ((ledger (record-ledger fork)) (lo (1+ (lg:ledger-sequence ledger))) (n 0))
-    (dolist (u (handler-case (ledger-updates-from-relays node (record-id-hex fork) :from lo :to (or upto (+ lo 199)))
+  "A window of 200 at a time while each adds something: UPTO may be anybody's word, and the read asks for
+   every sequence up to it by name (found 2026-12-17: one consent request ate the node's memory)."
+  (loop with total = 0
+        for lo = (1+ (lg:ledger-sequence (record-ledger fork)))
+        for hi = (min (or upto (+ lo 199)) (+ lo 199))
+        for n = (if (<= lo hi) (%catch-up-fork-window node fork lo hi) 0)
+        do (incf total n)
+        while (and upto (plusp n) (< (lg:ledger-sequence (record-ledger fork)) upto))
+        finally (return total)))
+
+(defun %catch-up-fork-window (node fork lo hi)
+  (let* ((ledger (record-ledger fork)) (n 0))
+    (dolist (u (handler-case (ledger-updates-from-relays node (record-id-hex fork) :from lo :to hi)
                  (error (e) (log! node "fork catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex fork) 0 8) e) '()))
                n)
       (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
@@ -3710,6 +3721,14 @@
                                (setf (gethash key table) (cons t now) mine t)))))))
       (when mine (sb-ext:with-locked-hash-table (table) (setf (car (gethash key table)) nil))))))
 
+(defun asked-sequence (params)
+  "The `ledger_sequence` a request's PARAMS name, or NIL.  Anybody's word: one no update can have is refused
+   (DEP-02, vector sequence_bounds.json)."
+  (let ((want (w:jget params "ledger_sequence")))
+    (cond ((null want) nil)
+          ((and (integerp want) (<= 0 want #xfffffffffffffffe)) want)
+          (t (fail "ledger_sequence is no sequence")))))
+
 (defun handle-consent (node event params)
   ;; For us if the l tag names a ledger we operate (the reference's addressing),
   ;; or the p tag names our key.
@@ -3727,7 +3746,8 @@
     (promote-acquired node their-id)
     (handler-case
        (call-with-consent-fetch node their-id (lambda (may-fetch)
-        (let* ((genesis-operator (if history (up:update-operator-id (first history)) operator))
+        (let* ((asked (asked-sequence params))
+               (genesis-operator (if history (up:update-operator-id (first history)) operator))
                (known (find-record node their-id))
                ;; Forked when the requester is not the operator of our replica: a custodian
                ;; after DisputeAcquire, whose history (a prefix from genesis, or none for a
@@ -3774,11 +3794,11 @@
               (accept-update node rec u)))
           ;; A fork lags like any replica (a winner's chain after DisputeAcquire is one): judging
           ;; the operator from a stale copy refused every consent the custodian asked for.
-          (let ((want (w:jget params "ledger_sequence")))
-            (when (and (integerp want) (> want (lg:ledger-sequence (record-ledger rec))))
+          (let ((want asked))
+            (when (and want (> want (lg:ledger-sequence (record-ledger rec))))
               (funcall may-fetch) (catch-up-to node rec want))
             (unless (equalp (lg:ledger-operator-key (record-ledger rec)) operator)
-              (if (and (integerp want) (< (lg:ledger-sequence (record-ledger rec)) want))
+              (if (and want (< (lg:ledger-sequence (record-ledger rec)) want))
                   (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
                         (subseq their-id 0 8) (lg:ledger-sequence (record-ledger rec)) want)
                   (fail "history is not this operator's"))))
