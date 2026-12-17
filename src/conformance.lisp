@@ -20,7 +20,7 @@
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
   (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
-           #:descriptor-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
+           #:descriptor-refusal #:pending-id-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
@@ -151,6 +151,49 @@
   "NIL, or why we do not cosign (or, as operator, build) O in an update at HEIGHT on LEDGER."
   (lock-timeout-over o (lock-timeout-cap (mapcar #'lg::member-max-transfer-timeout-blocks (lg:ledger-quorum-members ledger)))
                      height))
+
+;;; DEP-09 §Transfer ID, "One lock for an id".  A pending lock is kept by the id its depositor chose, and ids are
+;;; public: a second lock of the same id took the first one's place, whoever signed it, and what the first had
+;;; locked stayed locked for good (found 2026-12-17).  Grounds for a member to refuse a cosignature and for an
+;;; operator not to build, not to convict before the rule is part of a ruleset.  The reference is
+;;; deposits-protocol types/pending_ids.rs; vector pending_ids.json.
+
+(defun pending-id-of (o)
+  "(values kind id deposit-id opens) of the pending entry O opens, or ends; NIL for any other operation."
+  (flet ((f (name) (field o name)))
+    (case (op:operation-type o)
+      (:transfer-lock (values "transfer_id" (f :transfer-id) (f :source-deposit-id) t))
+      ((:transfer-complete :transfer-fail) (values "transfer_id" (f :transfer-id) nil nil))
+      (:invoice-lock (values "payment_id" (f :payment-id) (f :deposit-id) t))
+      ((:invoice-fulfill :invoice-fail) (values "payment_id" (f :payment-id) nil nil))
+      (:onchain-lock (values "withdrawal_id" (f :withdrawal-id) (f :deposit-id) t))
+      ((:onchain-fulfill :onchain-fail) (values "withdrawal_id" (f :withdrawal-id) nil nil))
+      (:exit-request (values "exit_request_id" (sha256 (op:encode-operation o)) (f :deposit-id) t))
+      (:exit-cancel (values "exit_request_id" (f :exit-request-id) nil nil)))))
+
+(defun pending-id-refusal (ledger o)
+  "NIL, or why we do not cosign (or, as operator, build) O on LEDGER: it, or an operation of the Batch it is, locks
+   under an id that another lock holds by then.  It names the deposit that does: a wallet that finds its own
+   knows its earlier request went through."
+  (let ((seen (make-hash-table :test #'equal)))     ; what the leaves before this one left: a deposit, or NIL for ended
+    (dolist (leaf (op:leaves o))
+      (multiple-value-bind (kind id deposit opens) (pending-id-of leaf)
+        (when kind
+          (let ((key (cons kind (bytes->hex id))))
+            (when opens
+              (multiple-value-bind (by known) (gethash key seen)
+                (let ((holder (if known by (pending-holder ledger kind id))))
+                  (when holder
+                    (return (format nil "PendingIdTaken: ~a ~a is pending already, locked from deposit ~a" kind (bytes->hex id) (bytes->hex holder)))))))
+            (setf (gethash key seen) (and opens deposit))))))))
+
+(defun pending-holder (ledger kind id)
+  "The deposit whose pending lock on LEDGER has ID."
+  (flet ((of (table key) (getf (gethash id table) key)))
+    (cond ((string= kind "transfer_id") (of (lg:ledger-pending-transfers ledger) :source))
+          ((string= kind "payment_id") (of (lg:ledger-open-invoice-locks ledger) :deposit-id))
+          ((string= kind "withdrawal_id") (of (lg:ledger-pending-withdrawals ledger) :deposit-id))
+          (t (of (lg:ledger-pending-exits ledger) :deposit-id)))))
 
 ;;; DEP-16 §Descriptor validity.  Grounds for a member to refuse a cosignature and for an operator
 ;;; not to propose, never to convict: the descriptor is the depositor's own, and cl admitted
