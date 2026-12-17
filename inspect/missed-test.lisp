@@ -157,6 +157,26 @@
           (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
         (check-equal "every member's arm is in it" (armers m w) 3)))))
 
+(with-gate ("missed: a member that floods the dispute loses its arm there and stops nobody")
+  (deaf-world "member-flood"
+    (lambda (w m o)
+      (let* ((ms (rest (w-nodes w))) (flooder (find-if-not (lambda (n) (or (eq n m) (eq n o))) ms)) (now (nd::unix-now))
+             (nd::*most-of-one* 1200) (*page* 500))
+        (loop for i below 3000
+              do (bus:bus-publish (w-bus w)
+                                  (cl-nostr.event:build-event (nd::node-keypair flooder) w:+kind-update+ (format nil "junk ~a" i)
+                                                              :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 10 (floor i 600)))))
+        (dolist (n (list m o)) (check "its read is whole all the same" (nd:read-dispute n (w-id w))))
+        (check-equal "who was deaf and who was not leave out the same arm"
+                     (mapcar (lambda (n) (mapcar #'first (nd::proposed-cut n n (w-id w)))) (list m o))
+                     (let ((both (sort (mapcar #'nd:node-pubkey (list m o)) #'u:bytes<))) (list both both)))
+        (check "a voter signs what leaves it out" (handler-case (nd::dispute-proposed o (w-id w) (nd::proposed-cut m m (w-id w))) (error (e) (print e) nil)))
+        (alone-tier w)
+        (nd:drive-disputes m) (nd:drive-disputes m) (mine w 1)
+        (let ((tx (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash (w-id w) (nd::node-signed-confiscations m))))))
+          (check-equal "it confiscates over the two" (lottery-size m w) 2)
+          (check "and a judge that reads past the flood excuses it" (and tx (let ((*page* nil)) (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) (w-id w) tx :spend-height *height*)))))))))
+
 (with-gate ("missed: a challenge of a confiscation it signed, sent while it was deaf, is answered")
   (deaf-world "challenge"
     (lambda (w m o)

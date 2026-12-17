@@ -23,6 +23,11 @@
 (defparameter *missed-pages-of-others* 20
   "Most pages read of everyone at once for one dispute.  Its parties are read by name, so past it what is
    unread is strangers', and no flood of theirs keeps us from voting.")
+(defparameter *most-of-one* 10000
+  "Most events read of one party to a dispute, and *MOST-BYTES-OF-ONE* its most bytes.  One that publishes more
+   arms for nothing there, and holds nobody up: the largest on record is 1130 events, 1.1 MB, of one key on one
+   ledger (regtest, every copy counted).")
+(defparameter *most-bytes-of-one* 32000000)
 (defparameter *missed-batch* 40 "Ledgers asked for in one READ-MISSED filter.")
 (defparameter *missed-overlap* 600 "Seconds READ-MISSED reads again: clocks differ, and relays index by second.")
 (defparameter *missed-interval* 300 "Seconds between READ-MISSED passes once one has finished.")
@@ -39,20 +44,20 @@
 (defun worse-read (a b) "The worse of two ends of READ-PAGES."
   (let ((order '(t :crowded :more nil))) (if (> (position a order) (position b order)) a b)))
 
-(defun read-pages (bus take kinds tags &key since authors (pages *missed-pages*))
+(defun read-pages (bus take kinds tags &key since authors (pages *missed-pages*) most most-bytes)
   "Call TAKE on each page of the stored events of KINDS, TAGS and AUTHORS since SINCE as it arrives, newest
    first, its events new and authentic: a stranger's large ones are not all held at once.  A relay answers
    with its newest few hundred: ask again up to the oldest second seen, until nothing is new.  T when the
    relays finished giving them; :CROWDED when they did, but one second held more than a relay gives at once
    (anyone can date as many as it likes beside another's, and what is hidden there was not seen); :MORE when
-   PAGES were not enough; NIL when a page was cut short or failed."
+   PAGES, or MOST events or MOST-BYTES, were not enough; NIL when a page was cut short or failed."
   (let ((all (make-hash-table :test #'equal)) (end t))
     (dolist (relay (bus:bus-each bus) end)
-      (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages)))
+      (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages most most-bytes)))
       (unless end (return nil)))))
 
-(defun %read-pages (bus take all kinds tags since authors pages)
-  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil))
+(defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes)
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0))
     (loop repeat pages
           do (let ((asked page) (start (get-internal-real-time)))
                (multiple-value-bind (events cut)
@@ -72,7 +77,9 @@
                        ;; a fetch, unlike a subscription, hands over what the relay said unchecked
                        (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
                          (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
-                       (cond (new (setf until (reduce #'min new :key #'ev:event-created-at)))
+                       (incf bytes (loop for e in new sum (length (ev:event-content e))))
+                       (cond ((or (and most (> (hash-table-count seen) most)) (and most-bytes (> bytes most-bytes))) (return :more))
+                             (new (setf until (reduce #'min new :key #'ev:event-created-at)))
                              ;; that second fills the page: ask for more of it, and go on below it when the
                              ;; relay gives no more
                              ((and one-second (>= n asked) (< asked *largest-page*))
@@ -118,7 +125,7 @@
 (defun dispute-read-state (node id-hex)
   (let ((table (node-dispute-reads node)))
     (sb-ext:with-locked-hash-table (table)
-      (or (gethash id-hex table) (setf (gethash id-hex table) (list :whole-at nil :waiting-since nil))))))
+      (or (gethash id-hex table) (setf (gethash id-hex table) (list :whole-at nil :waiting-since nil :flooders nil))))))
 
 (defun read-dispute (node id-hex &key (age 0))
   "Take in all the relays hold of ID-HEX's dispute, unless a whole read is at most AGE seconds old.  T when
@@ -127,14 +134,19 @@
     (when (or (null bus) (relay-blind-p node id-hex)   ; FAULT :blind-relay reads nothing of it, by design
               (and (plusp age) (getf state :whole-at) (<= (- now (getf state :whole-at)) age)))
       (return-from read-dispute t))
-    (let* ((d (cons "d" (list (tag-of id-hex)))) (ids (list id-hex)) (whole t)
+    (let* ((d (cons "d" (list (tag-of id-hex)))) (ids (list id-hex)) (whole t) (flooders '())
            (everyone (list :pages *missed-pages-of-others*)))
       (flet ((read-all (reader)
                ;; READER of everyone; when that takes more pages than we read, of each party by name
                (case (funcall reader everyone)
                  ((t) t)
-                 ;; a party's own crowd hides only its own
-                 ((:more :crowded) (every (lambda (p) (member (funcall reader (list :authors (list p))) '(t :crowded))) (ledger-parties node id-hex))))))
+                 ;; a party's own crowd hides only its own, and one past its limit has no arm here
+                 ((:more :crowded)
+                  (every (lambda (p)
+                           (let ((end (funcall reader (list :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*))))
+                             (when (eq end :more) (pushnew p flooders :test #'string=))
+                             end))
+                         (ledger-parties node id-hex))))))
         (let ((*cut-read* nil))
           (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-ops+ keys))) (setf whole nil))
           ;; a fork we already hold may go on past what its types name
@@ -143,6 +155,10 @@
               (unless (or (record-owned-p f) (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids past keys)))) (setf whole nil))))
           (unless (read-all (lambda (keys) (apply #'read-missed-rest node bus d ids keys))) (setf whole nil))
           (when *cut-read* (setf whole nil))))
+      (when (and whole (set-exclusive-or flooders (getf state :flooders) :test #'string=))
+        (log! node "dispute ~a: more than we read published by ~:[nobody now~;~:*~{~a~^, ~}, whose arms count for nothing~]"
+              (subseq id-hex 0 8) (mapcar (lambda (p) (subseq p 0 8)) flooders)))
+      (when whole (setf (getf state :flooders) flooders))
       (cond (whole (when (getf state :waiting-since)
                      (log! node "dispute ~a: read whole from the relays, waited since ~a" (subseq id-hex 0 8) (when-said (getf state :waiting-since))))
                    (setf (getf state :whole-at) now (getf state :waiting-since) nil))
@@ -151,10 +167,15 @@
                      (subseq id-hex 0 8) (when-said (getf state :waiting-since)))))
       whole)))
 
+(defun flooder-p (node id-hex armer33)
+  "ARMER33 published more of ID-HEX's dispute than we read of one party (READ-DISPUTE)."
+  (and (member (bytes->hex (up:x-only armer33)) (getf (dispute-read-state node id-hex) :flooders) :test #'string=) t))
+
 (defun dispute-held (node id-hex)
-  "What a spend of ID-HEX's dispute is built from, as we hold it: who entered, every arm and every reveal."
+  "What a spend of ID-HEX's dispute is built from, as we hold it: who entered, every armer's latest arm that
+   counts (a member that arms anew each pass keeps nobody waiting) and every reveal."
   (list (length (dispute-forks node id-hex))
-        (mapcar (lambda (a) (list (first a) (sixth a))) (%all-arms node id-hex))
+        (mapcar (lambda (a) (list (first a) (sixth a))) (remove-if (lambda (a) (flooder-p node id-hex (first a))) (armers-of node id-hex)))
         (length (reveals-of node id-hex))))
 
 (defun need-dispute-read (node id-hex &key (age 0) proposing)
