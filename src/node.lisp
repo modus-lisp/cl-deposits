@@ -2888,8 +2888,8 @@
           (only (and (relay-blind-p node id-hex)
                      (let ((r (find-record node id-hex)))
                        (if (and r (not (record-fork-p r))) (lg:ledger-operator-key (record-ledger r)) :none)))))
-      (dolist (e events)
-        (let* ((u (w:event->update e)) (k (up:encode-update u)))
+      (dolist (u (w:events->updates events))
+        (let ((k (up:encode-update u)))
           (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
                      (authentic-memo-p u))
@@ -3292,17 +3292,13 @@
                                             "tip_sequence" tip)))))))
 
 (defun quorum-names-us-p (node id-hex)
-  "Cheap membership pre-check from the relay: the newest QuorumBegin (update
-   events carry the operation discriminant as their `t` tag) names the active
-   quorum.  NIL also when the relay has none."
-  (let* ((events (bus:bus-fetch (node-bus node)
-                                (flt:make-filter :kinds (list w:+kind-update+)
-                                                 :tags (list (cons "d" (list (subseq id-hex 0 16)))
-                                                             (cons "t" (list (princ-to-string (op:discriminant :quorum-begin)))))
-                                                 :limit 1)))
-         (u (and events (w:event->update (first events))))
-         (o (and u (op:decode-operation (up:update-message u)))))
-    (and o (member (node-pubkey node) (op:field o :quorum-members) :test #'equalp) t)))
+  "Cheap membership pre-check from the relay: some QuorumBegin under the ledger's tag names us
+   (update events carry the operation discriminant as their `t` tag).  Not the newest alone: that is
+   whatever anyone published last.  Who is a member is the replica's to say, once we have it."
+  (some (lambda (u)
+          (let ((o (ignore-errors (op:update-op u))))
+            (and o (member (node-pubkey node) (op:field o :quorum-members) :test #'equalp))))
+        (relay-updates-of-type node id-hex :quorum-begin)))
 
 (defvar *deferred-saves* nil "When a list, SAVE-RECORD queues the record here instead of writing.")
 (defvar *verify-on-load* (let ((v (uiop:getenv "CLD_VERIFY_ON_LOAD"))) (and v (plusp (length v)) (not (string= v "0"))))

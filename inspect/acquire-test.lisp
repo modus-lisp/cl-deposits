@@ -592,6 +592,38 @@
       (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) (w-id w))
       (check "and what follows it is cosigned too" (followers-agree-p w)))))
 
+;;; A DisputeEnter costs its signer nothing, and a winner's fork with one after its acquire never
+;;; counted as settled for that winner (regtest 0d3cffdf, its own, an old build's).
+(with-gate ("acquisition: another member's DisputeEnter on the winner's chain stops nobody following it")
+  (let* ((w (acquired-world "enters")) (out (add-outsider w 50)) (win (winner w)) (id (w-id w))
+         (bad (find-if-not (lambda (n) (or (eq n win) (eq n (first (w-nodes w))))) (w-nodes w)))
+         (others (remove bad (w-nodes w))))
+    (declare (ignorable out))
+    (flet ((attack (on reason)
+             (let ((u (up:make-signed-update
+                       :operator-id (nd:node-pubkey bad) :ledger-id (hx id) :seq (1+ (up:update-seq on))
+                       :prev-hash (up:chain-hash on) :block-height *height* :block-hash (w-block *height*)
+                       :message (op:encode-operation
+                                 (list :type :dispute-enter :last-valid-sequence (up:update-seq on) :reason reason
+                                       :disputed-ledger-hash (up:chain-hash on))))))
+               (up:sign-operator u (nd::node-priv bad))
+               (assert (up:authentic-p u))
+               (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair bad) u)))))
+      (let ((f (winner-fork w win)))
+        (attack (nd::tip f) "quorum_expired") (attack (nd::tip f) "fraud")
+        (attack (second (nd::record-history f)) "quorum_expired"))
+      (drive-all w 4)
+      (check "the winner is seated all the same" (settled-p w win))
+      (attack (nd::tip (base win w)) "quorum_expired") (attack (nd::tip (base win w)) "fraud")
+      (drive-all w 2)
+      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) id)
+      (let ((top (lg:ledger-chain-tip (nd:record-ledger (base win w)))))
+        (check "the others follow it, and cosign what comes next"
+               (every (lambda (n) (equalp (lg:ledger-chain-tip (nd:record-ledger (base n w))) top)) others))
+        (let ((late (add-outsider w 51 :advertise nil)))
+          (check "and so does one that reads it all from the relays"
+                 (equalp (lg:ledger-chain-tip (nd:record-ledger (nd::follow-ledger late id))) top)))))))
+
 (with-gate ("acquisition: an outsider finds the winner's fork on the relays when the request's history stops short of it")
   (let* ((w (acquired-world "deep")) (out (add-outsider w 50)) (win (winner w)))
     (let ((nd::+consent-history-limit+ 2))

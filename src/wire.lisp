@@ -16,7 +16,7 @@
            #:+kind-fraud-proof+ #:+kind-lottery-reveal+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event #:reveal-event #:reveal-message
            #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event #:manifest-json #:manifest-arms-of
            #:event-member #:event-d-tag
-           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag
+           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:events->updates #:ledger-tag
            #:request-event #:response-event #:advertisement-event
            #:event-action #:event-ledger-id #:event-request-id #:parse-json #:json
            #:jget #:json-object #:affected-deposit-ids #:hex-of #:even-y-privkey))
@@ -113,6 +113,12 @@ string is the key file's content)."
 (defun event->update (event)
   "Decode a Kind 9100 event's content; the caller verifies signatures."
   (up:decode-update (base64-decode (ev:event-content event))))
+
+(defun events->updates (events)
+  "The updates of EVENTS that are one.  Anyone can publish anything under a ledger's tag: one event
+   that did not decode made every read of the ledger signal, so no member consented to its winner's
+   quorum and no judge reached a verdict."
+  (loop for e in events for u = (ignore-errors (event->update e)) when u collect u))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Kinds 20101 / 20102
