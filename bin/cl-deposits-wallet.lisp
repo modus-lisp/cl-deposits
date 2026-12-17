@@ -2,9 +2,17 @@
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
-;;;;   env: CLD_RELAYS
+;;;;            invoice-proof INVOICE-FILE PROOF-FILE [PREIMAGE | -]   an invoice was paid and never credited: make the
+;;;;              proof (the preimage is read from stdin unless given; it is in PROOF-FILE, and is printed nowhere)
+;;;;            publish-proof PROOF-FILE TXID BLOCK-HASH               publish it, once its anchor is old enough
+;;;;   env: CLD_RELAYS, CLD_BITCOIN_CLI (publish-proof: e.g. "bitcoin-cli -signet"; no -txindex needed)
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(defun write-private (path text)
+  "TEXT in PATH, readable by its owner only."
+  (let ((fd (sb-posix:open path (logior sb-posix:o-creat sb-posix:o-wronly sb-posix:o-trunc) #o600)))
+    (sb-posix:fchmod fd #o600)
+    (with-open-stream (s (sb-sys:make-fd-stream fd :output t :external-format :utf-8 :buffering :full)) (write-string text s))))
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
@@ -42,7 +50,27 @@
                (cl-deposits.node:wallet-make-invoice wal ledger (funcall hx (first rest)) (parse-integer (second rest))
                                                      :description (third rest))
              (format t "~s~%" (list :bolt11 bolt11 :payment-hash (funcall hex hash)
-                                    :cosigned (and (cl-deposits.wire:jget res "cosign_signature") t)))))
+                                    :cosigned (and (cl-deposits.wire:jget res "cosign_signature") t)
+                                    ;; keep it: the evidence, if the payment is never credited (INVOICE-FILE)
+                                    :answer (cl-deposits.wire:json res)))))
+          ((string= action "invoice-proof")
+           (let* ((invoice (cl-deposits.wire:parse-json (uiop:read-file-string (first rest))))
+                  (given (if (member (third rest) '(nil "-") :test #'equal) (read-line) (third rest)))
+                  ;; the error does not say what was given
+                  (preimage (or (ignore-errors (let ((b (funcall hx (string-trim " " given)))) (and (= (length b) 32) b)))
+                                (error "a preimage is 64 hex digits"))))
+             (multiple-value-bind (proof script) (cl-deposits.node:wallet-invoice-proof wal ledger invoice preimage)
+               (write-private (second rest) (cl-deposits.wire:json (cl-deposits.fraud:proof->json proof)))
+               (format t "~s~%" (list :status :ok :proof-file (second rest)
+                                      ;; an OP_RETURN of these 36 bytes, sent from any Bitcoin wallet: bitcoin-cli's {"data": ...}
+                                      :anchor-data (funcall hex (subseq script 2)) :anchor-script (funcall hex script))))))
+          ((string= action "publish-proof")
+           (let* ((cli (or (env "CLD_BITCOIN_CLI") (error "no CLD_BITCOIN_CLI: this wallet cannot see whether the anchor is confirmed, and publishes nothing it has not seen")))
+                  (proof (or (ignore-errors (cl-deposits.fraud:json->proof (cl-deposits.wire:parse-json-strict (uiop:read-file-string (first rest)))))
+                             (error "~a is no proof" (first rest))))
+                  (now (cl-deposits.node:wallet-anchored-proof wal proof (cl-deposits.util:txid-bytes (second rest)) (cl-deposits.util:txid-bytes (third rest))
+                                                               (cl-deposits.daemon:bitcoin-cli-output-fn cli))))
+             (format t "~s~%" (list :status :ok :event (cl-deposits.node:wallet-publish-proof wal now)))))
           ((string= action "pay")
            (multiple-value-bind (ok pre err)
                (cl-deposits.node:wallet-pay-invoice wal ledger (funcall hx (first rest)) (second rest) (parse-integer (third rest))

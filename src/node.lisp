@@ -37,7 +37,7 @@
            #:node-chain-fn #:node-pledge-fn #:lottery-armers #:split-armers #:eligibility-floor-sats #:node-min-confs #:node-data-dir #:record-pinned #:height #:tip
            #:node-error #:request #:wallet #:make-wallet #:wallet-pubkey #:wallet-request
            #:wallet-open-deposit #:wallet-balance #:wallet-transfer #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
-           #:wallet-make-invoice #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
+           #:wallet-make-invoice #:wallet-invoice-proof #:wallet-anchored-proof #:wallet-publish-proof #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
            #:rotate-vault #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
            #:node-broadcasts #:broadcast-fraud #:record-fork-p #:record-preimage #:record-lottery #:record-confiscation
@@ -6885,6 +6885,83 @@
               (unless (ignore-errors (schnorr:schnorr-verify (up:x-only pk) (ln:invoice-cosign-digest terms operator signature hash) sig))
                 (refuse "its cosignature does not verify"))
               t))))))
+
+;;; A payment by Lightning the operator never credited (DEP-06 §Uncredited Lightning payments).  Whoever paid
+;;; hands over the preimage.  It is in the proof and nowhere else: no error here says it.
+
+(defun accused-chain (wal ledger-id-hex)
+  "The ledger's verified updates, oldest first, read afresh; fails when there are none."
+  (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex :refresh t)
+    (declare (ignore responders))
+    (unless ledger (fail "ledger ~a is UNVERIFIED (~a): its operator is not accused of anything" (subseq ledger-id-hex 0 16) why))
+    (sort (copy-list chain) #'< :key #'up:update-seq)))
+
+(defun latest-by (chain operator33)
+  (or (find operator33 chain :key #'up:update-operator-id :test #'equalp :from-end t) (fail "the accused signed nothing on this ledger")))
+
+(defun with-evidence (proof &rest terms)
+  (let ((p (copy-list proof)))
+    (setf (getf p :evidence) (append terms (apply #'alexandria:remove-from-plist (getf p :evidence) (loop for (k) on terms by #'cddr collect k))))
+    p))
+
+(defun wallet-invoice-proof (wal ledger-id-hex invoice preimage)
+  "The proof that the payment of INVOICE, a make_invoice answer, was never credited, but for what dates the
+   payment.  Fails when no member would take it, whatever dates it.  Second value: the script of the Bitcoin
+   output that dates it once it is in a block (FR:ANCHOR-SPK)."
+  (let* ((chain (accused-chain wal ledger-id-hex))
+         (accused (or (find-if (lambda (k) (ignore-errors (invoice-terms-digest ledger-id-hex invoice k)))
+                               (remove-duplicates (mapcar #'up:update-operator-id chain) :test #'equalp))
+                      (fail "nobody who operated this ledger signed that invoice")))
+         (proof (list :type :uncredited-lightning-payment :accused (bytes->hex accused) :ledger-id ledger-id-hex
+                      :evidence (list :invoice (w:jget invoice "invoice") :payment-hash (w:jget invoice "payment_hash")
+                                      :deposit-id (hex->bytes (w:jget invoice "deposit_id")) :amount-msat (w:jget invoice "amount_msat")
+                                      :cosigner-pubkey (w:jget invoice "cosigner_pubkey") :cosigner-ledger-hash (w:jget invoice "cosigner_ledger_hash")
+                                      :cosign-signature (w:jget invoice "cosign_signature") :preimage (bytes->hex preimage)
+                                      :proof-sequence (up:update-seq (latest-by chain accused)) :operator-signature (w:jget invoice "operator_signature")))))
+    (let ((why (why-no-proof proof chain))) (when why (fail "no proof: ~a" why)))
+    (values proof (fr:anchor-spk (fr:anchor-root (fr:proof-hash proof) '())))))
+
+(defun why-no-proof (proof chain)
+  "Why PROOF convicts nobody whatever dates it, or NIL: judged with an anchor nobody has read, all it may lack is
+   the reading."
+  (multiple-value-bind (ok why unknown)
+      (fr:verify-uncredited-lightning (with-evidence proof :anchor-txid (make-string 64 :initial-element #\0) :anchor-vout 0
+                                                           :anchor-block-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+                                      chain)
+    (and (not ok) (not unknown) why)))
+
+(defun wallet-anchored-proof (wal proof txid block-hash output-in-block)
+  "PROOF with its anchor, an output of TXID in the block BLOCK-HASH (internal byte order) of the chain that
+   OUTPUT-IN-BLOCK reads (FR:NO-CHAIN-VIEW's contract), citing the accused's latest update, if that proves it now:
+   judged here as every member judges it.  Fails otherwise, saying what it waits for."
+  (let* ((chain (accused-chain wal (getf proof :ledger-id))) (spk (fr:anchor-spk (fr:anchor-root (fr:proof-hash proof) '())))
+         (cites (latest-by chain (hex->bytes (getf proof :accused)))) (proof (with-evidence proof :proof-sequence (up:update-seq cites)))
+         (why (why-no-proof proof chain)))
+    (when why (fail "no proof: ~a" why))
+    (multiple-value-bind (vout height)
+        (loop for vout from 0
+              do (multiple-value-bind (answer a script) (funcall output-in-block txid vout block-hash)
+                   (ecase answer
+                     (:paid (when (equalp script spk) (return (values vout a))))
+                     (:absent (if (zerop vout)
+                                  (fail "that transaction is not in that block")
+                                  (fail "that transaction has no output with this proof's anchor")))
+                     (:no-block (fail "not yet: that block is not on our chain, whose tip is ~a" a))
+                     (:unread (fail "our bitcoin node did not say whether the anchor is confirmed: ~a" a)))))
+      (let ((window (fr::credit-terms (fr::governing-service-response-blocks chain (up:update-seq cites)) fr::+anchor-depth+))
+            (proof (with-evidence proof :anchor-txid (bytes->hex txid) :anchor-vout vout :anchor-block-hash block-hash)))
+        (when (< (up:update-block-height cites) (+ height window))
+          (fail "not yet: the anchor is in block ~a, and the operator has ~a blocks from there.  Its latest update is at block ~a; the proof needs one of block ~a or later"
+                height window (up:update-block-height cites) (+ height window)))
+        (multiple-value-bind (ok why) (fr:verify-uncredited-lightning proof chain output-in-block)
+          (unless ok (fail "no proof: ~a" why)))
+        proof))))
+
+(defun wallet-publish-proof (wal proof)
+  "Publish PROOF for the ledger's members to judge; returns the event's id."
+  (let ((event (w:fraud-event (wallet-keypair wal) (getf proof :ledger-id) (getf proof :accused) (fr:broadcast->json proof))))
+    (bus:bus-publish (wallet-bus wal) event)
+    (ev:event-id event)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Disputes (DEP-06): forks, arming, confiscation, reveal, claim
