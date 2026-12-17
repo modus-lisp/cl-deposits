@@ -79,7 +79,9 @@
     (declare (ignore a))
     (destructuring-bind (b c d) ms
       (let ((*height* (+ *height* 104)))
-        (fp-enter d id low) (fp-enter b id tip) (fp-enter c id tip)
+        ;; D had not armed yet.  With an arm its appended entry is at the sequence its new one gets, where the
+        ;; lower hash counts (DEP-03 "The dispute"), and with more arms past it, where the old one always does.
+        (nd::enter-dispute d (fp-base d id) low :reason "quorum_expired") (fp-enter b id tip) (fp-enter c id tip)
         (let ((old (fp-fork d id)))
           (nd::commit-update d old (nd::new-update d old (nd::punitive-enter-op tip "quorum_expired" nil nil nil nil)))
           (check-equal "its entry names the tip, its fork starts low" (list (nd::dispute-fork-point-of old) (nd::fork-starts-at old)) (list tip low))
@@ -91,7 +93,7 @@
           (check-equal "and all three may win" (length (nd::armers-of (nd::dispute-in-force m id) id)) 3))))))
 
 (with-gate ("DEP-03 where a dispute starts: an outrun member is given time to enter again, twice at most")
-  (let ((dir (uiop:ensure-directory-pathname (format nil "~afp-~a/" (uiop:temporary-directory) (random (expt 2 60))))))
+  (let ((dir (uiop:ensure-directory-pathname (format nil "~afp-~a-~a/" (uiop:temporary-directory) (sb-posix:getpid) (random (expt 2 60))))))
    (ensure-directories-exist dir)
    (unwind-protect
     (multiple-value-bind (ms id a low tip) (fp-world "genesis:fp3" :data-dir dir)
