@@ -68,6 +68,8 @@
   (with-gate ("proofs of two old faults, sent in turn, draw one DisputeEnter; a new fault draws another")
     (multiple-value-bind (w a ms seqs) (rp-world "in-turn")
       (let* ((m (second ms)) (one (rp-proof w a (first seqs) 1)) (two (rp-proof w a (second seqs) 1)))
+        ;; the others would judge the proof its DisputeEnter carries and enter too, and nobody cosign for the operator
+        (dolist (other (remove m ms)) (setf (getf (nd::node-adversary other) :ignore-fraud) t))
         (dotimes (i 4) (rp-send w m two) (rp-send w m one))
         (check-equal "in turn: one entry, one arm" (rp-counts w m) '(1 1))
         (let ((m (w-restart w m (gen-priv w 2))))
