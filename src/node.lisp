@@ -155,6 +155,8 @@
   data-dir
   (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
   (readings (make-hash-table :test #'equalp))   ; under INBOX-LOCK: ledgers read for who asked (SOURCE-CHAINS-SOON)
+  (proof-readings (make-hash-table :test #'equalp))   ; the same for what the worker judges, which names whatever its sender likes
+  (consents-aside '()) (consent-threads 0)   ; under INBOX-LOCK too: consent requests that wait for what they name to be read (CONSENT-ASIDE)
   (slow-proofs '()) (slow-now nil)   ; under INBOX-LOCK too: the proofs whose source's ledger is to be read beside the worker (READ-ASIDE), and the one whose is
   (judging-rest 0) (rejudging 0)   ; under INBOX-LOCK too: the internal real time before which the worker judges no proof; parked proofs it has yet to judge again
   (fraud-unread nil)   ; (since . until): what of those REREAD-DROPPED-PROOFS has yet to read
@@ -3900,7 +3902,47 @@
 
 (defun too-many-joins () (fail "not now: we joined as many new quorums as we do in a day; ask again in ~a blocks" +consent-window+))
 
+;;; What a consent request has us read is named by whoever sends it: a ledger of 10,000 updates took the worker half
+;;; a minute, and it answers all the others.  So there it is read beside it, and then the request is taken up again;
+;;; the asker waits +CONSENT-TIMEOUT+.
+(defvar *consent-fetched* 0 "How many times the relays were read for the request the worker is at.")
+(defparameter *consent-fetches* 3)
+(defparameter *consents-aside* 2 "Ledgers read at once for consent requests.")
+(defparameter *consents-waiting* 32)
+
+(defun consent-fetch (node may-fetch fn)
+  "FN's value, which reads the relays for a consent request; on the worker it is called in another thread, and this does not return."
+  (cond ((not (eq (bt:current-thread) (node-worker node))) (funcall may-fetch) (funcall fn))
+        ((< *consent-fetched* *consent-fetches*)
+         (when (zerop *consent-fetched*) (funcall may-fetch))
+         (throw 'consent-aside fn))
+        (t (fail "not yet: what the relays give us of the ledger does not reach that far; retry"))))
+
 (defun handle-consent (node event params)
+  (let ((fn (catch 'consent-aside (return-from handle-consent (%handle-consent node event params)))))
+    (unless (consent-aside node event params fn *consent-fetched*)
+      (respond node event nil :error "not yet: we read other ledgers for such requests; retry"))))
+
+(defun consent-aside (node event params fn fetched)
+  "Call FN beside the worker, at most *CONSENTS-ASIDE* at once, and have the worker take the request up again then.  NIL: no room."
+  (bt:with-lock-held ((node-inbox-lock node))
+    (when (>= (length (node-consents-aside node)) *consents-waiting*) (return-from consent-aside nil))
+    (setf (node-consents-aside node) (append (node-consents-aside node) (list (list event params fn fetched))))
+    (when (< (node-consent-threads node) *consents-aside*)
+      (incf (node-consent-threads node))
+      (bt:make-thread
+       (lambda ()
+         (loop
+           (destructuring-bind (&optional event params fn fetched)
+               (bt:with-lock-held ((node-inbox-lock node))
+                 (or (pop (node-consents-aside node)) (progn (decf (node-consent-threads node)) nil)))
+             (unless fn (return))
+             (let ((read (handler-case (progn (funcall fn) t) (error (e) (log! node "for a consent request: ~a" e) nil))))
+               (enqueue node (lambda () (let ((*consent-fetched* (if read (1+ fetched) *consent-fetches*))) (handle-consent node event params))))))))
+       :name "cld-consent-reading")))
+  t)
+
+(defun %handle-consent (node event params)
   ;; For us if the l tag names a ledger we operate (the reference's addressing),
   ;; or the p tag names our key.
   (let* ((to (ev:first-tag-value event "p"))
@@ -3908,25 +3950,26 @@
          (ours (and l (find-record node l))))
     (unless (or (and ours (record-owned-p ours))
                 (and to (string= to (k:public-hex (node-keypair node)))))
-      (return-from handle-consent nil))
+      (return-from %handle-consent nil))
     (when (and ours (record-owned-p ours)) (setf (node-member-ledger-hex node) l)))
   (let* ((their-id (w:jget params "operator_ledger_id"))
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
-    (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    (unless (own-ledger node) (return-from %handle-consent (respond node event nil :error "no ledger of our own")))
     ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
     ;; write for askers is bounded.  Anyone's word would use that up in others' names.
     (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
-      (return-from handle-consent (respond node event nil :error "consent_request is for the operator it names")))
+      (return-from %handle-consent (respond node event nil :error "consent_request is for the operator it names")))
     ;; Before we hold and store a ledger for an asker we would refuse.
     (unless (find-record node their-id)
       (when (eq (consent-asked node operator their-id (+ (known-height node) 4320) history) :refuse)
-        (return-from handle-consent
+        (return-from %handle-consent
           (respond node event nil :error (handler-case (too-many-joins) (error (e) (princ-to-string e)))))))
     (promote-acquired node their-id)
     (handler-case
        (call-with-consent-fetch node their-id (lambda (may-fetch)
-        (let* ((genesis-operator (if history (up:update-operator-id (first history)) operator))
+        (let* ((fetch (lambda (fn) (consent-fetch node may-fetch fn)))
+               (genesis-operator (if history (up:update-operator-id (first history)) operator))
                (known (find-record node their-id))
                ;; Forked when the requester is not the operator of our replica: a custodian
                ;; after DisputeAcquire, whose history (a prefix from genesis, or none for a
@@ -3951,7 +3994,7 @@
                                  (accept-update node b u))
                                (setf (gethash their-id (node-ledgers node)) b)
                                b)
-                             (progn (funcall may-fetch) (follow-ledger node their-id)))))
+                             (funcall fetch (lambda () (follow-ledger node their-id))))))
                (rec (cond ((not forked) base)
                           ;; A dispute winner re-establishing on its fork: find or build the fork.
                           ((find-fork node their-id operator))
@@ -3961,9 +4004,9 @@
                           ;; sends at most a few dozen updates): the relays hold the fork.
                           ;; First past every custody change that binds: it may have taken the ledger
                           ;; from a custodian we never followed.
-                          ((progn (funcall may-fetch)
-                                  (ignore-errors (adopt-custodian node base))
-                                  (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator))))
+                          ((funcall fetch (lambda ()
+                                            (ignore-errors (adopt-custodian node base))
+                                            (if (equalp (lg:ledger-operator-key (record-ledger base)) operator) base (fork-from-relays node base operator)))))
                           ((not div) (fail "not yet: no replica of ~a's fork of ~a; retry once it reaches us"
                                            (subseq (bytes->hex operator) 0 8) (subseq their-id 0 8)))
                           (t (make-fork node base (1- (up:update-seq (nth div history))) operator)))))
@@ -3975,7 +4018,7 @@
           ;; the operator from a stale copy refused every consent the custodian asked for.
           (let ((want (w:jget params "ledger_sequence")))
             (when (and (integerp want) (> want (lg:ledger-sequence (record-ledger rec))))
-              (funcall may-fetch) (catch-up-to node rec want))
+              (funcall fetch (lambda () (catch-up-to node rec want))))
             (unless (equalp (lg:ledger-operator-key (record-ledger rec)) operator)
               (if (and (integerp want) (< (lg:ledger-sequence (record-ledger rec)) want))
                   (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
@@ -5004,6 +5047,8 @@
   "Past that it is read again, and what was read before serves meanwhile if it is no older than this: longer than
    from one block to the next, when an accused receiver asks its members again.")
 (defparameter *readings-at-once* 4)
+(defparameter *proof-readings-at-once* 2 "Of the ledgers that fraud proofs name.  Anyone sends those: they take no place, and push nothing out, of what we read for ourselves.")
+(defparameter *worker-reading-wait* 1/2 "Instead of *READING-WAIT* on the worker, which answers consent requests.")
 (defparameter *readings-kept* 16)
 (defstruct reading under-way done took chains)   ; UNDER-WAY, since when; DONE; TOOK: internal real time
 
@@ -5013,7 +5058,9 @@
 
 (defun source-chains-soon (node id-hex carried)
   "SOURCE-CHAINS, or a \"not yet\" (CHAIN-UNREAD) while they are being read in a thread of their own."
-  (let* ((key (list* id-hex (mapcar #'up:chain-hash carried))) (h (node-readings node)) (second internal-time-units-per-second) (mine nil))
+  (let* ((key (list* id-hex (mapcar #'up:chain-hash carried))) (h (if *on-the-worker* (node-proof-readings node) (node-readings node)))
+         (wait (* (if *on-the-worker* (min *worker-reading-wait* *reading-wait*) *reading-wait*) internal-time-units-per-second))
+         (at-once (if *on-the-worker* *proof-readings-at-once* *readings-at-once*)) (second internal-time-units-per-second) (mine nil))
     (labels ((locked (fn) (bt:with-lock-held ((node-inbox-lock node)) (funcall fn)))
              (age (r) (- (get-internal-real-time) (reading-done r)))
              (fresh () (locked (lambda () (let ((r (gethash key h))) (and r (reading-done r) (< (age r) (* *reading-rest* (reading-took r))) r)))))
@@ -5021,7 +5068,7 @@
                (locked (lambda ()
                          (let ((r (gethash key h)))
                            (unless (or (and r (reading-under-way r))
-                                       (>= (loop for x being the hash-values of h count (reading-under-way x)) *readings-at-once*))
+                                       (>= (loop for x being the hash-values of h count (reading-under-way x)) at-once))
                              (when (and (null r) (>= (hash-table-count h) *readings-kept*))
                                (let ((old nil))
                                  (maphash (lambda (k x) (unless (or (reading-under-way x) (and old (>= (or (reading-done x) 0) (cdr old))))
@@ -5047,7 +5094,7 @@
       ;; Waited for from when the reading began: however many ask, one after the other, a ledger costs them this once.
       (let* ((r (or mine (locked (lambda () (gethash key h))))) (since (and r (reading-under-way r))))
         (when since
-          (loop while (and (reading-under-way r) (< (- (get-internal-real-time) since) (* *reading-wait* second))) do (sleep 0.01))
+          (loop while (and (reading-under-way r) (< (- (get-internal-real-time) since) wait)) do (sleep 0.01))
           (when (and (not (reading-under-way r)) (reading-done r) (>= (reading-done r) since))
             (return-from source-chains-soon (reading-chains r))))
         (if (and r (reading-done r) (< (age r) (* *reading-stands* second)))

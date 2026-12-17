@@ -368,6 +368,81 @@
           (setf nd::*reading-wait* wait)
           (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))
 
+(defun answers-heard (w)
+  "A function of an event id: the response to it that went over W's bus from now on, or NIL.  (The bus keeps none.)"
+  (let ((heard (make-hash-table :test #'equal :synchronized t)))
+    (bus:bus-subscribe (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-response+))
+                       (lambda (e) (setf (gethash (cl-nostr.event:first-tag-value e "e") heard) e)))
+    (lambda (id) (values (gethash id heard)))))
+
+;; Anybody sends a false proof that an operator signed a theft of a ledger's vault, and names any ledger; or asks, as
+;; an operator, for our consent on one.  The worker, which answers every consent request, read it whole: one of 10,000
+;; updates took half a minute, and there is no end of such messages.
+(with-gate ("consent requests are answered under a stream of messages that name long ledgers")
+  (dolist (what '(:false-proofs :consent-requests))
+    (multiple-value-bind (w a ms la) (offer-world (format nil "s3-stream-~(~a~)" what))
+      (let* ((m (first ms)) (own (nd:record-id-hex (nd::own-ledger m))) (named 0) (reads 0) (stop nil) (worker nil) (sender nil) (slowest 0) (late 0) (consents 0) (answered (answers-heard w))
+             (stranger (tk 987654321987654321)) (key (w:nostr-keypair (w:even-y-privkey stranger)))
+             (tx (u:bytes->hex (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :outputs (list (btx:make-txout :value 0 :script (hx "6a")))
+                                                              :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx "77")) :prev-index 0 :script (hx "") :sequence 0)))))))
+        (sb-int:encapsulate 'nd::ledger-updates-from-relays 'test
+                            (lambda (f node id &rest args) (when (search "fa15e" id) (incf reads) (sleep 8)) (apply f node id args)))
+        (unwind-protect
+             (flet ((asks (key ledger operator)
+                      (w:request-event key own "consent_request" (w:json-object "operator_ledger_id" ledger "operator_pubkey" operator "n" (random 1000000000)))))
+               (setf worker (bt:make-thread (lambda () (nd::worker-loop m))) (nd::node-worker m) worker
+                     sender (bt:make-thread
+                             (lambda ()
+                               (loop until stop
+                                     do (let ((id (format nil "fa15e~59,'0x" (incf named))))
+                                          (if (eq what :false-proofs)
+                                              (let ((proof (list :type :unauthorized-vault-spend :accused (nd:node-pubkey-hex a) :ledger-id (nd:record-id-hex la)
+                                                                 :evidence (list :spent-ledger-id id :governing-quorumbegin-seq 1
+                                                                                 :spend-block-hash (w-block 5) :prevouts '() :spend-tx-hex tx))))
+                                                (nd::enqueue-proof m (lambda () (nd::dispatch-fraud m proof))))
+                                              (bus:bus-publish (w-bus w) (asks key id (u:bytes->hex (up:compressed-pubkey (w:even-y-privkey stranger)))))))
+                                        (sleep 0.1)))))
+               (sleep 1)
+               (dotimes (i 12)
+                 (let ((event (asks (nd::node-keypair a) (w-id w) (nd:node-pubkey-hex a))) (from (get-internal-real-time)))
+                   (bus:bus-publish (w-bus w) event)
+                   (loop repeat 1000 until (funcall answered (cl-nostr.event:event-id event)) do (sleep 0.01))
+                   (let ((took (/ (- (get-internal-real-time) from) internal-time-units-per-second)))
+                     (setf slowest (max slowest took))
+                     (when (> took 4) (incf late)))
+                   (let ((e (funcall answered (cl-nostr.event:event-id event))))
+                     (when (and e (search "CONSENT_GRANTED" (cl-nostr.event:event-content e))) (incf consents))))
+                 (sleep 0.5))
+               (check (format nil "~(~a~): the ledgers they name are read meanwhile" what) (>= reads 2) (list named reads))
+               (check (format nil "~(~a~): every request of an operator of ours is answered within 4 s" what) (zerop late) (list late (float slowest)))
+               (check-equal (format nil "~(~a~): and with a consent" what) consents 12)
+               (check-equal "what we read for ourselves keeps its places" (hash-table-count (nd::node-readings m)) 0))
+          (setf stop t)
+          (when sender (ignore-errors (bt:join-thread sender)))
+          (setf (nd::node-worker m) nil)
+          (when worker (ignore-errors (bt:destroy-thread worker)))
+          (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))
+
+;; Such a request is taken up again once the ledger is read, and the operator gets its consent.
+(with-gate ("an operator whose long ledger we do not hold gets our consent")
+  (multiple-value-bind (w a ms la) (offer-world "s3-consent-long")
+    (declare (ignore ms))
+    (let* ((o (w-node w (gen-priv w 60))) (own (nd:record-id-hex (nd:open-ledger o :reserves-id "genesis:o"))) (worker nil) (answered (answers-heard w))
+           (event (w:request-event (nd::node-keypair a) own "consent_request"
+                                   (w:json-object "operator_ledger_id" (w-id w) "operator_pubkey" (nd:node-pubkey-hex a) "ledger_sequence" (lg:ledger-sequence (nd:record-ledger la))))))
+      (reading-takes (list (w-id w)) (lambda () (sleep 3)))
+      (unwind-protect
+           (progn (setf worker (bt:make-thread (lambda () (nd::worker-loop o))) (nd::node-worker o) worker)
+                  (bus:bus-publish (w-bus w) event)
+                  (let ((answer (loop repeat 1500
+                                      thereis (funcall answered (cl-nostr.event:event-id event))
+                                      do (sleep 0.01))))
+                    (check "it answers" answer)
+                    (check "and consents" (and answer (search "CONSENT_GRANTED" (cl-nostr.event:event-content answer))) (and answer (cl-nostr.event:event-content answer)))))
+        (setf (nd::node-worker o) nil)
+        (when worker (ignore-errors (bt:destroy-thread worker)))
+        (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test)))))
+
 (with-gate ("an arm waits for a long source, and not past its window")
   ;; The operator about to be disputed picked the ledger its accept names.
   (dolist (late '(nil t))
