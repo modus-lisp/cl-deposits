@@ -131,7 +131,8 @@ when checking a disclosed PTLC secret against its point)."
 (defun decode-update (bytes)
   "One encoding per update: a zero block_height or block_hash is omitted, never
    written (both are signed as zero when absent), and the retired single-cosig
-   tags are refused."
+   tags are refused.  So is the sequence 2^64 - 1, which nothing can follow (DEP-02,
+   vector sequence_bounds.json)."
   (let* ((a (tlv:decode bytes))
          (f (lambda (type) (tlv:field a type)))
          (cosigs (funcall f +t-cosignatures+))
@@ -146,7 +147,9 @@ when checking a disclosed PTLC secret against its point)."
     (make-signed-update
      :operator-id (%expect (funcall f +t-operator-id+) 33 "operator_id")
      :ledger-id (%expect (funcall f +t-ledger-id+) 32 "ledger_id")
-     :seq (be->int (%expect (funcall f +t-seq+) 8 "sequence_number"))
+     :seq (let ((seq (be->int (%expect (funcall f +t-seq+) 8 "sequence_number"))))
+            (when (= seq #xffffffffffffffff) (error 'tlv:tlv-error :detail "sequence_number 2^64 - 1 is no sequence"))
+            seq)
      :prev-hash (%expect (funcall f +t-prev-hash+) 32 "previous_hash")
      :message (or (funcall f +t-message+) (error 'tlv:tlv-error :detail "no message"))
      :block-height (if height (be->int height) 0)

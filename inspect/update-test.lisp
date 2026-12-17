@@ -105,6 +105,14 @@
     (check "threshold enforced" (not (up:verify-cosignatures u :threshold 3)))
     (check "quorum membership enforced" (not (up:verify-cosignatures u :quorum (list (up:update-operator-id u)))))))
 
+(with-gate ("signed-update: the highest sequence, against the shared vector")
+  (let ((cases (w:jget (w:parse-json (uiop:read-file-string (vector-path "sequence_bounds.json"))) "cases")))
+    (check-equal "cases" (length cases) 4)
+    (loop for c across cases
+          for u = (handler-case (up:decode-update (hx (w:jget c "update"))) (cl-deposits.tlv:tlv-error () nil))
+          do (check-equal (w:jget c "name") (and u (up:verify-operator-signature u) (princ-to-string (up:update-seq u)))
+                          (and (eq t (w:jget c "decodes")) (w:jget c "sequence_number"))))))
+
 (with-gate ("signed-update: one encoding per update")
   (let* ((u (vector-update))
          (fields (tlv:decode (up:encode-update u)))
