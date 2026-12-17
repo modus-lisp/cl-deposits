@@ -1024,8 +1024,8 @@ Open: an answer that only a relay now gone has is not seen, and a judge does not
 A ledger's witness is a list of byte strings; the two programs bound them to a descriptor's obligations each in its
 own way. cl put every 64-byte item under every key and then found the last one under each of them, so no
 descriptor that needs two signatures could be satisfied. One honest spend from an `and(pk(A),pk(B))` deposit, on a
-ledger run by deposits-rust, made every cl member dispute it: a third of a quorum is enough to take an honest
-operator's collateral, and any depositor can open such a deposit. A release condition was looked for as text in
+ledger run by deposits-rust, made every cl member dispute it, and a lost dispute takes the honest
+operator's collateral. Any depositor can open such a deposit. A release condition was looked for as text in
 cl (`sha256(` or `pointlock(` anywhere), so `pk(bob)` could never release a transfer, and
 `and(pk(bob),sha256(H))` was released without Bob.
 
