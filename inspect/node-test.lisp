@@ -4652,7 +4652,7 @@
                                   ;; a member's dispute opens a fork beside the base
                                   (and (nd::find-fork d id (up:update-operator-id u)) t))
                               (and (gethash "accepted" c) t))))
-      (check-equal "update_acceptance: every case read" n 22))
+      (check-equal "update_acceptance: every case read" n 25))
     ;; and by what a reader that holds no replica asks (a fork's own chain is read only so)
     (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
       (loop for c across (gethash "cases" v)

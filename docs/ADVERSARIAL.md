@@ -726,6 +726,32 @@ on a relay) and `a_batch_inside_a_batch_is_refused_at_any_depth` (`tlv_codec.rs`
 | A membership the relays could not tell is remembered as "not ours" for six hours | fixed here | `refollow-if-member`: an error is no answer |
 | An event tagged with one ledger and signed for another | have | The id inside the signed update decides; same gates |
 
+### What a stranger's bytes do to a decoder (2026-12-16; branch `decoder-fuzz`)
+
+Both nodes were sent what anyone can publish, whole and mutated, and both decoders the same mutated
+operations and updates (`inspect/decoder-fuzz-test.lisp`, `stranger_fuzz.rs`, `decoder_diff.rs`).
+
+| Finding | Status | Notes |
+|---|---|---|
+| **An update its quorum cosigned split a ledger: one implementation read its operation, the other did not** | **fixed, both; DEP-02 §Reading a record; shared vectors `record_forms`, `update_acceptance`** | Shown on live replicas of the code before it: with an unknown even type, deposits-rust followed and cl stayed behind for good; with a member's key that is no point, the other way round. Rust took 604 of 40,308 mutated inputs that cl refused, cl 471 that Rust refused: unknown even types, required fields read as a default, bytes after a witness or cut from a list, bools of 2, a key in 65 bytes (Rust); keys that are no point, part of a replacement collateral, a cut `rotation_rungs` or splice outpoint, oversized witnesses (cl). One rule now, and no difference but two kinds settled on `signed-invoices` (text that is not UTF-8, a cut TLV 276). All 329,718 updates recorded on regtest and 8,966,415 on signet still decode in deposits-rust, to the same result |
+| **An exit could be cancelled in one implementation only** | **fixed, Rust; same vector** | An `ExitRequest`'s id is the hash of its bytes. deposits-rust hashed what it wrote back, without the unknown odd records it skips. The same for a `DormancyNotice`'s id, which Rust itself also took from the original bytes elsewhere |
+| **One direct message, or one tag, from anyone ended a node** (deposits-rust) | **fixed; tests fail on the old code** | Strings cut at a byte position (`&s[..n]`) panic inside a character. No node reads direct messages any more. 716 more cuts, none of them shown to be reachable, go to a safe one by a script run on the release candidate last |
+| A completion script cut short after `sha256(` ended its handler (deposits-rust) | **fixed; test** | The slice began past its own end |
+| **Challenge answers over 70 kB were dropped without a word** (deposits-rust) | **fixed; tests** | The relay library's own limit on what it receives. 23 recorded answers were larger, up to 98 kB, all about one regtest spend (20440037 of 6d6fc65f), over which no accusation was made. Read up to 8 MiB now. Answers are sent in pieces, halved when a relay refuses the size, and an update no relay takes is reported. **Left:** the clients of the bridge, the HTLC agent, the wallet and `node_cli` keep the library's limit |
+| **Many cosignatures beside a long message cost a hash of the message each** | **fixed, both; tests** | 300 beside a 4 MB message took 11.9 s in deposits-rust; one hash is 38 ms. The count (7) and the keys are checked first |
+| A cosignature where no quorum is seated was taken | **fixed, both; DEP-05 §"Only the quorum's", shared vector** | Before the first quorum and on a member's fork. None is on record in 9.3 million updates |
+| Anyone can add cosignatures to a genuine update and publish the copy | **have, both (gates)** | The operator signs how many there are and each, so the copy is nobody's: seen first, live or in the relay's history, it keeps nothing out, is not stored and accuses nobody |
+| **A fork's update numbered 2^63 filled the heap** (cl) | **fixed (gate)** | Catch-up listed every sequence up to what the update said its number was. Windows of 200 |
+| A number of 200,000 digits, or a long descriptor, held a worker for seconds (cl) | **fixed (gate)** | Quadratic reading |
+| A refused `DisputeEnter` left an empty fork in our table (cl) | **fixed (gate)** | |
+| **A seated member could fill our memory and disk with its own dispute fork** (cl) | **fixed (gate that fails on the old code)** | 512 updates were held aside for it whatever their size, up to 4 MB each, and the file rewritten whole for every one. Each disputant of a ledger may now bring 1 MiB at once and 256 KiB a minute from then on; the rest is read from the relays as that grows back. The longest fork on record is 231 kB in all, 26 kB in a minute. A judge reads without this bound: with it, an accused could keep every verdict at "cannot tell". deposits-rust does not hold other members' forks |
+| A walk of the relay held all it read, strangers' updates of 4 MB included (deposits-rust) | **bounded (test)** | 256 MiB of updates over 16 KiB, the largest left out first; the longest on record is 12,944 bytes. Smaller ones are not bounded: the heaviest ledger on record takes 1.8 GiB of them |
+| **A stranger's junk, dated last, keeps a cl node from reading a ledger** | **open; seen with a real relay** | 350 MB under a ledger's tag, in 390 events: each whole read ran out of its 5 s with 66 to 185 of them, and never came to what is older. Reads must go page by page (`dispute-catch-up`, then `ledger-updates-from-relays`) |
+| An even TLV type in an update's envelope | **fixed, both; `record_forms`** | Both skipped it; nobody signs it |
+
+**The comparison of the two decoders** is to be kept, with a fixed seed, and run after any change to a decoder.
+**Only read, not tried:** the hub's cuts of key tails.
+
 ## Infrastructure attacks
 
 | Attack | Status | Notes |

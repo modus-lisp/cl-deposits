@@ -6410,7 +6410,8 @@
   "Why UPDATE may not come next on LEDGER, whose last update AFTER (an operator key, NIL before the
    genesis) wrote; or NIL.  As ACCEPT-UPDATE judges an update on arrival; the caller has checked
    that it is authentic."
-  (let* ((op (op:decode-operation (up:update-message update)))
+  (let* ((op (handler-case (op:decode-operation (up:update-message update))
+               (error (e) (return-from chain-may-follow (format nil "no operation: ~a" e)))))
          (type (op:operation-type op)) (by (up:update-operator-id update))
          (normal (eq (lg:ledger-dispute-state ledger) :normal)))
     (or (unless (cond ((eq type :ledger-open) (equalp by (op:field op :operator-id)))
