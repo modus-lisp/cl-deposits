@@ -5,20 +5,11 @@
 (in-package #:cl-deposits.test)
 (load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
-(defun fork-of-ours (w m) (nd:find-fork m (w-id w) (nd:node-pubkey m)))
-(defun send-proof (ms p) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
-(defun made-up-offer (w a signer address)
-  "An offer of A's that A never made, with SIGNER's (a private key's) cosignature and ADDRESS."
-  (let* ((desc (nd::wallet-descriptor (w-wallet w))) (oid (u:sha256 (hx "01"))) (mlh (u:sha256 (hx "02"))) (key (w:even-y-privkey signer))
-         (sig (secp:schnorr-sign key (lg:offer-cosign-digest (w-id w) oid (op:deposit-id desc) (nd:node-pubkey a) address 1500 mlh) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))))
-    (w:json-object "offer_id" (u:bytes->hex oid) "deposit_id" (u:bytes->hex (op:deposit-id desc)) "operator_id" (nd:node-pubkey-hex a)
-                   "funding_address" address "deadline_block" 1500 "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey key))
-                   "cosigner_ledger_hash" (u:bytes->hex mlh) "cosign_signature" (u:bytes->hex sig))))
-
 (with-gate ("nobody outside the quorum, and nothing the chain does not hold, frames an honest operator")
   (multiple-value-bind (w a ms la) (offer-world "framed")
-    (let* ((desc (nd::wallet-descriptor (w-wallet w))) (addr (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (up:compressed-pubkey (tk 7)))))
-           (by-stranger (made-up-offer w a (tk 777) addr)) (by-member (made-up-offer w a (nd::node-priv (second ms)) addr)))
+    ;; both under the operator's own signature: what stops these is the cosigner's seat and the chain
+    (let* ((desc (nd::wallet-descriptor (w-wallet w))) (addr (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (up:compressed-pubkey (tk 7))))) (own (nd::node-priv a))
+           (by-stranger (made-up-offer w a (tk 777) addr :operator-key own)) (by-member (made-up-offer w a (nd::node-priv (second ms)) addr :operator-key own)))
       (multiple-value-bind (txid block) (pay-offer w by-stranger 9000)
         (mine w 80)
         (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
