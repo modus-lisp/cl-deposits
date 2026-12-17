@@ -20,7 +20,7 @@
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
   (:export #:violation #:authorized-p #:ledger-form #:form-under #:witness-refusal #:resign-ruleset #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
-           #:descriptor-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
+           #:descriptor-refusal #:pending-id-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
@@ -95,7 +95,10 @@
    deposit and the operator-only transfer and invoice settlements."
   (if (eq (op:operation-type o) :batch)
       (batch-violation ledger o height)
-      (or (operator-violation ledger o) (depositor-violation ledger o height))))
+      (or (operator-violation ledger o)
+          ;; DEP-09 §Transfer ID, confirmed-vault-v10: one lock for an id (until then policy alone)
+          (and (lg:ruleset-rule-p (lg:ledger-active-ruleset ledger) :one-pending-id) (pending-id-refusal ledger o))
+          (depositor-violation ledger o height))))
 
 (defun batch-violation (ledger o height)
   "DEP-02 §Batch: every inner operation judged exactly as if it stood alone, in order, against the
@@ -180,6 +183,49 @@
   "NIL, or why we do not cosign (or, as operator, build) O in an update at HEIGHT on LEDGER."
   (lock-timeout-over o (lock-timeout-cap (mapcar #'lg::member-max-transfer-timeout-blocks (lg:ledger-quorum-members ledger)))
                      height))
+
+(defun pending-id-of (o)
+  "(values kind id deposit-id opens) of the pending entry O opens, or ends; NIL for any other operation."
+  (flet ((f (name) (field o name)))
+    (case (op:operation-type o)
+      (:transfer-lock (values "transfer_id" (f :transfer-id) (f :source-deposit-id) t))
+      ((:transfer-complete :transfer-fail) (values "transfer_id" (f :transfer-id) nil nil))
+      (:invoice-lock (values "payment_id" (f :payment-id) (f :deposit-id) t))
+      ((:invoice-fulfill :invoice-fail) (values "payment_id" (f :payment-id) nil nil))
+      (:onchain-lock (values "withdrawal_id" (f :withdrawal-id) (f :deposit-id) t))
+      ((:onchain-fulfill :onchain-fail) (values "withdrawal_id" (f :withdrawal-id) nil nil))
+      (:exit-request (values "exit_request_id" (sha256 (op:encode-operation o)) (f :deposit-id) t))
+      (:exit-cancel (values "exit_request_id" (f :exit-request-id) nil nil)))))
+
+(defun pending-id-refusal (ledger o &optional (paid (constantly nil)))
+  "NIL, or why we do not cosign (or, as operator, build) O on LEDGER: it, or an operation of the Batch it is, locks
+   under an id that another lock holds by then.  It names the deposit that does: a wallet that finds its own
+   knows its earlier request went through.  Nor may an InvoiceLock name a payment that PAID (hash -> the deposit it
+   was paid from) knows: a hash is paid once, and a second lock would be debited for the first one's payment."
+  (let ((paid-here '()) (seen (make-hash-table :test #'equal)))     ; what the leaves before this one left: a deposit, or NIL for ended
+    (dolist (leaf (op:leaves o))
+      (multiple-value-bind (kind id deposit opens) (pending-id-of leaf)
+        (when (eq (op:operation-type leaf) :invoice-fulfill) (push (cons id (field leaf :deposit-id)) paid-here))
+        (when (eq (op:operation-type leaf) :invoice-lock)
+          (let ((by (or (cdr (assoc id paid-here :test #'equalp)) (and (null (pending-holder ledger kind id)) (funcall paid id)))))
+            (when (and by (not (gethash (cons kind (bytes->hex id)) seen)))
+              (return (format nil "PaymentIdPaid: payment_id ~a was paid already, from deposit ~a" (bytes->hex id) (bytes->hex by))))))
+        (when kind
+          (let ((key (cons kind (bytes->hex id))))
+            (when opens
+              (multiple-value-bind (by known) (gethash key seen)
+                (let ((holder (if known by (pending-holder ledger kind id))))
+                  (when holder
+                    (return (format nil "PendingIdTaken: ~a ~a is pending already, locked from deposit ~a" kind (bytes->hex id) (bytes->hex holder)))))))
+            (setf (gethash key seen) (and opens deposit))))))))
+
+(defun pending-holder (ledger kind id)
+  "The deposit whose pending lock on LEDGER has ID."
+  (flet ((of (table key) (getf (gethash id table) key)))
+    (cond ((string= kind "transfer_id") (of (lg:ledger-pending-transfers ledger) :source))
+          ((string= kind "payment_id") (of (lg:ledger-open-invoice-locks ledger) :deposit-id))
+          ((string= kind "withdrawal_id") (of (lg:ledger-pending-withdrawals ledger) :deposit-id))
+          (t (of (lg:ledger-pending-exits ledger) :deposit-id)))))
 
 ;;; DEP-16 §Descriptor validity.  Grounds for a member to refuse a cosignature and for an operator
 ;;; not to propose, never to convict: the descriptor is the depositor's own, and cl admitted

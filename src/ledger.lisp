@@ -52,7 +52,7 @@
 ;; confirmed-vault-v10 is declared so that the rules it adds can be built and tested against a
 ;; ledger that names it; no policy names it (+current-ruleset+, PLANNED-RULESET and
 ;; PROPOSED-RULESET stop at yield-evidence-v9).  DEP-18 §confirmed-vault-v10: a release MUST NOT
-;; declare it until it enforces all four rules.
+;; declare it until it enforces all its rules.
 (defparameter +supported-rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9" "confirmed-vault-v10"))
 (defparameter +current-ruleset+ "yield-evidence-v9"
   "What a new ledger's LedgerOpen names, and what a quorum moves to when every member declares it.")
@@ -77,11 +77,12 @@
     ;;                             and a fork author signing two is an Equivocation;
     ;;   :confirmed-rotation       DEP-05 §When a rotation takes effect: a rotating QuorumBegin
     ;;                             takes effect at its RotationConfirm, not when recorded;
-    ;;   :yield-claim-witness      DEP-06: a yield's lost_to claim is judged by its witness.
+    ;;   :yield-claim-witness      DEP-06: a yield's lost_to claim is judged by its witness;
+    ;;   :one-pending-id           DEP-09 §Transfer ID: a second lock under a pending id does not conform.
     ("confirmed-vault-v10" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
      :grounded-arms :strict-lottery :fraud-survives-rotation :acquire-on-confirm
      :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence
-     :ledger-bound-signatures :canonical-arms :confirmed-rotation :yield-claim-witness))
+     :ledger-bound-signatures :canonical-arms :confirmed-rotation :yield-claim-witness :one-pending-id))
   "DEP-18: the gated rules each ruleset adds to the intrinsic ones.")
 
 (defun ruleset-rule-p (ruleset rule)
