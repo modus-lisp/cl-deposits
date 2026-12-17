@@ -6379,7 +6379,8 @@
 (defun best-chain (updates banned genesis-operator)
   "The chain from genesis over UPDATES less those whose chain hash is in BANNED (a hash table): at
    a fork the branch that carries a DisputeAcquire, else the deeper."
-  (let ((by-prev (make-hash-table :test #'equalp)) (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+  (let ((by-prev (make-hash-table :test #'equalp)) (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
+        (known (make-hash-table :test #'eq)))
     (dolist (u updates)
       (unless (gethash (up:chain-hash u) banned) (push u (gethash (up:update-prev-hash u) by-prev))))
     (maphash (lambda (k v) (setf (gethash k by-prev) (reverse v))) by-prev)
@@ -6388,11 +6389,22 @@
                               (gethash (if parent (up:chain-hash parent) zero) by-prev)))
              (acquire-p (u) (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                               (and o (eq (op:operation-type o) :dispute-acquire))))
-             (reach (child)             ; (values has-acquire depth) down its first children
-               (loop with acq = (acquire-p child) with depth = 1
-                     for cur = child then next for next = (first (children cur))
-                     while next do (when (acquire-p next) (setf acq t)) (incf depth)
-                     finally (return (values acq depth)))))
+             ;; (has-acquire . depth) of the branch from CHILD, by every continuing update on it: by the
+             ;; first child alone, one DisputeEnter that anyone can publish on the winner's chain below
+             ;; its acquire hid that acquire, and a reader went on with the deposed operator's branch
+             (reach (child)
+               (loop with todo = (list (list child))
+                     while todo
+                     do (destructuring-bind (u . below-known-p) (pop todo)
+                          (unless (gethash u known)
+                            (let ((next (children u)))
+                              (cond (below-known-p
+                                     (let ((below (mapcar (lambda (c) (gethash c known)) next)))
+                                       (setf (gethash u known) (cons (and (or (acquire-p u) (some #'car below)) t)
+                                                                     (1+ (reduce #'max below :key #'cdr :initial-value 0))))))
+                                    (t (push (cons u t) todo)
+                                       (dolist (c next) (push (list c) todo))))))))
+               (gethash child known)))
       (loop with chain = '()
             for kids = (children (first chain))
             while kids
@@ -6400,7 +6412,7 @@
                          (first kids)
                          (let (best best-acq (best-depth 0))
                            (dolist (c kids best)
-                             (multiple-value-bind (acq depth) (reach c)
+                             (destructuring-bind (acq . depth) (reach c)
                                (when (or (null best) (and acq (not best-acq)) (and (eq (and acq t) (and best-acq t)) (> depth best-depth)))
                                  (setf best c best-acq acq best-depth depth))))))
                      chain)

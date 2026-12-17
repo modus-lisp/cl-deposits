@@ -4677,7 +4677,7 @@
                             (list (and (gethash "verified" c) t)
                                   (gethash "operator" c)
                                   (coerce (gethash "chain" c #()) 'list)))))
-    (check-equal "verified_chain: every case read" n 10)))
+    (check-equal "verified_chain: every case read" n 11)))
 
 ;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
 (with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
