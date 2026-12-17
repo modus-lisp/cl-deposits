@@ -3509,6 +3509,11 @@
                          ;; or — no history sent (a long ledger) — from the relay.
                          (if history
                              (let ((b (make-record :id-hex their-id :ledger (lg:make-ledger))))
+                               ;; THEIR-ID is the asker's word: a chain that opens another ledger, its own,
+                               ;; would stand as our replica of this one (found 2026-12-16)
+                               (unless (and (fr:update-opens-ledger-p (first history) (hex->bytes their-id))
+                                            (every (lambda (u) (equalp (up:update-ledger-id u) (hex->bytes their-id))) history))
+                                 (fail "that history is not of ledger ~a" (subseq their-id 0 8)))
                                ;; its first operator's own part; what later custodians signed is on
                                ;; their forks, followed below
                                (dolist (u (loop for u in history while (equalp (up:update-operator-id u) genesis-operator) collect u))

@@ -53,6 +53,26 @@
       (check-equal "the chain read is the operator's" (mapcar #'up:chain-hash (nd::relay-chain reader id)) want)
       (check-equal "whichever way round" (mapcar #'up:chain-hash (nd::chain-proved-by reader id (reverse (nd::ledger-updates-from-relays reader id)))) want))))
 
+(with-gate ("a consent request plants no replica of a ledger its history does not open")
+  (multiple-value-bind (w a ms la) (offer-world "s3-consent")
+    (declare (ignore ms a))
+    (let* ((reader (add-outsider w 50)) (id (w-id w)) (real (reverse (nd:record-history la)))
+           ;; one chain the stranger may open, under its own id and under the ledger's
+           (chain (lambda (under) (list (by-key *liar* under 0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)
+                                                (list :type :ledger-open :operator-id (liar-pub) :reserves-id "genesis:liar" :genesis-block 0 :reserves-amount 0 :collateral-amount 0)))))
+           (own (op:compute-ledger-id (liar-pub) "genesis:liar" 0))
+           (ask (lambda (history)
+                  (nd::handle-consent reader (w:request-event (w:nostr-keypair *liar*) (nd:record-id-hex (nd::own-ledger reader)) "consent_request" (w:json-object))
+                                      (w:json-object "operator_ledger_id" id "operator_pubkey" (u:bytes->hex (liar-pub))
+                                                     "ledger_history" (map 'vector (lambda (u) (u:base64-encode (up:encode-update u))) history))))))
+      (check "it holds no replica" (null (nd:find-record reader id)))
+      (dolist (h (list (funcall chain own) (funcall chain (hx id)) (append (subseq real 0 1) (funcall chain own))))
+        (remhash id (nd:node-ledgers reader))
+        (funcall ask h)
+        (let ((got (nd:find-record reader id)))
+          (check "nothing of the stranger's stands as its replica"
+                 (or (null got) (equalp (lg:ledger-operator-key (nd:record-ledger got)) (up:update-operator-id (first real))))))))))
+
 (defun migration-proof (la a pair h)
   (list :type :uncredited-onchain-payment :accused (nd:node-pubkey-hex a) :ledger-id (nd:record-id-hex la)
         :evidence (list :source-notice-update (u:bytes->hex (up:encode-update (first pair))) :source-qb-update (u:bytes->hex (up:encode-update (second pair)))
