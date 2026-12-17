@@ -580,7 +580,7 @@ second hole behind it.
 | An operator that signs nothing more | Nobody can cite an update of it. The ledger expires, which is a respectful dispute: its collateral goes back to it and the payment is on no record. The same for a payment on the chain |
 | A deposit closed with an invoice or offer open | Could not be credited, and would convict. Only the operator closes a deposit, and no node does. Read, not run |
 | The load-test bot (Rust `deposit-bot`) pays its own invoices unchecked | It pays from one of its own deposits to another |
-| The web wallet's own fraud proof | Its type 2 hash is right now; it still sends no proof a verifier reads |
+| **No wallet or tool makes a Lightning proof** (both) | The verifier is sound, and nothing feeds it: neither the command-line wallets nor the nodes assemble a type 2 proof, embed its hash or publish it, and the web wallet's is in no form a verifier reads. Somebody who was robbed has the evidence and must build the proof by hand. Read |
 
 **One reading (2026-12-16, both implementations).** The reference refused a proof that names a JSON key twice and cl took
 the last of the two, so one message was two proofs. The evidence of an `ObligationRecord` is read by the fold: there one
