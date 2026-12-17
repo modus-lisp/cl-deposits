@@ -305,9 +305,10 @@
       (let ((len (be->int bytes :start pos :end (+ pos 4))))
         (incf pos 4)
         (when (> (+ pos len) (length bytes)) (error 'op-error :detail "batch: truncated operation"))
-        (let ((inner (decode-operation (subseq bytes pos (+ pos len)))))
-          (when (eq (operation-type inner) :batch) (error 'op-error :detail "batch: a batch inside a batch"))
-          (push inner ops))
+        ;; by its discriminant, before it is decoded: anyone can sign an update thousands of batches deep
+        (let ((inner (subseq bytes pos (+ pos len))))
+          (when (equalp (tlv:field (tlv:decode inner) 0) #(90)) (error 'op-error :detail "batch: a batch inside a batch"))
+          (push (decode-operation inner) ops))
         (incf pos len)))
     (unless (= pos (length bytes)) (error 'op-error :detail "batch: trailing bytes"))
     (when (null ops) (error 'op-error :detail "batch: empty"))
