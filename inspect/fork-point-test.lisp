@@ -104,8 +104,10 @@
     (multiple-value-bind (ms id a low tip) (fp-world "genesis:fp3" :data-dir dir)
       (declare (ignore a))
       (destructuring-bind (b c d) ms
-        (let* ((*height* (+ *height* 104)) (since *height*))
+        (let* ((*height* (+ *height* 104)) (since nil))
           (fp-enter d id low) (fp-enter b id tip)
+          ;; before the arm window ends a voter says only that
+          (setf since (setf *height* (nd:dispute-arm-closes b (fp-base b id))))
           (let* ((r (nth-value 1 (nd::dispute-in-force d id)))
                  (b-arm (find (nd:node-pubkey b) (nd::%all-arms d id) :key #'first :test #'equalp))
                  (alone (list (list (first b-arm) (sixth b-arm) (eighth b-arm))))
@@ -138,6 +140,7 @@
     (destructuring-bind (b c d) ms
       (let ((*height* (+ *height* 104)))
         (fp-enter d id low) (fp-enter b id tip) (fp-enter c id tip)
+        (setf *height* (nd:dispute-arm-closes b (fp-base b id)))
         (let* ((d-arm (find (nd:node-pubkey d) (nd::%all-arms b id) :key #'first :test #'equalp))
                (low-alone (list (list (first d-arm) (sixth d-arm) (eighth d-arm)))))
           (dolist (m (list b c))
