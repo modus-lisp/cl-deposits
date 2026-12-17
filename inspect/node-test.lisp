@@ -2473,6 +2473,12 @@
             (nd:enter-dispute c (nd:find-record c id) (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence)
                               :reason "non_conforming_update" :fraud-proof-hash (fr:proof-hash original)))
           (let* ((before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+            (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; b was offline when c entered
+            (let ((*height* (+ *height* 21)) (read (fdefinition 'nd::relay-read)))
+              (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+              (unwind-protect (nd::drive-dereliction b) (setf (fdefinition 'nd::relay-read) read)))
+            (check-equal "a read cut short: nobody is reported yet"
+                         (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) before)
             (let ((*height* (+ *height* 21))) (nd::drive-dereliction b))
             (let* ((after (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))
                    (der (remove-if-not (lambda (p) (eq :dispute-dereliction (getf p :type)))
