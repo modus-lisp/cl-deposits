@@ -464,7 +464,7 @@
                 (return (list :transfer-id (op:field lock :transfer-id) :amount (op:field lock :amount)
                               :timeout-height (op:field lock :timeout-height) :source (op:field lock :source-deposit-id)))))))))))
 
-;;; The whole-chain reading (VERIFIED-LEDGER), kept: a patient user pays for it once.
+;;; The whole-chain reading (VERIFIED-LEDGER), kept, so that a later one need not judge it all again.
 
 (defun %kept-file (wal id-hex) (and (wallet-store wal) (merge-pathnames (format nil "chain_~a.sexp" id-hex) (wallet-store wal))))
 

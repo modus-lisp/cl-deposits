@@ -4,8 +4,7 @@
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS
 ;;;;        CLD_WHOLE_CHAIN=1  check every update of a ledger from its start, not only those that decide whose it is
-;;;;                           (a long one takes many minutes and, the first time, --dynamic-space-size 32GB);
-;;;;                           what it comes to is kept beside KEYFILE, and only what is new is read after
+;;;;                           (on a long one every command can take many minutes and --dynamic-space-size 32GB)
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
