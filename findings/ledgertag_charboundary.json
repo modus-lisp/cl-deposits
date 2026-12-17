@@ -1,0 +1,14 @@
+{
+ "pubkey": "a0f71f9dc050f35cdebb5ef20e79277ca6f0814ea2279895df60c08dae766e83",
+ "created_at": 1797504924,
+ "kind": 9100,
+ "tags": [
+  [
+   "d",
+   "aaaaaaaaaaaaaaa€bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  ]
+ ],
+ "content": "AAAA",
+ "id": "f32ea4caecd367d8d5fdc05836ce6b509ef5f2f3cc9820ec5f6e80824d2a279d",
+ "sig": "eb5b07134af6c1dee2e02fa7c5b3cddb5fdc65dd58291d90d9721e4c062f6244b08cc37c7226727220fdc9cc5a87593d5867716da336bc7f693487fd327ea5d4"
+}

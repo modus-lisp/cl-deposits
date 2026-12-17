@@ -560,6 +560,28 @@ The wallet is to sign no second lock on a payment hash while the first can still
 to cosign one, as an honest operator's handler already refuses the request.
 `--ptlc` and the `pointlock` advertisement go until the scalar is taken.
 
+### Malformed events at a running node (2026-12-17; found by review; one crash, the rest clean)
+
+Whole nodes as the program runs them, on a private net of the reviewer's (`ev/net`): three cl (`batch3-wip`
+`244b664`) and two deposits-rust (`batch3-wip` `e4e4879`), a cl-operated ledger and a Rust-operated one, a relay,
+bitcoind and the Esplora shim, all on their own ports and data dir. A stranger's events over the relay, every kind
+(9100, 9101, 9103, 9106, 9107, 9111, 9112, 20101, 20102), each field in turn missing, empty, 5 KB, wrong-type,
+negative, 0, 2^63, 2^64−1, and JSON nested 3,000 deep. The tool is `inspect/fuzz-running-node.mjs`; run it before a
+release. RUN below, READ where said.
+
+| Attack | Result |
+|---|---|
+| **A kind-9100 event with a multibyte `d` tag** (15 ASCII then `€`, so byte 16 is inside the char) | **Crash, RUN, deposits-rust.** `deposits-nostr/src/lib.rs:591` `ledger_tag` slices `&ledger_id[..16]`; reached from `handle_notification` on the main task, so the whole process dies — "end byte index 16 is not a char boundary". No ledger and no deposit needed, only the tag. The event is stored, so the node dies again at every restart. cl takes it without trouble. Fixed on deposits-rust `no-slice-panics` (`short()`); the input matches its `stranger_fuzz` test. File `findings/ledgertag_charboundary.json` |
+| ~15,000 ASCII events from a stranger, then a 150 s sustained wave | **No crash, RUN, both.** Processes stay up, inboxes drain to 0 (no stuck worker), threads flat. Memory bounded: cl 575→612 MB, Rust 67→105 MB over the run, the seen-event dedup sets, no runaway |
+| `make_offer` / `make_invoice` / `ledger_history` / `balance_query` with 2^63 and 2^64−1 | Both refuse before any sum (a descriptor or a known deposit is wanted first). RUN |
+| A number sent as a JSON string | Rust reads it as a missing parameter (`as_u64()`→None), cl as a type error. Both refuse; noted, no split |
+
+**Not run (named as that):** the authenticated arithmetic split (amount + fee overflow in a *signed* operation) —
+af9df89 does it on the update rules directly, cl against Rust's release build, where no funded deposit is needed.
+Non-ASCII text and a seated member's events (`DisputeEnter`, votes, arm manifests, consent answers) wait for
+`no-slice-panics` and go further into the code than a stranger does. The decoders alone are af9df89's half
+(`decoder-fuzz`, `stranger_fuzz.rs`, `inspect/decoder-fuzz-test.lisp`).
+
 ## Evidence made by others (2026-12)
 
 | Attack | Status | Notes |
