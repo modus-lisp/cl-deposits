@@ -5,14 +5,17 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:bus-unsubscribe #:mock-bus #:make-mock-bus
+  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:mock-bus #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
 
 (defclass bus () ())
 (defgeneric bus-publish (bus event))
 (defgeneric bus-subscribe (bus filter fn) (:documentation "FN is called with each matching event."))
-(defgeneric bus-fetch (bus filter) (:documentation "Stored events matching FILTER, oldest first."))
+(defvar *fetch-timeout* 5 "Seconds a BUS-FETCH waits for the relays to finish answering.")
+(defgeneric bus-fetch (bus filter)
+  (:documentation "Stored events matching FILTER, oldest first; second value :CUT when time ran out
+   before every relay had finished, so that what is returned may be a part, or nothing, of what is there."))
 (defgeneric bus-unsubscribe (bus fn) (:documentation "Stop delivering to the handler FN.")
   (:method ((bus t) fn) (declare (ignore fn)) nil))
 (defgeneric bus-async-p (bus)

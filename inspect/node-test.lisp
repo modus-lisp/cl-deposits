@@ -4123,6 +4123,13 @@
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
              (settle (lambda (n) (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
+                       ;; Stuck for a minute once in a full suite (1217-m18) and not in repeats:
+                       ;; say where, so that the next time is not a guess.
+                       (loop for th being the hash-values of (nd::node-proof-catch-ups n)
+                             do (format t "~&    stuck: ~a~%" th)
+                                (when (bt:thread-alive-p th)
+                                  (sb-thread:interrupt-thread th (lambda () (sb-debug:print-backtrace :count 40 :stream *standard-output*) (finish-output)))
+                                  (sleep 2)))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
              (logged (lambda (n what) (some (lambda (l) (search what l)) (nd::node-log n)))))
         (check "the fault is behind our replica's tip" (< qb-seq (1- (up:update-seq bad))))
