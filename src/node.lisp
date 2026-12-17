@@ -3333,7 +3333,8 @@
             (if (forks-of node id-hex)
                 (progn (save-record node rec) rec)
                 (progn (remhash id-hex (node-ledgers node))
-                       (let ((f (merge-pathnames (record-file-name rec) (node-data-dir node)))) (when (probe-file f) (delete-file f)))
+                       ;; never deleted: a file here is one that did not load, and the relays may hold less
+                       (set-aside-file node (record-file-name rec))
                        nil))))
     (error (e) (log! node "cannot follow ~a: ~a" (subseq id-hex 0 8) e) nil)))
 
@@ -12283,6 +12284,37 @@
             (values (getf f :seq) (getf f :chain-hash) (lg:decode-state (getf f :state))))))
     (error () nil)))
 
+(defun newest-update-on-file (path)
+  "The last entry of the ledger file PATH that decodes, or NIL: read back from its end."
+  (with-open-file (in path :external-format :latin-1)
+    (let ((len (file-length in)))
+      (loop for tail = (* 4 1024 1024) then (* 8 tail)
+            do (let* ((from (max 0 (- len tail))) (buf (make-string (- len from) :element-type 'base-char)))
+                 (file-position in from)
+                 (read-sequence buf in)
+                 (loop with end = (length buf)
+                       for nl = (position #\Newline buf :end end :from-end t)
+                       do (let ((u (and (or nl (zerop from)) (ignore-errors (%line-update (subseq buf (if nl (1+ nl) 0) end))))))
+                            (when u (return-from newest-update-on-file u)))
+                          (if nl (setf end nl) (return)))
+                 (when (zerop from) (return nil)))))))
+
+(defun keep-if-shortened (node path seq)
+  "PATH, a ledger's file, is about to be replaced by one that ends at SEQ.  When it holds updates past
+   SEQ it is kept in superseded/ first, whatever the reason: a load that stopped at one damaged entry
+   rewrote the file without the good ones behind it.  An error when it cannot be kept: it stays."
+  (let ((u (and (probe-file path) (newest-update-on-file path))))
+    (when (and u (> (up:update-seq u) seq))
+      (let ((kept (merge-pathnames (format nil "~a.kept-~a-~a" (file-namestring path) (up:update-seq u)
+                                           (subseq (bytes->hex (up:chain-hash u)) 0 16))
+                                   (superseded-dir node))))
+        (log! node "WARNING ~a holds updates to seq ~a and is being rewritten to end at ~a: the old file is kept as ~a"
+              (file-namestring path) (up:update-seq u) seq (namestring kept))
+        (ensure-directories-exist kept)
+        ;; a link: the rename then replaces only the name
+        (unless (probe-file kept) (sb-posix:link (namestring path) (namestring kept)))
+        kept))))
+
 (defun save-record (node rec)
   "Persist the history as a JSON array of base64 updates, one per line (a fork: only the
    updates after its fork point; LOAD-RECORD takes the rest from the base).  The
@@ -12333,7 +12365,9 @@
                        (when (zerop i) (vector-push-extend 0 offs))
                        (format out "~s" (base64-encode (up:encode-update u))))
               (format out "]~%")
-              (when *durable* (fsync-stream out)))
+              ;; what replaces a ledger's file is on the disk before it does
+              (when (or *durable* (probe-file path)) (fsync-stream out)))
+            (keep-if-shortened node path (lg:ledger-sequence (record-ledger rec)))
             (uiop:rename-file-overwriting-target tmp path)
             (setf (record-line-offsets rec) offs)
             (when (record-cold rec) (setf (cold-path (record-cold rec)) path))
