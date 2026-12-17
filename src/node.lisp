@@ -8396,12 +8396,7 @@
                                                                :source-qb-update (up:encode-update qu))))
           (log! node "recorded the dangling migration of ~a on our fork" (subseq id 0 8)))))
     ;; DEP-06: every proven-uncredited payment we verified against this ledger, and any the
-    ;; relays hold (one broadcast after we entered the dispute, or while we were down)
-    (when base
-      (ignore-errors
-       (map-fraud-events node id (lambda (page)
-                                   (dolist (e page)
-                                     (ignore-errors (note-obligation-proof node base (fr:json->broadcast (w:parse-json-strict (ev:event-content e))))))))))
+    ;; relays hold (NOTE-RELAYS-PROOFS)
     (dolist (json (gethash id (node-obligation-proofs node)))
       (handler-case
           (progn (commit-update node fork (new-update node fork (list :type :obligation-record :uncredited-proof (ascii->bytes json))))
@@ -8436,6 +8431,33 @@
       (multiple-value-bind (kept unknown) (note-obligation-proof node base proof)
         (when (and unknown (not kept)) (fail "not arming yet: the payment we dispute over is not readable on our chain"))))))
 
+(defun note-relays-proofs (node base)
+  "Keep every proof on the relays that a payment to BASE's ledger went uncredited (one broadcast after we
+   entered the dispute, or while we were down), to be recorded before we arm.  NIL when all of them were
+   read and judged, else what was not."
+  (let* ((unread nil)
+         (end (handler-case
+                  (map-fraud-events node (record-id-hex base)
+                                    (lambda (page)
+                                      (dolist (e page)
+                                        (multiple-value-bind (kept unknown)
+                                            (ignore-errors (note-obligation-proof node base (fr:json->broadcast (w:parse-json-strict (ev:event-content e)))))
+                                          (when (and unknown (not (typep unknown 'condition)) (not kept)) (setf unread "a proof cannot be judged on our chain yet"))))))
+                (error (e) (format nil "the relays' proofs were not read: ~a" e)))))
+    (case end ((nil) unread) (:short "the relays did not finish answering with their proofs") (:cut "there are more proofs on the relays than we read") (t end))))
+
+(defun arm-may-wait (node base unread)
+  "Whether our first arm on BASE's ledger can still wait for what UNREAD says was not read: until a third of
+   the arm window, and 2 to 6 blocks, is left of it.  What is not on a fork before its arm is not owed by the
+   confiscation; but a silent relay, or a crowd of proofs, must not keep a member from arming.  (The
+   reference's `arm_may_wait`.)"
+  (let* ((closes (dispute-arm-closes node base)) (window (arm-window-of (lg:ledger-quorum-members (record-ledger base)))))
+    (when closes
+      (or (< (height node) (- closes (max 2 (min 6 (floor window 3)))))
+          (progn (log! node "ARMING ~a WITHOUT ALL THAT MAY BE OWED: ~a.  The window closes at block ~a (ours: ~a).  A depositor's proof on the relays that we have not read is not on our fork"
+                       (subseq (record-id-hex base) 0 8) unread closes (height node))
+                 nil)))))
+
 (defun arm-dispute (node fork &key seed replacement (round 1))
   "Commit to our lottery preimage on our fork.  REPLACEMENT is (txid vout sats) or NIL.  ROUND > 1:
    an arm for that re-arm round (DEP-06 Phase 4), with its own preimage."
@@ -8448,6 +8470,8 @@
   (let ((preimage (lot:derive-preimage (or seed (lottery-seed node fork round)))))
     (when replacement (await-pledge-height node replacement))
     (hold-entered-payment node fork)
+    (let* ((base (find-record node (record-id-hex fork))) (unread (and base (note-relays-proofs node base))))
+      (when (and unread (arm-may-wait node base unread)) (fail "not arming yet: ~a" unread)))
     (signing-on-fork (node fork)
       ;; DEP-06 §Confiscation obligations: record a dangling migration before arming.
       (handler-case (record-obligations node fork)

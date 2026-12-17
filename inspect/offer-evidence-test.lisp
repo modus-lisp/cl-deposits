@@ -354,6 +354,42 @@
         (dotimes (i 200) (nd::note-arm-manifest m (format nil "~64,'0x" i) 1 "aa" '() "bb" '()))
         (check-equal "the manifests of 64 such ledgers are kept" (hash-table-count (nd::node-arm-manifests m)) 64)))))
 
+;; What is not on a fork before its arm is not owed by the confiscation.  A relay that did not answer was
+;; taken for one with no proofs, and the member armed at once without them.
+(with-gate ("a member whose relays do not answer waits to arm, and not past its window")
+  (multiple-value-bind (w a ms la) (offer-world "unread")
+    (let ((m (first ms)) (late (second ms)) (silent (third ms)) (owed (list (owe w 3000 "a1") (owe w 2000 "a2"))))
+      (mine w 80)
+      (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+      (let ((proofs (mapcar (lambda (o) (apply #'offer-proof w o)) owed)) (how (make-hash-table)))
+        (sb-int:encapsulate 'nd::map-fraud-events 'silent
+                            (lambda (f node id fn &rest more)
+                              (case (gethash node how) (:short :short) (:cut (apply f node id fn more) :cut) (:error (error "no relay answers")) (t (apply f node id fn more)))))
+        (flet ((armed (m) (let ((f (fork-of-ours w m))) (and f (nd::record-updates-of f :dispute-armed) t)))
+               (recorded (m) (length (nd::record-updates-of (fork-of-ours w m) :obligation-record)))
+               (drive (m) (nd:drive-disputes m)))
+          (unwind-protect
+               (progn
+                 (setf (gethash m how) :short (gethash late how) :error (gethash silent how) :cut)
+                 ;; the bus hands a proof to every member at once, so the second is one that came to none of them
+                 (nd::broadcast-fraud m (first proofs))
+                 (sb-int:encapsulate 'nd::dispatch-fraud 'missed (lambda (f &rest more) (declare (ignore f more)) nil))
+                 (nd::broadcast-fraud m (second proofs))
+                 (sb-int:unencapsulate 'nd::dispatch-fraud 'missed)
+                 (dolist (m ms) (drive m))
+                 (check "all three dispute" (every (lambda (m) (fork-of-ours w m)) ms))
+                 (check-equal "an answer cut short, none, or one past the last page we read: none arms" (mapcar #'armed ms) '(nil nil nil))
+                 (setf (gethash m how) nil)
+                 (drive m)
+                 (check-equal "read, it arms, with the payment only the relays told of on record" (list (armed m) (recorded m)) '(t 2))
+                 (let ((closes (nd:dispute-arm-closes late (nd:find-record late (w-id w)))))
+                   (setf *height* (- closes 3)) (dolist (m (rest ms)) (drive m))
+                   (check-equal "three blocks before the window closes the others still wait" (mapcar #'armed (rest ms)) '(nil nil))
+                   (setf *height* (- closes 2)) (dolist (m (rest ms)) (drive m))
+                   (check-equal "two before, they arm with what they have" (mapcar (lambda (m) (list (armed m) (recorded m))) (rest ms)) '((t 1) (t 2)))
+                   (check "and say what that may cost" (last-log late "WITHOUT ALL THAT MAY BE OWED"))))
+            (sb-int:unencapsulate 'nd::map-fraud-events 'silent)))))))
+
 (with-gate ("a proof our chain cannot judge yet is kept, and judged again")
   (multiple-value-bind (w a ms la) (offer-world "silent")
     (let ((owed (owe w 3000 "a1")) (m (first ms)) (now (get-universal-time)))
