@@ -296,11 +296,16 @@
          (loop for (base from us) in chains collect (list base (chain-of (append from (mapcar (lambda (u) (subseq u 0 3)) us))))))))))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
-;;; offer, and the chain the rest.
+;;; offer, and the chain the rest.  And the same, signed again, over an accept that names no source.
+(let ((keep (uiop:read-file-string (vector-path "migration_proof.txt"))))
+  (load (asdf:system-relative-pathname "cl-deposits" "inspect/gen-migration-proof.lisp"))
+  (assert (string= keep (uiop:read-file-string (vector-path "migration_proof.txt")))))
 (defun migration-cases ()
   (let* ((ls (uiop:read-file-lines (vector-path "migration_proof.txt")))
          (get (lambda (pre) (subseq (find-if (lambda (l) (eql 0 (search pre l))) ls) (length pre))))
-         (history (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (credited (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (through (lambda (n us) (remove-if (lambda (u) (> (up:update-seq u) n)) us)))
+         (history (funcall through 11 credited))   ; what it signed before it credited the migration
          (proof (fr:json->proof (w:jget (w:parse-json (funcall get "json ")) "proof")))
          (out (uiop:split-string (funcall get "output ") :separator " ")) (spk (hx (fourth out))) (sats (parse-integer (fifth out)))
          (qu (up:decode-update (hx (fr::e proof :source-qb-update)))) (vault (fr::migration-vault-spk qu (op:update-op qu))))
@@ -315,12 +320,19 @@
                     (c "and a block less" (paid :height 159 :spk spk :sats sats) :invalid)
                     (c "a migration, the chain silent" (w:json-object "answer" "unread") :unknown)
                     (c "a migration, its block unknown below the last height" (no-block 157) :unknown)
-                    (c "a migration, its block unknown at it" (no-block 158) :invalid))
-              (list "migration" history)))))
+                    (c "a migration, its block unknown at it" (no-block 158) :invalid)
+                    (list "a migration credited after the proof update" "migration, credited at last" proof (paid :height 150 :spk spk :sats sats) :invalid)
+                    (multiple-value-bind (notice qb history) (migration-fixture :sourced nil)
+                      (list "a migration whose accept names no source" "migration, its source unnamed"
+                            (migration-fixture-proof notice qb history 11 :block (fr::e proof :confirmed-at-block-hash))
+                            (paid :height 150 :spk spk :sats sats) :invalid)))
+              (list (list "migration" history)
+                    (list "migration, credited at last" credited)
+                    (list "migration, its source unnamed" (funcall through 11 (nth-value 2 (migration-fixture :sourced nil)))))))))
 
-(multiple-value-bind (migrations migration-history) (migration-cases)
+(multiple-value-bind (migrations migration-histories) (migration-cases)
   (multiple-value-bind (invoices invoice-histories) (invoice-world)
-  (let ((hs (append (histories) invoice-histories (list migration-history))) (cs (append (cases) invoices migrations)))
+  (let ((hs (append (histories) invoice-histories migration-histories)) (cs (append (cases) invoices migrations)))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_evidence.json") :direction :output :if-exists :supersede)
       (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
               (mapcar (lambda (h) (format nil "~a: ~a" (w:json (first h)) (w:json (map 'vector (lambda (u) (oh (up:encode-update u))) (second h))))) hs)
