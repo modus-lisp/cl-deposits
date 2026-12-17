@@ -5774,6 +5774,9 @@
                                     ((< limit 256) (setf limit (* limit 4)))
                                     (t (setf until (1- oldest)))))))))))))
 
+(defparameter *vault-walk-max* 4
+  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
+
 (defun vault-says (node rec)
   "What our chain says of the quorum our replica REC holds: :UNSPENT, no rotation of it confirmed (a rotation
    spends the vault); :SPENT; or :UNREAD.  Not the newest QuorumBegin's vault alone: one that was recorded and
@@ -9956,8 +9959,6 @@
    when a rotating QuorumBegin's rungs never confirm is open, P1 in docs/REPLICA-GAPS.md)."
   (%disputed-reserves node rec :resolve nil))
 
-(defparameter *vault-walk-max* 4
-  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
 
 (defun vault-unspent-p (node txid vout)
   "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it).  Signals
