@@ -61,9 +61,10 @@ before the ruling.  "v10" means it would come with the next ruleset, `confirmed-
 | 34 | Does the operator sign each Lightning invoice? (`signed-invoices`; `slow-proofs`, `arm-after-read` and `loop-free` build on it) | Yes |
 | 35 | Deposit offers at or past `quorum_expiry` (`offer-past-expiry`) | Members refuse to cosign; one cosigned late stays evidence |
 | 36 | An acquirer's first vault (`first-vault-floor`) | At least the lottery's output and the declared pledge, less fees |
-| 37 | A lottery winner that keeps everything (v10) | Not ready: options are being written |
+| 37 | What stops a lottery winner from keeping everything? (v10; REVIEW.md, entry 17) | The old quorum signs the claim, which pays the new vault; it may draw again from 144 blocks; a winner claiming alone after 1008 without a proper vault is punished |
 | 38 | Does a depositor's signature name the network as well as the ledger? (v10) | Yes |
 | 39 | Reopening a closed deposit (v10; until then members may refuse) | Not before every signature accepted on it has expired |
-| 40 | Descriptors that read what neither implementation records | Not ready: recorded data is being read |
+| 40 | Descriptors that read what neither implementation records | Rust gets heights and balances, as DEP-16 requires; rolling windows, spending by path and a bare `pk_h` are refused at the `DepositOpen` |
 | 41 | A lock under an id that is pending already (v10; members refuse one now; `pending-id-v10`) | Non-conforming, and the id of a transfer or withdrawal is the hash of the lock's terms, so nobody can take it first |
 | 42 | A dispute entry names an update that isn't on any relay: a judge without a replica (`short-reads-node`) | No verdict, for this release; for v10 a proposal that the accused supplies it in a set time |
+| 43 | The work limit when evaluating a descriptor (DEP-16) | A rule, no local policy: 100,000 steps and 1,000 trials |
