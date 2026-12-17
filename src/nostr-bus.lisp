@@ -27,7 +27,13 @@
   fn)
 
 (defmethod bus:bus-fetch ((bus nostr-bus) filter)
-  (reverse (pool:fetch-events (nostr-bus-pool bus) filter :timeout 5)))
+  ;; FETCH-EVENTS returns what it has when its time is up and does not say so.  It returns early
+  ;; only when every relay has finished, so the time it took tells the two apart.
+  (let* ((start (get-internal-real-time))
+         (events (reverse (pool:fetch-events (nostr-bus-pool bus) filter :timeout bus:*fetch-timeout*))))
+    (if (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second))
+        (values events :cut)
+        events)))
 
 (defun bus-ready-p (bus)
   "T once at least one relay of the pool is connected."
