@@ -720,6 +720,20 @@ is not checkable: its transaction is not in the blocks we hold. The six regtest 
 events and blocks: each still rebuilds byte for byte, with the old judge and with the new, and the same spend with one
 output altered does not. No recorded `DisputeEnter` rests on a migration proof.
 
+### Events of a stranger's under a ledger's tag (2026-12-16; branch `stranger-events`)
+
+Anyone may publish an update event under any ledger's `d` tag. Gates: `inspect/stranger-events-test.lisp`
+here; in the reference `a_strangers_events_stop_nobody_following` (`reader_poison_tests.rs`, a live node
+on a relay) and `a_batch_inside_a_batch_is_refused_at_any_depth` (`tlv_codec.rs`).
+
+| Attack | Status | Notes |
+|---|---|---|
+| One event that does not decode (empty, not base64, cut, a huge declared length) under a ledger's tag makes every read of that ledger fail: nobody catches up on it or judges a spend of it | fixed here | `ledger-updates-from-relays` and `relay-updates-of-type` decoded unguarded; such an event is now passed over. The reference already passed over them |
+| An update whose message is thousands of batches, one inside the other, aborts the process | fixed in both | The nested batch was refused only after it was decoded, so every level cost a stack frame. In the reference 3,000 levels (under 48 KB, one event) overflow a 2 MiB stack and abort the process; here 12,000 exhausted the heap. The inner discriminant is now read first |
+| A stranger's `QuorumBegin`, dated last, hides a member's own quorum from it | fixed here | `quorum-names-us-p` took the newest of any author; it now takes each author's latest |
+| A membership the relays could not tell is remembered as "not ours" for six hours | fixed here | `refollow-if-member`: an error is no answer |
+| An event tagged with one ledger and signed for another | have | The id inside the signed update decides; same gates |
+
 ## Infrastructure attacks
 
 | Attack | Status | Notes |

@@ -2861,8 +2861,9 @@
                      (let ((r (find-record node id-hex)))
                        (if (and r (not (record-fork-p r))) (lg:ledger-operator-key (record-ledger r)) :none)))))
       (dolist (e events)
-        (let* ((u (w:event->update e)) (k (up:encode-update u)))
-          (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
+        ;; anyone publishes under the tag: one event that did not decode failed every read of the ledger
+        (let* ((u (ignore-errors (w:event->update e))) (k (and u (ignore-errors (up:encode-update u)))))
+          (when (and k (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
@@ -3264,17 +3265,16 @@
                                             "tip_sequence" tip)))))))
 
 (defun quorum-names-us-p (node id-hex)
-  "Cheap membership pre-check from the relay: the newest QuorumBegin (update
-   events carry the operation discriminant as their `t` tag) names the active
-   quorum.  NIL also when the relay has none."
-  (let* ((events (bus:bus-fetch (node-bus node)
-                                (flt:make-filter :kinds (list w:+kind-update+)
-                                                 :tags (list (cons "d" (list (subseq id-hex 0 16)))
-                                                             (cons "t" (list (princ-to-string (op:discriminant :quorum-begin)))))
-                                                 :limit 1)))
-         (u (and events (w:event->update (first events))))
-         (o (and u (op:decode-operation (up:update-message u)))))
-    (and o (member (node-pubkey node) (op:field o :quorum-members) :test #'equalp) t)))
+  "Cheap membership pre-check from the relays (update events carry the operation discriminant as their
+   `t` tag): the latest QuorumBegin some one key signed for the ledger names us.  Of any key, since who
+   operates it is not known yet: taking the newest of all, one a stranger signed and dated last hid
+   the quorum we sit in.  NIL also when the relays have none."
+  (let ((latest '()))
+    (dolist (u (relay-updates-of-type node id-hex :quorum-begin))
+      (let ((e (assoc (up:update-operator-id u) latest :test #'equalp)))
+        (cond ((null e) (push (cons (up:update-operator-id u) u) latest))
+              ((> (up:update-seq u) (up:update-seq (cdr e))) (setf (cdr e) u)))))
+    (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'equalp) t)) latest)))
 
 (defvar *deferred-saves* nil "When a list, SAVE-RECORD queues the record here instead of writing.")
 (defvar *verify-on-load* (let ((v (uiop:getenv "CLD_VERIFY_ON_LOAD"))) (and v (plusp (length v)) (not (string= v "0"))))
@@ -3288,7 +3288,8 @@
    again ten minutes later: the replica lane spent its life on it."
   (let ((until (gethash id-hex (node-not-ours node))))
     (when (and until (< (get-universal-time) until)) (return-from refollow-if-member nil)))
-  (unless (handler-case (quorum-names-us-p node id-hex) (error () nil))
+  (unless (handler-case (quorum-names-us-p node id-hex)
+            (error () (return-from refollow-if-member nil)))   ; not known: asked again, never remembered as not ours
     (setf (gethash id-hex (node-not-ours node)) (+ (get-universal-time) 21600))
     (return-from refollow-if-member nil))
   (handler-case
@@ -6478,15 +6479,29 @@
   "What WAL knows of a ledger, read off its relays and verified (VERIFIED-LEDGER):
    (values ledger chain responders), or (values NIL NIL NIL why) when its chain cannot be built.
    RESPONDERS are the x-only keys whose answer about it counts: its operator, and the delegate an
-   advertisement signed by that operator names (DEP-04 §Wallet trust path)."
-  (let ((known (gethash ledger-id-hex (wallet-ledgers wal))))
+   advertisement signed by that operator names (DEP-04 §Wallet trust path).  A read the relays did
+   not finish is tried again with longer to finish before it counts as a ledger that does not verify."
+  (loop for timeout in (list bus:*fetch-timeout* (* 2 bus:*fetch-timeout*) (* 6 bus:*fetch-timeout*))
+        for again = refresh then t
+        do (multiple-value-bind (ledger chain responders why cut)
+               (let ((bus:*fetch-timeout* timeout)) (%wallet-ledger wal ledger-id-hex again))
+             (when (or ledger (not cut) (= timeout (* 6 bus:*fetch-timeout*)))
+               (return (values ledger chain responders
+                               (if (and cut why) (format nil "~a; the relays did not finish answering" why) why)))))))
+
+(defun %wallet-ledger (wal ledger-id-hex refresh)
+  "One read for WALLET-LEDGER; fifth value :CUT when the relays did not finish it."
+  (let ((known (gethash ledger-id-hex (wallet-ledgers wal))) (cut nil) (now (- (get-universal-time) 2208988800)))
     (when (or refresh (null known))
       (let* ((had (gethash ledger-id-hex (wallet-read wal)))
              ;; only what is new since the last read (a minute of overlap: relays index by second)
-             (events (bus:bus-fetch (wallet-bus wal)
-                                    (flt:make-filter :kinds (list w:+kind-update+)
-                                                     :tags (list (cons "d" (list (subseq ledger-id-hex 0 16))))
-                                                     :since (and had (max 0 (- (car had) 60))))))
+             (events (multiple-value-bind (es end)
+                         (bus:bus-fetch (wallet-bus wal)
+                                        (flt:make-filter :kinds (list w:+kind-update+)
+                                                         :tags (list (cons "d" (list (subseq ledger-id-hex 0 16))))
+                                                         :since (and had (max 0 (- (car had) 60)))))
+                       (setf cut end)
+                       es))
              (seen (let ((h (make-hash-table :test #'equalp)))
                      (dolist (u (cdr had) h) (setf (gethash (up:encode-update u) h) t))))
              ;; by the whole encoding, never by a hash (PARITY-COPIES): kept by chain hash, a copy
@@ -6498,7 +6513,13 @@
                                       do (setf (gethash k seen) t) and collect u)))
              (checked (wallet-checked wal)))
         (setf (gethash ledger-id-hex (wallet-read wal))
-              (cons (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0)) updates))
+              ;; The next read starts where this one ended, if it did end: past the newest event of a
+              ;; part, the rest would never be asked for again.  Nor past our own clock: anyone can
+              ;; publish under the tag, with any created_at.
+              (cons (if cut
+                        (if had (car had) 0)
+                        (min now (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0))))
+                    updates))
         (multiple-value-bind (ledger chain why)
             (verified-ledger updates ledger-id-hex
                              :authentic (lambda (u) (let ((h (up:encode-update u)))
@@ -6515,11 +6536,12 @@
                            (delegate (let ((d (and ad (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "delegate_pubkey")))))
                                        (and (stringp d) (= (length d) 66) (subseq d 2)))))
                       (list :verified ledger chain (remove-duplicates (remove nil (list x delegate)) :test #'string=)))
-                    (list :unverified why))
-                (gethash ledger-id-hex (wallet-ledgers wal)) known))))
+                    (list :unverified why)))
+          ;; nothing learned from a part of a ledger is remembered against it
+          (unless (and cut (null ledger)) (setf (gethash ledger-id-hex (wallet-ledgers wal)) known)))))
     (if (eq (first known) :verified)
         (values (second known) (third known) (fourth known))
-        (values nil nil nil (second known)))))
+        (values nil nil nil (second known) cut))))
 
 (defparameter +wallet-questions+ '("balance_query" "offer_status" "quote_invoice")
   "The requests that change nothing and release nothing: an unverified ledger may still be asked
