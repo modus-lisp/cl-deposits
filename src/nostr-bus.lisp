@@ -105,8 +105,6 @@
          (relays (count-if #'r:relay-connected-p (relays bus))) (refused 0) (lock (bt:make-lock "refusals"))
          (no (lambda (message)
                (when (= (bt:with-lock-held (lock) (incf refused)) (max 1 relays))
-                 ;; as it is nobody takes it, and whoever sent it sends something else
-                 (box:give-up (nostr-bus-outbox bus) event)
                  (funcall on-refused message)))))
     (cond (lasts (setf (gethash id (refusals bus)) no)
                  (bus:bus-publish bus event))

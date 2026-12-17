@@ -107,6 +107,26 @@
             (cl-deposits.nostr-bus:close-nostr-bus again)))
         (uiop:delete-directory-tree dir :validate t)))))
 
+(with-gate ("whoever sends an answer hears that the relay refuses it, and it is sent again unless given up")
+  (call-with-relays
+    (lambda (bus a b)
+      (relay-down b)
+      (relay-faults a "[{\"drop\":true,\"once\":true,\"every\":1,\"at\":0}]")
+      (until 10 (lambda () (= 1 (length (bus:bus-each bus)))))
+      (let ((box (cl-deposits.nostr-bus:nostr-bus-outbox bus)) (heard 0))
+        (flet ((answer (n) (le-event 9112 n :tags '(("l" "ab")) :at (- (get-universal-time) 2208988800)))
+               (waiting () (box:waiting-count box (relay-url a))))
+          (let ((kept (answer 1)) (halved (answer 2)))
+            (bus:bus-publish-heard bus kept (lambda (why) (declare (ignore why)) (incf heard)))
+            (check "heard" (until 20 (lambda () (= heard 1))))
+            (check-equal "it waits" (waiting) 1)
+            (check "and is taken in the end" (until 60 (lambda () (zerop (waiting)))))
+            (bus:bus-publish-heard bus halved (lambda (why) (declare (ignore why)) (incf heard) (bus:bus-give-up bus halved)))
+            (check "heard of the next" (until 20 (lambda () (= heard 2))))
+            (check "given up" (until 20 (lambda () (zerop (waiting)))))
+            (sleep 12)
+            (check-equal "and not sent again" (length (first (fetched (first (bus:bus-each bus)) (cl-nostr.filter:make-filter :kinds '(9112) :limit 10)))) 1)))))))
+
 ;;; A member saw a fraud and entered the dispute in time; the relay refuses its DisputeEnter once.  Nobody else
 ;;; has it, and who entered no dispute is proven derelict: its own vault is confiscated.
 (defun judged-derelict (send &key gone (tip 5000))

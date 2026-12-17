@@ -13397,17 +13397,21 @@
    (labels ((send (piece)
              (when (>= parts *answer-parts*) (incf left-out (length piece)) (return-from send))
              (incf parts)
-             (bus:bus-publish-heard
-              (node-bus node)
-              (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) piece :created-at at)
-              (lambda (why)
-                (decf parts)
-                (log! node "NO RELAY TOOK our answer to the challenge of ~a's spend ~a (~a updates, ~a characters): ~a"
-                      (subseq id-hex 0 8) (subseq (bytes->hex txid) 0 16) (length piece) (reduce #'+ piece :key #'length) why)
-                (when (rest piece)
-                  (let ((half (ceiling (length piece) 2)))
-                    (send (subseq piece 0 half))
-                    (send (subseq piece half))))))))
+             (let ((event (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) piece :created-at at)))
+               (bus:bus-publish-heard
+                (node-bus node) event
+                (lambda (why)
+                  (log! node "NO RELAY TOOK our answer to the challenge of ~a's spend ~a (~a updates, ~a characters): ~a"
+                        (subseq id-hex 0 8) (subseq (bytes->hex txid) 0 16) (length piece) (reduce #'+ piece :key #'length) why)
+                  ;; One update refused for now is sent again (BUS-LASTING).  What they call invalid (NIP-01:
+                  ;; too large) they never will take; of more than one, the halves go instead.
+                  (when (or (rest piece) (search "invalid:" (princ-to-string why)))
+                    (decf parts)
+                    (bus:bus-give-up (node-bus node) event))
+                  (when (rest piece)
+                    (let ((half (ceiling (length piece) 2)))
+                      (send (subseq piece 0 half))
+                      (send (subseq piece half)))))))))
     (mapc #'send (answer-pieces updates-b64))
     (when (plusp left-out)
       (log! node "our answer to the challenge of ~a's spend ~a leaves out ~a updates: ~a events hold no more"
