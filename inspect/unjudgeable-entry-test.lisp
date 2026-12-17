@@ -78,7 +78,7 @@
         (clrhash nd::*rebuilt-confiscations*)
         (sb-int:encapsulate 'nd::arm-manifests-of 'none (lambda (f &rest r) (declare (ignore f r)) nil))
         (unwind-protect (check-equal "without a manifest it is still the confiscation"
-                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 53) id (first e) :spend-height (second e))) '(t nil))
+                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 53 55)) id (first e) :spend-height (second e))) '(t nil))
           (sb-int:unencapsulate 'nd::arm-manifests-of 'none))
         (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past 1)
         (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
@@ -87,11 +87,69 @@
         (let* ((tx (first e)) (outs (coerce (btx:tx-outputs tx) 'list))
                (bad (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
                                                           :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
-          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil))
+          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 52 54)) id bad :spend-height (second e))) '(nil nil))
           ;; nor do nine entries of one member hide it: one of them counts, and few outcomes differ
           (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past past))
           (clrhash nd::*rebuilt-misses*)
           (check-equal "nor do nine entries hide it" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 54) id bad :spend-height (second e))) '(nil nil)))))))
+
+(defun one-less (tx)
+  "TX with a satoshi less in its first output."
+  (let ((outs (coerce (btx:tx-outputs tx) 'list)))
+    (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
+                                          :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
+
+;; A stranger's arm counts under the rulesets in use (DEP-03), its entry gives neither shape nor accused.  Signers
+;; that could judge its ground drew among its arm too; a judge that cannot dropped that arm, and convicted them.
+;; Five recorded confiscations draw among the arm of a node their quorum does not seat.
+(defun stranger-arms (w m priv)
+  "PRIV enters W's dispute as UNJUDGEABLE-ENTRY has it and arms, as M did but with a coin of its own."
+  (let* ((id (w-id w)) (k (up:compressed-pubkey priv)) (spk (lot:key-path-spk (up:x-only k))) (coin (w-fund w (u:cat k (hx "05")) 60000 spk)))
+    (unjudgeable-entry w m priv) (mine w 3)
+    (let* ((ups (nd::ledger-updates-from-relays m id))
+           (enter (find-if (lambda (u) (and (equalp (up:update-operator-id u) k) (eq (op:update-type u) :dispute-enter))) ups))
+           (arm (find-if (lambda (u) (and (equalp (up:update-operator-id u) (nd:node-pubkey m)) (eq (op:update-type u) :dispute-armed))) ups))
+           (o (lg::op-with (lg::op-with (lg::op-with (op:update-op arm) :commitment-hash (lot:commitment-of (subseq (u:cat k k) 0 17)))
+                                        :replacement-collateral-txid coin)
+                           :replacement-collateral-vout 0))
+           (u (up:make-signed-update :operator-id k :ledger-id (hx id) :seq (1+ (up:update-seq enter)) :prev-hash (up:chain-hash enter)
+                                     :block-height (1- *height*) :block-hash (w-block (1- *height*)) :message (op:encode-operation o))))
+      (up:sign-operator u priv)
+      (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair priv) u)))))
+(defun every-arm (m id)
+  "A manifest of every arm the relay holds: what deposits-rust's builder proposes."
+  (sort (loop for u in (nd::ledger-updates-from-relays m id) when (eq (op:update-type u) :dispute-armed)
+              collect (list (up:update-operator-id u) (up:update-seq u) (up:operator-digest u)))
+        #'nd::bytes< :key #'first))
+(with-gate ("a stranger's arm on a ground the judge cannot judge is no verdict, and hides no theft")
+  (let ((w nil) (id nil))
+    (sb-int:encapsulate 'nd::verify-received-proof 'seen (lambda (f n p) (declare (ignore f n p)) t))
+    (sb-int:encapsulate 'nd::dispute-to-confiscate 'every-arm
+                        (lambda (f node id-hex) (declare (ignore f)) (let ((all (every-arm node id-hex))) (values (nd::manifest-view node id-hex all) all))))
+    (unwind-protect
+         (handler-case (acquired-world "strangers-arm" :before-confiscation
+                                       (lambda (world ms)
+                                         (setf w world id (w-id world))
+                                         (stranger-arms w (first ms) *stranger*) (mine w 12)
+                                         (check-equal "the signers draw among four arms"
+                                                      (length (lot:lottery-participants (nth-value 1 (nd::confiscate (first ms) id :respectful t)))) 4)
+                                         (mine w 1) (error "enough")))
+           (error (e) (format t "~&    note  ended: ~a~%" e)))
+      (sb-int:unencapsulate 'nd::dispute-to-confiscate 'every-arm)
+      (sb-int:unencapsulate 'nd::verify-received-proof 'seen))
+    (let ((e (spent-vault-of w)))
+      (check "they confiscate" e)
+      (when e
+        (dolist (manifest '(t nil))
+          (unless manifest (sb-int:encapsulate 'nd::arm-manifests-of 'none (constantly nil)))
+          (unwind-protect
+               (progn
+                 (check-equal (format nil "(excused, a signer convicted)~:[, no manifest~;~]" manifest) (judged-afresh w e) '(nil nil))
+                 (clrhash nd::*rebuilt-misses*)
+                 (check-equal "no verdict" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 52 54)) id (first e) :spend-height (second e))) '(nil :unknown))
+                 (clrhash nd::*rebuilt-misses*)
+                 (check-equal "a verdict on a theft" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 53 55)) id (one-less (first e)) :spend-height (second e))) '(nil nil)))
+            (unless manifest (sb-int:unencapsulate 'nd::arm-manifests-of 'none))))))))
 
 ;; The whole path, from the judge through the challenge watch to the accusation: a node that follows the
 ;; ledger and keeps the watch, with a member's entry it cannot judge beside an honest confiscation.
