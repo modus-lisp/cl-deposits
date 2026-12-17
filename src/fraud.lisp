@@ -10,7 +10,7 @@
 (defpackage #:cl-deposits.fraud
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:up #:cl-deposits.update) (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
-                    (#:w #:cl-deposits.wire) (#:cf #:cl-deposits.conformance)
+                    (#:w #:cl-deposits.wire) (#:cf #:cl-deposits.conformance) (#:d16 #:cl-deposits.dep16)
                     (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
@@ -1044,7 +1044,7 @@
   "DEP-06 offer evidence (mirrors the reference's judge_uncredited_onchain): (values sats nil), the
    payment as our chain holds it, or (values nil reason), third value :UNKNOWN when our chain cannot
    say yet.  The accused signed the offer and a member of a quorum it had by the time of the payment
-   cosigned it (CHECK-OFFER-SIGNATURES); its descriptor hashes to its deposit_id; the output TXID:VOUT
+   cosigned it (CHECK-OFFER-SIGNATURES); its descriptor hashes to its deposit_id and is valid; the output TXID:VOUT
    is in the named block of our chain, pays the offer's address the stated amount, no less than the
    offer's minimum, and confirmed by the offer's deadline; the accused
    signed PROOF-SEQUENCE at least CREDIT-TERMS blocks later (the ledger's governing
@@ -1063,6 +1063,9 @@
         (unless (string-equal (getf proof :accused) (e proof :accused-operator-pubkey)) (error "the offer is not the accused's"))
         (unless (and (stringp (e proof :descriptor)) (equalp (op:deposit-id (e proof :descriptor)) deposit))
           (error "descriptor does not hash to the offer's deposit_id"))
+        ;; a member's own check before it cosigns a DepositOpen (DEP-16 §Descriptor validity): the credit of a
+        ;; payment to a deposit no ledger may open is owed by nobody, the operator or who takes its place
+        (let ((why (d16:descriptor-violation (e proof :descriptor)))) (when why (error "no ledger may open the offer's deposit: ~a" why)))
         (unless (and (= (length txid) 32) (= (length block-hash) 32)) (error "txid and block hash are 32 bytes"))
         (unless pu (error "proof_sequence not in the accused's history"))
         ;; who cosigned, before anything is asked of the chain

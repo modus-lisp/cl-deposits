@@ -4448,6 +4448,10 @@
       (log! node "offer ~a: payment ~a:~a not credited yet: ~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout e)
       :owed)))
 
+(defun offer-binds-p (offer)
+  "Whether a payment to OFFER left uncredited would convict us: we signed it, and its deposit can be opened."
+  (and (getf offer :signature) (null (d16:descriptor-violation (getf offer :descriptor)))))
+
 (defun offer-sign-limit (node rec)
   "The greatest block_height we may sign on REC, NIL when our offers set none.  An update dated
    CREDIT-TERMS after a payment confirmed, by a ledger that has not credited it, is the whole proof
@@ -4464,13 +4468,14 @@
       (flet ((paid-at (h) (when (or (null first) (< h first)) (setf first h))))
         (loop for (nil nil o) in (remove rec (watched-offers node (height node) scanned) :key #'first :test-not #'eq)
               ;; only what would convict us: an offer we did not sign (from before operators signed theirs)
-              ;; is no evidence, and one nobody can credit would stop us for nothing
-              when (getf o :signature)
+              ;; is no evidence, nor is one for a descriptor no ledger may open (DEP-06 §The payment), and one
+              ;; nobody can credit would stop us for nothing
+              when (offer-binds-p o)
               do (let ((unread (if scanned (max (1+ scanned) (offer-made-at o)) (offer-made-at o))))
                    (when (<= unread (getf o :deadline)) (paid-at unread))))
         (loop for (oid txid vout nil h) in (ow-owed st)
               for o = (gethash oid (record-offers rec))
-              when (and o (getf o :signature) (not (offer-credit rec o txid vout))) do (paid-at h)))
+              when (and o (offer-binds-p o) (not (offer-credit rec o txid vout))) do (paid-at h)))
       (and first (+ first -1 (fr::credit-terms (governing-terms (record-ledger rec)) (deposit-depth node)))))))
 
 (defun credit-before-signing (node rec)

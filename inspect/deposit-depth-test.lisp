@@ -195,7 +195,8 @@
                  (check (format nil "~a: no offer is made" what) (and (not ok) (search "offer refused" (princ-to-string (list result why)))) (list ok result why))
                  (check "and the ledger signs on" (funcall signs))))
       (let* ((good (nd:wallet-make-offer payer (w-id w) 2000 :min-sats 1000)) (late (funcall wallet 97)) (gone (funcall wallet 96)) (old (funcall wallet 95))
-             (short (nd:wallet-make-offer late (w-id w) 1000 :blocks-valid 3)) (closed (nd:wallet-make-offer gone (w-id w) 1000)) (unsigned (nd:wallet-make-offer old (w-id w) 1000)))
+             (short (nd:wallet-make-offer late (w-id w) 1000 :blocks-valid 3)) (closed (nd:wallet-make-offer gone (w-id w) 1000)) (unsigned (nd:wallet-make-offer old (w-id w) 1000))
+             (signed (nd:wallet-make-offer (funcall wallet 93) (w-id w) 1000)))
         (funcall pay good 330 "b1") (funcall pay good 2500 "b2") (funcall pay good 1000 "b3") (funcall pay good 1000 "b4")
         (nd:wallet-open-deposit gone (w-id w))
         (nd:append-operation a la (list :type :deposit-close :deposit-id (funcall dep gone)))
@@ -206,8 +207,13 @@
           (setf (getf o :signature) nil (getf o :descriptor) "garbage" (getf o :deposit-id) (op:deposit-id "garbage")
                 (gethash (u:hex->bytes (w:jget unsigned "offer_id")) (nd::record-offers la)) o))
         (funcall pay unsigned 900 "b7")
+        ;; one it signed before it looked at descriptors: no evidence either (DEP-06 §The payment)
+        (let ((o (gethash (u:hex->bytes (w:jget signed "offer_id")) (nd::record-offers la))))
+          (setf (getf o :descriptor) "garbage" (getf o :deposit-id) (op:deposit-id "garbage")
+                (gethash (u:hex->bytes (w:jget signed "offer_id")) (nd::record-offers la)) o))
+        (funcall pay signed 900 "b9")
         (dd-pass w a 80)
-        (check "below the minimum, above the maximum, twice, late, to a deposit since closed, to an unsigned offer: it signs on" (funcall signs))
+        (check "below the minimum, above the maximum, twice, late, to a deposit since closed, to an unsigned offer, to one for no descriptor: it signs on" (funcall signs))
         (check-equal "what was owed is credited: the maximum and two more; the closed deposit's, open again; nothing late"
                      (mapcar balance (list payer gone late)) '(4000000 900000 nil))
         ;; acceptable when it was signed, and not later: the deposit opened by someone else on other terms...
@@ -222,7 +228,7 @@
           (check "a member with a stricter limit on descriptors is not seated"
                  (search "we promise credits under" (or (dd-said (lambda () (nd:append-operation a la (list* :max-descriptor-bytes 100
                    (list :type :quorum-add-member :member-pubkey (nd:node-pubkey m) :member-ledger-id (u:sha256 (hx "40")) :membership-blocks 100))))) ""))))
-        (check-equal "the unsigned offer's payment is still tried" (length (nd::ow-owed (nd::offer-watch-state a))) 1)))))
+        (check-equal "the payments nobody can credit are still tried" (length (nd::ow-owed (nd::offer-watch-state a))) 2)))))
 
 (with-gate ("splices and migrations wait as long")
   (multiple-value-bind (w a ms la) (offer-world "splice")

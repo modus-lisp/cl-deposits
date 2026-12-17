@@ -124,6 +124,21 @@
    (list "an address that is not one" "plain" (offer-case :address "tb1qnobody") (paid) :invalid)
    (list "a legacy address" "plain" (offer-case :address "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn") (paid) :invalid)
    (list "no update at proof_sequence" "plain" (offer-case :seq 9) (paid) :invalid)
+   ;; the descriptor: evidence only when a ledger may open its deposit (DEP-16 §Descriptor validity), by the
+   ;; check a member makes before it cosigns the opening, and nothing narrower: the unusual ones count
+   (list "a descriptor that is not one" "plain" (offer-case :desc "garbage") (paid) :invalid)
+   (list "an empty descriptor" "plain" (offer-case :desc "") (paid) :invalid)
+   (list "a key not on the curve" "plain" (offer-case :desc (format nil "pk(02~64,'0d)" 0)) (paid) :invalid)
+   (list "a threshold its signers cannot reach" "plain" (offer-case :desc (format nil "thresh(2, ~a)" *desc*)) (paid) :invalid)
+   (list "a count below none" "plain" (offer-case :desc (format nil "multi(-1, ~a)" (oh (opub 120)))) (paid) :invalid)
+   (list "a count past 32 bits" "plain" (offer-case :desc (format nil "multi(4294967296, ~a)" (oh (opub 120)))) (paid) :invalid)
+   (list "a descriptor no ledger may open, and the chain does not answer" "plain" (offer-case :desc "garbage") (w:json-object "answer" "unread") :invalid)
+   (list "a descriptor nobody can spend under: valid, so it counts" "plain" (offer-case :desc "or()") (paid) 9000)
+   (list "a count of none: valid" "plain" (offer-case :desc (format nil "multi(0, ~a)" (oh (opub 120)))) (paid) 9000)
+   (list "the greatest count: valid" "plain" (offer-case :desc (format nil "multi(4294967295, ~a)" (oh (opub 120)))) (paid) 9000)
+   (list "a key of one byte: valid" "plain" (offer-case :desc "pk(02)") (paid) 9000)
+   (list "spaces and capitals: valid" "plain" (offer-case :desc (format nil " pk( ~a )" (string-upcase (oh (opub 120))))) (paid) 9000)
+   (list "longer than an operator promises or most members cosign: valid" "plain" (offer-case :desc (format nil "pk(~a)~a" (oh (opub 120)) (make-string 8200 :initial-element #\Space))) (paid) 9000)
    ;; the operator's signature
    (list "the operator signed nothing" "plain" (offer-case :by nil) (paid) :invalid)
    (list "the operator signed nothing, and the chain does not answer" "plain" (offer-case :by nil) (w:json-object "answer" "unread") :invalid)
