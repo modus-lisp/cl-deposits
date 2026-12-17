@@ -553,7 +553,7 @@ second hole behind it.
 - *What is signed.* The operator: `tag("deposits/invoice/v2")` over `ledger_id`, `payment_hash`, `deposit_id` and
   `amount_msat`. The member: `tag("deposits/invoice_cosign/v2")` over that digest, the operator's key and signature, and
   its own tip. Vector: `signed_invoice.json`. No list of old invoices is kept: no recorded ledger holds a Lightning proof
-  (regtest scanned whole; its only hits are the name of the type in an error message of five node logs).
+  (regtest and signet scanned whole: signet has none, and regtest's only hits are the name of the type in an error message of five node logs).
 - *Who checks it.* The member before it cosigns; the operator, of the member's answer; every wallet before it shows or
   pays a BOLT11, which must ask for the signed hash and amount itself (cl, the Rust command line, the web wallet's five
   callers, the LNURL gateway); and one function for a received proof, a `DisputeEnter`'s grounds and the confiscation.
