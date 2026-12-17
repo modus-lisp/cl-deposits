@@ -54,6 +54,7 @@ lisp_gate second-dispute inspect/second-dispute-test.lisp
 lisp_gate acquire-author inspect/acquire-author-test.lisp
 lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
+lisp_gate custody-explorer inspect/custody-explorer-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp

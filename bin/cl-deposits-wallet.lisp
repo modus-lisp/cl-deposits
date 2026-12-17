@@ -2,7 +2,8 @@
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
-;;;;   env: CLD_RELAYS
+;;;;   env: CLD_RELAYS; CLD_EXPLORER, an esplora API URL, which says whether a ledger's custody change
+;;;;        holds (none: such a ledger is unverified, and nothing that moves value is sent to it)
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
@@ -13,7 +14,9 @@
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
                    (cl-deposits.nostr-bus:make-nostr-bus (uiop:split-string (env "CLD_RELAYS" "ws://127.0.0.1:7777") :separator ","))))
-         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))))
+         (wal (cl-deposits.node:make-wallet :priv priv :bus (or bus (cl-deposits.bus:make-mock-bus))
+                                                :explorer (let ((url (env "CLD_EXPLORER" "")))
+                                                            (and (plusp (length url)) (cl-deposits.node::esplora-explorer url)))))
          ;; One process per command: operation nonces must still climb across
          ;; invocations (an operator refuses a nonce it accepted within the expiry window).
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy

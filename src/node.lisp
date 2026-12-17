@@ -6458,7 +6458,99 @@
             (values (or (cs-ledger (first (last chain))) (lg:replay us)) us)
             (values nil nil "its LedgerOpen does not apply"))))))
 
-(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
+(defparameter +max-acquires-asked+ 16 "The most acquires of one ledger an explorer is asked about in one reading.")
+
+(defun custody-checked-ledger (updates id-hex explorer &key (authentic #'up:authentic-p))
+  "PROPOSED (decision 22): VERIFIED-LEDGER for a reader that is no node.  Whose a ledger is after a
+   DisputeAcquire is for the bitcoin chain to say, so with no EXPLORER, or while it does not answer, a
+   ledger whose standing chain has one is unverified.  Only an acquire its signer could write stands
+   there (a member of the quorum it disputes, armed): a stranger's blocks nobody.
+   EXPLORER: txid (wire bytes) -> (values transaction in-a-block-p), NIL when it has no such one, an
+   error when it does not answer.  Each acquire is judged as a node judges it (JUDGE-OWN-ACQUIRE); one
+   that cannot bind is dropped and the ledger read again without it.  The explorer is believed only as
+   far as it must be: a transaction has to hash to the id asked for, and where a verdict against an
+   acquire rests on what that id does not cover (whether it is in a block, its witness), the ledger is
+   unverified unless another acquire binds for the same vault, since only one can.  So an explorer that
+   lies can keep the wallet from using a ledger and cannot send it back to a deposed operator; with a
+   member of the disputed quorum it can pass that member off as the custodian.
+   Shared with deposits-rust's custody_checked_ledger; vector custody_explorer.json."
+  (let ((left updates) (doubted '()) (asked 0))   ; DOUBTED: (vault . why)
+    (loop
+      (multiple-value-bind (ledger chain why) (verified-ledger left id-hex :authentic authentic)
+        (unless ledger (return (values nil nil why)))
+        (let ((bound '()) (drop nil))
+          (loop for (u . nil) on chain for before = '() then (cons prev before) for prev = u
+                while (null drop)
+                when (eq (op:message-type (up:update-message u)) :dispute-acquire)
+                  do (let* ((o (op:update-op u)) (me (up:update-operator-id u)) (at (up:update-seq u))
+                            (qb (find-if (lambda (q) (and (not (equalp (up:update-operator-id q) me))
+                                                          (eq (op:message-type (up:update-message q)) :quorum-begin)))
+                                         before))
+                            (vault (and qb (let ((q (op:update-op qb)))
+                                             (mapcar (lambda (x) (list x (op:field q :new-outpoint-vout)))
+                                                     (or (fr:rotation-rungs q) (list (op:field q :new-outpoint-txid)))))))
+                            (silent nil)
+                            (look (lambda (txid)
+                                    (multiple-value-bind (tx in-block) (handler-case (funcall explorer txid)
+                                                                         (error (e) (setf silent (format nil "the explorer did not answer: ~a" e)) nil))
+                                      (cond ((null tx) nil)
+                                            ((equalp (btx:tx-txid tx) txid) (values tx in-block))
+                                            (t (setf silent "the explorer gave another transaction than asked for") nil))))))
+                       (unless explorer
+                         (return-from custody-checked-ledger
+                           (values nil nil (format nil "its custody changed at seq ~a, and only the bitcoin chain says whether that holds: set an explorer" at))))
+                       (when (> (incf asked) +max-acquires-asked+)
+                         (return-from custody-checked-ledger
+                           (values nil nil (format nil "more than ~a updates claim its custody" +max-acquires-asked+))))
+                       (multiple-value-bind (v round) (judge-own-acquire look vault (op:field o :claim-txid) me (op:field o :new-custodian))
+                         ;; The same with everything taken to be in a block: what the ids alone say.
+                         (let ((by-ids (judge-acquire (lambda (x) (let ((tx (funcall look x))) (and tx (values tx t)))) vault (op:field o :claim-txid)))
+                               (least (acquire-min-round
+                                       (loop for x in (reverse before)
+                                             when (equalp (up:update-operator-id x) me)
+                                               collect (case (op:message-type (up:update-message x))
+                                                         (:dispute-armed (list :arm (or (op:field (op:update-op x) :rearm-round) 1)))
+                                                         (:dispute-yield (list :yield))
+                                                         (:dispute-acquire (list :acquire))
+                                                         (t (list :other)))))))
+                           (when silent
+                             (return-from custody-checked-ledger
+                               (values nil nil (format nil "its custody changed at seq ~a; ~a" at silent))))
+                           (cond ((and (eq v :binds) (>= round least)) (push vault bound))
+                                 (t (unless (or (eq v :binds) (member by-ids '(:not-this-lottery :not-a-claim)))
+                                      (push (cons vault (format nil "the acquire at seq ~a is ~(~a~) by the explorer" at v)) doubted))
+                                    (setf drop u)))))))
+          (if drop
+              (setf left (remove drop left :test #'equalp :key #'identity))
+              (let ((d (find-if-not (lambda (d) (member (car d) bound :test #'equalp)) doubted)))
+                (return (if d (values nil nil (cdr d)) (values ledger chain))))))))))
+
+(defun esplora-explorer (url)
+  "An explorer for CUSTODY-CHECKED-LEDGER: the esplora API at URL, asked with curl.  What it said of a
+   transaction in a block is kept."
+  (let ((known (make-hash-table :test #'equalp)) (url (string-right-trim "/" url)))
+    (flet ((ask (txid path)
+             "The body, or NIL on a 404."
+             (multiple-value-bind (out err code)
+                 (uiop:run-program (list "curl" "-sS" "--max-time" "10" "-w" "\\n%{http_code}" "--" (format nil "~a/tx/~a/~a" url (txid-hex txid) path))
+                                   :output :string :error-output :string :ignore-error-status t)
+               (unless (zerop code) (fail "~a" (string-trim '(#\Newline #\Space) err)))
+               (let* ((i (position #\Newline out :from-end t)) (status (subseq out (1+ i))))
+                 (cond ((string= status "200") (string-trim '(#\Newline #\Space) (subseq out 0 i)))
+                       ((string= status "404") nil)
+                       (t (fail "HTTP ~a" status)))))))
+      (lambda (txid)
+        (let ((k (gethash txid known)))
+          (if k
+              (values k t)
+              (let ((hex (ask txid "hex")))
+                (when hex
+                  (let ((tx (btx:parse-tx (bw:make-reader (hex->bytes hex))))
+                        (in-block (eq t (w:jget (w:parse-json (or (ask txid "status") (fail "no status"))) "confirmed"))))
+                    (when (and in-block (equalp (btx:tx-txid tx) txid)) (setf (gethash txid known) tx))
+                    (values tx in-block))))))))))
+
+(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus explorer (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
   (ledgers (make-hash-table :test #'equal))
   ;; chain hashes of updates whose signatures this wallet has checked
@@ -6466,9 +6558,10 @@
   ;; ledger id -> (newest-created-at . updates): what it has read under the ledger's tag
   (read (make-hash-table :test #'equal)))
 
-(defun make-wallet (&key priv bus)
+(defun make-wallet (&key priv bus explorer)
+  "EXPLORER says whether a custody change holds (CUSTODY-CHECKED-LEDGER, ESPLORA-EXPLORER)."
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this wallet owns
-         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus) priv)))
+         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus :explorer explorer) priv)))
     (bus:bus-subscribe bus (flt:make-filter :kinds (list w:+kind-response+))
                        (lambda (event)
                          (let ((wt (gethash (w:event-request-id event) (wallet-pending wal))))
@@ -6538,7 +6631,7 @@
                         (min now (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0))))
                     updates))
         (multiple-value-bind (ledger chain why)
-            (verified-ledger updates ledger-id-hex
+            (custody-checked-ledger updates ledger-id-hex (wallet-explorer wal)
                              :authentic (lambda (u) (let ((h (up:encode-update u)))
                                                       (or (gethash h checked)
                                                           (and (up:authentic-p u) (setf (gethash h checked) t))))))
