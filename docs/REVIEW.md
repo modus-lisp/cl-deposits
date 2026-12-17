@@ -458,7 +458,7 @@ gone). But DEP-06 seats outsiders only in quorums of three, so three is the case
 **A stalled majority counts as a silent one.** Whatever keeps the members from signing together until one
 signature is enough pays whoever confiscates first there, over its own arm alone (DEP-03 §Arm manifests, 4).
 One such stall, a member that floods the relays so that builder and voters hold different arms, is being
-closed on branch `arms-exchange`; it protects the blocks before that tier, not the tier. Today a stall has to
+closed on branch `arms-attached`; it protects the blocks before that tier, not the tier. Today a stall has to
 last until + 720 with up to three members. Under options 1 and 3 it has to last until + 4032 with two or more,
 under 2 until + 720 with two or three. (From the spec and the code, not run.)
 
