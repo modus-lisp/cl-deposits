@@ -881,4 +881,40 @@
       (drive-all w 4)
       (check "and the winner takes the vault" (settled-p w win)))))
 
+(with-gate ("a vault stolen while an expiry dispute is open: un-armed it gives way, armed it carries the theft")
+  (dolist (arm '(nil t))
+    (multiple-value-bind (w a ms) (offer-world (format nil "stolen-~a" arm))
+      (declare (ignore a))
+      (let* ((m (first ms)) (me (nd:node-pubkey m)) (id (w-id w)) (rec (nd:find-record m id))
+             (pledge (loop for k being the hash-keys of (w-utxos w) using (hash-value v)
+                           when (equalp (third v) (lot:key-path-spk (up:x-only me))) return k)))
+        (unless arm (remhash pledge (w-utxos w)))   ; nothing to pledge
+        (setf *height* (+ (lg:ledger-quorum-expiry (nd:record-ledger rec)) 4))
+        (nd:dispute-expired-quorums m :grace 3)
+        (nd:drive-disputes m)
+        (let* ((f (nd:find-fork m id me)) (had (length (nd:record-history f))) (seq (nd::dispute-fork-point-of f)))
+          (check-equal (format nil "the expiry dispute ~:[has not~;has~] armed" arm) (nd::unarmed-expiry-fork-p f) (not arm))
+          (multiple-value-bind (r txid vout) (nd::disputed-reserves m rec)
+            (declare (ignore r))
+            (w-broadcast w (btx:serialize-tx
+                            (btx:make-tx :version 2 :locktime 0 :segwit-p t :witnesses (list nil)
+                                         :inputs (list (btx:make-txin :prev-hash txid :prev-index vout
+                                                                      :script (make-array 0 :element-type '(unsigned-byte 8)) :sequence #xfffffffd))
+                                         :outputs (list (btx:make-txout :value 1000 :script (lot:key-path-spk (up:x-only me))))))))
+          (mine w 1)
+          (nd:enter-dispute m rec seq :reason "unauthorized_vault_spend" :fraud-proof-hash (u:sha256 (hx "7e")))
+          (let* ((now (nd:find-fork m id me))
+                 (yield (loop for e in (bus:mock-bus-events (w-bus w))
+                              for u = (ignore-errors (w:event->update e))
+                              when (and u (equalp (up:update-operator-id u) me) (equalp (up:update-ledger-id u) (u:hex->bytes id))
+                                        (eq (ignore-errors (op:update-type u)) :dispute-yield))
+                                return u)))
+            (multiple-value-bind (enter o) (nd::fork-op now :dispute-enter)
+              (cond (arm (check "the same dispute stands, nothing signed"
+                                (and (eq now f) (= had (length (nd:record-history now))) (null yield))))
+                    (t (check-equal "the theft is entered" (op:field o :reason) "unauthorized_vault_spend")
+                       (check-equal "at the same sequence" (up:update-seq enter) (1+ seq))
+                       (check "and the expiry dispute's yield names that entry"
+                              (and yield (equalp (op:field (op:update-op yield) :superseded-by) (up:content-hash enter)))))))))))))
+
 (report)
