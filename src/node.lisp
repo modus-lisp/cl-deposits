@@ -6788,11 +6788,13 @@
     (hex->bytes (w:jget res "deposit_id"))))
 
 (defun wallet-balance (wal ledger-id-hex deposit-id)
-  "(values balance locked unverified-p), in msats; signals OLD-LEDGER-VIEW when the relays did not finish."
+  "(values balance locked), in msats, and T when the ledger is not verified; signals OLD-LEDGER-VIEW when the relays did not finish."
   (multiple-value-bind (ok res err hash unverified) (wallet-request wal ledger-id-hex "balance_query" (w:json-object "deposit_id" (bytes->hex deposit-id)))
     (declare (ignore hash))
     (unless ok (fail "balance_query: ~a" err))
-    (values (w:jget res "balance_msats") (w:jget res "locked_msats") unverified)))
+    (if unverified
+        (values (w:jget res "balance_msats") (w:jget res "locked_msats") t)
+        (values (w:jget res "balance_msats") (w:jget res "locked_msats")))))
 
 (defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
   "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
