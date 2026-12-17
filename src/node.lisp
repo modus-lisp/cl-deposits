@@ -5899,8 +5899,9 @@
                                   ;; pledge is tied up for it meanwhile.  A dispute over misconduct
                                   ;; arms as ever (it proposes and signs nothing against that vault):
                                   ;; the rotation may yet not confirm, and its vault be the old one.
-                                  (let ((off (and (eq status :named) (null conf) (dispute-respectful-p node id)
-                                                  (or (confiscation-off-ground node id) (expiry-wait node base)))))
+                                  (let ((off (and (eq status :named) (null conf)
+                                                  (or (and (expiry-reason-p (op:field enter-op :reason)) (confiscation-off-ground node id))
+                                                      (and (dispute-respectful-p node id) (expiry-wait node base))))))
                                     (when off (return-from %drive-dispute (note-dispute node id "waiting: ~a" off))))
                                   (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))))))
             (cond
