@@ -68,6 +68,12 @@
     (let ((e (spent-vault-of w)))
       (check "the members confiscate" e)
       (when e
+        ;; the reading without a manifest, on its own: a match is T, as the one by manifest
+        (clrhash nd::*rebuilt-confiscations*)
+        (sb-int:encapsulate 'nd::arm-manifests-of 'none (lambda (f &rest r) (declare (ignore f r)) nil))
+        (unwind-protect (check-equal "without a manifest it is still the confiscation"
+                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 53) id (first e) :spend-height (second e))) '(t nil))
+          (sb-int:unencapsulate 'nd::arm-manifests-of 'none))
         (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (car (last (w-nodes w)))) :past 1)
         (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
         (clrhash nd::*rebuilt-misses*)

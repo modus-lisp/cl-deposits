@@ -9541,7 +9541,7 @@
    if they turn out one way and not the other (DEP-03 §Grounded arms: a judge of a confiscation then
    reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
    entry keeps a theft from being proven."
-  (or (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest))
+  (or (and (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)) t)   ; it returns the rung
       (let* ((entries (ignore-errors (unjudged-entries view id-hex))) (n (length entries)))
         (cond ((zerop n) nil)
               ((> n *max-supposed-entries*) :unknown)
