@@ -543,6 +543,8 @@
   (authorised-confiscation-vector "confiscation_entries.txt"))
 (with-gate ("DEP-03 arm manifests: nor does one that had not entered")
   (authorised-confiscation-vector "confiscation_newcomer.txt"))
+(with-gate ("DEP-03 only a member's entry counts: a stranger's, on a proof nobody can judge, changes no verdict")
+  (authorised-confiscation-vector "confiscation_unjudgeable.txt"))
 
 ;;; inspect/vectors/confiscation_respectful_spread.txt: entries naming different sequences, in the
 ;;; respectful shape.  The lottery output is what is owed at the fork point: cl used to build and

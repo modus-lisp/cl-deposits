@@ -8519,6 +8519,21 @@
                                                           why)))))
                                 armers)))))
 
+(defun disputed-members (node id-hex)
+  "The keys the QuorumBegin of the disputed vault seats, as it lists them."
+  (let* ((base (find-record node id-hex)) (lvs (dispute-last-valid-seq node id-hex))
+         (qb (and base lvs (record-latest base :quorum-begin :below (1+ lvs)))))
+    (and qb (op:field (op:update-op qb) :quorum-members))))
+
+(defun member-forks (node id-hex)
+  "The DISPUTE-FORKS whose entries count: under the strict lottery, only the disputed quorum's members'.
+   A stranger's entry, its proof one nobody can judge yet, stopped every cut."
+  (let ((forks (dispute-forks node id-hex)))
+    (if (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery)
+        (let ((members (disputed-members node id-hex)))
+          (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'equalp)) forks))
+        forks)))
+
 (defun dispute-accused-keys (node id-hex)
   "DEP-03 §Lottery: the x-only keys the dispute's own grounds convict: the operator at the fork
    point, and every key the proof each counted DisputeEnter carries (TLV 345) convicts
@@ -8532,7 +8547,7 @@
     ;; The current dispute's DisputeEnters only (DEP-03 §The accused never win: "each DisputeEnter
     ;; counted in the current dispute"), as deposits-rust's dispute_accused_keys reads them.
     (dolist (view (remove nil (list node (counted-view node))) (remove-duplicates keys :test #'equalp))
-      (dolist (fork (dispute-forks view id-hex))
+      (dolist (fork (member-forks view id-hex))
         (multiple-value-bind (u o) (dispute-enter-of view id-hex fork)
           (when (and u (op:field o :fraud-proof)
                      (or (not (lg:ruleset-rule-p ruleset :grounded-arms))
@@ -9244,7 +9259,7 @@
     (when (lg:ruleset-rule-p ruleset :grounded-arms)
       (shape-by-grounds ruleset
                         (loop for view in (remove nil (list node (counted-view node)))
-                              append (loop for f in (dispute-forks view id-hex)
+                              append (loop for f in (member-forks view id-hex)
                                            for (u o) = (multiple-value-list (dispute-enter-of view id-hex f))
                                            when u collect (list (op:field o :reason) (arm-grounds view id-hex f))))))))
 
@@ -9418,7 +9433,7 @@
   (let ((g (grounded-shape-respectful view id-hex)))
     (when g (return-from view-respectful-p (eq g :respectful))))
   (let ((reasons (loop for v in (remove nil (list view (counted-view view)))
-                       append (loop for f in (dispute-forks v id-hex)
+                       append (loop for f in (member-forks v id-hex)
                                     for (u o) = (multiple-value-list (dispute-enter-of v id-hex f))
                                     when u collect (op:field o :reason)))))
     (and reasons (every #'expiry-reason-p reasons))))
