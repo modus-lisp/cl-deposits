@@ -57,9 +57,7 @@ up() {
   start_relay || exit 1; start_esplora || exit 1
   # Compile once first: nodes started in parallel on a fresh tree raced on its fasls
   # ("Couldn't load .../fraud.fasl: file does not exist").
-  ( cd "$CLD_SRC" && CL_SOURCE_REGISTRY="$(cld_registry)" \
-      "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive --eval '(require :asdf)' \
-      --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "cl-deposits"))' >/dev/null 2>&1 ) || { echo "cl-deposits does not compile at $CLD_SRC" >&2; exit 1; }
+  compile_cl "$CLD_SRC" || { echo "cl-deposits does not compile at $CLD_SRC" >&2; exit 1; }
   # The REGTEST_CL core nodes only.  Minted actors (cld25..) stay down until a scenario's `pick`
   # wakes them (redteam/_lib.sh wake_cl): `up` once started all of them, 282 nodes by Nov 12.
   local core; core=$(cld_names | head -n "${REGTEST_CL:-24}")
