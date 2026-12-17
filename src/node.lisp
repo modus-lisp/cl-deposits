@@ -8924,13 +8924,42 @@
   "The view a builder or a voter reads the dispute MANIFEST names from: the first of NAMED-VIEWS."
   (or (first (named-views node id-hex updates manifest :closes closes)) (fail "the manifest's arms name no dispute")))
 
+(defun dispute-closes (node id-hex)
+  "The block a builder or a voter reads ID-HEX's dispute as of: our tip, until its confiscation has
+   confirmed.  A judge counts nothing dated above the spend's block, and that block is never below the
+   tip we build at: an arm dated ahead of the chain, taken into the lottery, left the honest signers with a
+   spend no judge rebuilds, and convicted them (found 2026-12-17)."
+  (or (confiscation-height node id-hex) (height node)))
+
+(defparameter *entries-ahead* 6
+  "How far above our tip a DisputeEnter may be dated for us to wait for it: as far as a cosigner lets any
+   update be dated (DEP-02).  Beyond it an entry is not waited for, or one could hold us up for good.")
+
+(defun entry-ahead (node id-hex)
+  "Why nobody builds or signs ID-HEX's confiscation yet, or NIL.  The block a spend confirms in lies above
+   our tip, and a judge counts every entry dated up to it: while an entry dated within *ENTRIES-AHEAD*
+   blocks would move the fork point, the shape or who is accused, the spend we would build now is not the one
+   a judge rebuilds.  It ends: once the chain reaches that entry both readings have it, and only so many can
+   change anything."
+  (let* ((updates (judged-updates (dispute-updates-held node id-hex))) (tip (height node)) (to (+ tip *entries-ahead*)))
+    (when (some (lambda (u) (and (< tip (up:update-block-height u) (1+ to)) (eq (%op-type u) :dispute-enter))) updates)
+      (flet ((read-at (closes)
+               (let ((r (first (dispute-readings updates :closes closes :held (%held-chain node id-hex)))))
+                 (and r (let ((view (reading-view node id-hex r :closes closes)))
+                          (list (reading-seq r) (reading-hash r)
+                                (handler-case (view-respectful-p view id-hex) (error () :unknown))
+                                (handler-case (sort (copy-list (dispute-accused-keys view id-hex)) #'bytes<) (error () :unknown))))))))
+        (unless (equalp (read-at tip) (read-at to))
+          (format nil "not yet: an entry dated within ~a blocks above ~a changes the dispute" *entries-ahead* tip))))))
+
 (defun dispute-in-force (node id-hex)
   "(values view reading): the dispute as the rule reads it among what we hold, the fork point, the
-   entries that may win and the arms under them; NODE itself while no entry is counted."
-  (let* ((updates (judged-updates (dispute-updates-held node id-hex)))
-         (r (first (dispute-readings updates :tip (height node) :held (%held-chain node id-hex)))))
+   entries that may win and the arms under them, as of DISPUTE-CLOSES; NODE itself while no entry is
+   counted."
+  (let* ((updates (judged-updates (dispute-updates-held node id-hex))) (closes (dispute-closes node id-hex))
+         (r (first (dispute-readings updates :closes closes :held (%held-chain node id-hex)))))
     (if r
-        (let ((view (reading-view node id-hex r)))
+        (let ((view (reading-view node id-hex r :closes closes)))
           (setf (node-adversary view) (node-adversary node))
           (values view r))
         (values node nil))))
@@ -10625,14 +10654,15 @@
   "The NAMED-VIEW of MANIFEST among what we hold of ID-HEX, else among what the relays do (an arm on
    a chain our fork of its author is not on)."
   (let* ((key (list (node-pubkey node) id-hex manifest))
-         (stamp (list (first (rebuild-miss-stamp node id-hex)) (confiscation-height node id-hex)
+         (closes (dispute-closes node id-hex))
+         (stamp (list (first (rebuild-miss-stamp node id-hex)) closes
                       ;; an entry may wait for an update we did not hold
                       (let ((r (%held-chain node id-hex))) (and r (lg:ledger-sequence (record-ledger r))))))
          (held (gethash key *named-views*)))
     (if (and held (equalp (car held) stamp))
         (cdr held)
-        (let ((view (or (ignore-errors (named-view node id-hex (dispute-updates-held node id-hex) manifest))
-                        (named-view node id-hex (updates-of-held-vault (settled-updates (ledger-updates-from-relays node id-hex) (acquire-judge node)) (find-record node id-hex) (height node)) manifest))))
+        (let ((view (or (ignore-errors (named-view node id-hex (dispute-updates-held node id-hex) manifest :closes closes))
+                        (named-view node id-hex (updates-of-held-vault (settled-updates (ledger-updates-from-relays node id-hex) (acquire-judge node)) (find-record node id-hex) (height node)) manifest :closes closes))))
           (setf (node-adversary view) (node-adversary node))
           (when (> (hash-table-count *named-views*) 16) (clrhash *named-views*))
           (setf (gethash key *named-views*) (cons stamp view))
@@ -10651,6 +10681,7 @@
   "The dispute we would confiscate now, (values view manifest): the arms our cut takes, in the
    dispute they chain to.  The cut is taken again there, since what a pledge must cover is read at
    its fork point, until it keeps every arm it names."
+  (let ((why (entry-ahead node id-hex))) (when why (fail "~a" why)))
   (let ((manifest (proposed-cut node (dispute-in-force node id-hex) id-hex)) (updates (dispute-updates-held node id-hex)))
     (loop (unless manifest (fail "no armer is a lottery participant"))
           (let* ((view (manifest-view node id-hex manifest)) (cut (cut-manifest view id-hex))
@@ -10665,6 +10696,7 @@
    and every participant of our own cut is in it (leaving out an armer we count is refused).
    Refused too when it forks from anywhere but the highest entry we hold whose chain the quorum
    stands behind, or below a deposit that one who named it cosigned."
+  (let ((why (entry-ahead node id-hex))) (when why (fail "~a" why)))
   (let* ((view (manifest-view node id-hex manifest)) (reading (gethash :reading (node-dispute-notes view))))
     (multiple-value-bind (ours rule) (dispute-in-force node id-hex)
       (when (and rule (reading-supported-p rule)
@@ -10702,7 +10734,8 @@
                (manifest (w:manifest-arms-of (w:jget params "arms")))
                (view (if (w:jget params "arms")
                          (dispute-proposed node id (or manifest (fail "malformed arms")))
-                         node))
+                         (progn (let ((why (entry-ahead node id))) (when why (fail "~a" why)))
+                                (values (dispute-in-force node id)))))
                (respectful (if manifest (view-respectful-p view id) (dispute-respectful-p node id)))
                (match (confiscation-match view id proposed :respectful respectful))
                ;; DEP-03 §Confiscation ladder: every rung, rung 0 first (a proposer that predates the

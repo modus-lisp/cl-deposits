@@ -70,6 +70,19 @@
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
 
+;;; The block a spend confirms in lies above the tip it is built at, and a judge counts the entries up to it.
+;;; Those of this dispute are dated 1011: while they are at most six blocks ahead and change what is read,
+;;; nobody builds or signs.  The same five tips in deposits-rust's named_dispute_tests.rs.
+(with-gate ("DEP-03 an entry dated a few blocks above our tip is waited for, and one further ahead is not")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v)))
+    (loop for (tip waits) in '((1004 nil) (1005 t) (1010 t) (1011 nil) (1013 nil))
+          do (setf (gethash "height" v) tip)
+             (let ((n (cv-node v 0 (bus:make-mock-bus))) (m (w:manifest-arms-of (gethash "arms" (gethash "request" v)))))
+               (check-equal (format nil "at ~a" tip) (and (nd::entry-ahead n id) t) waits)
+               (when waits
+                 (dolist (f (list (lambda () (nd::dispute-to-confiscate n id)) (lambda () (nd::dispute-proposed n id m))))
+                   (check "neither builds nor signs" (handler-case (progn (funcall f) nil) (error (e) (search "not yet" (princ-to-string e)))))))))))
+
 ;;; A builder's anchor and the sum it pays are read at one sequence.  Over a member's older entry with no
 ;;; proof, naming 6, and two at 8, a deposits-rust build of November took the anchor at 6 and the sum at
 ;;; 8, which no judge rebuilds (regtest c25946c6, 8f85e70f).
