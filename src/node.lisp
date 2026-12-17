@@ -14216,7 +14216,8 @@
 ;;; *PARKED-PROOF-BYTES-PER-LEDGER* per ledger we cosign, each for
 ;;; *PARKED-PROOF-TTL* seconds, re-judged by the watch pass.
 
-(defparameter *parked-proof-ttl* 3600)
+(defparameter *parked-proof-ttl* 7200
+  "An hour was too short for a ledger we do not hold: 300,000 updates take some 40 minutes to read, a pass at a time.")
 (defparameter *parked-proofs-per-ledger* 32)
 (defparameter *parked-proof-bytes-per-ledger* (* 256 1024) "The same, in bytes of their broadcasts.")
 
