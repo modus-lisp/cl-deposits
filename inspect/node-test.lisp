@@ -4637,7 +4637,7 @@
 (with-gate ("verified inbound: the shared update_acceptance vector")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "update_acceptance.json")))) (n 0))
     (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
-      (loop for c across (gethash "cases" v)
+      (loop for c across (remove "fork" (gethash "cases" v) :key (lambda (c) (gethash "after" c)) :test #'string=)
             for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
             for u = (up:decode-update (hx (gethash "update" c)))
             for id = (u:bytes->hex (up:update-ledger-id u))
@@ -4652,7 +4652,18 @@
                                   ;; a member's dispute opens a fork beside the base
                                   (and (nd::find-fork d id (up:update-operator-id u)) t))
                               (and (gethash "accepted" c) t))))
-      (check-equal "update_acceptance: every case read" n 17))))
+      (check-equal "update_acceptance: every case read" n 22))
+    ;; and by what a reader that holds no replica asks (a fork's own chain is read only so)
+    (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
+      (loop for c across (gethash "cases" v)
+            for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
+            for u = (up:decode-update (hx (gethash "update" c)))
+            do (check-equal (format nil "update_acceptance, read: ~a" (gethash "name" c))
+                            (and (up:authentic-p u)
+                                 (null (nd::chain-may-follow (lg:replay chain) (up:update-operator-id (first (last chain))) u)))
+                            (and (gethash "accepted" c) t))))
+    (check-equal "the most cosignatures that count are the largest quorum's" up:+max-cosignatures+
+                 (reduce #'max lg:+valid-quorum-sizes+))))
 
 ;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
 ;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.

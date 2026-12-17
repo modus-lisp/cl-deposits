@@ -39,7 +39,7 @@
            #:decode-update #:encode-update #:sorted-cosignatures
            #:content-hash #:chain-hash #:header-violation
            #:cosign-digest #:operator-digest
-           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:verify-cosignatures #:authentic-p
+           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:+max-cosignatures+ #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
            #:+cosign-tag+ #:+operator-tag+ #:encode-cosignatures-for-test))
 (in-package #:cl-deposits.update)
@@ -104,6 +104,11 @@ when checking a disclosed PTLC secret against its point)."
     (error 'tlv:tlv-error :detail (format nil "~a must be ~a bytes" what len)))
   bytes)
 
+(defun %key (bytes33)
+  "A compressed key starts with 02 or 03 (that its x is on the curve, its signature shows)."
+  (unless (<= 2 (aref bytes33 0) 3) (error 'tlv:tlv-error :detail "not a compressed public key"))
+  bytes33)
+
 (defun decode-cosignatures (bytes)
   "Tag 22: a sequence of (u16 BE entry_len=129 || pubkey33 || sig64 || member_ledger_hash32)."
   (let ((pos 0) (out '()))
@@ -114,7 +119,7 @@ when checking a disclosed PTLC secret against its point)."
                (when (> (+ pos 2 len) (length bytes))
                  (error 'tlv:tlv-error :detail "truncated cosignature list"))
                (let ((e (+ pos 2)))
-                 (push (make-cosignature :pubkey (subseq bytes e (+ e 33))
+                 (push (make-cosignature :pubkey (%key (subseq bytes e (+ e 33)))
                                          :signature (subseq bytes (+ e 33) (+ e 97))
                                          :member-ledger-hash (subseq bytes (+ e 97) (+ e 129)))
                        out))
@@ -144,7 +149,7 @@ when checking a disclosed PTLC secret against its point)."
     (when (and hash (zero-bytes-p (%expect hash 32 "block_hash")))
       (error 'tlv:tlv-error :detail "explicit zero block_hash"))
     (make-signed-update
-     :operator-id (%expect (funcall f +t-operator-id+) 33 "operator_id")
+     :operator-id (%key (%expect (funcall f +t-operator-id+) 33 "operator_id"))
      :ledger-id (%expect (funcall f +t-ledger-id+) 32 "ledger_id")
      :seq (be->int (%expect (funcall f +t-seq+) 8 "sequence_number"))
      :prev-hash (%expect (funcall f +t-prev-hash+) 32 "previous_hash")
@@ -225,21 +230,23 @@ when checking a disclosed PTLC secret against its point)."
   (let ((these (remove-if-not test (update-cosignatures u))))
     (and these (some (cosignature-checker u) these))))
 
-(defun verify-cosignatures (u &key quorum (threshold 0))
-  "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
-   is given) belong to it.  Returns (values ok-p reason)."
-  (let ((seen (make-hash-table :test 'equalp)) (checks (and (update-cosignatures u) (cosignature-checker u))))
-    (dolist (c (update-cosignatures u))
+(defconstant +max-cosignatures+ 7
+  "The most cosignatures an update can carry and count: a cosigner outside the quorum refuses it
+   (DEP-05 §\"Only the quorum's\"), and a quorum has at most this many members (LG:+VALID-QUORUM-SIZES+).")
+
+(defun verify-cosignatures (u &key (quorum nil quorum-p) (threshold 0))
+  "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM is given, be it
+   empty) belong to it.  Returns (values ok-p reason).  Keys are compared before any signature."
+  (let ((seen (make-hash-table :test 'equalp)) (cosigs (update-cosignatures u)))
+    (dolist (c cosigs)
       (when (gethash (cosig-pubkey c) seen)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
       (setf (gethash (cosig-pubkey c) seen) t)
-      (when (and quorum (not (member (cosig-pubkey c) quorum :test #'equalp)))
-        (return-from verify-cosignatures (values nil "cosigner not in quorum")))
-      (unless (funcall checks c)
-        (return-from verify-cosignatures (values nil "bad cosignature"))))
-    (if (< (hash-table-count seen) threshold)
-        (values nil (format nil "~a of ~a cosignatures" (hash-table-count seen) threshold))
-        (values t nil))))
+      (when (and quorum-p (not (member (cosig-pubkey c) quorum :test #'equalp)))
+        (return-from verify-cosignatures (values nil "cosigner not in quorum"))))
+    (cond ((not (or (null cosigs) (every (cosignature-checker u) cosigs))) (values nil "bad cosignature"))
+          ((< (length cosigs) threshold) (values nil (format nil "~a of ~a cosignatures" (length cosigs) threshold)))
+          (t (values t nil)))))
 
 (defun authentic-p (u)
   "U is its operator's, whole: its signature verifies, and so does every cosignature U carries.
@@ -247,7 +254,10 @@ when checking a disclosed PTLC secret against its point)."
    cosignatures are part of it because the operator signs their signatures but not their
    member_ledger_hash: a copy altered there has another chain hash, and would stand beside the
    genuine update.  (content_hash is derived, never read off the wire.)"
-  (and (verify-operator-signature u) (values (verify-cosignatures u))))
+  ;; The count first: no quorum need be known for it, and nothing is hashed or verified for an
+  ;; update of their own that anyone can sign with tens of thousands.
+  (and (<= (length (update-cosignatures u)) +max-cosignatures+)
+       (verify-operator-signature u) (values (verify-cosignatures u))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Signing

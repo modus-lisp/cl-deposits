@@ -13,7 +13,7 @@
 (defgeneric bus-publish (bus event))
 (defgeneric bus-publish-heard (bus event on-refused)
   (:documentation "BUS-PUBLISH, and when every relay it went to refuses EVENT, ON-REFUSED is called
-   with what the last one said.")
+   with what the last one said: on a relay, by whichever thread next waits for it (a fetch does).")
   (:method (bus event on-refused) (declare (ignore on-refused)) (bus-publish bus event)))
 (defgeneric bus-subscribe (bus filter fn) (:documentation "FN is called with each matching event."))
 (defvar *fetch-timeout* 5 "Seconds a BUS-FETCH waits for the relays to finish answering.")

@@ -236,9 +236,22 @@
   (tlv:encode `((0 . ,(int->be (transfer-fees-fixed-msats f) 8))
                 (2 . ,(int->be (transfer-fees-rate-bps f) 2)))))
 
+(defvar *points* (make-hash-table :test #'equalp :synchronized t) "Keys found to be points, remembered.")
+
+(defun %point (bytes name)
+  "BYTES, a compressed key: 02 or 03 and the x of a point.  deposits-rust reads no other, so an
+   operation that names one does not decode (it stood in a quorum here that the other never saw)."
+  (%fixed bytes 33 name)
+  (unless (gethash bytes *points*)
+    (unless (and (<= 2 (aref bytes 0) 3) (ignore-errors (secp256k1-fast.schnorr:lift-x (be->int bytes :start 1))))
+      (error 'op-error :detail (format nil "~a: not a public key" name)))
+    (when (> (hash-table-count *points*) 100000) (clrhash *points*))
+    (setf (gethash bytes *points*) t))
+  bytes)
+
 (defun decode-pubkeys (bytes)
   (unless (zerop (mod (length bytes) 33)) (error 'op-error :detail "pubkey list not a multiple of 33"))
-  (loop for i from 0 below (length bytes) by 33 collect (subseq bytes i (+ i 33))))
+  (loop for i from 0 below (length bytes) by 33 collect (%point (subseq bytes i (+ i 33)) "pubkey list")))
 
 (defun decode-ledger-ids (bytes)
   "u8 length-prefixed UTF-8 strings, back to back."
@@ -343,7 +356,7 @@
     (:u8 (%int bytes 1 name)) (:u16 (%int bytes 2 name)) (:u32 (%int bytes 4 name)) (:u64 (%int bytes 8 name))
     (:bool (let ((b (%int bytes 1 name))) (unless (<= b 1) (error 'op-error :detail "bool not 0/1")) (= b 1)))
     (:bytes bytes) (:bytes20 (%fixed bytes 20 name)) (:bytes32 (%fixed bytes 32 name)) (:bytes64 (%fixed bytes 64 name))
-    (:pubkey (%fixed bytes 33 name)) (:deposit-id (%fixed bytes 16 name))
+    (:pubkey (%point bytes name)) (:deposit-id (%fixed bytes 16 name))
     (:string (bytes->ascii bytes))
     (:witness (decode-witness bytes)) (:fees (decode-fees bytes)) (:transfer-fees (decode-transfer-fees bytes))
     (:pubkeys (decode-pubkeys bytes)) (:ledger-ids (decode-ledger-ids bytes))
