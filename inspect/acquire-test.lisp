@@ -43,7 +43,7 @@
     (check "the deposed operator no longer operates it" (not (nd:record-owned-p (base (second (w-nodes w)) w))))
     ;; normal service
     (check-equal "the wallet reads its balance from the new operator" (nd:wallet-balance (w-wallet w) id (w-dep w)) 3000000)
-    (let ((d2 (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)) id)))
+    (let ((d2 (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w) :explorer (world-explorer w)) id)))
       (multiple-value-bind (tid pre) (nd:wallet-transfer (w-wallet w) id (w-dep w) d2 50000 :height *height*)
         (nd:wallet-complete-transfer (w-wallet w) id tid pre))
       (check-equal "a transfer settles, cosigned by the new quorum"
@@ -589,7 +589,7 @@
       (drive-all w 4)
       (check "its QuorumBegin is cosigned and recorded" (settled-p w win))
       (check "every member follows" (followers-agree-p w))
-      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) (w-id w))
+      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w) :explorer (world-explorer w)) (w-id w))
       (check "and what follows it is cosigned too" (followers-agree-p w)))))
 
 ;;; An operator that lost its ledger and goes on as if it had not (signet F and G, regtest 0d3cffdf), with
@@ -597,7 +597,7 @@
 (with-gate ("acquisition: a deposed operator that goes on is taken for nobody's operator, and what it sells is not the winner's debt")
   (let* ((w (acquired-world "goes-on")) (out (add-outsider w 50)) (win (winner w)) (id (w-id w)) (a (first (w-nodes w))) (key (nd::node-priv a))
          (bad (find-if-not (lambda (n) (or (eq n win) (eq n a))) (w-nodes w)))
-         (wal (w-wallet w)) (new (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)))
+         (wal (w-wallet w)) (new (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w) :explorer (world-explorer w)))
          (enter (nd::record-latest (winner-fork w win) :dispute-enter)) (armed (nd::record-latest (winner-fork w win) :dispute-armed))
          (lvs (op:field (op:update-op enter) :last-valid-sequence))
          (last (find lvs (nd::record-chain (winner-fork w win)) :key #'up:update-seq)) (dead '()) (asked '()))
@@ -709,7 +709,7 @@
       (check "the winner is seated all the same" (settled-p w win))
       (attack (nd::tip (base win w)) "quorum_expired") (attack (nd::tip (base win w)) "fraud")
       (drive-all w 2)
-      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) id)
+      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w) :explorer (world-explorer w)) id)
       (let ((top (lg:ledger-chain-tip (nd:record-ledger (base win w)))))
         (check "the others follow it, and cosign what comes next"
                (every (lambda (n) (equalp (lg:ledger-chain-tip (nd:record-ledger (base n w))) top)) others))
@@ -762,8 +762,8 @@
 (with-gate ("promotion: a compacted base cut below its cold store's top, with the deposed operator's tail set aside")
   (let* ((nd::*history-retain* 6) (nd::*compact-threshold* 1) (*height* 1000)
          (w (make-world :name "cut" :bus (bus:make-mock-bus))) (a (w-node w (gen-priv w 0))) (b (w-node w (gen-priv w 1) :dir t))
-         (la (nd:open-ledger a :reserves-id "genesis:cut")) (id (nd:record-id-hex la)) (wal (nd:make-wallet :priv (tk (gen-priv w 99)) :bus (w-bus w)))
-         (deps (loop for i below 30 collect (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w (+ 100 i))) :bus (w-bus w)) id))))
+         (la (nd:open-ledger a :reserves-id "genesis:cut")) (id (nd:record-id-hex la)) (wal (nd:make-wallet :priv (tk (gen-priv w 99)) :bus (w-bus w) :explorer (world-explorer w)))
+         (deps (loop for i below 30 collect (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w (+ 100 i))) :bus (w-bus w) :explorer (world-explorer w)) id))))
     (declare (ignorable wal deps))
     (setf (w-id w) id)
     (let* ((r (nd::follow-ledger b id)) (s 12) (third (w-node w (gen-priv w 2))) (us (nd:node-pubkey b)))

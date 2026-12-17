@@ -4,11 +4,13 @@
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS; CLD_EXPLORER, an esplora API URL, which says whether a ledger's custody change
 ;;;;        holds (none: such a ledger is unverified, and nothing that moves value is sent to it)
+;;;;        Use your own, or one you trust: it can make the wallet refuse a ledger, and together with a
+;;;;        member of that ledger's quorum it can pass that member off as its new operator.
 (require :asdf)
 (handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
-       (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
+       (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...  CLD_EXPLORER: your own explorer, or one you trust (it can name a false operator)")))
        (ledger (second args)) (action (third args)) (rest (cdddr args)))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))

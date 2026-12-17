@@ -31,7 +31,7 @@
    dust-proofs), its winner's claim confirmed and its acquire the last thing on the chain.  UNPROVEN: the
    dust is proven to nobody.  THEN, of the world and the winner, gives the winner to go on with."
   (multiple-value-bind (w a ms la) (offer-world name :dirs dirs)
-    (let* ((big (owe w 3000 "a1")) (to (if other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)) (w-wallet w)))
+    (let* ((big (owe w 3000 "a1")) (to (if other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w) :explorer (world-explorer w)) (w-wallet w)))
            (small (loop for sats in dust for i from 0 collect (owe w sats (format nil "a~a" (+ 2 i)) :wallet to))))
       (mine w 80)
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))

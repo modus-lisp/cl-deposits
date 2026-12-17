@@ -172,6 +172,8 @@
 
 (with-gate ("a copy with a parity byte flipped hides no update: a reader's chain, a wallet, a replica")
   (let ((cosigner-copies 0))
+    ;; the recorded acquire's claim is made up: a wallet's explorer is taken to uphold it
+    (sb-int:encapsulate 'nd::judge-own-acquire 'upheld (lambda (f &rest r) (declare (ignore f r)) (values :binds 9)))
     (dolist (name '("the lock a majority cosigned, among the forged ones" "a ledger a member disputed and acquired"))
       (multiple-value-bind (id us) (chain-case name)
         (multiple-value-bind (l chain) (nd:verified-ledger us id)
@@ -190,7 +192,7 @@
                   (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242))))
                     (dolist (x us) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
                     (bus:bus-publish bus (w:update-event pub f :created-at at))
-                    (multiple-value-bind (l3 c3) (nd:wallet-ledger (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id)
+                    (multiple-value-bind (l3 c3) (nd:wallet-ledger (nd:make-wallet :priv (tk 5151515151515151) :bus bus :explorer (constantly nil)) id)
                       (unless (and l3 (= (lg:ledger-sequence l3) tip) (chain= c3 chain) (equalp (lg:ledger-operator-key l3) operator))
                         (push (list :wallet at (up:update-seq u) (and l3 (lg:ledger-sequence l3))) bad)))))))
             (check (format nil "~a: every update has a copy" name) (>= (length every) (length chain)))
@@ -201,7 +203,7 @@
             ;; a wallet that read the copy first and the update on a later read
             (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242)))
                   (wal nil) (last (car (last chain))))
-              (setf wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus))
+              (setf wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus :explorer (constantly nil)))
               (dolist (x (butlast chain)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
               (dolist (f (parity-copies-of last)) (bus:bus-publish bus (w:update-event pub f :created-at 1000)))
               (let ((l5 (nd:wallet-ledger wal id)))
@@ -209,6 +211,7 @@
               (bus:bus-publish bus (w:update-event pub last :created-at (+ 10 (get-universal-time))))
               (let ((l6 (nd:wallet-ledger wal id :refresh t)))
                 (check (format nil "~a: and takes the tip when it comes" name) (and l6 (= (lg:ledger-sequence l6) tip)))))))))
+    (sb-int:unencapsulate 'nd::judge-own-acquire 'upheld)
     (check "a cosigner's copy was among them" (plusp cosigner-copies)))
   ;; a replica: handed the copies and then the update; and behind, the relay holding both
   (multiple-value-bind (id us) (chain-case "the lock a majority cosigned, among the forged ones")
