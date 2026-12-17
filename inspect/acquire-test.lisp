@@ -811,4 +811,59 @@
                    (list (strangers-in seats (mapcar #'nd:node-pubkey formers)) (strangers-in seats (mapcar #'nd:node-pubkey outs)))
                    '(2 1)))))
 
+;;; What confiscations.txt lists, against the chain (signet 2026-12-16: 17 of 111 entries name
+;;; transactions in no block, and cld2 yielded H's lottery on one).
+
+(with-gate ("known confiscations: only one the chain holds counts, a silent chain empties nothing, and none hides a theft")
+  (let* ((w (acquired-world "listed" :members 5)) (out (add-outsider w 50)) (win (winner w)))
+    (declare (ignorable out))
+    (drive-all w 4)
+    (check "the winner has rotated" (settled-p w win))
+    (destructuring-bind (m n o) (subseq (remove win (rest (w-nodes w))) 0 3)
+      (let* ((id (w-id w)) (other (make-string 64 :initial-element #\c)) (never (u:sha256 (hx "ba5e")))
+             (conf (lg:ledger-confiscation-txid (nd:record-ledger (base m w)))) (tx-fn (nd::node-tx-fn m)) (chain-fn (nd::node-chain-fn m)))
+        (flet ((listed (x txid) (setf (gethash x (nd::node-known-confiscations m)) (list txid)))
+               (heard () (clrhash nd::*confiscation-standings*))
+               (retired (tx) (remhash other (nd::node-known-confiscations m))
+                 (ignore-errors (nd::retire-fork m (nd::%make-record :fork-of other :fork-operator (nd:node-pubkey n) :confiscation tx)))
+                 (gethash other (nd::node-known-confiscations m))))
+          ;; the lottery
+          (listed other never)
+          (check "a transaction in no block claims no lottery" (not (nd::lottery-output-spent-p m other)))
+          (check-equal "and is not counted" (nd::current-confiscations m other) nil)
+          (check "though the list keeps it" (gethash other (nd::node-known-confiscations m)))
+          (listed other conf)
+          (check "a confirmed one whose output 0 is spent does" (nd::lottery-output-spent-p m other))
+          (listed other (claim-of w win))
+          (check-equal "a confirmed one is counted" (nd::current-confiscations m other) (list (claim-of w win)))
+          ;; a chain that does not answer
+          (heard) (listed other conf)
+          (setf (nd::node-tx-fn m) (lambda (txid) (declare (ignore txid)) (values nil nil "connection refused"))
+                (nd::node-chain-fn m) (lambda (&rest r) (declare (ignore r)) nil))
+          (check-equal "a silent chain drops no entry" (nd::current-confiscations m other) (list conf))
+          (check "and nothing is claimed on its silence" (not (nd::lottery-output-spent-p m other)))
+          (setf (nd::node-tx-fn m) tx-fn (nd::node-chain-fn m) chain-fn) (heard)
+          ;; what a retired fork leaves
+          (let ((tx (btx:make-tx :version 2 :locktime 7 :inputs nil :segwit-p nil :witnesses nil
+                                 :outputs (list (btx:make-txout :value 5 :script (hx "51"))))))
+            (check-equal "a retired fork's proposal that never confirmed is not listed" (retired tx) nil)
+            (check-equal "its confirmed confiscation is" (retired (funcall tx-fn conf)) (list conf)))
+          ;; a theft of the new vault, with a false entry for the ledger
+          (let* ((q (nd::record-latest (base m w) :quorum-begin)) (qo (op:update-op q)) (seq (lg:ledger-sequence (nd:record-ledger (base m w)))))
+            (w-broadcast w (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :segwit-p t :witnesses (list (list (hx "01")))
+                                                          :inputs (list (btx:make-txin :prev-hash (op:field qo :new-outpoint-txid) :prev-index (op:field qo :new-outpoint-vout)
+                                                                                       :script (hx "") :sequence 0))
+                                                          :outputs (list (btx:make-txout :value 1000 :script (hx "51")))) :witness t))
+            (mine w)
+            (dolist (x (list m n o)) (setf (gethash id (nd::node-known-confiscations x)) (list never)))
+            (check "a false entry does not make the stolen vault a confiscated one" (not (nd::reserves-confiscated-p m (base m w))))
+            (check "a member disputes the theft" (nd:enter-dispute m (base m w) seq :reason "unauthorized_vault_spend" :fraud-proof-hash (u:sha256 (hx "07"))))
+            (check "a dispute on anything else has no vault left to take: not entered"
+                   (null (nd:enter-dispute n (base n w) seq :reason "non_conforming_update" :fraud-proof-hash (u:sha256 (hx "08")))))
+            (check "and it says why" (search "is spent" (or (gethash id (nd::node-dispute-notes n)) "")))
+            (setf (nd::node-chain-fn o) (lambda (&rest r) (declare (ignore r)) nil)
+                  (nd::node-tx-fn o) (lambda (txid) (declare (ignore txid)) (values nil nil "connection refused")))
+            (remhash id (nd::node-known-confiscations o))
+            (check "a chain that does not answer refuses no dispute" (nd:enter-dispute o (base o w) seq :reason "non_conforming_update" :fraud-proof-hash (u:sha256 (hx "08"))))))))))
+
 (report)
