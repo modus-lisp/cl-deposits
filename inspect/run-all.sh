@@ -70,5 +70,6 @@ lisp_gate ln-settle inspect/ln-settle-test.lisp
 lisp_gate courier inspect/courier-test.lisp
 lisp_gate confiscation-vote inspect/confiscation-vote-test.lisp
 lisp_gate fork-point inspect/fork-point-test.lisp
+lisp_gate hidden-challenge inspect/hidden-challenge-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]
