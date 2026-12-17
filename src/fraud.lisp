@@ -16,7 +16,7 @@
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:latest-migration #:verify-censorship
+           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
@@ -353,10 +353,14 @@
 
 (defparameter +default-dispute-response-blocks+ 144 "DEP-11's default when a member declared none.")
 
+;; docs/RULINGS.md 16.  An entry is judged on the chain it forked from: what is signed after it answers
+;; nothing, or the accused and a majority could undo a dispute that was right when it was entered.
+(defvar *answers-through* nil "The last sequence at which a MigrationCredit answers the proof being verified; NIL: any.")
+
 (defun derelict-original-verifies-p (original chain height-of-block output-in-block source-chains)
   (if (member (getf original :type) '(:quorum-expired :dispute-dereliction))
       (values nil "the original proof is not a punitive fraud proof")
-      (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains)))
+      (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
 (defun acquired-ledger-p (updates operator33)
   "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
@@ -459,6 +463,8 @@
              (values nil "member-active update not signed by the accused at a block on our chain"))
             (t (let* ((start (up:update-block-height vis))
                       (required (member-response-blocks chain mk (up:update-seq qb)))
+                      ;; whoever was shown it first left the accused its time to answer
+                      (required (+ required (answer-window original chain)))
                       (deadline (+ start required)))
                  (cond ((< (up:update-block-height active) deadline)
                         (values nil (format nil "member-active block only ~a past visibility; its window is ~a"
@@ -952,13 +958,25 @@
   (list :hash (op:field o :manifest-hash) :spk (op:field o :exit-address) :total (op:field o :accepted-total)
         :expires (op:field o :expires-at-height) :source (op:field o :source-ledger-id)))
 
+(defun migration-proof-p (proof)
+  (and (eq (getf proof :type) :uncredited-onchain-payment) (stringp (e proof :source-qb-update)) (plusp (length (e proof :source-qb-update))) t))
+
+(defun answer-window (proof history)
+  "The blocks whoever judges PROOF leaves the accused, whose HISTORY this is, to answer it, from when it
+   could first judge it: for migration evidence the accused's own service_response_blocks at the accept."
+  (if (migration-proof-p proof)
+      (governing-service-response-blocks
+       history (up:update-seq (up:decode-update (op:field (op:update-op (up:decode-update (hex->bytes (e proof :source-notice-update)))) :dormancy-accept))))
+      0))
+
 (defun verify-uncredited-migration (proof history output-in-block &optional (source-chains #'no-source-chain))
   "DEP-20 §8.3: the accused (receiver) has a DormancyAccept on its ledger, which the source's notice
    carries; the source's QuorumBegin consumed that notice and migrated entries of the accepted manifest to
    the accused, as our own chain bears out (MIGRATION-FAULT); both are on the source ledger's verified
    chain (SOURCE-CHAINS, the proof carrying what it likes of it), which is the one the accept names; and the
    accused signed PROOF-UPDATE (carried, in its history) at least its own service_response_blocks after the
-   payment (its governing terms at the accept, never a carried value) with no MigrationCredit of it by then.
+   payment (its governing terms at the accept, never a carried value), and has recorded no MigrationCredit
+   of it, then or since (*ANSWERS-THROUGH*).
    HISTORY is the accused's; (values ok reason), third value :UNKNOWN when it cannot be judged yet."
   (handler-case
       (let* ((nu (up:decode-update (hex->bytes (e proof :source-notice-update))))
@@ -974,11 +992,13 @@
               ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (equalp (up:update-operator-id au) accused)))
                (values nil "the notice carries no DormancyAccept of the accused's"))
               ((not (funcall ours au)) (values nil "the accept is not in the accused's history"))
+              ;; docs/RULINGS.md 15: any ledger could stand for its source
+              ((null (op:field accept :source-ledger-id)) (values nil "the accept names no source ledger: it is evidence against nobody"))
               ((not to-us) (values nil "the source QuorumBegin migrates nothing to the accused"))
               ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
                (values nil "the proof update is not the accused's signed update on its ledger"))
               ((not (funcall ours pu)) (values nil "the proof update is not in the accused's history"))
-              ((migration-credited-p qb history (up:update-seq pu) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
+              ((migration-credited-p qb history (max (up:update-seq pu) (or *answers-through* most-positive-fixnum)) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
                (values nil "every migrated deposit was credited: not fraud"))
               (t
                (multiple-value-bind (fault confirmed)
