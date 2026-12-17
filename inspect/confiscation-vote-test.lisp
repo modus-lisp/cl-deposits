@@ -70,6 +70,44 @@
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
 
+;;; An entry dated below the update it follows: our replica refuses it, a judge reads it, and so do
+;;; deposits-rust's builders and voters.  So do ours, or a colluder's one entry would have the two
+;;; implementations start the dispute at different updates and sign nothing of each other's (found
+;;; 2026-12-17).  deposits-rust's request over one, our vote on it, and ours of the same state.
+(with-gate ("DEP-03 an entry our replica refuses counts for us as it does for a judge (a request of deposits-rust's)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_backdated_entry.json")))) (id (gethash "ledger" v)) (req (gethash "request" v))
+         (all (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v))) (stranger (cl-nostr.keys:generate-keypair))
+         (bad (find-if (lambda (u) (let ((p (find (up:update-prev-hash u) all :key #'up:chain-hash :test #'equalp))) (and p (< (up:update-block-height u) (up:update-block-height p))))) all))
+         (who (up:update-operator-id bad)))
+    (flet ((member-node (i updates)     ; what the third member signed reaches it from the relay alone
+             (let* ((bus (bus:make-mock-bus)) (theirs (remove who updates :key #'up:update-operator-id :test-not #'equalp))
+                    (n (progn (setf (gethash "updates" v) (map 'vector (lambda (u) (u:bytes->hex (up:encode-update u))) updates)) (cv-node v i bus))))
+               (remhash (nd::fork-key id who) (nd::node-ledgers n))
+               (dolist (u theirs) (bus:bus-publish bus (w:update-event stranger u)))
+               (check-equal "it holds the ledger up to 8" (lg:ledger-sequence (nd::record-ledger (nd:find-record n id))) 8)
+               (check "the dispute is read whole" (nd:read-dispute n id))
+               (check "and its replica refused the entry" (null (let ((f (nd:find-fork n id who))) (and f (nd::record-latest f :dispute-enter)))))
+               n)))
+      ;; before the two that entered at 6 enter again, at sequences 9 and 10
+      (let* ((n (member-node 0 (remove-if (lambda (u) (and (not (eq u bad)) (> (up:update-seq u) 8))) all))) (r (nth-value 1 (nd::dispute-in-force n id))))
+        (check-equal "the dispute starts at 8" (nd::reading-seq r) 8)
+        (check "and we, entered at 6, enter again there" (nd::entry-outrun n id)))
+      (let ((n (member-node 0 all)) (answer nil))
+        (sb-int:encapsulate 'nd::respond 'ear (lambda (f node request success &key result error) (declare (ignore f node request)) (setf answer (list success result error))))
+        (unwind-protect (nd::handle-confiscation-sign n (w:request-event (nd::node-keypair n) id "confiscation_sign" req) req) (sb-int:unencapsulate 'nd::respond 'ear))
+        (check "a member that entered at 6 and again at 8 signs deposits-rust's" (first answer) (third answer)))
+      (let ((n (member-node 1 all)) (heard '()))
+        (sb-int:encapsulate 'nd::send-request 'ear (lambda (f node id-hex action params &rest r) (declare (ignore f node id-hex r)) (push (cons action params) heard) nil))
+        (unwind-protect (ignore-errors (nd::confiscate n id :respectful t)) (sb-int:unencapsulate 'nd::send-request 'ear))
+        (let ((ours (cdr (assoc "confiscation_sign" heard :test #'string=))))
+          (check "we propose it too" ours)
+          (when ours
+            (dolist (k '("sighash" "unsigned_tx" "unsigned_rungs" "tier_index")) (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
+            (when (uiop:getenv "WRITE_BACKDATED")
+              (setf (gethash "note" v) "confiscation_backdated_entry.json, with the request a cl-deposits member made of the same state (inspect/confiscation-vote-test.lisp)."
+                    (gethash "updates" v) (map 'vector (lambda (u) (u:bytes->hex (up:encode-update u))) all) (gethash "request" v) ours)
+              (with-open-file (o (uiop:getenv "WRITE_BACKDATED") :direction :output :if-exists :supersede) (format o "~a~%" (w:json v))))))))))
+
 ;;; The block a spend confirms in lies above the tip it is built at, and a judge counts the entries up to it.
 ;;; Those of this dispute are dated 1011: while they are at most six blocks ahead and change what is read,
 ;;; nobody builds or signs.  The same five tips in deposits-rust's named_dispute_tests.rs.
