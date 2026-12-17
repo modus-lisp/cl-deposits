@@ -1580,6 +1580,64 @@
   (let ((lg:+current-ruleset+ "yield-evidence-v9"))
     (%punitive-not-absorbed t)))
 
+(with-gate ("a drive slot waits a moment for a fork's lock, and leaves a fork whose lock stays taken")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111197) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222297) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:lockw" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (driven (sb-thread:make-semaphore)) (saved nd::*drive-fn*) (wait nd::*drive-lock-wait*) (pk (nd:node-pubkey b)))
+    (dolist (m (list* b (loop for k in '(33333333333333333397 44444444444444444497) collect (nd:make-node :priv (tk k) :bus bus :height-fn hf))))
+      (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d97")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100)
+    (let ((*height* (+ (lg:ledger-quorum-expiry (nd:record-ledger la)) 4)))
+      (nd:dispute-expired-quorums b :grace 3)
+      (let ((lock (nd::drive-lock b (nd:find-fork b id pk))))
+        (flet ((slots () (bt:with-lock-held (nd::*drive-threads-lock*) (gethash pk nd::*drive-threads* 0)))
+               (queued () (bt:with-lock-held (nd::*drive-threads-lock*) (length (gethash pk nd::*drive-queues*))))
+               (until (fn) (loop repeat 3000 until (funcall fn) do (sleep 0.1) finally (return (funcall fn)))))
+          (setf nd::*drive-fn* (lambda (node fork) (declare (ignore node fork)) (sb-thread:signal-semaphore driven)))
+          (unwind-protect
+               (progn
+                 (setf nd::*drive-lock-wait* 300)              ; no bound on the machine: released once the slot is at it
+                 (sb-thread:with-mutex (lock)
+                   (nd::drive-disputes b :parallel t :rearms nil)
+                   (check "a slot takes the fork off the queue" (until (lambda () (zerop (queued)))))
+                   (sleep 0.5)
+                   (check-equal "it does not drive while the lock is taken" (sb-thread:semaphore-count driven) 0))
+                 (check "released, the fork is driven in the same pass" (sb-thread:wait-on-semaphore driven :timeout 300))
+                 (check "the slot ends" (until (lambda () (zerop (slots)))))
+                 (setf nd::*drive-lock-wait* 0.2)
+                 (sb-thread:with-mutex (lock)
+                   (nd::drive-disputes b :parallel t :rearms nil)
+                   (check "a lock that stays taken does not keep the slot" (until (lambda () (zerop (slots))))))
+                 (check-equal "nor is that fork driven" (sb-thread:semaphore-count driven) 0)
+                 (nd::drive-disputes b :parallel t :rearms nil)
+                 (check "the next pass drives it" (sb-thread:wait-on-semaphore driven :timeout 300))
+                 ;; The daemon's pass: the queue, then the re-arms on the pass's own thread.  Here the
+                 ;; re-arm of this fork asks a slow node, until after the slot came for the lock.
+                 (check "the slot ends again" (until (lambda () (zerop (slots)))))
+                 (let ((held (sb-thread:make-semaphore)) (go-on (sb-thread:make-semaphore)) pass)
+                   (sb-int:encapsulate 'nd::%drive-rearm 'slow
+                                       (lambda (f &rest args)
+                                         (sb-thread:signal-semaphore held) (sb-thread:wait-on-semaphore go-on :timeout 600) (apply f args)))
+                   (unwind-protect
+                        (progn
+                          (setf pass (bt:make-thread (lambda () (nd::drive-rearms b)) :name "pass"))
+                          (check "a re-arm holds the fork's lock" (sb-thread:wait-on-semaphore held :timeout 300))
+                          (nd::drive-disputes b :parallel t :rearms nil)
+                          (check "the slot gives way" (until (lambda () (and (zerop (queued)) (zerop (slots))))))
+                          (check-equal "and has not driven it" (sb-thread:semaphore-count driven) 0)
+                          (sb-thread:signal-semaphore go-on)
+                          (check "the re-arm over, the fork is driven, with no other pass" (sb-thread:wait-on-semaphore driven :timeout 60))
+                          (bt:join-thread pass)
+                          (check "the slots end" (until (lambda () (zerop (slots)))))
+                          (check-equal "it was driven once" (sb-thread:semaphore-count driven) 0)
+                          (check-equal "and nothing is left to drive" (hash-table-count nd::*drive-missed*) 0))
+                     (sb-int:unencapsulate 'nd::%drive-rearm 'slow)
+                     (sb-thread:signal-semaphore go-on 10))))
+            (setf nd::*drive-fn* saved nd::*drive-lock-wait* wait)))))))
+
 (with-gate ("entering never waits for a running drive, whose fork then signs no more")
   ;; Drives run long: in the signet logs one held its ledger's lock 1617 s (CONFISCATE), on regtest
   ;; 1161 s (FORK-LOTTERY), and an entry behind it misses its arm window.  Here a drive of b's expiry
@@ -1610,10 +1668,10 @@
                                (sb-thread:signal-semaphore done)))
         (unwind-protect
              (progn
+               ;; The re-arm pass that follows takes each fork's lock for a moment.  A slot used to skip
+               ;; a fork whose lock was taken, so this drive never started in about half the runs
+               ;; (2026-12-16; read at first as a loaded machine's slow thread): the gate below.
                (nd::drive-disputes b :parallel t)
-               ;; These two waits are for a thread to get there, not a bound on anything: on a loaded
-               ;; machine a drive slot took over 20 s to start and the gate failed (2026-12-16, twice).
-               ;; What the gate times is the entry, below, and that bound stands.
                (check "a slot drives b's expiry fork" (sb-thread:wait-on-semaphore driving :timeout 300))
                (let* ((tip (first (nd:record-history la)))
                       (mk (lambda (tag)
@@ -2415,13 +2473,19 @@
             (nd:enter-dispute c (nd:find-record c id) (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence)
                               :reason "non_conforming_update" :fraud-proof-hash (fr:proof-hash original)))
           (let* ((before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+            (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; b was offline when c entered
+            (let ((*height* (+ *height* 21)) (read (fdefinition 'nd::relay-read)))
+              (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+              (unwind-protect (nd::drive-dereliction b) (setf (fdefinition 'nd::relay-read) read)))
+            (check-equal "a read cut short: nobody is reported yet"
+                         (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) before)
             (let ((*height* (+ *height* 21))) (nd::drive-dereliction b))
             (let* ((after (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))
                    (der (remove-if-not (lambda (p) (eq :dispute-dereliction (getf p :type)))
                                        (mapcar (lambda (e) (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))) (subseq after before))))
                    (pd (find (nd:node-pubkey-hex d) der :key (lambda (p) (getf p :accused)) :test #'string=))
                    (dhist (lambda (n) (reverse (nd::record-history (nd:find-record b (nd::node-member-ledger-hex n))))))
-                   (all (nd::updates-of-ledger b id))
+                   (all (append (nd::updates-of-ledger b id) (nd::dispute-acts-on-relays b id '())))
                    (verify (lambda (p n) (fr:verify-dispute-dereliction p (funcall dhist n) hob :defrauded-updates all)))
                    (mut (lambda (p &rest kvs) (let ((q (copy-tree p))) (loop for (k v) on kvs by #'cddr do (setf (getf (getf q :evidence) k) v)) q))))
               (check "drive-dereliction reports d, which saw the fraud and stayed active past its window" pd)
@@ -2472,6 +2536,29 @@
                     (destructuring-bind (name p expect n) k
                       (multiple-value-bind (ok why) (funcall verify p n)
                         (check (format nil "~a: ~:[rejected~;verifies~]~@[ (~a)~]" name expect (and (not expect) why)) (eq (and ok t) expect)))))
+                  ;; b, a judge that never heard c enter, asks the relays before it convicts
+                  (flet ((judged (p n) (multiple-value-list (nd::dereliction-verdict b p (nd:find-record b (nd::node-member-ledger-hex n)) hob))))
+                    (let ((against-c (second (car (last cases)))) (read (fdefinition 'nd::relay-read)))
+                      (check "a judge that missed the accused's entry acquits it" (null (first (judged against-c c))))
+                      (check "and convicts the one that sat idle" (first (judged pd d)))
+                      ;; large entries a relay cannot give in time: a stranger's hide c's from nobody, and the
+                      ;; idle one's own hold off no verdict on it
+                      (flet ((flooded-by (who p n)
+                               (setf (fdefinition 'nd::relay-read)
+                                     (lambda (node id-hex filter)
+                                       (let ((by (cl-nostr.filter::filter-authors filter)))
+                                         (if (or (null by) (equal by (list (nd::node-author who))))
+                                             (progn (setf nd::*cut-read* t)
+                                                    (list (cl-nostr.event:build-event (nd::node-keypair who) w:+kind-update+ (make-string 300000 :initial-element #\A)
+                                                                                      :tags (list (list "d" (subseq id 0 16)) (list "t" "54")))))
+                                             (funcall read node id-hex filter)))))
+                               (unwind-protect (let ((v (judged p n))) (list (and (first v) t) (third v))) (setf (fdefinition 'nd::relay-read) read))))
+                        (check-equal "a stranger floods: c is acquitted" (flooded-by o against-c c) '(nil nil))
+                        (check-equal "a stranger floods: d is convicted" (flooded-by o pd d) '(t nil))
+                        (check-equal "d floods: it is convicted all the same" (flooded-by d pd d) '(t nil)))
+                      (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+                      (unwind-protect (check-equal "with the read cut short: no verdict" (let ((v (judged against-c c))) (list (first v) (third v))) '(nil :unknown))
+                        (setf (fdefinition 'nd::relay-read) read))))
                   ;; the shared vector: every case, the histories, and the block heights
                   (let ((path (vector-path "dereliction.json"))
                         (doc (w:json-object
@@ -2869,6 +2956,9 @@
                              (op:field o :consumed-notice)
                              (u:sha256 (up:update-message (find :dormancy-notice (reverse (nd:record-history la))
                                                                :key (lambda (x) (op:operation-type (op:decode-operation (up:update-message x))))))))
+                (check-signals "a migration our chain does not show is not credited" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
+                (setf (gethash (cons txid 1) chain)
+                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (check-signals "members cosign no credit of a migration our chain does not hold" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
                 (nd::clear-rotation b lb)
                 (setf rotation tx)
@@ -2878,8 +2968,6 @@
                                                             (u:sha256 (hx "b1")) (- h0 200))))
                 (check-equal "the receiver credits the deposit under its descriptor"
                              (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) d1)) 400000)
-                (setf (gethash (cons txid 1) chain)
-                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (stage-b)
                 (check-signals "the receiver's next rotation without the splice is refused" error
                   (progn (nd:rotate-vault b lb :timeout 20) (nd:begin-quorum b lb)))
@@ -3906,7 +3994,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:chain-fault :parked-proofs :accusations :cosigned-gaps :behind-forks :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
@@ -4123,6 +4211,13 @@
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
              (settle (lambda (n) (loop repeat 1200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
+                       ;; Stuck for a minute once in a full suite (1217-m18) and not in repeats:
+                       ;; say where, so that the next time is not a guess.
+                       (loop for th being the hash-values of (nd::node-proof-catch-ups n)
+                             do (format t "~&    stuck: ~a~%" th)
+                                (when (bt:thread-alive-p th)
+                                  (sb-thread:interrupt-thread th (lambda () (sb-debug:print-backtrace :count 40 :stream *standard-output*) (finish-output)))
+                                  (sleep 2)))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
              (logged (lambda (n what) (some (lambda (l) (search what l)) (nd::node-log n)))))
         (check "the fault is behind our replica's tip" (< qb-seq (1- (up:update-seq bad))))
@@ -4630,7 +4725,7 @@
 (with-gate ("verified inbound: the shared update_acceptance vector")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "update_acceptance.json")))) (n 0))
     (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
-      (loop for c across (gethash "cases" v)
+      (loop for c across (remove "fork" (gethash "cases" v) :key (lambda (c) (gethash "after" c)) :test #'string=)
             for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
             for u = (up:decode-update (hx (gethash "update" c)))
             for id = (u:bytes->hex (up:update-ledger-id u))
@@ -4645,7 +4740,18 @@
                                   ;; a member's dispute opens a fork beside the base
                                   (and (nd::find-fork d id (up:update-operator-id u)) t))
                               (and (gethash "accepted" c) t))))
-      (check-equal "update_acceptance: every case read" n 17))))
+      (check-equal "update_acceptance: every case read" n 25))
+    ;; and by what a reader that holds no replica asks (a fork's own chain is read only so)
+    (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes)))
+      (loop for c across (gethash "cases" v)
+            for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
+            for u = (up:decode-update (hx (gethash "update" c)))
+            do (check-equal (format nil "update_acceptance, read: ~a" (gethash "name" c))
+                            (and (up:authentic-p u)
+                                 (null (nd::chain-may-follow (lg:replay chain) (up:update-operator-id (first (last chain))) u)))
+                            (and (gethash "accepted" c) t))))
+    (check-equal "the most cosignatures that count are the largest quorum's" up:+max-cosignatures+
+                 (reduce #'max lg:+valid-quorum-sizes+))))
 
 ;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
 ;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.
@@ -4838,6 +4944,10 @@
       (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
                    (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
       (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
+      (let ((read (fdefinition 'nd::relay-read)))
+        (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (prog1 (apply read a) (setf nd::*cut-read* t))))
+        (unwind-protect (check-equal "a lookup cut short may lack the operator's next: unknown" (nd::replica-currency b (nd:find-record b id)) :unknown)
+          (setf (fdefinition 'nd::relay-read) read)))
       ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
       ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
       (let* ((rc (nd:find-record c id))

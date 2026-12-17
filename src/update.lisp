@@ -39,7 +39,7 @@
            #:decode-update #:encode-update #:sorted-cosignatures
            #:content-hash #:chain-hash #:header-violation
            #:cosign-digest #:operator-digest
-           #:verify-operator-signature #:verify-cosignature #:verify-cosignatures #:authentic-p
+           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:+max-cosignatures+ #:compressed-point-p #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
            #:+cosign-tag+ #:+operator-tag+ #:encode-cosignatures-for-test))
 (in-package #:cl-deposits.update)
@@ -104,6 +104,19 @@ when checking a disclosed PTLC secret against its point)."
     (error 'tlv:tlv-error :detail (format nil "~a must be ~a bytes" what len)))
   bytes)
 
+(defvar *points* (make-hash-table :test #'equalp :synchronized t) "Keys found to be points, remembered.")
+
+(defun compressed-point-p (bytes33)
+  "BYTES33 is a compressed public key: 02 or 03 and the x of a point of the curve."
+  (or (gethash bytes33 *points*)
+      (when (and (<= 2 (aref bytes33 0) 3) (ignore-errors (secp:lift-x (be->int bytes33 :start 1))))
+        (when (> (hash-table-count *points*) 100000) (clrhash *points*))
+        (setf (gethash bytes33 *points*) t))))
+
+(defun %key (bytes33)
+  (unless (compressed-point-p bytes33) (error 'tlv:tlv-error :detail "not a public key"))
+  bytes33)
+
 (defun decode-cosignatures (bytes)
   "Tag 22: a sequence of (u16 BE entry_len=129 || pubkey33 || sig64 || member_ledger_hash32)."
   (let ((pos 0) (out '()))
@@ -114,7 +127,7 @@ when checking a disclosed PTLC secret against its point)."
                (when (> (+ pos 2 len) (length bytes))
                  (error 'tlv:tlv-error :detail "truncated cosignature list"))
                (let ((e (+ pos 2)))
-                 (push (make-cosignature :pubkey (subseq bytes e (+ e 33))
+                 (push (make-cosignature :pubkey (%key (subseq bytes e (+ e 33)))
                                          :signature (subseq bytes (+ e 33) (+ e 97))
                                          :member-ledger-hash (subseq bytes (+ e 97) (+ e 129)))
                        out))
@@ -139,12 +152,15 @@ when checking a disclosed PTLC secret against its point)."
          (hash (funcall f +t-block-hash+)))
     (dolist (tag +t-retired+)
       (when (funcall f tag) (error 'tlv:tlv-error :detail (format nil "retired single-cosignature tag ~a" tag))))
+    ;; Nobody signs an unknown record: an odd one is skipped, an even one refused (DEP-02).
+    (loop for (tag) in a when (and (evenp tag) (> tag +t-cosignatures+))
+          do (error 'tlv:tlv-error :detail (format nil "unknown even tag ~a" tag)))
     (when (and height (zerop (be->int (%expect height 4 "block_height"))))
       (error 'tlv:tlv-error :detail "explicit zero block_height"))
     (when (and hash (zero-bytes-p (%expect hash 32 "block_hash")))
       (error 'tlv:tlv-error :detail "explicit zero block_hash"))
     (make-signed-update
-     :operator-id (%expect (funcall f +t-operator-id+) 33 "operator_id")
+     :operator-id (%key (%expect (funcall f +t-operator-id+) 33 "operator_id"))
      :ledger-id (%expect (funcall f +t-ledger-id+) 32 "ledger_id")
      :seq (be->int (%expect (funcall f +t-seq+) 8 "sequence_number"))
      :prev-hash (%expect (funcall f +t-prev-hash+) 32 "previous_hash")
@@ -203,27 +219,57 @@ when checking a disclosed PTLC secret against its point)."
 (defun verify-operator-signature (u)
   (and (secp:schnorr-verify (x-only (update-operator-id u)) (operator-digest u) (update-operator-sig u)) t))
 
-(defun verify-cosignature (u cosig)
-  (and (secp:schnorr-verify (x-only (cosig-pubkey cosig))
-                            (cosign-digest u (cosig-member-ledger-hash cosig))
-                            (cosig-signature cosig))
-       t))
+;;; A SHA-256 state to be copied, over public bytes only: it is on the heap, and never wiped.  natrium
+;;; exports this from aedf110 on (MAKE-SHA256-STATE, SHA256-COPY-STATE): use those once the pin has it.
+(defun %public-sha256 ()
+  (natrium::sha256-init (natrium::%make-sha256-ctx (make-array 8 :element-type 'fixnum) (make-array 64 :element-type 'fixnum)
+                                                   (make-array 64 :element-type '(unsigned-byte 8)))))
 
-(defun verify-cosignatures (u &key quorum (threshold 0))
-  "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
-   is given) belong to it.  Returns (values ok-p reason)."
-  (let ((seen '()))
-    (dolist (c (update-cosignatures u))
-      (when (member (cosig-pubkey c) seen :test #'equalp)
+(defun %copy-sha256 (from to)
+  (replace (natrium::sha256-ctx-h to) (natrium::sha256-ctx-h from))
+  (replace (natrium::sha256-ctx-buf to) (natrium::sha256-ctx-buf from))
+  (setf (natrium::sha256-ctx-buflen to) (natrium::sha256-ctx-buflen from)
+        (natrium::sha256-ctx-total to) (natrium::sha256-ctx-total from)))
+
+(defun cosignature-checker (u)
+  "A function of a cosignature: whether it verifies over U.  U's header and message are hashed once,
+   whatever the number asked about: they were hashed for each, and one event anyone can sign, a
+   message of 1.5 MB beside 11,000 cosignatures, held a worker for minutes."
+  (let ((prefix (%public-sha256)) (state (%public-sha256)) (th (sha256 (ascii->bytes +cosign-tag+))))
+    (natrium:sha256-update prefix th) (natrium:sha256-update prefix th)
+    (natrium:sha256-update prefix (coerce (cosign-data u) 'octets))
+    (lambda (cosig)
+      (%copy-sha256 prefix state)
+      (natrium:sha256-update state (cosig-member-ledger-hash cosig))
+      (and (secp:schnorr-verify (x-only (cosig-pubkey cosig))
+                                (natrium:sha256-final-into state (make-array 32 :element-type '(unsigned-byte 8)))
+                                (cosig-signature cosig))
+           t))))
+
+(defun verify-cosignature (u cosig) (funcall (cosignature-checker u) cosig))
+
+(defun cosigned-by-p (u test)
+  "Whether a cosignature of U that passes TEST verifies."
+  (let ((these (remove-if-not test (update-cosignatures u))))
+    (and these (some (cosignature-checker u) these))))
+
+(defconstant +max-cosignatures+ 7
+  "The most cosignatures an update can carry and count: a cosigner outside the quorum refuses it
+   (DEP-05 §\"Only the quorum's\"), and a quorum has at most this many members (LG:+VALID-QUORUM-SIZES+).")
+
+(defun verify-cosignatures (u &key (quorum nil quorum-p) (threshold 0))
+  "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM is given, be it
+   empty) belong to it.  Returns (values ok-p reason).  Keys are compared before any signature."
+  (let ((seen (make-hash-table :test 'equalp)) (cosigs (update-cosignatures u)))
+    (dolist (c cosigs)
+      (when (gethash (cosig-pubkey c) seen)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
-      (push (cosig-pubkey c) seen)
-      (when (and quorum (not (member (cosig-pubkey c) quorum :test #'equalp)))
-        (return-from verify-cosignatures (values nil "cosigner not in quorum")))
-      (unless (verify-cosignature u c)
-        (return-from verify-cosignatures (values nil "bad cosignature"))))
-    (if (< (length seen) threshold)
-        (values nil (format nil "~a of ~a cosignatures" (length seen) threshold))
-        (values t nil))))
+      (setf (gethash (cosig-pubkey c) seen) t)
+      (when (and quorum-p (not (member (cosig-pubkey c) quorum :test #'equalp)))
+        (return-from verify-cosignatures (values nil "cosigner not in quorum"))))
+    (cond ((not (or (null cosigs) (every (cosignature-checker u) cosigs))) (values nil "bad cosignature"))
+          ((< (length cosigs) threshold) (values nil (format nil "~a of ~a cosignatures" (length cosigs) threshold)))
+          (t (values t nil)))))
 
 (defun authentic-p (u)
   "U is its operator's, whole: its signature verifies, and so does every cosignature U carries.
@@ -231,7 +277,10 @@ when checking a disclosed PTLC secret against its point)."
    cosignatures are part of it because the operator signs their signatures but not their
    member_ledger_hash: a copy altered there has another chain hash, and would stand beside the
    genuine update.  (content_hash is derived, never read off the wire.)"
-  (and (verify-operator-signature u) (values (verify-cosignatures u))))
+  ;; The count first: no quorum need be known for it, and nothing is hashed or verified for an
+  ;; update of their own that anyone can sign with tens of thousands.
+  (and (<= (length (update-cosignatures u)) +max-cosignatures+)
+       (verify-operator-signature u) (values (verify-cosignatures u))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Signing
