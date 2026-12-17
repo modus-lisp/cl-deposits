@@ -4060,10 +4060,36 @@
 ;;; holds, and one it cannot hold at all is credited 1 msat out of a slack that nothing else may
 ;;; take: promises and our own credits stop *REPEAT-CREDIT-SLACK-MSAT* short of the reserves.  The
 ;;; rest of such a payment stays with us on the chain, owed back to its payer by hand (logged);
-;;; nothing here refunds it.  The slack is that many payments nobody was promised.
-(defparameter *repeat-credit-slack-msat* 1000
+;;; nothing here refunds it.
+;;;
+;;; The slack is that many payments nobody was promised.  Past it one is owed and cannot be credited,
+;;; and from its due block we sign nothing: whoever makes that many has stopped the ledger.  Each is an
+;;; output of 330 sats or more and its fees, kept by us.  So 1,000,000 msat (the default, 2026-12-16;
+;;; it was 1000) makes it 1,000,000 payments and 330,000,000 sats, and costs 1000 sats of room.
+(defconstant +repeat-credit-slack-default-msat+ 1000000)
+(defun slack-setting (text)
+  "What CLD_REPEAT_CREDIT_SLACK_MSAT says: a whole number below 2^64, else the default."
+  (let ((n (and text (ignore-errors (parse-integer text))))) (if (and n (<= 0 n (1- (expt 2 64)))) n +repeat-credit-slack-default-msat+)))
+(defparameter *repeat-credit-slack-msat* (slack-setting (uiop:getenv "CLD_REPEAT_CREDIT_SLACK_MSAT"))
   "Room, in msat, kept from every promise and direct credit, for the 1 msat credits that answer
-   payments the ledger has no room for.")
+   payments the ledger has no room for.  Operator policy, never judged; DEPOSITS_REPEAT_CREDIT_SLACK_MSAT
+   in deposits-rust, with the same default.")
+
+(defvar *slack-alarms* (make-hash-table :test #'equal :synchronized t) "(node pubkey . ledger id) -> the slack left when we last said it runs out.")
+
+(defun slack-alarm-p (slack left last)
+  "Whether to say that LEFT msat of SLACK are left, LAST being what was left when we last did (or NIL):
+   when half is gone, and again each time half of what was left then is."
+  (and (<= (* 2 left) slack) (plusp slack) (or (null last) (and (< left last) (<= (* 2 left) last)))))
+
+(defun note-slack (node rec left)
+  "After a credit that leaves LEFT msat of REC's reserves free: say so while there is time to act."
+  (let ((key (cons (node-pubkey-hex node) (record-id-hex rec))) (slack *repeat-credit-slack-msat*) (left (max 0 left)))
+    (cond ((> (* 2 left) slack) (remhash key *slack-alarms*))
+          ((slack-alarm-p slack left (gethash key *slack-alarms*))
+           (setf (gethash key *slack-alarms*) left)
+           (log! node "WARNING: SLACK RUNNING OUT on ledger ~a: ~a of ~a msat left.  Each payment to an offer that the ledger has no room for takes 1 msat of it; after the last, such a payment cannot be credited and stops the ledger.  Unless you have just raised the setting or lost reserves, someone is paying offers again and again to do that: make room (more reserves, or deposits paid out) and make no new offers"
+                 (subseq (record-id-hex rec) 0 16) left slack)))))
 
 (defun promisable-reserves (ledger)
   "LEDGER's reserves less the slack kept for payments nobody was promised."
@@ -4229,6 +4255,26 @@
 (define-condition credit-not-yet (simple-error) ()
   (:documentation "A payment not yet deep enough to credit (DEP-10 §Depth): the watch credits it when it is."))
 
+(defun offer-credit-room (node rec offer txid vout full)
+  "What REC can still take for output VOUT of TXID, FULL msat owed to OFFER, once every other promise is
+   kept and the slack is left alone, and what it has free with the slack: (values room free).  What OFFER
+   itself holds is this payment's to use: its maximum while it is open, then what the watch read.
+   Its first payment was promised, so it is not cut short to keep the slack: that matters only where the slack
+   was raised, or reserves were lost, after the promise."
+  (let* ((ledger (record-ledger rec))
+         (own (cond ((offer-open-p node offer) (* 1000 (getf offer :max)))
+                    ((and (node-block-outputs-fn node)
+                          (find-if (lambda (o) (and (equalp (second o) txid) (eql (third o) vout))) (ow-owed (offer-watch-state node))))
+                     full)
+                    (t 0)))
+         (free (- (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger) (- (promised-msats node rec) own)))
+         (first-p (and (null (getf offer :credits)) (not (eq (getf offer :status) :completed))
+                       ;; the offer's own record can lag the ledger after a crash
+                       (notany (lambda (u) (equal (op:field (op:update-op u) :funding-address) (getf offer :address)))
+                               (record-updates-of rec :onchain-credit))))
+         (room (- free *repeat-credit-slack-msat*)))
+    (values (if (and first-p (<= full (min free own))) full room) free)))
+
 (defun credit-offer-output (node rec offer-id txid vout sats confirmed-height)
   "DEP-10 §Completion: credit output VOUT of TXID, SATS to the offer's address, confirmed at
    CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited,
@@ -4254,7 +4300,7 @@
     ;; may take, were read before the append lock and never again under it, so two callers each
     ;; found it uncredited and each appended a credit, which the members cosigned.  Both are read
     ;; where the operation is built, under the lock, on the history the credit extends.
-    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil))
+    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil) (left nil))
       (catch 'deposit-open
         (append-operation node rec nil
                           :op-fn (lambda (tip) (declare (ignore tip))
@@ -4269,17 +4315,15 @@
                                        (done (offer-credit rec offer txid vout))
                                        (ledger (record-ledger rec)))
                                   (when done (throw 'credited done))
-                                  ;; what the ledger can still take once every other promise is kept: this
-                                  ;; offer's own maximum is held while it is open, and is this payment's to use
-                                  (let ((room (if (lg::%reserves-bind-p ledger)
-                                                  (- (promisable-reserves ledger) (lg:total-obligations ledger)
-                                                     (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
-                                                  full)))
-                                    (setf msat (if (<= full room) full (max 1 room))))
+                                  (setf msat full left nil)
+                                  (when (lg::%reserves-bind-p ledger)
+                                    (multiple-value-bind (room free) (offer-credit-room node rec offer txid vout full)
+                                      (setf msat (if (<= full room) full (max 1 room)) left (- free msat))))
                                   (list :type :onchain-credit :txid txid :vout vout :deposit-id id
                                         :amount msat :funding-address (getf offer :address)))))
                       nil)))
         (when before (return-from credit-offer-output (values before t))))
+      (when left (note-slack node rec left))
       (when (< msat full)
         (log! node "offer ~a: payment ~a:~a credited ~a msat of ~a: the ledger has no room for more; ~a msat of it are owed back to its payer on the chain"
               (subseq (bytes->hex offer-id) 0 16) (subseq (txid-hex txid) 0 16) vout msat full (- (* 1000 sats) msat)))
