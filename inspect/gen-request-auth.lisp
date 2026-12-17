@@ -9,7 +9,7 @@
   (flet ((sign (by whom) (u:bytes->hex (secp:schnorr-sign (nth by keys) (u:sha256 (u:ascii->bytes (concatenate 'string "nostr301:" (nth whom xs)))) zero))))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/request_auth.json")
                        :direction :output :if-exists :supersede)
-      (format s "{\"operator\": \"~a\", \"cases\": [~%" op)
+      (format s "{\"asked_by_the_operator\": [\"cosign_invoice\", \"cosign_offer\", \"cosign_update\"],~% \"operator\": \"~a\", \"cases\": [~%" op)
       (loop for ((name sender v va ok) . more)
               on (list (list "the operator's key" (first xs) nil nil t)
                        (list "a key alone" (second xs) nil nil nil)
