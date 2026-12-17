@@ -18,9 +18,9 @@
      (:file "tlv")     ; DEP-02: BigSize TLV streams, canonical ordering
      (:file "update")  ; DEP-02: SignedLedgerUpdate, hash chain, signatures
      (:file "operation") ; DEP-02: the 27 ledger operations, typed
-     (:file "ledger")  ; DEP-05: the state machine — balances, quorum, locks
      (:file "dep17")   ; DEP-17: canonical operation encoding, depositor signatures
      (:file "dep16")   ; DEP-16: the descriptor calculus — parse, encode, evaluate
+     (:file "ledger")  ; DEP-05: the state machine — balances, quorum, locks
      (:file "conformance") ; DEP-16: expiry, nonce window, depositor authorization — ledger rules
      (:file "reserves") ; DEP-03: the Taproot reserves output and its tapscript tiers
      (:file "rotation") ; DEP-03: spending the reserves — rotation, recovery, anchors

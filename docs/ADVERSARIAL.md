@@ -1018,3 +1018,42 @@ No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe,
 
 Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
 `bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
+
+## One witness, judged differently by the two programs (2026-12-17)
+
+A ledger's witness is a list of byte strings; the two programs bound them to a descriptor's obligations each in its
+own way. cl put every 64-byte item under every key and then found the last one under each of them, so no
+descriptor that needs two signatures could be satisfied. One honest spend from an `and(pk(A),pk(B))` deposit, on a
+ledger run by deposits-rust, made every cl member dispute it: a third of a quorum is enough to take an honest
+operator's collateral, and any depositor can open such a deposit. A release condition was looked for as text in
+cl (`sha256(` or `pointlock(` anywhere), so `pk(bob)` could never release a transfer, and
+`and(pk(bob),sha256(H))` was released without Bob.
+
+**Fixed.** DEP-16 §The stack says which item goes to which obligation, both programs do it, and
+`witness_binding.json` is the shared vector. cl evaluates a release condition as any other descriptor (DEP-09).
+Gate `vectors` (inspect/witness-binding-test.lisp): the vector, and on whole nodes one spend by two keys and one
+release by a key. On the old code three members of three dispute the ledger. Beside the vector, 36,000 random
+descriptors with random witnesses were judged by both without a difference; what Rust couldn't read then
+(heights, balances and the like) was left out of those.
+
+What changed in each program, and whether an update that its nodes took becomes invalid:
+
+| | Before | Now | Taken before, invalid now |
+|---|---|---|---|
+| Two or more signatures | cl: only the last item counted, under every key | each key gets its own | no: cl refused, now takes it |
+| A release by `pk`, `multi`, or a compound one | cl: refused, or released by the hash alone | evaluated | **yes**: a compound one released by its hash alone |
+| `ripemd160(H)` | cl: compared with hash160 | ripemd160 | **yes** |
+| One item for two obligations (one preimage under two hash functions, a preimage that is also a scalar) | cl: counted for both | the first that it fits | **yes** |
+| Text after `pk(K)` | cl: ignored | does not parse | **yes**; `DepositOpen` has refused such a text since descriptor validity |
+| `tr(K)` | cl: BIP-340 | ECDSA, as any key of a deposit | **yes** |
+| A quotient below zero, `pct`, `bps` | cl: rounded down | towards zero | either way |
+| Paths | cl: rooted at the body | at the descriptor | either way |
+| `match` on what is no symbol | cl: the `else` branch | can't be evaluated | **yes** |
+| A name (`with`) as key or hash | Rust: no target | its value | no: Rust refused, now takes it |
+| `tr(K)` by its key | Rust: no target, refused | a target | no |
+
+None of it is on record. The 20,169,210 updates of signet, all its resets, and the 108,354 of regtest hold only
+deposits `pk(K)`, witnesses of one item and releases `sha256(H)`. No recorded verdict changes.
+
+Open: the request `transfer_complete` of Rust takes only `sha256(...)` (read, not tried), so a wallet can't ask
+for another release there, though the ledger would take it.

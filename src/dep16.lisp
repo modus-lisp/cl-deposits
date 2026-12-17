@@ -17,11 +17,11 @@
 
 (defpackage #:cl-deposits.dep16
   (:use #:cl #:cl-deposits.util)
-  (:local-nicknames (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast) (#:schnorr #:secp256k1-fast.schnorr))
+  (:local-nicknames (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast))
   (:export #:parse-descriptor #:encode-descriptor #:decode-descriptor #:descriptor-id
            #:encode-term #:decode-value #:decode-witness #:encode-witness #:decode-snapshot #:encode-snapshot
            #:decode-operation #:evaluate #:eval-error #:make-witness #:make-snapshot #:make-operation
-           #:witness-from-stack #:descriptor-keys #:descriptor-violation))
+           #:witness-from-stack #:+max-witness-trials+ #:+max-evaluation-steps+ #:authorizes-p #:descriptor-violation))
 (in-package #:cl-deposits.dep16)
 
 (define-condition eval-error (error) ((detail :initarg :detail :reader detail))
@@ -521,20 +521,32 @@
 (defun make-witness (&key signatures preimages attestations scalars)
   (list :signatures signatures :preimages preimages :attestations attestations :scalars scalars))
 
+;;; DEP-16 §The stack: each item, in the stack's order, is bound to one obligation's target by what it
+;;; is.  Every item was once put under every key, and the evaluator then found the last one under each
+;;; of them: no descriptor that needs two signatures could be satisfied (2026-12-17).
+
+(defparameter +max-witness-trials+ most-positive-fixnum
+  "How many times a stack's items may be tried against a target: no limit yet (DEP-16 §The stack).")
+
 (defun witness-from-stack (stack descriptor operation)
-  "A DescriptorWitness stack (the ledger's wire form) as a calculus witness:
-   64-byte items are signatures tried against the descriptor's keys, 32-byte
-   items are preimages for its hashlocks (or scalars for its pointlocks)."
-  (declare (ignore operation))
-  (let ((keys (descriptor-keys descriptor)) (hashes (descriptor-hashes descriptor)) (points (descriptor-points descriptor))
-        (sigs '()) (pres '()) (scalars '()))
-    (dolist (item stack)
-      (cond ((= (length item) 64) (dolist (k keys) (push (cons k item) sigs)))
-            ((= (length item) 32)
-             (dolist (h hashes) (when (equalp (hash-with (car h) item) (cdr h)) (push (cons h item) pres)))
-             (dolist (p points) (push (cons p item) scalars)))
-            (t (dolist (h hashes) (when (equalp (hash-with (car h) item) (cdr h)) (push (cons h item) pres))))))
-    (make-witness :signatures sigs :preimages pres :scalars scalars)))
+  "A DescriptorWitness stack (the ledger's wire form) as the calculus's keyed witness."
+  (multiple-value-bind (keys hashes points) (descriptor-targets descriptor)
+    (let ((message nil) (trials 0) (sigs '()) (pres '()) (scalars '()))
+      (labels ((bind (targets bound fits)
+                 (dolist (target targets)
+                   (unless (assoc target bound :test #'equalp)
+                     (when (> (incf trials) +max-witness-trials+) (fail "the witness takes more than ~a trials" +max-witness-trials+))
+                     (when (funcall fits target) (return target)))))
+               (signs (item)
+                 (let ((m (or message (setf message (operation-preimage operation)))))
+                   (bind keys sigs (lambda (k) (verify-signature k m item))))))
+        (dolist (item stack)
+          (let (target)
+            (cond ((and (= (length item) 64) (setf target (signs item))) (push (cons target item) sigs))
+                  ((setf target (bind hashes pres (lambda (h) (equalp (hash-with (car h) item) (cdr h))))) (push (cons target item) pres))
+                  ((and (= (length item) 32) (setf target (bind points scalars (lambda (p) (point-is-scalar-image p item)))))
+                   (push (cons target item) scalars))))))
+      (make-witness :signatures sigs :preimages pres :scalars scalars))))
 
 (defun decode-snapshot (bytes)
   (let ((*buf* bytes) (*at* 0))
@@ -572,26 +584,28 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Descriptor introspection (keys, hashes, points it mentions)
 
-(defun walk-values (term fn)
-  (labels ((v (vt) (case (first vt) (:lit (funcall fn (second vt))) (:op (mapc #'v (third vt)))))
-           (o (ob) (ecase (first ob) ((:pk :pk-h :pk-any :hashlock :pointlock :attest) (v (second ob))) (:multi (v (third ob)))))
-           (tm (x) (when x (ecase (first x)
-                            (:const) ((:and :or) (mapc #'tm (second x))) (:thresh (mapc #'tm (third x))) (:not (tm (second x)))
-                            (:if (tm (second x)) (tm (third x)) (tm (fourth x)))
-                            (:match (v (second x)) (loop for (nil . b) in (third x) do (tm b)) (tm (fourth x)))
-                            (:cmp (v (third x)) (v (fourth x))) (:state (mapc #'v (third x))) (:prove (o (second x)))))))
-    (tm term)))
-
-(defun collect-values (d pred)
-  (let ((out '()))
-    (flet ((grab (val) (labels ((g (v) (cond ((funcall pred v) (push v out)) ((eq (first v) :list) (mapc #'g (second v)))))) (g val))))
-      (dolist (c (getf d :constants)) (grab (cdr c)))
-      (walk-values (getf d :body) #'grab))
-    (remove-duplicates out :test #'equalp)))
-
-(defun descriptor-keys (d) (append (and (eq (getf d :scheme) :tr) (list (getf d :internal-key))) (mapcar #'second (collect-values d (lambda (v) (eq (first v) :key))))))
-(defun descriptor-hashes (d) (mapcar (lambda (v) (cons (second v) (third v))) (collect-values d (lambda (v) (eq (first v) :hash)))))
-(defun descriptor-points (d) (descriptor-keys d))
+(defun descriptor-targets (d)
+  "What a stack's items can be bound to: the keys of D's pk, pk_any and multi (and of tr), the hashes
+   of its hashlocks and the points of its pointlocks, each once, in the order they stand in the text.
+   A name stands for the constant it is bound to; a computed value is no target."
+  (let ((env (getf d :constants)) (keys '()) (hashes '()) (points '()))
+    (labels ((value (vt) (case (first vt) (:lit (second vt)) (:var (cdr (assoc (second vt) env :test #'string=)))))
+             (key (v) (when (eq (first v) :key) (pushnew (second v) keys :test #'equalp)))
+             (o (ob)
+               (case (first ob)
+                 (:pk (key (value (second ob))))
+                 ((:pk-any :multi) (let ((v (value (car (last ob))))) (when (eq (first v) :list) (mapc #'key (second v)))))
+                 (:hashlock (let ((v (value (second ob)))) (when (eq (first v) :hash) (pushnew (cons (second v) (third v)) hashes :test #'equalp))))
+                 (:pointlock (let ((v (value (second ob)))) (when (eq (first v) :key) (pushnew (second v) points :test #'equalp))))))
+             (tm (x)
+               (case (first x)
+                 ((:and :or) (mapc #'tm (second x))) (:thresh (mapc #'tm (third x))) (:not (tm (second x)))
+                 (:if (mapc #'tm (rest x)))
+                 (:match (loop for (nil . b) in (third x) do (tm b)) (tm (fourth x)))
+                 (:prove (o (second x))))))
+      (when (eq (getf d :scheme) :tr) (key (list :key (getf d :internal-key))))
+      (tm (getf d :body)))
+    (values (nreverse keys) (nreverse hashes) (nreverse points))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Evaluation
@@ -599,13 +613,12 @@
 (defun hash-with (fn bytes)
   (ecase fn
     (:sha256 (sha256 bytes)) (:hash256 (sha256 (sha256 bytes)))
-    (:ripemd160 (cl-consensus.wire:hash160 (coerce bytes 'octets)))   ; placeholder: no bare ripemd here
+    (:ripemd160 (ironclad:digest-sequence :ripemd-160 (coerce bytes 'octets)))
     (:hash160 (cl-consensus.wire:hash160 (coerce bytes 'octets)))))
 
 (defun verify-signature (key message sig)
   "ECDSA compact, low-S, over the DEP-17 sighash, under a 33-byte key."
   (and (= (length key) 33) (= (length sig) 64)
-       (< (be->int sig :start 32) (floor secp:*secp256k1-n* 2))
        (d17:ecdsa-compact-verify key (d17:operation-sighash message) sig)))
 
 (defun key-hashes-to (key h)
@@ -624,31 +637,59 @@
 (defun as-path (v) (if (eq (first v) :path) (second v) (fail "expected a path")))
 
 (defun sat (n) (max (- (ash 1 127)) (min (1- (ash 1 127)) n)))
-(defun pct (a p) (floor (* a p) 100))
-(defun bps (a b) (floor (* a b) 10000))
+(defun div (a b)
+  "DEP-16 §value functions: towards zero; by zero, zero."
+  (if (zerop b) 0 (sat (truncate a b))))
+(defun pct (a p) (div (sat (* a p)) 100))
+(defun bps (a b) (div (sat (* a b)) 10000))
 
 (defun node-at (d path)
-  "The descriptor node at PATH: the body's subterm by child indices; for tr,
-   path (0) is the internal key.  Returns (values node kind) or NIL."
+  "What stands at PATH, rooted at the descriptor: in wsh(body) the body is at (0); in tr(K, body) the
+   internal key is, and the body at (1).  Returns (values node kind), kind NIL when nothing does."
   (labels ((children (x) (case (first x) ((:and :or) (second x)) (:thresh (third x)) (:not (list (second x)))
                            (:if (list (second x) (third x) (fourth x))) (:match (append (mapcar #'cdr (third x)) (list (fourth x)))) (t '())))
-           (walk (x p) (if (null p) x (let ((c (nth (car p) (children x)))) (and c (walk c (cdr p)))))))
-    (cond ((and (eq (getf d :scheme) :tr) (equal path '(0))) (values (getf d :internal-key) :key))
-          (t (let ((n (walk (getf d :body) path))) (and n (values n :body)))))))
+           (walk (x p) (if (null p) x (let ((cs (children x)) (i (index (car p)))) (and (< i (length cs)) (walk (nth i cs) (cdr p))))))
+           (index (i) (ldb (byte 64 0) i)))          ; as deposits-rust reads one
+    (let* ((tr (eq (getf d :scheme) :tr)) (at (and path (index (car path))))
+           (n (and (eql at (if tr 1 0)) (getf d :body) (walk (getf d :body) (cdr path)))))
+      (cond ((and tr (eql at 0) (null (cdr path))) (values (getf d :internal-key) :key))
+            (n (values n :body))))))
 
-(defun shape (term) (string-downcase (symbol-name (first term))))
+(defun shape (term)
+  (case (first term)
+    (:const (if (second term) "true" "false"))
+    (:state (second term))
+    (:prove (substitute #\_ #\- (string-downcase (symbol-name (first (second term))))))
+    (t (string-downcase (symbol-name (first term))))))
+
+(defparameter +arity+
+  '(("add" . 2) ("sub" . 2) ("mul" . 2) ("div" . 2) ("min" . 2) ("max" . 2) ("pct" . 2) ("bps" . 2) ("rolling_window" . 2)
+    ("operation_arg" . 1) ("cumulative_spent_via" . 1) ("ast_ref" . 1) ("ast_shape_at" . 1)
+    ("amount_in_range" . 2) ("rolling_amount_below" . 2) ("rolling_amount_below_pct" . 2) ("subtree_at" . 2)
+    ("older" . 1) ("after" . 1) ("amount_at_most" . 1) ("amount_at_most_pct" . 1) ("destination_is" . 1) ("destination_in" . 1)
+    ("balance_at_least" . 1) ("balance_at_most" . 1) ("blocks_since_activity_at_least" . 1) ("blocks_since_open_below" . 1)
+    ("blocks_since_open_at_least" . 1) ("blocks_since_received_at_least" . 1))
+  "How many arguments a function or predicate reads: one given fewer is an evaluation error.")
+(defun check-arity (name args)
+  (when (< (length args) (or (cdr (assoc name +arity+ :test #'string=)) 0)) (fail "~a: too few arguments" name)))
+
+(defconstant +reflective-charge+ 8 "What scanning or copying a part of the descriptor costs beside its step (DEP-16 §cost unit).")
 
 (defun eval-v (vt env d op st)
   (charge 1)
   (ecase (first vt)
     (:lit (second vt))
     (:var (or (cdr (assoc (second vt) env :test #'string=)) (fail "unresolved variable ~a" (second vt))))
-    (:op (let* ((fn (second vt)) (args (mapcar (lambda (a) (eval-v a env d op st)) (third vt))))
+    (:op (check-arity (second vt) (third vt))
+         (when (member (second vt) '("operation_subtree" "ast_ref") :test #'string=) (charge +reflective-charge+))
+         (let* ((fn (second vt)) (args (loop with n = (cdr (assoc fn +arity+ :test #'string=)) for a in (third vt) for i from 0
+                                              while (cond ((string= fn "path")) (n (< i n)))    ; what it takes, and no more
+                                              collect (eval-v a env d op st))))
            (flet ((i (k) (as-int (nth k args))))
              (cond ((string= fn "add") (list :int (sat (+ (i 0) (i 1)))))
                    ((string= fn "sub") (list :int (sat (- (i 0) (i 1)))))
                    ((string= fn "mul") (list :int (sat (* (i 0) (i 1)))))
-                   ((string= fn "div") (list :int (if (zerop (i 1)) 0 (floor (i 0) (i 1)))))
+                   ((string= fn "div") (list :int (div (i 0) (i 1))))
                    ((string= fn "min") (list :int (min (i 0) (i 1))))
                    ((string= fn "max") (list :int (max (i 0) (i 1))))
                    ((string= fn "pct") (list :int (pct (i 0) (i 1))))
@@ -677,6 +718,8 @@
                    (t (fail "unknown value function ~a" fn))))))))
 
 (defun eval-cmp (o a b)
+  (when (and (eq o :eq) (or (member (first a) '(:subtree :list :path)) (member (first b) '(:subtree :list :path))))
+    (charge +reflective-charge+))
   (if (eq o :eq)
       (equalp a b)
       (let ((x (as-int a)) (y (as-int b)))
@@ -684,8 +727,10 @@
 
 (defun eval-state (pred args d op st)
   (charge 1)
+  (when (string= pred "subtree_at") (charge +reflective-charge+))
   (flet ((amount () (as-int (or (cdr (assoc "amount" (getf op :args) :test #'string=)) (fail "operation has no amount"))))
          (a (k) (as-int (nth k args)))
+         (rolled (period) (or (third (find-if (lambda (r) (and (string= (first r) "amount_out") (= (second r) period))) (getf st :rolling))) 0))
          (dest () (or (cdr (assoc "destination" (getf op :args) :test #'string=)) (fail "operation has no destination"))))
     (cond ((string= pred "older") (>= (getf st :blocks-since-activity) (a 0)))
           ((string= pred "after") (>= (getf st :height) (a 0)))
@@ -700,16 +745,13 @@
           ((string= pred "blocks_since_open_below") (< (getf st :blocks-since-open) (a 0)))
           ((string= pred "blocks_since_open_at_least") (>= (getf st :blocks-since-open) (a 0)))
           ((string= pred "blocks_since_received_at_least") (>= (or (getf st :blocks-since-received) 0) (a 0)))
-          ((string= pred "rolling_amount_below")
-           (let ((field (second (nth 0 args))) (period (a 1)))
-             (< (or (third (find-if (lambda (r) (and (string= (first r) field) (= (second r) period))) (getf st :rolling))) 0) (a 2))))
-          ((string= pred "rolling_amount_below_pct")
-           (let ((field (second (nth 0 args))) (period (a 1)))
-             (< (or (third (find-if (lambda (r) (and (string= (first r) field) (= (second r) period))) (getf st :rolling))) 0) (pct (getf st :balance) (a 2)))))
+          ((string= pred "rolling_amount_below") (<= (rolled (a 1)) (a 0)))
+          ((string= pred "rolling_amount_below_pct") (<= (rolled (a 1)) (pct (getf st :balance) (a 0))))
+          ;; subtree_at(c, p): is C what stands at the path P
           ((string= pred "subtree_at")
-           (multiple-value-bind (node kind) (node-at d (as-path (nth 0 args)))
-             (let ((cand (nth 1 args)))
-               (cond ((null node) nil)
+           (multiple-value-bind (node kind) (node-at d (as-path (nth 1 args)))
+             (let ((cand (nth 0 args)))
+               (cond ((null kind) nil)
                      ((and (eq kind :body) (eq (first cand) :subtree)) (equalp (second cand) node))
                      ((and (eq kind :key) (eq (first cand) :key)) (equalp (second cand) node))
                      (t nil)))))
@@ -745,13 +787,25 @@
     (:not (not (eval-b (second term) env d op st w)))
     (:if (if (eval-b (second term) env d op st w) (eval-b (third term) env d op st w) (eval-b (fourth term) env d op st w)))
     (:match (let ((sv (eval-v (second term) env d op st)))
-              (let ((arm (and (eq (first sv) :symbol) (assoc (second sv) (third term) :test #'string=))))
+              (unless (eq (first sv) :symbol) (fail "match scrutinee not a symbol"))
+              (let ((arm (assoc (second sv) (third term) :test #'string=)))
                 (eval-b (if arm (cdr arm) (fourth term)) env d op st w))))
     (:cmp (eval-cmp (second term) (eval-v (third term) env d op st) (eval-v (fourth term) env d op st)))
-    (:state (eval-state (second term) (mapcar (lambda (a) (eval-v a env d op st)) (third term)) d op st))
+    (:state (check-arity (second term) (third term)) (eval-state (second term) (mapcar (lambda (a) (eval-v a env d op st)) (third term)) d op st))
     (:prove (verify-o (second term) env d op st w))))
 
-(defun evaluate (d op st w &key (budget 100000))
+(defconstant +max-evaluation-steps+ most-positive-fixnum
+  "Steps an evaluation may take before it authorizes nothing: no limit yet (DEP-16 §cost unit).")
+
+(defun authorizes-p (text op st stack)
+  "Does the descriptor TEXT authorize OP under the snapshot ST, with a ledger witness STACK?  The one way
+   in for a deposit's descriptor and for a transfer's release condition.  What does not parse, or ends in
+   an evaluation error, authorizes nothing."
+  (handler-case (let ((d (parse-descriptor text)))
+                  (evaluate d op st (witness-from-stack stack d op)))
+    (eval-error () nil)))
+
+(defun evaluate (d op st w &key (budget +max-evaluation-steps+))
   "Does descriptor D authorize operation OP given snapshot ST and witness W?"
   (let ((*budget* (and budget (list budget))) (env (getf d :constants)))
     (and (ecase (getf d :scheme)
@@ -759,6 +813,6 @@
            (:tr (let* ((key (getf d :internal-key))
                        (sig (cdr (assoc key (getf w :signatures) :test #'equalp)))
                        (message (operation-preimage op)))
-                  (or (and sig (schnorr:schnorr-verify (if (= (length key) 33) (subseq key 1) key) (d17:operation-sighash message) sig))
+                  (or (and sig (verify-signature key message sig))
                       (and (getf d :body) (eval-b (getf d :body) env d op st w))))))
          t)))
