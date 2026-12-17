@@ -12956,12 +12956,24 @@
 
 (defun accusations-file (node) (and (node-data-dir node) (merge-pathnames "accusations.sexp" (node-data-dir node))))
 
+(defun fault-key (proof)
+  "What an accusation is filed under: the migration it is about, so the accused's ledger, the source's notice
+   and its QuorumBegin.  The proof's own hash covers PROOF-UPDATE as well, and the accused signs a new one of
+   those with each update: one unpaid migration had a window for each."
+  (let ((us (loop for k in '(:source-notice-update :source-qb-update)
+                  collect (ignore-errors (up:chain-hash (up:decode-update (hex->bytes (fr::e proof k))))))))
+    (bytes->hex (if (every #'identity us)
+                    (sha256 (apply #'cat (ascii->bytes (string-downcase (getf proof :ledger-id))) us))
+                    (fr:proof-hash proof)))))
+
 (defun accusations (node)
-  "Proof hash hex -> (:until HEIGHT :proof JSON :content BROADCAST :mine BOOLEAN), loaded from disk once."
+  "FAULT-KEY -> (:until HEIGHT :proof JSON :content BROADCAST :mine BOOLEAN), loaded from disk once."
   (or (node-accusations node)
       (let* ((f (accusations-file node)) (h (make-hash-table :test #'equal :synchronized t)))
         (dolist (a (and f (probe-file f) (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in)))))))
-          (setf (gethash (car a) h) (cdr a)))
+          ;; an older build filed them by proof: of several about one migration the first window counts
+          (let* ((key (or (ignore-errors (fault-key (fr:json->proof (w:parse-json (getf (cdr a) :proof))))) (car a))) (have (gethash key h)))
+            (when (or (null have) (< (getf (cdr a) :until) (getf have :until))) (setf (gethash key h) (cdr a)))))
         (setf (node-accusations node) h))))
 
 (defun save-accusations (node)
@@ -12977,7 +12989,7 @@
 
 (defun note-accusation (node rec proof &key mine)
   "PROOF's entry, made now when it is new: its window runs from here."
-  (let ((key (bytes->hex (fr:proof-hash proof))) (h (accusations node)))
+  (let ((key (fault-key proof)) (h (accusations node)))
     (or (gethash key h)
         (prog1 (setf (gethash key h) (list :until (+ (height node) (fr:answer-window proof (reverse (record-history rec)))) :mine mine
                                            :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
@@ -12986,7 +12998,7 @@
 (defvar *held-verdict*)   ; bound by DRIVE-ACCUSATIONS alone: what HANDLE-OPERATOR-FRAUD made of the proof held
 
 (defun forget-accusation (node proof)
-  (when (remhash (bytes->hex (fr:proof-hash proof)) (accusations node)) (save-accusations node)))
+  (when (remhash (fault-key proof) (accusations node)) (save-accusations node)))
 
 (defun answer-accusation (node rec proof)
   "We are accused of not crediting a migration.  Credit it, if we can: our members look for a credit until
@@ -12994,7 +13006,7 @@
    us to read: a source that kept it from the relays is how an honest receiver came to be accused."
   (let* ((a (note-accusation node rec proof :mine t)) (qu (up:decode-update (hex->bytes (fr::e proof :source-qb-update)))))
     (unless (getf a :published)
-      (setf (gethash (bytes->hex (fr:proof-hash proof)) (accusations node)) (list* :published t a))
+      (setf (gethash (fault-key proof) (accusations node)) (list* :published t a))
       (dolist (u (append (ignore-errors (fr::carried-source-chain proof)) (list (up:decode-update (hex->bytes (fr::e proof :source-notice-update))) qu)))
         (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))))
     (if (let ((accept (lg:ledger-dormancy-accept (record-ledger rec)))) (or (null accept) (getf accept :resolved)))

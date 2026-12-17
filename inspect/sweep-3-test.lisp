@@ -239,6 +239,15 @@
                 (check "the copy has its hash" (equalp (fr:proof-hash copy) (fr:proof-hash proof)))
                 (ignore-errors (nd::dispatch-fraud m copy))))
             (check "the proof still waits for its answer" (every (lambda (m) (= 1 (hash-table-count (nd::accusations m)))) ms))
+            ;; one unpaid migration is accused once, however many updates the accused signs after it
+            (incf *height* 10)
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f2")))
+            (let ((later (migration-proof la a real (second (gethash txid (w-txs w))))))
+              (check "a later update makes another proof" (not (equalp (fr:proof-hash later) (fr:proof-hash proof))))
+              (dolist (m ms)
+                (nd::dispatch-fraud m later)
+                (check-equal "of one accusation, whose window is the first one's"
+                             (loop for a being the hash-values of (nd::accusations m) collect (getf a :until)) (list (+ from window)))))
             (setf *height* (+ from window -1)) (s3-drive ms)
             (check "nor a block before the window closes" (notany (lambda (m) (disputing-p m w)) ms))
             ;; one that was down, or could not judge, past the time it is kept once judged still has it
@@ -277,11 +286,14 @@
   (multiple-value-bind (w a ms la) (offer-world "s3-restart" :dirs t)
     (declare (ignore a))
     (let* ((m (first ms)) (proof (list :type :uncredited-onchain-payment :accused "02" :ledger-id (w-id w) :evidence (list :source-notice-update "" :source-qb-update "00" :proof-update "" :confirmed-at-block-hash (w-block 1)))))
-      (setf (gethash "k" (nd::accusations m)) (list :until 5000 :mine nil :proof (w:json (fr:proof->json proof))))
+      ;; an older build filed them by proof: of two about one migration the first window counts
+      (setf (gethash "j" (nd::accusations m)) (list :until 5020 :mine nil :proof (w:json (fr:proof->json proof)))
+            (gethash "k" (nd::accusations m)) (list :until 5000 :mine nil :proof (w:json (fr:proof->json proof))))
       (nd::save-accusations m)
       (setf (nd::node-accusations m) nil)
-      (check-equal "its window" (getf (gethash "k" (nd::accusations m)) :until) 5000)
-      (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf (gethash "k" (nd::accusations m)) :proof)))) (fr:proof-hash proof)))))))
+      (let* ((all (loop for a being the hash-values of (nd::accusations m) collect a)) (a (first all)))
+        (check-equal "one of them, and its window" (mapcar (lambda (a) (getf a :until)) all) '(5000))
+        (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf a :proof)))) (fr:proof-hash proof))))))))
 
 (with-gate ("a seated member's offer names a payment between strangers")
   ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address
