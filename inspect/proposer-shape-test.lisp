@@ -1,6 +1,7 @@
 ;;;; inspect/proposer-shape-test.lisp — a member that entered for the expiry, alone at the one-signer tier,
 ;;;; in a dispute another member proved punitive: it confiscates in the dispute's shape, and is not
-;;;; convicted for it (2026-12-16).  Run after harness.lisp.
+;;;; convicted for it (2026-12-16).  So does the spend it held ready since before the tier opened, which
+;;;; nobody else signs (2026-12-17).  Run after harness.lisp.
 (in-package #:cl-deposits.test)
 (load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
@@ -20,8 +21,12 @@
     (up:sign-operator u (nd::node-priv m))
     (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair (nd::node-priv m)) u))))
 
-(with-gate ("alone at the one-signer tier, a member confiscates in the dispute's shape, not its own entry's")
+(defun alone-in-a-punitive-dispute (then)
+  "THEN, a function of the world and its second member, which entered for the expiry and alone armed, 720
+   blocks short of where one signature is enough; the third entered on a proof.  Then the spend is judged."
   (setf *shape-world* nil *shape-entered* nil)
+  ;; the same keys and ledger as the world before: what was held of that one is not this one's
+  (clrhash nd::*confiscation-ladders*) (clrhash nd::*prepared-confiscations*)
   (let ((advices '((make-world . world) (nd:dispute-expired-quorums . third) (nd::enter-dispute . third) (nd:drive-disputes . third)
                    (nd::verify-received-proof . told) (nd::send-request . quick))))
     (flet ((third-p (n) (and *shape-world* (eq n (third-member *shape-world*)))))
@@ -42,9 +47,7 @@
            (let* ((w *shape-world*) (alone (second (w-nodes w))) (id (w-id w))
                   (vault (let ((qb (op:update-op (nd::record-latest (w-la w) :quorum-begin)))) (okey (op:field qb :new-outpoint-txid) (op:field qb :new-outpoint-vout)))))
              (check "before that tier it cannot confiscate alone" (null (gethash vault (w-spent w))))
-             ;; 720 blocks past the expiry, and a few more
-             (setf *height* (+ (w-expiry w) 730))
-             (loop repeat 4 until (gethash vault (w-spent w)) do (nd:drive-disputes alone) (mine w 1))
+             (funcall then w alone id vault)
              (mine w 1)
              (let ((e (gethash (gethash vault (w-spent w)) (w-txs w))))
                (check "then it does" e)
@@ -56,4 +59,26 @@
                    (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
                    (check "and a judge that never followed the ledger excuses it" (nd::rebuilt-confiscation-p judge id (first e) :spend-height (second e))))))))
       (loop for (f . tag) in advices do (sb-int:unencapsulate f tag)))))
+
+(with-gate ("alone at the one-signer tier, a member confiscates in the dispute's shape, not its own entry's")
+  (alone-in-a-punitive-dispute
+   (lambda (w alone id vault)
+     (declare (ignore id))
+     ;; 720 blocks past the expiry, and a few more
+     (setf *height* (+ (w-expiry w) 730))
+     (loop repeat 4 until (gethash vault (w-spent w)) do (nd:drive-disputes alone) (mine w 1)))))
+
+(with-gate ("the spend it holds ready for that tier has the dispute's shape too")
+  (alone-in-a-punitive-dispute
+   (lambda (w alone id vault)
+     (setf *height* (+ (w-expiry w) 716))
+     (loop repeat 2 do (nd:drive-disputes alone))
+     (let ((ready (gethash (cons (nd:node-pubkey alone) id) nd::*prepared-confiscations*)))
+       (check "it is ready before the tier opens" (and ready (> (first ready) *height*)))
+       (check "and not sent" (null (gethash vault (w-spent w))))
+       (setf *height* (+ (w-expiry w) 720))
+       (check-equal "sent with the block that opens it" (nd::send-prepared-confiscations alone) (list id))
+       (mine w 1)
+       (check "it is the one held ready that confirms"
+              (and ready (find (gethash vault (w-spent w)) (second ready) :test #'equalp :key #'btx:tx-txid)))))))
 (report)

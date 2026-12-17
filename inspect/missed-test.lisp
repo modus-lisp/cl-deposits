@@ -269,6 +269,11 @@
           (check-equal "over the three" (and ready (length (lot:lottery-participants (third ready)))) 3)
           (check "each arm below the tip it was built at" (every (lambda (h) (< h last)) arms)))
         (mine w 1)
+        ;; The chain is there.  An entry dated below the change it follows is refused by our replica; a judge and
+        ;; deposits-rust's builders and voters count it, so ours do: else they start from different fork points.
+        (dolist (n (list m o))
+          (check-equal (format nil "entry dated ~:[as signed~;as the change~]: we start where a judge does" as-the-change)
+                       (nd::reading-seq (nth-value 1 (nd::dispute-in-force n id))) (up:update-seq change)))
         (loop repeat 3 do (dolist (n (list o m)) (nd:drive-disputes n)))
         (mine w 1)
         (let ((tx (loop for n in (list o m) thereis (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations n)))))))

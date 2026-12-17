@@ -21,6 +21,42 @@
           (refused "a payment that never was" by-member (u:sha256 (hx "dead")) 9000)
           (refused "more than was paid" by-member txid 90000))))))
 
+;; The depositor's own proof, by the wallet's own function, over the bus: no wallet had one.
+(with-gate ("a depositor proves with its wallet that it was never credited, and is owed it")
+  (multiple-value-bind (w a ms la) (offer-world "proves")
+    (setf (getf (nd::node-adversary a) :withhold-credit) t)
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (offer (nd:wallet-make-offer wallet (w-id w) 3000)) (other (nd:wallet-make-offer wallet (w-id w) 3000)))
+      (multiple-value-bind (txid block) (pay-offer w offer 3000)
+        (let* ((paid *height*)
+               (tx (w:json-object "vout" (list (w:json-object "scriptpubkey" "6a") (w:json-object "scriptpubkey_address" (w:jget offer "funding_address") "value" 3000))
+                                  "status" (w:json-object "confirmed" t "block_height" paid "block_hash" (u:bytes->hex (reverse block)))))
+               (payments (mapcar (lambda (p) (list* :vout 0 (cddr p))) (nd:payments-in tx (list (w:jget offer "funding_address"))))))
+          (flet ((prove (offers) (handler-case (nd:wallet-prove-payment wallet (w-id w) offers desc txid payments) (nd:node-error (e) (princ-to-string e))))
+                 (event () (bus:bus-fetch (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))))
+            (check-equal "the explorer's answer names the output" (mapcar (lambda (p) (getf p :vout)) (nd:payments-in tx (list (w:jget offer "funding_address")))) '(1))
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f0")))
+            (let ((early (prove (list offer)))) (check "before its time to credit is up: too early" (and (stringp early) (search "too early" early)) early))
+            (mine w 80)
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+            (setf (nd::wallet-ledgers wallet) (make-hash-table :test #'equal))
+            (let ((unsigned (w:parse-json (w:json offer))))
+              (remhash "operator_signature" unsigned)
+              (check "an offer its operator did not sign" (search "did not sign" (prove (list unsigned)))))
+            (check "another offer than the one paid" (search "pays none" (prove (list other))))
+            (check "and nothing was sent" (null (event)))
+            (let ((proofs (prove (list other offer))))
+              (check "then it is proven" (and (consp proofs) (= (length proofs) 1)) proofs)
+              (check "and published" (event))
+              (dolist (m ms) (nd::handle-fraud m (first (event))))
+              (check "every member disputes the ledger on it" (every (lambda (m) (fork-of-ours w m)) ms) (last-log (first ms) "proof"))
+              (check "and has it on record" (every (lambda (m) (nd::record-updates-of (fork-of-ours w m) :obligation-record)) ms))
+              (dolist (m ms) (nd:drive-disputes m))
+              (mine w 1)
+              (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
+              (let ((out (lg:owed-spk-sats (fr::payment-entry (first proofs)))) (m (first ms)))
+                (check "and the confiscation pays the deposit's own key"
+                       (find out (btx:tx-outputs (nd::build-confiscation m (w-id w) :respectful (nd::dispute-respectful-p m (w-id w)))) :key #'btx:txout-script :test #'equalp))))))))))
+
 ;; DEP-10 §Completion.  The evidence against an operator is its cosigned offer and any output that pays
 ;; the offer's address by its deadline: no completion need ever have been sent, and what the operator
 ;; remembers of the offer is nothing to a verifier.  This operator kept its offers in memory, credited

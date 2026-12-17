@@ -612,22 +612,38 @@
 ;;; of residue froze a ledger for good).  Every step reads what is owed from the chain and the records
 ;;; again and leaves out what is credited, so one cut short anywhere is simply taken again.
 
-(defun obligation-records (node rec acquire)
+(defun obligation-records (node rec acquire &key relays)
   "The proofs of uncredited payments (JSON texts) on record for the custody change ACQUIRE made on REC's
-   chain: on that chain since the QuorumBegin whose vault was confiscated, and on the forks of the other
-   participants of that dispute, below their arms."
-  (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1)))
-    (remove-duplicates
-     (append (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record)))
-             (loop for f in (forks-of node (record-id-hex rec))
-                   unless (eq f rec)
-                     append (fr::fork-recorded-payments (loop for ty in '(:dispute-enter :obligation-record :dispute-armed) append (fork-own-updates f ty)) qb aseq)))
-     :test #'string= :from-end t)))
+   chain (DEP-06 §Residue): on that chain since the QuorumBegin whose vault was confiscated, and on the forks of
+   the others its lottery counted, beneath their arms.  Second value: what else the members recorded, which
+   binds nobody.  RELAYS: read theirs too, as a judge must, who may hold one of two forks a member signed.
+   Signals CHAIN-UNREAD while a member's record turns on a claim our chain has not shown."
+  (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1))
+         (own (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record))))
+         (forks (append (loop for f in (forks-of node (record-id-hex rec)) unless (eq f rec) append (fork-own-segment f))
+                        (and relays (ledger-updates-from-relays node (record-id-hex rec)))))
+         (noted (set-difference (fr::noted-payments forks qb) own :test #'string=))
+         (counted (and noted (fr::fork-recorded-payments forks qb aseq (claimed-members node acquire)))))
+    (flet ((once (l) (remove-duplicates l :test #'string= :from-end t)))
+      (let ((records (once (append own counted)))) (values records (once (set-difference noted records :test #'string=)))))))
+
+(defvar *claimed-members* (make-hash-table :test #'equalp :synchronized t) "claim txid -> (LOT:CLAIM-MEMBERS), once confirmed.")
+
+(defun claimed-members (node acquire)
+  "The arms the lottery ACQUIRE's claim settled drew among (LOT:CLAIM-MEMBERS), from the claim on our chain."
+  (let ((txid (op:field (op:update-op acquire) :claim-txid)))
+    (multiple-value-bind (held found) (gethash txid *claimed-members*)
+      (if found
+          held
+          (multiple-value-bind (tx confs why) (and (node-tx-fn node) (funcall (node-tx-fn node) txid))
+            (unless (and tx confs (plusp confs))
+              (chain-unread "the claim ~a, which says whose records bind its winner, is not on our chain~@[: ~a~]" (txid-hex txid) why))
+            (setf (gethash txid *claimed-members*) (lot:claim-members (first (coerce (btx:tx-witnesses tx) 'list)))))))))
 
 (defun held-obligation-records (node id-hex)
   "OBLIGATION-RECORDS of the last custody change of ID-HEX's ledger, for a judge of a proof 11."
   (let* ((rec (and id-hex (ledger-chain-record node id-hex))) (acquire (and rec (record-latest rec :dispute-acquire))))
-    (and acquire (obligation-records node rec acquire))))
+    (and acquire (values (obligation-records node rec acquire :relays t)))))
 
 (defun residue-confiscation (node rec acquire)
   "The confiscation ACQUIRE names, or NIL when it names none (an earlier release's).  Signals while our
@@ -701,13 +717,16 @@
    (a list of reasons) is what the chain cannot say yet.  OWN-ONLY: what REC's own chain has on record, the
    same for everyone who holds it."
   (let* ((id (record-id-hex rec)) (aseq (up:update-seq acquire)) (history nil) (prefix nil)
-         (items '()) (undecided '()) (seen '())
-         (records (obligation-records node rec acquire))
-         (jsons (if own-only records (append records (gethash id (node-obligation-proofs node))))))
+         (items '()) (undecided '()) (seen '()) (records '()) (jsons '()))
+    (unless own-only
+      (multiple-value-bind (binding noted)
+          (handler-case (obligation-records node rec acquire)
+            (chain-unread (c) (push (detail c) undecided) (values '() '())))
+        (setf records binding jsons (append binding noted (gethash id (node-obligation-proofs node))))))
     (multiple-value-bind (m unsaid) (residue-migration node rec acquire conf own-only)
       (when m (push m items))
       (when unsaid (push unsaid undecided)))
-    (when jsons
+    (when (or jsons (and own-only (record-updates-of rec :obligation-record)))
       (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
       (when own-only (setf jsons (fr::recorded-payments history aseq))))
     (loop for json in jsons for i from 0
@@ -787,6 +806,12 @@
 (defvar *residue-state* (make-hash-table :test #'equalp :synchronized t)
   "(node pubkey . ledger id) -> (stamp . msats still to credit): what DRIVE-RESIDUE last found.")
 
+(defun noted-count (node rec acquire)
+  "How many payments the chains of REC's ledger we hold have on record: no look at our chain or the relays."
+  (+ (length (record-updates-of rec :obligation-record))
+     (length (fr::noted-payments (loop for f in (forks-of node (record-id-hex rec)) unless (eq f rec) append (fork-own-updates f :obligation-record))
+                                 (record-latest rec :quorum-begin :below (up:update-seq acquire))))))
+
 (defun residue-stamp (node rec)
   "What the residue REC owes us to credit follows from, or NIL when it owes none: its custody is ours by an
    acquire that names a confiscation, and it has a quorum since."
@@ -795,7 +820,7 @@
          (not (custody-acquired-p rec))
          ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
          (not (getf (node-adversary node) :withhold-residue))
-         (list (up:chain-hash acq) (length (obligation-records node rec acq)) (length (gethash (record-id-hex rec) (node-obligation-proofs node)))))))
+         (list (up:chain-hash acq) (noted-count node rec acq) (length (gethash (record-id-hex rec) (node-obligation-proofs node)))))))
 
 (defun residue-pending-p (node rec)
   (let ((stamp (residue-stamp node rec)) (st (gethash (acquisition-key node (record-id-hex rec)) *residue-state*)))
