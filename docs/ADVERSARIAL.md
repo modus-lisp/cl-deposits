@@ -535,12 +535,11 @@ no member, verifier or wallet checked; cl's carried none.
   residue; none on signet. They are listed by digest and judged as they were (DEP-06 §The offer,
   `recorded_offers.json`). The 120 recorded copies and forks of those ledgers fold to the same states as before. The one
   proof 11 among them (56e4d915) is refused as before: its accused had begun no quorum.
-- **Open: an eleventh.** Regtest ledger ad3a565e was confiscated (3734d641, height 94844) on an unsigned offer of 400 sats whose
-  proof is dated 2026-12-16 19:06 EST, after the list was made: regtest still ran builds that sign no offers. Both
-  implementations refuse the spend now ("the operator did not sign the offer"), so whoever signed it stands accused. Its digest
-  is 8c74b25162aedb70fd7f281c74d4c9166f0384ad3cdc8f063cbea898a4e1cc2c; with it listed, cl's judge excuses the recorded spend
-  (run). A second scan of both relay logs found no other: eleven unsigned offers in regtest's proofs, none in signet's. Until the
-  last old node stops there can be more, so the scan is due again just before the restart.
+- *An eleventh (ruled 2026-12-16).* Regtest ledger ad3a565e was confiscated (3734d641, height 94844) on an unsigned offer of 400
+  sats whose proof is dated 2026-12-16 19:06 EST, after the list was made: our own nodes still ran a build that signs no offers.
+  Without it both refused the spend ("the operator did not sign the offer") and whoever signed it stood accused; it is listed
+  (8c74b251...) and both excuse the spend again. A second scan of both relay logs found no other in regtest's proofs and none in
+  signet's. signet-upgrade.md scans once more, with the old nodes stopped.
 - *Departures from the design.* (1) It had old offers judged by the ruleset governing the ledger at the payment's height.
   The ruling puts this under the current ruleset, so the line is the list: a height would leave every stranger's payment
   before it open to the attack for ever. (2) The fold still reads a record of an unsigned offer, so a replay does not
