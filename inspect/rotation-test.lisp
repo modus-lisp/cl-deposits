@@ -130,13 +130,12 @@
       (loop for line = (read-line in nil) while line
             when (and (> (length line) 9) (string= "forkpoint" line :end2 9))
               do (destructuring-bind (tag name want) (uiop:split-string line)
-                   (declare (ignore tag))
-                   (let ((type (car (rassoc name fr::+type-names+ :test #'string=))))
+                   (let ((type (car (rassoc name fr::+type-names+ :test #'string=))) (cosigned (string= tag "forkpoint-cosigned")))
                      (incf n)
-                     (check-equal (format nil "~a forks ~a" name want)
-                                  (fr:dispute-fork-point (list :type type :evidence (list :sequence 40 :fault-sequence 40 :proof-sequence 40)) 52)
+                     (check-equal (format nil "~a forks ~a~:[~;, its chain cosigned~]" name want cosigned)
+                                  (fr:dispute-fork-point (list :type type :evidence (list :sequence 40 :fault-sequence 40 :proof-sequence 40)) 52 :cosigned cosigned)
                                   (if (string= want "tip") 52 39)))))
-      (check-equal "seven fork-point cases" n 7))))
+      (check-equal "nine fork-point cases" n 9))))
 
 (with-gate ("FINDINGS L6: operations no depositor signs are checked by every member and replica")
   ;; DEP-07 fee cap, shared vector

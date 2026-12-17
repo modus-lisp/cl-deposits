@@ -30,7 +30,7 @@
     (dolist (x ups) (bus:bus-publish bus (w:update-event (nd::node-keypair node) x)))
     node))
 
-(with-gate ("DEP-03 arm manifests: a confiscation deposits-rust proposed, over entries naming 6, 8 and 8")
+(with-gate ("DEP-03 arm manifests: a confiscation deposits-rust proposed, over entries naming 6, 8 and 8, the first again at 8")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v))
          (req (gethash "request" v)) (heard '()))
     ;; each member that did not propose it signs it
@@ -40,7 +40,7 @@
                                                 (declare (ignore f node request)) (setf answer (list success result error))))
         (unwind-protect (nd::handle-confiscation-sign n (w:request-event (nd::node-keypair n) id "confiscation_sign" req) req)
           (sb-int:unencapsulate 'nd::respond 'ear))
-        (check (format nil "member ~a, entered at ~a, signs it" m (if (zerop m) 6 8)) (first answer) (third answer))
+        (check (format nil "member ~a, entered at 8~:[~; after 6~], signs it" m (zerop m)) (first answer) (third answer))
         (when (first answer)
           (check "its signature is over the proposer's own sighash"
                  (secp:schnorr-verify (up:x-only (nd:node-pubkey n)) (cv-hex (gethash "sighash" req))
@@ -60,10 +60,31 @@
         (sb-int:unencapsulate 'nd::send-request 'ear))
       (let ((ours (cdr (assoc "confiscation_sign" heard :test #'string=))))
         (check "we propose it too" ours)
+        (when (and ours (uiop:getenv "WRITE_PROPOSAL"))     ; the same with our request, for deposits-rust to vote on
+          (setf (gethash "note" v) "confiscation_proposal.json, with the request a cl-deposits member made of the same state (inspect/confiscation-vote-test.lisp)."
+                (gethash "request" v) ours)
+          (with-open-file (o (uiop:getenv "WRITE_PROPOSAL") :direction :output :if-exists :supersede) (format o "~a~%" (w:json v)))
+          (setf (gethash "request" v) req))
         (when ours
           (dolist (k '("sighash" "unsigned_tx" "unsigned_rungs" "tier_index"))
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
+
+;;; What a node from before 2026-12-16 proposes, over entries naming 6, 8 and 8, at the lowest.
+(with-gate ("DEP-03 where a dispute starts: a proposal from before the rule is excused but not signed")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal_before.json")))) (id (gethash "ledger" v))
+         (req (gethash "request" v)) (arms (w:manifest-arms-of (gethash "arms" req))) (h (gethash "height" v))
+         (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+         (n (cv-node v 2 (bus:make-mock-bus))))
+    (check "a member that entered at 8 does not sign it"
+           (handler-case (progn (nd::dispute-proposed n id arms) nil) (error (e) (search "participants" (princ-to-string e)))))
+    (let ((views (nd::named-views n id ups arms :closes h)))
+      (loop for rung across (gethash "unsigned_rungs" req)
+            for tx = (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex rung)))
+            do (check-equal "only the reading before the rule rebuilds it"
+                            (loop for view in views when (nd::rebuild-matches-p view id tx :manifest arms)
+                                  collect (nd::reading-supported-p (gethash :reading (nd::node-dispute-notes view))))
+                            '(nil))))))
 
 ;;; A relay that answers with its newest LIMIT events, and never more than CAP.
 (defclass capped-bus (bus:mock-bus) ())
@@ -96,3 +117,5 @@
       (bus:bus-publish bus (w:challenge-answer-event (nd::node-keypair hostile) id (u:bytes->hex (btx:tx-txid tx)) "" '() :arms (list (list (nd:node-pubkey hostile) 1))))
       (nd::publish-arm-manifest signer id tx nil :arms honest)
       (check-equal "an attacker naming the spend first does not stop a signer publishing" (length (bus:mock-bus-events bus)) (+ n0 2)))))
+
+(report)
