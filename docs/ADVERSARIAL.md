@@ -305,6 +305,7 @@ could not seat a quorum across implementations.
 | **The same false entry hid a vault theft** (cl) | **fixed, cl (node gate)** | `reserves-confiscated-p` took the spent vault as the listed confiscation's doing, so no member disputed a spend that nothing authorised. The gate runs the theft beside a false entry: on the old source no member disputes it |
 | A dispute entered over a vault already spent (cl) | **fixed, cl (node gate); Rust had it** | Over before it starts (DEP-03 "When the set is final"). Refused once a block holds the spend, unless that spend is what is disputed, or the custodian has begun no quorum and so has no vault |
 | An answer taken off the wire by one wait was lost to another (deposits-rust, 000758b) | **fixed, Rust (four tests that fail on 000758b)** | The fix for the missed answer (above) kept one queue for all waits: two waits at once took each other's answers; a wait dropped midway lost what it had read; a busy relay's other answers pushed ours out; and a second receiver beside the node's loop held every message in memory. Answers to our own requests are now filed by request id, by one reader, bounded in number and age |
+| 32 forged answers sent before a wait begins crowd out the real one (deposits-rust) | **open; a timeout only** | A request id is public, and the first 32 answers to it are kept until somebody waits. A wait under way takes each as it comes. Nothing forged is believed: every caller judges what it takes |
 
 ## Depositor and wallet attacks
 
