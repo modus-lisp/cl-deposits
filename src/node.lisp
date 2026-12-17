@@ -41,7 +41,7 @@
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
            #:rotate-vault #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
            #:node-broadcasts #:broadcast-fraud #:record-fork-p #:record-preimage #:record-lottery #:record-confiscation
-           #:node-height-of-block #:fork-live-p #:live-fork #:fork-summaries #:equivocate #:node-spender-fn #:drive-vault-watch #:node-reported-vault-spend
+           #:chain-fault #:awaited #:node-height-of-block #:fork-live-p #:live-fork #:fork-summaries #:equivocate #:node-spender-fn #:drive-vault-watch #:node-reported-vault-spend
            #:check-expired-quorums #:collateral-floor-sats #:follow-ledger #:wallet-escalate #:node-ignore-actions #:wallet-request-hash #:wallet-lock-to #:wallet-ledger #:wallet-verified-lock #:verified-ledger
            #:node-hooks #:add-hook #:wallet-pending-lock #:completion-satisfied-p #:node-busy
            #:save-record #:load-record #:load-data-dir #:stop-node #:lottery-seed #:*cosign-timeout* #:*cosign-response-seconds* #:*drive-dispute-async* #:inbox-depths #:catch-up #:catch-up-all #:fail-expired-transfers #:start-transfer-timeout-poller #:node-adversary
@@ -214,6 +214,9 @@
   (tx-confs-fn nil)                            ; (lambda (txid)) -> confirmations (0 in the mempool), or NIL when unknown
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
   (tx-fn nil)                                  ; (lambda (txid)) -> (values parsed-tx confirmations), or NIL when unknown
+  (chain-state-fn nil)                         ; (lambda ()) -> plist :blocks :headers :ibd :tip-time :chain (CHAIN-FAULT)
+  (chain-state (list :at 0 :answered (get-universal-time)))   ; what CHAIN-FAULT last found
+  (awaited (make-hash-table :test (quote equal) :synchronized t))   ; what -> (since why logged-at), AWAIT-VERDICT
   (feerate-fn nil)                             ; (lambda (height)) -> block feerate (DEP-03 Reference feerate)
   (vault-scanned nil)                          ; the last block height scanned for vault spends
   (reported-vault-spend (make-hash-table :test (quote equal) :synchronized t))
@@ -282,7 +285,7 @@
   (let ((o (op:decode-operation (up:update-message update))))
     (dolist (h (node-hooks node)) (handler-case (funcall h rec update o) (error (e) (log! node "hook: ~a" e))))))
 
-(defun make-node (&key priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn block-outputs-fn)
+(defun make-node (&key chain-state-fn priv bus (network "signet") height-fn data-dir chain-fn pledge-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn block-outputs-fn)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this node owns
          (pub (up:compressed-pubkey priv))
          (node (gossamer:own (%make-node :priv priv :pubkey pub :pubkey-hex (bytes->hex pub)
@@ -290,7 +293,7 @@
                            :height-fn (or height-fn (lambda () 0)) :data-dir data-dir
                            :chain-fn chain-fn :pledge-fn pledge-fn :spender-fn spender-fn :utxos-fn utxos-fn :min-confs min-confs :ln ln :relays relays
                            :feerate-fn feerate-fn :tx-confs-fn tx-confs-fn :tx-fn tx-fn :tx-height-fn tx-height-fn
-                           :broadcast-fn broadcast-fn :height-of-block height-of-block :output-in-block output-in-block :block-hash-fn block-hash-fn
+                           :chain-state-fn chain-state-fn :broadcast-fn broadcast-fn :height-of-block height-of-block :output-in-block output-in-block :block-hash-fn block-hash-fn
                            :block-outputs-fn block-outputs-fn
                            ;; We subscribe below, before the caller loads the data dir.  A
                            ;; cosign request handled then found no record, took the ledger
@@ -412,6 +415,59 @@
 (defun known-height (node)
   (or (funcall (node-height-fn node))
       (fail "chain height unknown: bitcoind has not answered getblockcount since we started; retry")))
+
+(defparameter *chain-silent-seconds* 120 "How long bitcoind may leave every question of its state unanswered.")
+(defparameter *chain-old-seconds* (* 3 3600)
+  "How old the newest block may be.  Blocks come every ten minutes: one in e^18 waits is this long.")
+
+(defun chain-fault-of (state now silent-for regtest-p)
+  "Why a chain view in STATE (CHAIN-STATE-FN) at NOW (unix), which last answered SILENT-FOR seconds ago, is
+   not to be judged by, or NIL; second value true when not to cosign by either.  On regtest blocks come
+   when someone mines them, so neither their age nor bitcoind's own idea of syncing says anything."
+  (destructuring-bind (&key blocks headers ibd tip-time &allow-other-keys) state
+    (cond ((> silent-for *chain-silent-seconds*) (values (format nil "bitcoind has not answered for ~a s" silent-for) t))
+          ((null blocks) nil)
+          ((and headers (> headers (1+ blocks))) (values (format nil "bitcoind is syncing: block ~a of ~a" blocks headers) t))
+          (regtest-p nil)
+          (ibd (values (format nil "bitcoind is still in its first sync, at block ~a" blocks) t))
+          ((and tip-time (> (- now tip-time) *chain-old-seconds*))
+           (format nil "bitcoind's newest block, ~a, is ~,1f hours old" blocks (/ (- now tip-time) 3600.0))))))
+
+(defun chain-fault (node)
+  "CHAIN-FAULT-OF our bitcoind, asked at most every 20 s.  A height far behind came without any error, and
+   nothing noticed (found 2026-12-16).  Said at once, every ten minutes while it lasts, and when it is over."
+  (when (node-chain-state-fn node)
+    (let* ((now (get-universal-time)) (st (node-chain-state node)))
+      (when (>= (- now (getf st :at)) 20)
+        (let ((state (ignore-errors (funcall (node-chain-state-fn node)))))
+          (setf st (list* :at now :answered (if state now (getf st :answered)) :state (or state (getf st :state))
+                          (alexandria:remove-from-plist st :at :answered :state))
+                (node-chain-state node) st)))
+      (multiple-value-bind (why cosign-too)
+          (chain-fault-of (getf st :state) (- now 2208988800) (- (getf st :at) (getf st :answered)) (string-equal (node-network node) "regtest"))
+        (cond (why (when (> (- now (or (getf st :said) 0)) 600)
+                     (setf (getf (node-chain-state node) :said) now)
+                     (log! node "OUR CHAIN VIEW IS NOT TO BE TRUSTED: ~a.  Not judging, entering, arming or confiscating~:[~;, nor cosigning~] until it is" why cosign-too)))
+              ((getf st :said)
+               (setf (getf (node-chain-state node) :said) nil)
+               (log! node "our chain view is in order again")))
+        (values why cosign-too)))))
+
+(defun await-verdict (node what why)
+  "WHAT (a string) has no verdict yet, because of WHY: kept for AWAITED, logged when it is new or its reason
+   changes and every hour after, so that nothing waits unnoticed.  VERDICT-REACHED ends it."
+  (let* ((now (get-universal-time)) (why (princ-to-string why)) (e (gethash what (node-awaited node))))
+    (when (or (null e) (string/= (second e) why) (> (- now (third e)) 3600))
+      (log! node "no verdict yet on ~a: ~a~@[ (for ~a minutes now)~]" what why (and e (floor (- now (first e)) 60)))
+      (setf (gethash what (node-awaited node)) (list (if e (first e) now) why now)))))
+(defun verdict-reached (node what) (remhash what (node-awaited node)))
+(defun awaited (node)
+  "((what seconds-waited why) ...), the longest waiting first."
+  (let ((now (get-universal-time)))
+    (sort (loop for k being the hash-keys of (node-awaited node) using (hash-value (since why))
+                collect (list k (- now since) why))
+          #'> :key #'second)))
+
 (defun find-record (node id-hex) (gethash id-hex (node-ledgers node)))
 (defun own-ledger (node)
   "Our own ledger, what we vouch with: the one named at start, else (its custody moved, and we follow
@@ -3393,6 +3449,7 @@
                  (when (and r (not (member r lg:+supported-rulesets+ :test #'string=)))
                    (fail "the ledger's ruleset ~a is not one we enforce" r)))
                (if (record-fork-p rec) (check-fork-custody node rec) (check-not-deposed node rec))
+               (multiple-value-bind (fault cosign-too) (chain-fault node) (when (and fault cosign-too) (fail "not yet: ~a" fault)))
                ;; DEP-02: our tip is only a bound.  A height a little above it we wait for (the
                ;; operator saw a block before we did); the hash is never judged against our chain.
                ;; Only a height within the tolerance is worth waiting for: one further above is
@@ -3726,16 +3783,17 @@
 
 (defun vault-spent-confirmed-p (node txid vout)
   "TXID:VOUT is spent by a CONFIRMED transaction: gone from the confirmed UTXO set (a mempool
-   spend leaves it there).  A chain view that takes no mempool switch is asked as it is."
+   spend leaves it there).  A chain view that takes no mempool switch is asked as it is.  NIL where
+   the chain does not answer: that was \"spent\" (found 2026-12-16)."
   (and (node-chain-fn node)
-       (null (ignore-errors
-              (handler-case (funcall (node-chain-fn node) txid vout nil)
-                (program-error () (funcall (node-chain-fn node) txid vout)))))))
+       (null (handler-case (funcall (node-chain-fn node) txid vout nil)
+               (program-error () (handler-case (funcall (node-chain-fn node) txid vout) (error () :unread)))
+               (error () :unread)))))
 
 (defun vault-spent-p (node txid vout)
   "TXID:VOUT (internal-order bytes), a vault the ledger names, is not unspent in our chain view
-   (mempool included).  NIL without a chain view: never judged blind."
-  (and (node-chain-fn node) (null (ignore-errors (funcall (node-chain-fn node) txid vout)))))
+   (mempool included).  NIL without a chain view, or where it does not answer: never judged blind."
+  (and (node-chain-fn node) (null (handler-case (funcall (node-chain-fn node) txid vout) (error () :unread)))))
 
 (defun rotation-rung-confirmed-p (node qu)
   "Some rung of the rotation QuorumBegin QU has its new vault (output 0) in our chain view."
@@ -5117,6 +5175,7 @@
    either way (REPLICA-CURRENCY: unknown is not current).  Returns the ids disputed."
   ;; ADVERSARY :ignore-fraud — a derelict member also lets an expired quorum lie.
   (when (getf (node-adversary node) :ignore-fraud) (return-from dispute-expired-quorums nil))
+  (when (chain-fault node) (return-from dispute-expired-quorums nil))
   (let ((h (height node)))
     (when (plusp h)
       (let* ((stale (loop for rec being the hash-values of (node-ledgers node)
@@ -6223,8 +6282,10 @@
              (let ((s0 (get-internal-real-time)))
                (let ((st (gethash pk *watch-stats*)))
                  (setf (gethash pk *watch-stats*) (list* :current (cons name (get-universal-time)) (alexandria:remove-from-plist st :current))))
-               (ignore-errors (funcall fn))
+               (handler-case (progn (funcall fn) (verdict-reached node (format nil "the watch's step ~(~a~)" name)))
+                 (error (e) (await-verdict node (format nil "the watch's step ~(~a~)" name) e)))
                (push (cons name (ms-since s0)) steps))))
+      (wstep :chain-fault (lambda () (chain-fault node)))   ; asked whether or not anything needs judging
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
@@ -6292,7 +6353,9 @@
 (defun start-expiry-watch (node &key (interval 60) (vault-interval 30))
   "Start the expiry watch (WATCH-PASS every INTERVAL s) and the vault watch (VAULT-WATCH-PASS every
    VAULT-INTERVAL s) on threads of their own; return (values expiry-thread vault-thread)."
-  (let ((vault (bt:make-thread (lambda () (loop (sleep vault-interval) (ignore-errors (vault-watch-pass node))))
+  (let ((vault (bt:make-thread (lambda () (loop (sleep vault-interval)
+                                                (handler-case (progn (vault-watch-pass node) (verdict-reached node "the vault watch"))
+                                                  (error (e) (await-verdict node "the vault watch" e)))))
                                :name "cld-vault-watch")))
     (values (bt:make-thread (lambda () (loop (sleep interval) (watch-pass node)))
                             :name "cld-expiry")
@@ -7473,6 +7536,7 @@
    aside (regtest 1211-002456, rearm: cld364 and cld1389, seq 10 at 71623 then 71624; neither
    voter's round-2 lottery held the other's arm, each refused the other's re-arm spend)."
   (declare (ignore reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof))
+  (let ((fault (chain-fault node))) (when fault (chain-unread "~a" fault)))
   (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
     (apply #'%enter-dispute node rec last-valid-seq args)))
 
@@ -8421,7 +8485,7 @@
   "VERIFY-PROOF-HELD; a failure while a replica it rests on stops short of what it needs is :UNKNOWN
    too (DEP-06 §Judging a proof: the history is missing, the proof is not invalid).  A member 3 s
    behind took the grounds of an honest entry for good."
-  (multiple-value-bind (ok why unknown) (verify-proof-held node proof)
+  (multiple-value-bind (ok why unknown) (let ((fault (chain-fault node))) (if fault (values nil fault :unknown) (verify-proof-held node proof)))
     (cond (ok (values ok why))
           (unknown (values nil why :unknown))
           ;; a vault spend's chain is read, and measured, in its own verdict
@@ -8690,8 +8754,9 @@
   "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
 
 (defun vault-unspent-p (node txid vout)
-  "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it)."
-  (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid vout)) t))
+  "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it).  Signals
+   where the chain does not answer: a vault not asked of is not a spent one."
+  (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout) t))
 
 (defun live-vault-quorum-begin (node rec)
   "DEP-03: the QuorumBegin whose vault holds REC's reserves on chain.  (values qbu status skipped):
@@ -8728,11 +8793,15 @@
    counts exits and dormancy outputs settled only in the rungs that never existed), with armers
    and voters of another quorum than its script's, and race the operator completing the recorded
    rotation; confiscating the vault the ledger names spends an outpoint that never existed.
-   Which is right is P1.  A string saying why, or NIL."
+   Which is right is P1.  And while our chain view is not to be trusted (CHAIN-FAULT).  A string
+   saying why, or NIL."
+  (let ((fault (chain-fault node))) (when fault (return-from confiscation-held-p (format nil "holding: ~a" fault))))
   (let ((rec (find-record node id-hex)))
     (when (and rec (not (record-fork-p rec)) (node-chain-fn node))
       (multiple-value-bind (r txid vout sats operator collateral feerate status skipped)
-          (ignore-errors (disputed-reserves node rec))
+          (handler-case (disputed-reserves node rec)
+            (chain-unread (c) (return-from confiscation-held-p (format nil "holding: ~a" (detail c))))
+            (error () nil))
         (declare (ignore r sats operator collateral feerate))
         (and (eq status :never-confirmed) (hold-reason skipped txid vout))))))
 
@@ -8783,7 +8852,7 @@
     (cond (known (values-list known))
           ((or (null (cdr rungs)) (null (node-chain-fn node))) (values (first rungs) recorded))
           (t (loop for txid in rungs for i from 0
-                   for info = (ignore-errors (funcall (node-chain-fn node) txid vout))
+                   for info = (funcall (node-chain-fn node) txid vout)
                    when info
                      ;; rung 0 holds the recorded amounts; a higher rung, what the chain says
                      do (let ((sats (if (zerop i) recorded (getf info :value-sats))))
@@ -10473,7 +10542,9 @@
                             ;; once passed (txid 0) and read :tx as parsed, so a voter that did
                             ;; not broadcast the spend itself never followed it into the next
                             ;; round (regtest, 2026-11-07: cld28 on 75395b59 and 7c4d6b2a).
-                            (ignore-errors (funcall (node-spender-fn node) from tip (list (cons (btx:tx-txid tx) 0)))))))
+                            ;; blocks not read are not blocks without the spend: nothing is noted of them
+                            (handler-case (funcall (node-spender-fn node) from tip (list (cons (btx:tx-txid tx) 0)))
+                              (error () (return-from follow-rearm-spend nil))))))
         (rearm-follow-note node key tip spend)
         (when spend
           (let ((stx (let ((x (getf spend :tx)))
@@ -11863,6 +11934,22 @@
                       (when reserves (dolist (txid rungs) (push (list rec seq txid vout) out))))))))
     out))
 
+(defparameter *vault-unread-blocks* 288
+  "How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.")
+
+(defun spends-in-blocks (node from to outpoints)
+  "The spends of OUTPOINTS in blocks FROM..TO, and the lowest of those blocks that was not read, or NIL."
+  (handler-case (funcall (node-spender-fn node) from to outpoints)
+    (error (e)
+      (log! node "vault watch: blocks ~a..~a were not all read (~a)" from to e)   ; at once, not after the wait
+      (if (= from to)
+          (values '() from)
+          (let ((unread nil))
+            (values (loop for h from from to to
+                          append (handler-case (funcall (node-spender-fn node) h h outpoints)
+                                   (error () (unless unread (setf unread h)) '())))
+                    unread))))))
+
 (defun drive-vault-watch (node)
   "Scan the blocks that are now GRACE deep for spends of any vault outpoint we replicate.
    A spend its ledger's history does not account for becomes an owed theft record (keyed by
@@ -11881,7 +11968,15 @@
         (loop for (rec seq txid vout) in (vault-watch-targets node)
               do (push (cons rec seq) (gethash (cons txid vout) watched))
                  (pushnew (cons txid vout) outpoints :test #'equalp))
-        (dolist (spend (funcall (node-spender-fn node) from to outpoints))
+        (dolist (spend (multiple-value-bind (spends unread) (spends-in-blocks node from to outpoints)
+                         ;; a block not read holds the scan below it while a bitcoind could still give it; what
+                         ;; was found above it is owed all the same
+                         (when unread
+                           (if (> unread (- to *vault-unread-blocks*))
+                               (progn (await-verdict node "the spends of our vaults" (format nil "block ~a is not read" unread)) (setf hold unread))
+                               (log! node "VAULT WATCH BLIND: block ~a cannot be read and is ~a below the tip; a theft in it goes unseen" unread (- (height node) unread))))
+                         (unless unread (verdict-reached node "the spends of our vaults"))
+                         spends))
           (dolist (w (gethash (cons (getf spend :txid) (getf spend :vout)) watched))
             (destructuring-bind (rec . qb-seq) w
             (handler-case (when (note-vault-spend node rec spend qb-seq) (setf dirty t))
@@ -12092,8 +12187,9 @@
                                                                              :spend-height (getf e :height)
                                                                              :prevouts (ignore-errors (fr::parse-prevouts (getf e :prevouts))))
                                                ;; it may be the confiscation: no lapse until we can say
-                                               (ground-not-judged () (setf lapse nil))
-                                               (error () nil)))
+                                               (ground-not-judged (c) (await-verdict node (format nil "vault spend ~a" key) c) (setf lapse nil))
+                                               ;; nor while judging it fails: that was "not answered"
+                                               (error (c) (await-verdict node (format nil "vault spend ~a" key) c) (setf lapse nil) nil)))
                            (log! node "the challenge of ~a's spend ~a is answered; nothing to prove" (subseq (getf e :id) 0 8)
                                  (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                            (setf (getf e :done) t (getf e :answered) t lapse nil changed t)))
@@ -12107,7 +12203,11 @@
                                  (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                            (setf (getf e :unreadable-logged) t changed t))
                          (setf lapse nil)))
-                     (when (or (eq (getf e :form) :unanchored) lapse)
+                     (when (and (chain-fault node) (or lapse (eq (getf e :form) :unanchored)))
+                       (await-verdict node (format nil "vault spend ~a" key) (chain-fault node))
+                       (setf lapse nil complete nil))
+                     (when (or lapse (getf e :answered)) (verdict-reached node (format nil "vault spend ~a" key)))
+                     (when (or (and (eq (getf e :form) :unanchored) (not (chain-fault node))) lapse)
                        (dolist (xh (getf e :signers))
                          (let ((x (hex->bytes xh)))
                           ;; Never a proof against our own key: we know our own signatures were not a
@@ -12272,6 +12372,7 @@
 (defun settle-parked-proof (node proof)
   "PROOF reached a verdict: it waits for nothing."
   (let* ((id (getf proof :ledger-id)) (set (gethash id (node-parked-proofs node))))
+    (verdict-reached node (parked-name proof))
     (when set
       (let* ((hash (fr:proof-hash proof)) (keep (remove hash set :key (lambda (p) (getf p :hash)) :test #'equalp)))
         (if keep (setf (gethash id (node-parked-proofs node)) keep) (remhash id (node-parked-proofs node)))))))
@@ -12311,6 +12412,7 @@
    fraud proofs are handled on the main worker, which also answers consent requests, and a
    catch-up is a 5 s fetch per 200-sequence window for as many windows as the replica is behind."
   (let* ((needs (fr:proof-history-needs proof)) (unmet (proof-unmet-needs node needs)))
+    (when (or unknown unmet) (await-verdict node (parked-name proof) why))
     (when (and unknown (null unmet))
       (log! node "fraud proof ~a on ~a not judgeable yet (~a); ~(~a~)" (getf proof :type) (subseq (getf proof :ledger-id) 0 8) why
             (park-proof node proof needs :on-chain t))
@@ -12351,6 +12453,9 @@
                    (remhash id (node-proof-catch-ups node))))
                :name "cld-proof-catch-up"))))))
 
+(defun parked-name (proof)
+  (format nil "fraud proof ~a (~(~a~)) against ~a" (subseq (bytes->hex (fr:proof-hash proof)) 0 16) (getf proof :type) (subseq (getf proof :ledger-id) 0 8)))
+
 (defun rejudge-parked-proofs (node &optional (now (get-universal-time)))
   "Drop expired parked proofs and judge again every one whose needs our replicas now meet, or
    whose replicas have advanced since it was last judged: the needs are an upper bound (a fault
@@ -12361,7 +12466,12 @@
           do (let ((keep '()))
                (dolist (p (gethash id (node-parked-proofs node)))
                  (let ((tips (proof-need-tips node (getf p :needs))))
-                   (cond ((>= (- now (getf p :at)) *parked-proof-ttl*) (incf expired))
+                   (cond ((>= (- now (getf p :at)) *parked-proof-ttl*)
+                          (verdict-reached node (parked-name (getf p :proof)))
+                          ;; while our chain cannot say it is not the proof that is late
+                          (if (and (getf p :on-chain) (chain-fault node))
+                              (push p keep)
+                              (progn (log! node "dropping ~a: what it waits for did not come" (parked-name (getf p :proof))) (incf expired))))
                          ((getf p :on-chain)
                           (when (>= (- now (getf p :judged)) *chain-rejudge-seconds*) (setf (getf p :judged) now) (push p ready))
                           (push p keep))

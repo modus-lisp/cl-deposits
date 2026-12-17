@@ -1,6 +1,7 @@
 ;;;; src/daemon.lisp — the control socket: one s-expression per line on localhost.
 ;;;;
 ;;;;   (:info)                                   (:log)
+;;;;   (:waiting)                                what has no verdict yet, since when and why
 ;;;;   (:open-ledger :reserves-id "s" :reserves-msat N :collateral-msat M [:ruleset "name"|"none"])
 ;;;;   (:add-member :ledger "hex" :member "pubkey hex" [:membership-blocks N] [:dispute-response-blocks N])
 ;;;;   (:prepare-quorum :ledger "hex" [:expiry-blocks N] [:ruleset "s"])  -> :address to fund
@@ -19,7 +20,7 @@
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
-           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
+           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn #:bitcoin-cli-chain-state-fn))
 (in-package #:cl-deposits.daemon)
 
 (defun arg (form key &optional default) (getf (cdr form) key default))
@@ -47,6 +48,7 @@
 (defun handle-command (node form)
   (handler-case
       (ecase (car form)
+        (:waiting (ok :chain (or (nd:chain-fault node) "in order") :for (nd:awaited node)))   ; what has no verdict yet, since when and why
         (:info (ok :pubkey (nd:node-pubkey-hex node) :height (nd:height node)
                    :inbox (getf (nd:inbox-depths node) :inbox) :cosign-inbox (getf (nd:inbox-depths node) :cosign-inbox)
                    :ledgers (loop for rec being the hash-values of (nd:node-ledgers node) collect (ledger-summary node rec))
@@ -550,6 +552,17 @@
             (let ((er (string-trim '(#\Newline #\Space) (or er ""))))
               (values (string-trim '(#\Newline #\Space) o) (and (plusp (length er)) er))))))))
 
+(defun answer (cli absent &rest args)
+  "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
+   its error contains a string of ABSENT, with which it says that there is no such thing.  Any other
+   failure signals NODE:CHAIN-UNREAD: one read as \"no such thing\" dropped honest armers, made vaults
+   spent, and let a block with a theft in it pass unread (found 2026-12-16)."
+  (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+    (cond ((plusp (length out)) (if (char= (char out 0) #\{) (js:parse out) out))
+          ((null err) nil)
+          ((some (lambda (a) (search a err)) absent) nil)
+          (t (nd::chain-unread "~a: ~a" (first args) err)))))
+
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
 ;;; costs ~175 ms (docs/TRUST-MODEL.md, the Q = 7 soak).  The cosign path asks for
 ;;; the height twice and, on reference ledgers, a block hash; at seven quorums per
@@ -578,18 +591,21 @@
         (bt:with-lock-held (lock) value)))))
 
 (defun bitcoin-cli-chain-fn (cli)
-  "gettxout -> (:value-sats n :confirmations n), or NIL when spent/unknown.  INCLUDE-MEMPOOL NIL asks
+  "gettxout -> (:value-sats n :confirmations n), or NIL when spent/unknown; signals as ANSWER.  INCLUDE-MEMPOOL NIL asks
    the confirmed UTXO set only (a mempool spend leaves the output there)."
   (lambda (txid vout &optional (include-mempool t))
-    (let ((out (apply #'run-cli cli "gettxout" (txid-hex txid) (princ-to-string vout)   ; wire bytes -> display hex
-                      (unless include-mempool (list "false")))))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
-        (let ((j (js:parse out)))
+    (let ((j (apply #'answer cli '() "gettxout" (txid-hex txid) (princ-to-string vout)   ; wire bytes -> display hex
+                    (unless include-mempool (list "false")))))
+      (when j
+        (progn
           (list :value-sats (round (* (gethash "value" j) 100000000))
                 :confirmations (gethash "confirmations" j)
                 ;; the tip these confirmations count from (ND::OUTPUT-BLOCK-HEIGHT names its height)
                 :bestblock (let ((b (gethash "bestblock" j))) (and (stringp b) (txid-bytes b)))
                 :spk (let ((spk (gethash "scriptPubKey" j))) (and spk (hex->bytes (gethash "hex" spk))))))))))
+
+(defparameter *no-such-tx* '("No such mempool or blockchain transaction") "Bitcoind's words for a transaction it does not know, with its index in order.")
+(defparameter *no-such-block* '("Block not found"))
 
 (defun bitcoin-cli-tx-height-fn (cli)
   "txid (wire bytes) -> the height of the block it confirmed in, or NIL (in the mempool, unknown, or
@@ -597,13 +613,13 @@
    that block's header.  Read from the block itself, never as tip - confirmations + 1 (ND::OUTPUT-
    BLOCK-HEIGHT); deposits-rust's get_tx_block_height reads it the same way."
   (lambda (txid)
-    (let ((out (run-cli cli "getrawtransaction" (txid-hex txid) "true")))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
-        (let ((bh (gethash "blockhash" (js:parse out))))
+    (let ((tx (answer cli *no-such-tx* "getrawtransaction" (txid-hex txid) "true")))
+      (when tx
+        (let ((bh (gethash "blockhash" tx)))
           (when (stringp bh)
-            (let ((hdr (run-cli cli "getblockheader" bh)))
-              (when (and (plusp (length hdr)) (char= (char hdr 0) #\{))
-                (let ((j (js:parse hdr)))
+            (let ((j (answer cli *no-such-block* "getblockheader" bh)))
+              (when j
+                (progn
                   (and (integerp (gethash "confirmations" j)) (plusp (gethash "confirmations" j))
                        (gethash "height" j)))))))))))
 
@@ -611,9 +627,9 @@
   "txid (wire bytes) -> its confirmations (0 while in the mempool), or NIL when bitcoind does not
    know it.  getrawtransaction reads confirmed transactions through -txindex (both devnets run it)."
   (lambda (txid)
-    (let ((out (run-cli cli "getrawtransaction" (txid-hex txid) "true")))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
-        (let ((c (gethash "confirmations" (js:parse out))))
+    (let ((tx (answer cli *no-such-tx* "getrawtransaction" (txid-hex txid) "true")))
+      (when tx
+        (let ((c (gethash "confirmations" tx)))
           (if (integerp c) c 0))))))
 
 (defun bitcoin-cli-tx-fn (cli)
@@ -624,7 +640,7 @@
   (lambda (txid)
     (multiple-value-bind (out err) (run-cli-detailed cli "getrawtransaction" (txid-hex txid) "true")
       (if (not (and (plusp (length out)) (char= (char out 0) #\{)))
-          (if (and err (search "No such mempool or blockchain transaction" err)) nil (values nil nil (or err "bitcoind gave no answer")))
+          (if (and err (search (first *no-such-tx*) err)) nil (values nil nil (or err "bitcoind gave no answer")))
         (let* ((j (js:parse out)) (hex (gethash "hex" j)) (c (gethash "confirmations" j)))
           (when (stringp hex)
             (values (cl-consensus.tx:parse-tx (cl-consensus.wire:make-reader (hex->bytes hex)))
@@ -652,7 +668,7 @@
         (if (and hit (< (- (get-universal-time) (cdr hit)) 60))
             (car hit)
             ;; bitcoind is asked outside the lock (see BITCOIN-CLI-HEIGHT-FN)
-            (let* ((out (string-trim '(#\Newline #\Space) (run-cli cli "getblockhash" (princ-to-string height))))
+            (let* ((out (string-trim '(#\Newline #\Space) (or (answer cli '("out of range") "getblockhash" (princ-to-string height)) "")))
                    (h (and (= (length out) 64) (txid-bytes out))))
               (when h
                 (bt:with-lock-held (lock)
@@ -721,9 +737,10 @@
     (let ((want (make-hash-table :test #'equal)) (found '()))
       (dolist (o outpoints) (setf (gethash (format nil "~a:~a" (txid-hex (car o)) (cdr o)) want) o))
       (loop for h from from to to
-            for hash = (string-trim '(#\Newline #\Space) (run-cli cli "getblockhash" (princ-to-string h)))
-            for blk = (let ((out (run-cli cli "getblock" hash "3"))) (and (plusp (length out)) (char= (char out 0) #\{) (js:parse out)))
-            do (when blk
+            for hash = (string-trim '(#\Newline #\Space) (or (answer cli '() "getblockhash" (princ-to-string h)) ""))
+            for blk = (answer cli '() "getblock" hash "3")
+            do (progn
+                 (unless blk (nd::chain-unread "no block at ~a" h))   ; never a block without the spend
                  (loop for tx across (gethash "tx" blk)
                        do (loop for i across (gethash "vin" tx)
                                 for o = (and (gethash "txid" i) (gethash (format nil "~a:~a" (gethash "txid" i) (gethash "vout" i)) want))
@@ -798,13 +815,20 @@
                 (bt:with-lock-held (lock) (setf (gethash (list hex vout scan-from) known) result))))
             result))))))
 
+(defun bitcoin-cli-chain-state-fn (cli)
+  "What bitcoind says of how far its chain is: (:blocks n :headers n :ibd boolean :tip-time unix :chain name),
+   for ND:CHAIN-FAULT.  Signals as ANSWER."
+  (lambda ()
+    (let ((j (or (answer cli '() "getblockchaininfo") (nd::chain-unread "getblockchaininfo said nothing"))))
+      (list :blocks (gethash "blocks" j) :headers (gethash "headers" j) :ibd (eq (gethash "initialblockdownload" j) t)
+            :tip-time (or (gethash "time" j) (gethash "mediantime" j)) :chain (gethash "chain" j)))))
+
 (defun bitcoin-cli-feerate-fn (cli)
   "Height -> the block's feerate, floor(4 x total fee / total weight) over its non-coinbase
    transactions (getblockstats avgfeerate; DEP-03 Reference feerate), or NIL."
   (lambda (height)
-    (let ((out (run-cli cli "getblockstats" (princ-to-string height) "[\"avgfeerate\"]")))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
-        (gethash "avgfeerate" (js:parse out))))))
+    (let ((j (ignore-errors (answer cli '() "getblockstats" (princ-to-string height) "[\"avgfeerate\"]"))))
+      (and j (gethash "avgfeerate" j)))))
 
 (defun bitcoin-cli-output-fn (cli)
   "(txid vout block-hash) -> what our chain holds there, by FR:NO-CHAIN-VIEW's contract.  The
@@ -863,9 +887,9 @@
             (t (error "no block hash at height ~a: ~a" height (or err "no answer")))))))
 
 (defun bitcoin-cli-height-of-block-fn (cli)
-  "Block hash -> confirmed height, or NIL (fraud-proof anchors)."
+  "Block hash -> confirmed height, or NIL (fraud-proof anchors); signals as ANSWER."
   (lambda (hash32)
-    (let ((out (run-cli cli "getblockheader" (txid-hex hash32))))
-      (when (and (plusp (length out)) (char= (char out 0) #\{))
-        (let ((j (js:parse out)))
+    (let ((j (answer cli *no-such-block* "getblockheader" (txid-hex hash32))))
+      (when j
+        (progn
           (and (> (or (gethash "confirmations" j) 0) 0) (gethash "height" j)))))))
