@@ -525,8 +525,9 @@
 ;;; is.  Every item was once put under every key, and the evaluator then found the last one under each
 ;;; of them: no descriptor that needs two signatures could be satisfied (2026-12-17).
 
-(defparameter +max-witness-trials+ most-positive-fixnum
-  "How many times a stack's items may be tried against a target: no limit yet (DEP-16 §The stack).")
+(defparameter +max-witness-trials+ 1000
+  "How many times an item may be tried against a target before the witness authorizes nothing: a trial
+   of a signature costs a verification.  A consensus rule (DEP-16 §The stack).")
 
 (defun witness-from-stack (stack descriptor operation)
   "A DescriptorWitness stack (the ledger's wire form) as the calculus's keyed witness."
@@ -794,8 +795,8 @@
     (:state (check-arity (second term) (third term)) (eval-state (second term) (mapcar (lambda (a) (eval-v a env d op st)) (third term)) d op st))
     (:prove (verify-o (second term) env d op st w))))
 
-(defconstant +max-evaluation-steps+ most-positive-fixnum
-  "Steps an evaluation may take before it authorizes nothing: no limit yet (DEP-16 §cost unit).")
+(defconstant +max-evaluation-steps+ 100000
+  "Steps an evaluation may take before it authorizes nothing.  A consensus rule (DEP-16 §cost unit).")
 
 (defun authorizes-p (text op st stack)
   "Does the descriptor TEXT authorize OP under the snapshot ST, with a ledger witness STACK?  The one way
