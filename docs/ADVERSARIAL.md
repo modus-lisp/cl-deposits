@@ -1005,10 +1005,68 @@ strangers' updates at every sequence, thousands at one, and entries that name a 
 faults of this reader itself the record showed: a disputant seats members on its fork before it arms, which a read by
 operation misses (3 honest spends refused), and a member may have entered on a fork the ledger did not follow.
 
-**Open, for a ruling:** a member of the thief's quorum can name a sequence that does not exist, or the operator can
-sign an update far past the end. A judge *without* a replica then never has a verdict on the theft, as it cannot tell
-that from an update the relay lost. One *with* a replica still has where a member names a number, not where the
-operator leaves a hole past the judge's own tip. We have it so because the other way an honest signer is accused where a relay lost one update.
+**How long it takes, and the arm window (run).** TIMING
+
+**A member that has not read to the end stays out (run, both).** It neither enters nor arms: the entry needs the
+verdict, and the arm needs the entry. deposits-rust `a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute`:
+another member that holds the spent ledger enters and arms on a real theft, this one reads nothing of the ledger and
+does neither, and does both once it has read. Here: gate `short-read-node`, "a lapsed challenge ... in part", the last
+checks. If the window closes first, the members that did read carry the dispute.
+
+**A restart while it reads (run, both).** What was read is in memory only, so the reading begins again. The proof was
+lost, in both: it too waits in memory, and the mark on disk from which a start reads what it missed had moved past it.
+The mark now stays while any proof waits for a verdict (gate "a proof that waits for a verdict is read again after a
+restart"; deposits-rust `the_mark_stays_while_a_proof_waits_for_a_verdict` and
+`a_restart_while_it_reads_loses_neither_the_proof_nor_the_verdict`, of an honest spend and of a theft). That rests on a
+relay still holding the proof; its sender keeps it until each relay confirms it (branch `lasting-events`).
+deposits-rust lost it without a restart too: a missed proof gets 30 seconds, and one that took longer counted as
+handled (`a_missed_proof_that_took_too_long_is_judged_again`); and what had been read was dropped with whoever stopped
+waiting (`a_reading_nobody_waits_for_is_not_lost`). Each of these tests fails without its change.
+
+**Known, and kept for this release (decision 42):** a member of the thief's quorum can name a sequence that does not
+exist, or the operator can sign an update far past the end. A judge *without* a replica then never has a verdict on the
+theft, as it cannot tell that from an update the relay lost. One *with* a replica still has where a member names a
+number, not where the operator leaves a hole past the judge's own tip. The other way round, an honest signer would be
+accused where a relay lost one update. The theft itself is still judged by the ledger's own members; what is lost is
+the dispute that judges without a replica would open on the signers' other ledgers.
+
+#### Proposal for v10, not built: who holds the history supplies it
+
+Whoever is accused and honest has the history: the signers replayed it before they signed. So a missing update is
+theirs to supply.
+
+1. **The request.** A judge whose reading ends with something missing says so in its `QuorumChallenge`, or beside it in
+   another event: ledger, the range of sequences it lacks, and the hash the entry names. The range is asked for at once
+   and not update by update. The same request by anybody serves every judge.
+2. **The answer.** The accused, or anyone who holds them, publishes the updates again. DEP-06's Challenge Answer carries
+   the dispute's updates today and not the chain below; this adds the chain.
+3. **The end of the wait.** One window for the whole request, `w` blocks from the block of the first request (72, as a
+   challenge has), not begun again by an answer in part. After it the entry that names what nobody supplied doesn't
+   count, and the judge goes on without it.
+4. **What comes late may only excuse.** Nothing proves when something was published, so two judges can differ on
+   whether an answer was in time. A spend is excused if it is the confiscation either with the entry or without it, and
+   is a theft only if it is neither. DEP-06 already has that rule for what is published after a challenge.
+
+**How it fits decision 21,** "an entry whose evidence can't be judged yet is ignored until it can be". 21 says what a
+builder or a voter does: it doesn't wait for the entry. For a judge that excuses, the same holds at once. For a judge
+that would *accuse*, ignoring the entry at once is the fault this section began with: the signers may have counted it,
+with evidence the judge lacks. So 42 adds only the wait: ignored for building and excusing now, and for accusing after
+the window.
+
+**Who can abuse it:**
+
+| Who | What | What holds it |
+|---|---|---|
+| nobody; an accused that is offline the whole window | the entry is real, nobody supplies its base, the judge goes on without it, and an honest confiscation is none | Anyone who holds the ledger may answer, so every member and lottery participant would have to be away. A signer away for a whole challenge window is convicted today as well. New is a second window if the request comes after the challenge: so both run together |
+| a relay that holds back the answer | the judge thinks nobody answered | All relays the judge reads would have to. A judge that can't read its own request back, or whose read ends short, has no verdict (as for a lapse today). What is left is a judge that only has relays of the attacker's, and its accusation is ungrounded for everybody else |
+| a thief with a real branch only it has | its member enters on that branch, the branch isn't supplied, and the entry falls: no gain. Supplied after the window, it would move the fork point, and the honest confiscation rebuilds no more | Rule 4: the late branch may excuse, and never accuses the honest signers. Supplied in time, it is equivocation by the operator, and proven as such |
+| the same thief, one update at a time | each answer shows the next update missing, and the wait never ends | One window for the request as a whole (rule 3) |
+| a flood of entries that name nothing | a request for each | Only a seated member's latest entry counts, so a dispute has at most as many requests as members, and one request serves all judges |
+| a flood of requests by strangers | every holder publishes a ledger again and again | Answer a given range once per window, only what a relay no longer gives, and only for a ledger with a spend that isn't settled. Strangers' requests last, within a limit per author |
+
+**To be decided with it:** the length of the window (72 blocks recommended, together with the challenge's), and whether
+the request goes into `QuorumChallenge`, which costs its author an update on its own ledger and so limits floods
+(recommended), or into an event anybody can sign.
 
 **Also short, and fixed with it (both, tests):** a lottery reveal, the proof of an uncredited payment and the ledgers an
 operator advertises were read once and could be hidden by a flood; a reveal goes out under the operator's key now, the
