@@ -224,6 +224,7 @@
           (dolist (f (subseq false 0 4)) (nd::dispatch-fraud m f))
           (nd::dispatch-fraud m p)
           (check-equal "the set is full of false ones" (length (funcall parked)) 4)
+          (check-equal "and no more are said to wait for a verdict" (length (nd:awaited m)) 4)
           (check "and the true one is not in it" (notany (lambda (e) (equalp (fr:proof-hash (getf e :proof)) (fr:proof-hash p))) (funcall parked))))
         (nd::rejudge-parked-proofs m (+ now 90))
         (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05))
