@@ -11854,7 +11854,9 @@
                                          ((or (< n limit) (>= limit *answers-per-member*)) (return t))))))))
     (let ((whole t))
       (dolist (p parties) (unless (party p) (setf whole nil *cut-read* t)))
-      (read-answers *answers-of-others*)
+      (multiple-value-bind (all n) (read-answers *answers-of-others*)
+        ;; nobody to ask for by name: an honest signer's may be among them, so all or we cannot tell
+        (when (and (null parties) (not (and all (< n *answers-of-others*)))) (setf whole nil *cut-read* t)))
       whole)))
 
 (defun answers-readable-p (node id-hex gseq)
