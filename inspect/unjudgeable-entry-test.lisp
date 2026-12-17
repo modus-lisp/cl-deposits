@@ -59,6 +59,12 @@
             (check (format nil "~a, the same spend with one output altered is not excused" name)
                    (not (nd::rebuilt-confiscation-p (add-outsider w 50) (w-id w) bad :spend-height (second e))))))))))
 
+(defun a-loser (w)
+  "A member that did not win W's lottery: nothing supersedes the fork its winner acquired by (DEP-03 \"The dispute\")."
+  (find-if-not (lambda (m) (find-if (lambda (u) (and (eq (op:update-type u) :dispute-acquire) (equalp (up:update-operator-id u) (nd:node-pubkey m))))
+                                    (nd::ledger-updates-from-relays m (w-id w))))
+               (reverse (cddr (w-nodes w)))))
+
 ;; A member's entry on such a proof counts, and may have been dated before the spend it was signed after
 ;; (fork updates are not cosigned): whether the spend is the confiscation then turns on a ground this
 ;; judge cannot judge, and it reaches no verdict (DEP-03 §Grounded arms).
@@ -74,7 +80,7 @@
         (unwind-protect (check-equal "without a manifest it is still the confiscation"
                                      (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 53) id (first e) :spend-height (second e))) '(t nil))
           (sb-int:unencapsulate 'nd::arm-manifests-of 'none))
-        (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (car (last (w-nodes w)))) :past 1)
+        (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past 1)
         (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
         (clrhash nd::*rebuilt-misses*)
         (check-equal "no verdict on the spend" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 51) id (first e) :spend-height (second e))) '(nil :unknown))
@@ -83,7 +89,7 @@
                                                           :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
           (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil))
           ;; nor do nine entries of one member hide it: one of them counts, and few outcomes differ
-          (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (car (last (w-nodes w)))) :past past))
+          (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past past))
           (clrhash nd::*rebuilt-misses*)
           (check-equal "nor do nine entries hide it" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 54) id bad :spend-height (second e))) '(nil nil)))))))
 
