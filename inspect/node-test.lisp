@@ -787,6 +787,20 @@
           (declare (ignore res))
           (check "operator silently ignored the request" (and (not ok) (string= err "timeout")))
           (check-bytes "request hash = sha256(content)" rh h))
+        ;; What a request without an answer means for the money: every exit is paid, so asking twice pays twice.
+        (setf (nd:node-ignore-actions a) '("transfer_lock" "exit_request" "pay_invoice"))
+        (let ((nd::*cosign-timeout* 1))
+          (flet ((says (fn &rest parts)
+                   (let ((why (handler-case (progn (funcall fn) "") (error (e) (princ-to-string e)))))
+                     (and (search "timeout" why) (every (lambda (p) (search (princ-to-string p) why)) parts)))))
+            (check "an exit without an answer may be paid, and says until when"
+                   (says (lambda () (nd:wallet-exit w1 ida d1 1000 "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" :height *height*))
+                         "every request is paid" (+ *height* 144)))
+            (check "a payment without one is not paid, and says how long it may be held"
+                   (says (lambda () (nd:wallet-transfer w1 ida d1 ka 1000 :height *height* :fee 2 :timeout-blocks 50)) "pays nobody" 1002 (+ *height* 50)))
+            (check "a lock for another's secret may be collected"
+                   (says (lambda () (nd:wallet-lock-to w1 ida d1 ka 1000 (u:sha256 (hx "77")) :height *height*)) "for whoever has the secret" (+ *height* 144)))))
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
         (let* ((lb (nd:own-ledger b))
                (reply (nd:wallet-escalate w1 (nd:record-id-hex lb) h ida (nd:node-pubkey-hex a)))
                (embed (first (nd:record-history lb))))
@@ -848,6 +862,25 @@
           (check-equal "advertisement lists both ledgers" (length (w:jget ad "ledgers")) 2)
           (check-equal "courier liquidity on E" (cr::courier-balance k ide) 800000))
         (check-equal "route fee = fee_out(A) + fee_in(E)" (cr:route-fee k ida ide 100000) (+ 100 300 100 100))
+        ;; A courier names its own fee: past 5% (at least 10 sats) nothing is locked for it.
+        (cr:courier-serve k ida ka kwa :fee-out-fixed 99000)
+        (let ((before (multiple-value-list (nd:wallet-balance w1 ida d1))))
+          (check "a courier that keeps nearly all of it gets nothing"
+                 (handler-case (progn (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*) nil)
+                   (error (e) (search "nothing sent" (princ-to-string e)))))
+          (check-equal "and nothing is locked" (multiple-value-list (nd:wallet-balance w1 ida d1)) before))
+        ;; The same table the reference wallet is held to.
+        (loop for case across (w:jget (w:parse-json (uiop:read-file-string "inspect/vectors/fee_limit.json")) "cases")
+              for (pays cost most) = (mapcar (lambda (k) (w:jget case k)) '("payment_msats" "cost_sats" "most_sats"))
+              for says = (handler-case (progn (cr:check-cost pays (w:jget case "leaves_msats") (w:jget case "arrives_msats")
+                                                             '(("the bridge" . 1) ("the ledger" . 1001)) (w:jget case "max_fee_sats"))
+                                              nil)
+                           (error (e) (princ-to-string e)))
+              do (check-equal (format nil "fee limit: ~a" (w:jget case "name")) says
+                              (unless (eq (w:jget case "allowed") t)
+                                (format nil "nothing sent: to pay ~d sats would cost ~d sats (1 for the bridge, 2 for the ledger), and the most allowed is ~d. :max-fee ~d allows it."
+                                        (floor pays 1000) cost most cost))))
+        (cr:courier-serve k ida ka kwa)
         (multiple-value-bind (leg1 preimage forward) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*)
           (check-equal "forward amount = amount - fee" forward (- 100000 600))
           (check-equal "leg 1 locked on A" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100000))

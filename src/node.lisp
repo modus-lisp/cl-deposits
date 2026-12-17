@@ -705,18 +705,23 @@
       ;; its fork point with the quorum cleared, which a replay from genesis does not do)
       (when (and hist (not (record-fork-base rec)) (not (record-fork-p rec)) (zerop (up:update-seq (car (last hist)))))
         (let* ((seq (up:update-seq (nth (random (length hist)) hist)))
-               (a (ignore-errors (ledger-at rec seq)))
-               (b (ignore-errors (lg:replay (reverse (remove-if (lambda (u) (> (up:update-seq u) seq)) hist))))))
-          (when (and b (not (and a (= (lg:ledger-sequence a) (lg:ledger-sequence b))
-                                 (equalp (lg:ledger-chain-tip a) (lg:ledger-chain-tip b))
-                                 (equalp (lg:ledger-quorum-members a) (lg:ledger-quorum-members b))
-                                 (= (lg:ledger-reserves-amount a) (lg:ledger-reserves-amount b))
-                                 (= (hash-table-count (lg:ledger-deposits a)) (hash-table-count (lg:ledger-deposits b)))
-                                 (loop for k being the hash-keys of (lg:ledger-deposits b) using (hash-value d)
-                                       always (let ((e (gethash k (lg:ledger-deposits a))))
-                                                (and e (= (lg:deposit-balance e) (lg:deposit-balance d))
-                                                     (= (lg:deposit-locked-balance e) (lg:deposit-locked-balance d))))))))
-            (bad "~a: ledger-at ~a differs from a replay" (subseq (record-id-hex rec) 0 8) seq)))))))
+               (a (handler-case (ledger-at rec seq) (error (e) (princ-to-string e))))
+               (b (ignore-errors (lg:replay (reverse (remove-if (lambda (u) (> (up:update-seq u) seq)) hist)))))
+               (what (and b (if (stringp a) a (ledgers-differ a b)))))
+          (when what (bad "~a: ledger-at ~a of ~a differs from a replay: ~a" (subseq (record-id-hex rec) 0 8) seq (up:update-seq (first hist)) what)))))))
+
+(defun ledgers-differ (a b)
+  "The first of what VERIFY-RECORD-INDEXES compares in which the ledgers A and B differ, or NIL."
+  (flet ((differ (name key &optional (test #'equalp))
+           (let ((x (funcall key a)) (y (funcall key b))) (unless (funcall test x y) (return-from ledgers-differ (format nil "~a ~a, ~a" name x y))))))
+    (differ "sequence" #'lg:ledger-sequence)
+    (differ "chain tip" #'lg:ledger-chain-tip)
+    (differ "quorum" #'lg:ledger-quorum-members)
+    (differ "reserves" #'lg:ledger-reserves-amount)
+    (differ "deposits" (lambda (l) (hash-table-count (lg:ledger-deposits l))))
+    (loop for k being the hash-keys of (lg:ledger-deposits b)
+          do (dolist (of (list #'lg:deposit-balance #'lg:deposit-locked-balance))
+               (differ "a deposit's balance" (lambda (l) (let ((d (gethash k (lg:ledger-deposits l)))) (and d (funcall of d)))))))))
 
 (defun record-push (rec u)
   "Append U (already applied to REC's ledger) to REC's history and indexes."
@@ -7095,11 +7100,11 @@
          t)))
 
 (defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
-  "Send a request; return (values success result error request-hash unverified-p).  The answer
+  "Send a request; return (values success result error request-hash unverified-p heard-p).  The answer
    that counts is the ledger's operator's (WALLET-LEDGER), or, for a request addressed to an
    agent (a p tag), that agent's.  A request that moves value is not sent about a ledger whose
    chain could not be verified; a question (+WALLET-QUESTIONS+) is, and UNVERIFIED-P says that
-   whoever answered is not known to be its operator."
+   whoever answered is not known to be its operator.  HEARD-P: it was not sent, or its answer came."
   (let* ((addressee (second (find "p" extra-tags :key #'first :test #'equal)))
          (from (if addressee
                    (list addressee)
@@ -7111,7 +7116,7 @@
                            (t (return-from wallet-request
                                 (values nil nil (format nil "ledger ~a is UNVERIFIED (~a): ~a not sent"
                                                         (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why action)
-                                        nil t)))))))
+                                        nil t t)))))))
          (event (w:request-event (wallet-keypair wal) ledger-id-hex action params :extra-tags extra-tags))
          (wt (make-waiter :want 1 :from from :about (and (not addressee) ledger-id-hex))))
     (setf (gethash (ev:event-id event) (wallet-pending wal)) wt)
@@ -7141,7 +7146,7 @@
     ;; already accepted": the signet soak (2026-10-21) took that one, since responses
     ;; are pushed newest first, and logged a committed lock as a failure.
     (let ((r (car (last (waiter-responses wt)))) (h (sha256 (ascii->bytes (ev:event-content event)))))
-      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone)))
+      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone) t))
             ;; Someone answered, and we did not take their word: say so, it is not a timeout.
             ((waiter-held wt)
              (values nil nil
@@ -7167,6 +7172,15 @@
     (unless ok (fail "balance_query: ~a" err))
     (values (w:jget res "balance_msats") (w:jget res "locked_msats"))))
 
+(defun wallet-failed (what err heard &optional unanswered)
+  "Fail a request WHAT that moves money.  HEARD: the operator answered it, and ERR is why not.  Else it may have
+   taken the request all the same, or may yet, and the user has to know what that means: UNANSWERED."
+  (fail "~a: ~a~@[.  ~a~]" what err (unless heard unanswered)))
+
+(defun lock-unanswered (amount-msats timeout)
+  "A lock of ours that got no answer.  Its secret has gone to nobody, so it pays nobody."
+  (format nil "It pays nobody: the secret was not given.  But the ledger may hold the ~d msats until block ~d" amount-msats timeout))
+
 (defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
   "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
   (let* ((preimage (or preimage (random-aux)))
@@ -7177,7 +7191,7 @@
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err hash unverified heard)
         ;; Both shapes: our operator takes the encoded operation; the reference
         ;; operator wants the fields (and a 64-byte "signature" for the witness).
         (wallet-request wal ledger-id-hex "transfer_lock"
@@ -7189,8 +7203,8 @@
                                        "transfer_id" (bytes->hex transfer-id)
                                        "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
                                        "signature" (bytes->hex (first (getf o :witness)))))
-      (declare (ignore res))
-      (unless ok (fail "transfer_lock: ~a" err))
+      (declare (ignore res hash unverified))
+      (unless ok (wallet-failed "transfer_lock" err heard (lock-unanswered (+ amount-msats fee) (getf o :timeout-height))))
       (values transfer-id preimage))))
 
 (defun address->spk (address)
@@ -7207,9 +7221,13 @@
                    (when expires-at (list :expires-at-height expires-at))
                    (list :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '()))))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err hash unverified heard)
         (wallet-request wal ledger-id-hex "exit_request" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (unless ok (fail "exit_request: ~a" err))
+      (declare (ignore hash unverified))
+      (unless ok
+        (wallet-failed "exit_request" err heard
+                       (format nil "The ledger may have taken it, or may until block ~d, and every request is paid: ask again only once that block is past and the balance, with what is locked of it, shows this one was not taken"
+                               (getf o :expiry))))
       (w:jget res "exit_request_id"))))
 
 (defun wallet-make-offer (wal ledger-id-hex max-sats &key (min-sats 1) (blocks-valid 144))
@@ -7304,13 +7322,17 @@
          (o (list :type :invoice-lock :deposit-id deposit-id :amount amount-msat :payment-id hash :sequence-number 0
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :fee fee :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err req unverified heard)
         (wallet-request wal ledger-id-hex "pay_invoice"
                         (w:json-object "descriptor" (wallet-descriptor wal) "invoice" bolt11 "payment_hash" (bytes->hex hash)
                                        "amount_msats" amount-msat "fee_msats" fee "nonce" (op:field o :nonce) "expiry" (op:field o :expiry)
                                        "witness" (w:json-object "stack" (coerce (mapcar #'bytes->hex (op:field o :witness)) 'vector)))
                         :timeout 40)
-      (values ok (and ok (hex->bytes (w:jget res "preimage"))) err))))
+      (declare (ignore req unverified))
+      (values ok (and ok (hex->bytes (w:jget res "preimage")))
+              (if (or ok heard) err
+                  (format nil "~a.  It may be paid, or may yet be until block ~d: pay it again, or another invoice for the same thing, only once that block is past and the balance shows this one was not"
+                          err (op:field o :expiry)))))))
 
 ;;; Completion scripts (DEP-09/13): sha256(H) opened by a preimage, pointlock(P)
 ;;; opened by the scalar s with s*G = P.
@@ -7340,10 +7362,12 @@
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err req unverified heard)
         (wallet-request wal ledger-id-hex "transfer_lock" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (declare (ignore res))
-      (unless ok (fail "transfer_lock: ~a" err))
+      (declare (ignore res req unverified))
+      (unless ok (wallet-failed "transfer_lock" err heard 
+                                 (format nil "The ledger may have taken it, or may until block ~d: it then holds ~d msats until block ~d, for whoever has the secret"
+                                         (getf o :expiry) (+ amount-msats fee) (getf o :timeout-height))))
       transfer-id)))
 
 (defun wallet-pending-lock (node ledger-id-hex hash to-deposit &key point)

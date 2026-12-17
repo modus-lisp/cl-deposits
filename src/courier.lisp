@@ -12,7 +12,7 @@
                     (#:lg #:cl-deposits.ledger) (#:ev #:cl-nostr.event) (#:bus #:cl-deposits.bus) (#:k #:cl-nostr.keys)
                     (#:up #:cl-deposits.update) (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast))
   (:export #:courier #:make-courier #:courier-node #:courier-serve #:advertise-courier #:courier-routes
-           #:route-fee #:courier-advertisement #:wallet-route #:+kind-courier-ad+ #:+leg-delta+ #:point-add #:scalar-add))
+           #:route-fee #:courier-advertisement #:wallet-route #:check-cost #:+kind-courier-ad+ #:+leg-delta+ #:point-add #:scalar-add))
 (in-package #:cl-deposits.courier)
 
 (defconstant +kind-courier-ad+ 39102)
@@ -152,8 +152,19 @@
 
 ;;; The sender's side
 
-(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc)
-  "Request a route, lock leg 1 to the courier.  HTLC: returns (values leg1-id preimage forward).
+(defun check-cost (payment leaves arrives asked &optional max-sats)
+  "Refuse a PAYMENT that takes LEAVES from our deposit for ARRIVES (all msats), when the difference is past MAX-SATS,
+   by default 5% of PAYMENT or 10 sats, whichever is more.  A courier names its own fee, and anyone can advertise one.
+   ASKED: ((who . msats)...), for the refusal.  The reference wallet is held to the same table, fee_limit.json."
+  (let ((most (if max-sats (* 1000 max-sats) (max (floor payment 20) 10000))) (cost (max 0 (- leaves arrives))))
+    (when (> cost most)
+      (error "nothing sent: to pay ~d sats would cost ~d sats (~{~d for ~a~^, ~}), and the most allowed is ~d. :max-fee ~d allows it."
+             (floor payment 1000) (ceiling cost 1000) (loop for (who . msats) in asked collect (ceiling msats 1000) collect who)
+             (floor most 1000) (ceiling cost 1000)))))
+
+(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc (fee 0) max-fee)
+  "Request a route, lock leg 1 to the courier, if it costs no more than CHECK-COST allows (MAX-FEE, sats); FEE is
+   the source ledger's.  HTLC: returns (values leg1-id preimage forward).
    PTLC: the secret is a scalar s; leg 1 locks to P_b = P + T, leg 2 to P = s*G.
    Returns (values leg1-id s forward point-p)."
   (let* ((secret (or preimage (nd::random-aux)))
@@ -167,7 +178,12 @@
                            :extra-tags (list (list "p" (subseq courier-pubkey-hex 2))))
       (unless ok (error "request_route: ~a" err))
       (when ptlc (unless (equalp (hex->bytes (w:jget res "point_p")) point-p) (error "courier substituted our point")))
+      ;; Held against the lock about to be signed.  The courier's word for FORWARD is checked on the destination ledger
+      ;; before the secret is given (WALLET-VERIFIED-LOCK).
+      (let ((forward (w:jget res "forward_amount_msats")))
+        (unless (typep forward '(integer 0)) (error "the courier does not say what it forwards"))
+        (check-cost amount (+ amount fee) forward (list (cons "the courier" (- amount forward)) (cons "the ledger" fee)) max-fee))
       (let* ((point-b (and ptlc (point-add point-p (hex->bytes (w:jget res "blinding_point")))))
              (tid (nd:wallet-lock-to wal source from-deposit (hex->bytes (w:jget res "courier_deposit_id")) amount hash
-                                     :point point-b :height height)))
+                                     :point point-b :height height :fee fee)))
         (values tid secret (w:jget res "forward_amount_msats") point-p)))))
