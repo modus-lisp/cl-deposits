@@ -85,6 +85,7 @@ observed block rate (`spb=` in its attacks.tsv row), not 3600 s: on Nov 21 those
 | **A member that was down confiscates over its own arm alone** | **fixed (cl; branch `dispute-catch-up`, 2026-12-16)** | A node's subscription starts a minute before it does, and its catch-up took the operator's updates only. What the others entered and armed meanwhile was never fetched; past + 720 nobody else signs, and it built alone. Regtest 466c0c31 (ledger 3db3cc36) and deec8c47 (94b054a5), both by 023d42a6, which was accused over them: the judges were right, since a fellow's entry carried a proof and the spend was not the dispute's. Now a node reads the dispute whole before it proposes or signs (`read-dispute`), and at each watch pass what was published on the ledgers it holds since its last finished read (`read-missed`: entries, arms, yields, acquires, proofs, challenges, answers, manifests, reveals), which covers a restart and a lost connection alike. A read that did not finish proposes nothing and signs nothing, and the log says since when. Gate `missed` |
 | The same in deposits-rust | **fixed in part it had (2026-12-16)** | It read the dispute from the relay before every build and vote, but the library answers `Ok` with a part when its time runs out, a relay drops or none is connected, so half a dispute passed for the whole. A proof sent while it was down was never seen at all. `fetch_dispute_whole`, `read_missed_proofs`; tests `missed_tests.rs` |
 | Hide members' arms behind a flood | **fixed (both, for building and voting; 2026-12-16)** | Rust's walk stopped after four pages with nothing of the ledger's in them; and with two relays, paging below the oldest event of either skipped what the other had between. Each relay is walked by itself; past the pages allowed, the members' events are asked for by name |
+| **An honest confiscation loses its manifest, and its signers are convicted.** A colluding armer signs a second arm, dated inside the window, after the spend confirmed | **fixed for new builds (both; branch `manifest-kept`, 2026-12-16)** | Without the manifest no judge rebuilds the spend (§Backdated arms). Both kept it in memory only and published it once; cl's builder published it after it broadcast, as did both proposers of a re-arm. Now whoever signed keeps the event on disk before the spend can be broadcast, looks for it on each relay hourly and sends it again where it is missing, and sends it with the answer to a challenge. A judge challenges before it convicts, as before. What stays open: every signer losing its disk and the relays theirs. Gate `manifest-kept`, Rust `manifests_tests.rs` |
 | A colluding threshold leaves a proof against one of its own out of the confiscation | decision 17 would allow it, at tiers of two signers or more | The proof does not go away. A non-conforming update, an unauthorised vault spend and a dereliction convict each signer on every ledger it operates, by proofs of their own that no confiscation is asked about (both). **Not an equivocation:** nobody sends one after a cosigner that signed both updates, so for that fault alone the member would lose nothing. (Read, not run) |
 | Withholding a reveal | have | `attack-withhold-reveal.sh` |
 | Every participant withholds its reveal, so the lottery can't be claimed | have | `check-rearm.sh` (`:withhold-reveal`): the re-arm round recovers it (DEP-06 Phase 4, provisional) |
@@ -145,6 +146,23 @@ cl `ADVERSARY :invert-arm-selection` (a voter and proposer on the replaced arm r
 
 Every "Yes" assumes the honest voters hold the threshold. Any rule can be inverted by voters who
 hold it.
+
+### Honest confiscations that judges refuse (regtest, 2026-12)
+
+Each was built by the rules of its day, and its signers stand accused. They are permanent cases of the recorded
+comparison (`recorded-verdicts.sh`, `honest/regtest.txt`).
+
+| Spend | Ledger | Accused | Why it is refused | Excused |
+|---|---|---|---|---|
+| `c57e78a0bc91be3d…` | aa5bdc01 | 023d42a6 and 024cd869, on their ledgers c0573b85 and 4d51315f | The third armer's later arm (seq 13, its pledge confirmed four blocks after the spend) hides the one it was built from, and its builder never published a manifest | with a manifest naming the three arms at 12, which anyone may publish; the relay has none |
+| `c25946c600965c68…` | c0e0f8ab | 02a41759 and 02c1e295, on 13 ledgers | A third member's older entry, with no proof, names 6; the two armers named 8 | not yet: under option A the lottery is right and the anchor, taken at 6, is not |
+| `8f85e70f591504e1…` | 7cc761db | 02a41759 and 02c1e295, on 36 ledgers | the same | not yet |
+
+Refused and not a judge's fault: `466c0c31` (3db3cc36) and `deec8c47` (94b054a5), by a member that had been down (above);
+`bb07fb61` (4aae4f61, nobody accused), whose builder left out an armer it held accused by a vault spend that today's rules
+do not count among the dispute's grounds; `3734d641` (ad3a565e, nobody accused), whose proof rests on an offer its operator
+never signed, made after the list of recorded offers was drawn up. `cb8c96d5` (e138fc4b, nobody accused) is over the two armers
+that have grounds, of three; they entered on the third's acquisition, whose claim never landed.
 
 ## Backdated arms (ruled 2026-11-15: option A, arm manifests)
 

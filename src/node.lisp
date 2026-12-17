@@ -236,6 +236,8 @@
   (inflight-rotations (make-hash-table :test (quote equalp) :synchronized t)) ; rung-0 txid -> (:rungs signed bytes :qb-height h), rebroadcast and bumped until one confirms
   (spend-answers (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> updates answering spend challenges (Kind 9112)
   ;; DEP-06 §Arm manifests: ledger id hex -> ((round txid-hex arms) ...), arms ((pubkey33 seq) ...)
+  (kept-manifests (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> ((round txid-hex event-json) ...), our own, on disk
+  (manifest-lock (bt:make-lock "kept-manifests")) (manifests-mended 0)
   (arm-manifests (make-hash-table :test (quote equal) :synchronized t))
   ;; ledger id hex -> proposed confiscation txs we received, signed or not: a proposal we
   ;; refused (a different view of the cut, a fee we would not pick) may be the one that lands.
@@ -6316,6 +6318,7 @@
                (push (cons name (ms-since s0)) steps))))
       ;; before any judgement: what we were not listening for
       (wstep :missed (lambda () (read-missed node)))
+      (wstep :manifests (lambda () (mend-manifests node)))
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
@@ -9155,6 +9158,9 @@
         (dolist (signed assembled)
           (dotimes (i (length prevouts))
             (unless (rot:verify-spend signed i prevouts) (fail "assembled confiscation input ~a does not verify" i))))
+        ;; DEP-03 §Arm manifests: before anyone can broadcast it.
+        (handler-case (dolist (signed assembled) (publish-arm-manifest node id-hex signed lottery :arms manifest))
+          (error (e) (log! node "arm manifest of ~a: ~a" (subseq id-hex 0 8) e)))
         ;; DEP-03: the schedule counts from our first broadcast of this confiscation (a re-proposal
         ;; of the same ladder keeps the first one's count).
         (let* ((key (cons (node-pubkey node) id-hex))
@@ -9169,8 +9175,6 @@
           (unless (find (btx:tx-txid signed) (gethash id-hex (node-signed-confiscations node)) :key (lambda (e) (btx:tx-txid (car e))) :test #'equalp)
             (push (cons signed lottery) (gethash id-hex (node-signed-confiscations node)))))
         (dolist (fork (forks-of node id-hex)) (setf (record-lottery fork) lottery (record-confiscation fork) (first assembled)))
-        (handler-case (dolist (signed assembled) (publish-arm-manifest node id-hex signed lottery :arms manifest))
-          (error (e) (log! node "arm manifest of ~a: ~a" (subseq id-hex 0 8) e)))
         (values (first assembled) lottery))))))
 
 (defun broadcast (node tx)
@@ -10637,10 +10641,10 @@
                                                                                       :inputs (btx:tx-inputs spend) :outputs (btx:tx-outputs spend)
                                                                                       :witnesses (list w0)))))))
                            (unless (rot:verify-spend signed 0 prevouts) (fail "the re-arm spend does not verify"))
-                           (broadcast node signed)
                            (handler-case (publish-arm-manifest node id-hex signed next :round (1+ round)
                                                                :window (rearm-manifest-window node id-hex round height (and idx t)))
                              (error (e) (log! node "arm manifest of ~a: ~a" (subseq id-hex 0 8) e)))
+                           (broadcast node signed)
                            (note-rearm-round node id-hex (1+ round) signed nil :lottery next :opens opens :closes closes)
                            (note-dispute node id-hex "lottery round ~a unclaimed; spent into round ~a's lottery (tier ~a)" round (1+ round) tier)
                            (remhash id-hex *rearm-backoff*)
@@ -11642,6 +11646,7 @@
           (id (w:jget c "challenged_ledger_id"))
           (txid (hex->bytes (w:jget c "txid"))) (anchor (hex->bytes (w:jget c "anchor")))
           (rec (find-record node id)))
+     (send-kept-manifests node id :txid-hex (bytes->hex txid))
      (when (and rec (not (record-fork-p rec)))
        (let ((answer (find-if (lambda (u) (let ((o (ignore-errors (op:update-op u))))
                                             (and o (equalp (up:update-prev-hash u) anchor)
@@ -11780,10 +11785,11 @@
             (log! node "arm manifest of ~a's ~a: no arm set for its lottery" (subseq id-hex 0 8) (subseq txid 0 16))
             (progn
               (note-arm-manifest node id-hex round txid arms (node-author node) (list* (node-author node) (ledger-parties node id-hex)))
-              (bus:bus-publish (node-bus node)
-                               (w:challenge-answer-event (node-keypair node) id-hex txid (bytes->hex (or (ignore-errors (rot:anchor-of tx)) #()))
-                                                         '() :round round
-                                                         :arms arms))
+              (let ((event (w:challenge-answer-event (node-keypair node) id-hex txid (bytes->hex (or (ignore-errors (rot:anchor-of tx)) #()))
+                                                     '() :round round
+                                                     :arms arms)))
+                (keep-manifest node id-hex round txid event)
+                (bus:bus-publish (node-bus node) event))
               (log! node "published the arm manifest of ~a's ~a (round ~a): ~{~a~^ ~}" (subseq id-hex 0 8) (subseq txid 0 16) round
                     (mapcar (lambda (a) (format nil "~a/~a" (subseq (bytes->hex (first a)) 0 8) (second a))) arms))))))))
 
@@ -12826,6 +12832,7 @@
   (load-known-confiscations node)
   (load-confirmed-lotteries node)
   (load-vault-watch node)
+  (load-kept-manifests node)
   (load-rearm-follow node)
   (let* ((dir (node-data-dir node))
          (log-lock (bt:make-lock "load-log"))
