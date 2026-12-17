@@ -129,6 +129,39 @@
             (nd:read-dispute m (w-id w))
             (spent-over w m 3 "once all hold the same")))))))
 
+;; Nobody claims round 1, and its winner's fellow floods the dispute.  M arms round 2 hearing nothing of O's arm,
+;; which no relay holds; its proposal leaves it out, the others send it, and round 2 is drawn over every arm.
+(with-gate ("arms exchange: a later round after a flood counts every arm")
+  (deaf-world "round2"
+    (lambda (w m o)
+      (let* ((id (w-id w)) (c (third-member w m o)) (now (nd::unix-now)) (nd::*most-of-one* 300) (*page* 50)
+             (second-arm (lambda (n k) (find-if (lambda (a) (and (equalp (first a) (nd:node-pubkey k)) (eql (seventh a) 2))) (nd::%all-arms n id)))))
+        (nd:read-dispute m id) (mine w 8)
+        (check "round 1 is confiscated" (handler-case (nd::confiscate o id) (error (e) (format t "~a~%" e) nil)))
+        (mine w 1)
+        (dolist (n (list m o c)) (nd:drive-disputes n))
+        (loop for i below 1500
+              do (bus:bus-publish (w-bus w)
+                                  (cl-nostr.event:build-event (nd::node-keypair c) w:+kind-update+ (format nil "junk ~a" i)
+                                                              :tags (list (list "d" (subseq id 0 16)) (list "t" "57")) :created-at (+ now 10 (floor i 25)))))
+        (mine w 60)
+        (let ((lottery (nd::current-lottery m id)))
+          (check "nobody has claimed it" lottery)
+          (loop repeat 200 until (and (funcall second-arm o o) (funcall second-arm m m))
+                do (let ((*deaf* (nd:node-pubkey m)))
+                     (nd::drive-rearm o id) (nd::drive-rearm c id)
+                     (vanish w (nd:node-pubkey o) '(:dispute-armed)))
+                   (nd::drive-rearm m id) (mine w 3))
+          (unless (and (funcall second-arm o o) (funcall second-arm m m))
+            (dolist (n (list m o)) (dolist (l (reverse (subseq (nd::node-log n) 0 (min 25 (length (nd::node-log n)))))) (format t "LOG ~a ~a~%" (if (eq n m) "m" "o") l))))
+          (check "both have armed round 2" (and (funcall second-arm o o) (funcall second-arm m m)))
+          (check "and one has not heard of the other's" (null (funcall second-arm m o)))
+          (loop repeat 200 until (gethash (okey (btx:tx-txid lottery) 0) (w-spent w))
+                do (mine w 3) (nd::drive-rearm m id))
+          (check "the proposer was told" (plusp (count-if (lambda (x) (eq (car x) :chains)) (gethash id (nd::node-arms-exchange m)))))
+          (let ((arms (loop for (round nil arms) in (gethash id (nd::node-arm-manifests m)) when (eql round 2) maximize (length arms))))
+            (check "round 2 is drawn over every arm" (and arms (>= arms 2) (= arms (length (remove-duplicates (mapcar #'first (remove 2 (nd::%all-arms o id) :key #'seventh :test-not #'eql)) :test #'equalp)))))))))))
+
 (with-gate ("arms exchange: no voter signs before the arm window closes by its own chain")
   (deaf-world "early"
     (lambda (w m o)

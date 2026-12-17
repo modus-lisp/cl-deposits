@@ -12068,7 +12068,8 @@
                   (error (e) (log! node "arm manifest of ~a: ~a" (subseq id 0 8) e)))
                 (respond node event t :result (w:json-object "signer" (node-pubkey-hex node)
                                                              "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node) sighash (random-aux)))))))))
-      (error (e) (log! node "refused lottery_rearm_sign: ~a" e) (respond node event nil :error (princ-to-string e))))))
+      (error (e) (log! node "refused lottery_rearm_sign: ~a" e)
+        (respond node event nil :error (princ-to-string e) :result (and (typep e 'proposal-refused) (refused-says e)))))))
 
 (defun lottery-spend-confirmed-p (node r)
   "The output of round R's lottery tx is spent in a block (not merely in the mempool).  Without a
