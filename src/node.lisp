@@ -44,7 +44,7 @@
            #:node-height-of-block #:fork-live-p #:live-fork #:fork-summaries #:equivocate #:node-spender-fn #:drive-vault-watch #:node-reported-vault-spend
            #:check-expired-quorums #:collateral-floor-sats #:follow-ledger #:wallet-escalate #:node-ignore-actions #:wallet-request-hash #:wallet-lock-to #:wallet-ledger #:wallet-verified-lock #:verified-ledger
            #:node-hooks #:add-hook #:wallet-pending-lock #:completion-satisfied-p #:node-busy
-           #:save-record #:load-record #:load-data-dir #:stop-node #:lottery-seed #:*cosign-timeout* #:*cosign-response-seconds* #:*drive-dispute-async* #:inbox-depths #:catch-up #:catch-up-all #:fail-expired-transfers #:start-transfer-timeout-poller #:node-adversary
+           #:save-record #:load-record #:load-data-dir #:stop-node #:lottery-seed #:*cosign-timeout* #:*cosign-response-seconds* #:*drive-dispute-async* #:inbox-depths #:catch-up #:catch-up-all #:read-missed #:read-dispute #:fail-expired-transfers #:start-transfer-timeout-poller #:node-adversary
            #:dispute-expired-quorums #:start-expiry-watch #:*expiry-grace-blocks*
            #:required-replacement-sats #:pledge-collateral #:release-pledges #:our-utxos #:node-pledges
            #:drive-disputes #:dispute-arm-closes #:outpoint-key #:save-pledges
@@ -221,6 +221,9 @@
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
+  (dispute-reads (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> READ-DISPUTE's state
+  (missed-mark nil) (missed-whole-p nil)       ; READ-MISSED: read through then; whether its last pass finished
+  (ingest-lock (bt:make-recursive-lock "ingest"))   ; members' forks are taken in by the replica lane and by what reads what it missed
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
   ;; ledger id hex -> txids of confiscations we saw confirmed.  Kept apart from the forks: a fork
   ;; forgets its confiscation once the lottery output is spent (the winner's claim), and the vault
@@ -2630,13 +2633,16 @@
    the order it arrived in); its other updates are held aside (NODE-SIDE-FORKS) until they are
    counted or pruned, so a late DisputeAcquire on a superseded fork, or an earlier entry arriving
    after a later one, moves us to the same fork every member holds."
+  (bt:with-recursive-lock-held ((node-ingest-lock node)) (%ingest-member-update node rec id signer update)))
+
+(defun %ingest-member-update (node rec id signer update)
   (let* ((o (op:decode-operation (up:update-message update)))
          (f (find-fork node id signer))
          (key (side-key id signer)))
     (when (and f (record-owned-p f))
-      (return-from ingest-member-update (%ingest-on-fork node f update)))
+      (return-from %ingest-member-update (%ingest-on-fork node f update)))
     (unless (member signer (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
-      (return-from ingest-member-update (and f (%ingest-on-fork node f update))))
+      (return-from %ingest-member-update (and f (%ingest-on-fork node f update))))
     (cond ((and f (on-fork-p f update)) (%ingest-on-fork node f update))
           ((and f (not (eq (op:operation-type o) :dispute-enter)) (> (up:update-seq update) (1+ (up:update-seq (tip f))))
                 (not (side-chains-p (gethash key (node-side-forks node)) update)))
@@ -5138,6 +5144,8 @@
 ;;; so no cl member ever noticed an expired quorum by itself: on the soak a
 ;;; reference-operated ledger sat hours past quorum_expiry, still appending,
 ;;; with no dispute from either implementation (docs/REDTEAM.md claim #4).
+(defparameter *dispute-read-age* 30 "Seconds a READ-DISPUTE serves the votes after it; a proposal always reads.")
+
 (defparameter *expiry-grace-blocks* 3
   "Blocks past quorum_expiry before a member disputes: room for a QuorumBegin
    still propagating, so a rotation that just made it is not mistaken for a lapse.")
@@ -5603,6 +5611,7 @@
           (unless (and conf lottery) (fail "no pending lottery on chain"))
           (unless (member (up:x-only (node-pubkey node)) (lot:lottery-recovery-voters lottery) :test #'equalp)
             (fail "not a recovery voter"))
+          (need-dispute-read node id :age *dispute-read-age*)   ; the reveals we hold are what we attest
           (unless (reveal-deadline-passed-p node conf) (fail "reveal deadline not reached (~a blocks)" lot:+reveal-csv+))
           (multiple-value-bind (idx pre) (revealed-indices node id lottery)
             (let* ((asked (mapcar (lambda (h) (let ((x (let ((k (hex->bytes h))) (if (= (length k) 33) (up:x-only k) k))))
@@ -6305,6 +6314,8 @@
                  (setf (gethash pk *watch-stats*) (list* :current (cons name (get-universal-time)) (alexandria:remove-from-plist st :current))))
                (ignore-errors (funcall fn))
                (push (cons name (ms-since s0)) steps))))
+      ;; before any judgement: what we were not listening for
+      (wstep :missed (lambda () (read-missed node)))
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
@@ -9084,6 +9095,7 @@
    broadcast the one the schedule names (DEP-03 §Confiscation ladder).  Returns (values tx
    lottery), TX rung 0."
   (let ((held (confiscation-held-p node id-hex))) (when held (fail "~a" held)))
+  (need-dispute-read node id-hex :proposing t)   ; who entered and armed while we were not listening is in the lottery too
   (multiple-value-bind (view manifest) (dispute-to-confiscate node id-hex)
    (multiple-value-bind (tx lottery prevouts reserves tier-index rungs) (build-confiscation view id-hex :respectful respectful :fee fee)
     (setf fee (- (reduce #'+ prevouts :key #'car) (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
@@ -9732,6 +9744,7 @@
                            ;; ADVERSARY :hold-arm — holding our arm, we sign no confiscation either.
                            (when (getf (node-adversary node) :hold-arm) (fail "holding our arm (:hold-arm)"))
                            (let ((held (confiscation-held-p node id))) (when held (fail "~a" held)))
+                           (need-dispute-read node id :age *dispute-read-age*)   ; an arm we never received is one we refuse
                            (btx:parse-tx (bw:make-reader (hex->bytes (or (w:jget params "unsigned_tx") (w:jget params "tx_hex") (fail "no unsigned_tx")))))))
                ;; DEP-03: the fee is the rule's and the shape our own dispute's reason, never the proposer's.
                (fee nil)
@@ -9998,7 +10011,7 @@
    lottery_subset_attest until the threshold is met."
   (let* ((voters (lot::sorted-keys (lot:lottery-recovery-voters lottery)))
          (threshold (lot:lottery-recovery-threshold lottery))
-         (me (up:x-only (node-pubkey node)))
+         (me (progn (need-dispute-read node id-hex :proposing t) (up:x-only (node-pubkey node))))
          (sigs (and (member me voters :test #'equalp) (list (cons me (schnorr:schnorr-sign (node-priv node) sighash (random-aux)))))))
     (when (< (length sigs) threshold)
       (dolist (r (send-request node id-hex "lottery_subset_attest"
@@ -10248,7 +10261,7 @@
          (leaf (nth (lot::recovery-leaf-index lottery tier) (lot:lottery-leaves lottery)))
          (sighash (rot:tier-sighash spend 0 prevouts leaf))
          (sh (bytes->hex sighash))
-         (me (up:x-only (node-pubkey node))))
+         (me (progn (need-dispute-read node id-hex :proposing t) (up:x-only (node-pubkey node)))))
     (flet ((held ()
              ;; Kept signatures that are a voter's and verify against this very sighash.
              (remove-if-not (lambda (c) (and (member (car c) voters :test #'equalp)
@@ -10291,6 +10304,7 @@
           (unless (and tx lottery height) (fail "no unclaimed lottery output on chain"))
           (unless (member (up:x-only (node-pubkey node)) (lot:lottery-recovery-voters lottery) :test #'equalp)
             (fail "not a recovery voter"))
+          (need-dispute-read node id :age *dispute-read-age*)   ; the arms we hold are its next lottery
           ;; The tier the proposer asks for, when it is open: it falls through the tiers until its
           ;; signers reach one's threshold (DEP-06 Phase 4, "or a later tier if fewer sign").
           (multiple-value-bind (ours next tier prevouts)
