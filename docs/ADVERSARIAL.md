@@ -1027,11 +1027,43 @@ and sent nothing. cl's was not measured on a ledger of that length.
 
 Open:
 
-- Only ledger updates are kept until confirmed. Proofs, challenges, answers, manifests and rotation rungs are
-  still sent once and forgotten where nothing else repeats them (read, not tried).
-- A member's dispute fork has no gap search: it is kept until confirmed while the node runs, and a start
-  publishes a live fork's tail again as before.
+- A member's dispute fork has no gap search. Its entry and arms are kept until confirmed, across a restart too
+  ("What is sent once", below); what else it signs there is kept while the node runs.
 - The gap search is the operator's. One that is gone, or wants its ledger unread, leaves the gap; a member that is
   asked to cosign past it asks for it, a wallet can only say so.
 - `deposits-node archive`'s backfill still compares with a whole read of the relay and takes a cut one for an answer
   (read, not tried). It runs by hand only.
+
+## A build with a call to nothing in it (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A name our pinned library does not have is only a warning to the compiler, and every start, every gate and the deploy scripts silenced warnings. cl's `merge9` had two such names in `bus-each` from batch 1 on: the build loaded, and reading what was missed while away and sending kept arm manifests again would have failed on every real relay | **fixed**. One way to build, `bin/load.lisp`, for nodes, wallet, deploy scripts and gates. A build of ours with a call to nothing, an unbound variable or a wrong keyword is not started; its compiled files are deleted, and files that were compiled with warnings silenced are not used | gate `compile` (compiled from nothing, the pins only, every warning of our own files, under the gates' SBCL 2.6.8 and the nodes' 2.2.9); it fails on c57c366 |
+| A special variable bound above its `defvar` is a lexical one: `*entering-again*`, since 2255b3e (batch 2). A member whose second entry was appended to its own fork (every build before 2026-12-16) never entered again, and stayed out of the draw | **fixed**; found by the same gate. **Left open:** a member that had armed before it appended is helped by chance or not at all. Its new entry must be at a higher sequence to replace the appended one; at the same one the lower hash counts. Only disputes entered before 2026-12-16 can hold such an entry | `fork-point`: without it 2 of 3 may win, not 3 |
+| With two relays, one of them gone, every `bus-fetch` of cl failed instead of reading the other; a subscription made meanwhile reached only the relays before it | **fixed**. A read is of the relays that are there, as in `bus-each`; one that goes during it, or none, makes it a cut one | gate `nostr-bus`, over sockets to two `devnet/relay.py` |
+| `bus-unsubscribe` did nothing on a real relay (only `stop-node` calls it) | **fixed** | the same gate |
+
+No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe, fetch with a relay connected,
+`bus-each`, `bus-ready-p` and `wait-for-bus`. The soak had, with one relay.
+
+Both open ends of this section (an answer on a relay that is gone; a relay not there at the start) are closed below.
+
+## What is sent once (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| **One lost event convicted an honest member.** The relay refuses a member's `DisputeEnter` once; it counted as published; every judge that had not heard it took the member for derelict, and its own vault could be confiscated | **fixed (both)**. Entries, arms, proofs, reveals, rotation rungs, challenges, answers and manifests are kept until each relay confirms them, on disk, also for a relay that is not there | shown convicting in both (Rust: merge9; cl: the same send as merge9's, in the gate), and not with the fix: `lasting-events` gate, `an_entry_the_relay_refused_once_convicts_nobody`; a relay that refuses 20 and loses 20 of 120 of every kind |
+| An answer waits behind a backlog of updates | **fixed (both)**: what has a deadline first, then other events sent once, then updates; the same order backwards for what falls out when too much waits | 2,000 updates waiting, all due |
+| An answer lost once, where the public record alone does not excuse the signer | **fixed (both)**. It took a second loss to convict: the judge has to lack the `QuorumBegin`, an arm or the manifest as well | `a_signer_whose_first_answer_is_refused_is_not_convicted`; cl's side is the same send, and not run over a whole confiscation |
+| A challenge lost once: nobody who could answer heard it, and it lapsed all the same | **fixed (both)**: sent until confirmed, and its window counts from a relay's confirmation | gate `lasting-events`; Rust by reading and the watch's own test |
+| A verdict on somebody's silence while a relay that may hold its answer is gone | **fixed (both)**: it waits, at most half of our own `dispute_response_blocks` for each verdict, and says for which relay. One gone for longer is named once a day, and nothing waits for it | vector `relays_gone.json`; over sockets in both |
+| cl: a relay that was not there when the node started was never tried again (Rust's library does) | **fixed**: every minute | both, with the relay coming up last |
+
+Open:
+
+- **A challenger that never publishes its challenge.** Nothing in a lapsed proof shows that anybody could hear the
+  challenge. The accused hears the proof itself, and neither implementation answers that. Read, not tried.
+- A relay that is connected and never finishes a read, or drops the connection at each question, holds off every
+  verdict on silence for good, as before: the wait above is only for one that is gone.
+- A confiscation grounded on such a verdict waits with it.
+- A command line tool still waits for one relay's word and keeps nothing.

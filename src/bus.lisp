@@ -6,7 +6,7 @@
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
   (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:bus-each
-           #:bus-relays #:bus-relay-url #:bus-held #:bus-publish-to #:mock-bus #:mock-bus-rule #:make-mock-bus
+           #:bus-relays #:bus-relay-url #:bus-held #:bus-publish-to #:bus-keep #:bus-lasting #:bus-give-up #:bus-relays-gone #:mock-bus #:mock-bus-rule #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
 
@@ -25,6 +25,18 @@
   (:method ((bus t) relay filter) (declare (ignore relay)) (bus-fetch bus filter)))
 (defgeneric bus-publish-to (bus relay event)
   (:documentation "Publish EVENT to RELAY alone and wait for its word: T when it took it, else NIL and why."))
+;; What is sent once is kept until each relay has confirmed it (outbox.lisp).
+(defgeneric bus-keep (bus dir keypair)
+  (:documentation "Keep what no relay has confirmed in DIR across a restart, and go on with what is there; our own by
+   KEYPAIR is dated anew when it is late.  How many were there.")
+  (:method ((bus t) dir keypair) (declare (ignore dir keypair)) 0))
+(defgeneric bus-lasting (bus)
+  (:documentation "((event . everywhere-p) ...): those sent once that some relay has not confirmed, and whether none has.")
+  (:method ((bus t)) '()))
+(defgeneric bus-give-up (bus event) (:documentation "Nobody needs EVENT any more.")
+  (:method ((bus t) event) (declare (ignore event)) nil))
+(defgeneric bus-relays-gone (bus) (:documentation "The urls of the relays we use that are not there now.")
+  (:method ((bus t)) '()))
 (defgeneric bus-each (bus)
   (:documentation "A bus for each connected relay of BUS.  A read that pages walks each by itself: the
    oldest event of one relay's page says nothing of how far another's reached.")

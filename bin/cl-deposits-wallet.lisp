@@ -3,8 +3,7 @@
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS
-(require :asdf)
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))

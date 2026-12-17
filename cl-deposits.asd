@@ -33,6 +33,7 @@
      (:file "fraud")    ; DEP-06: fraud proofs — canonical hashing, verification, JSON
      (:file "node")     ; the node: operator, quorum member, and the wallet side
      (:file "missed")   ; what was published while we were not listening
+     (:file "relays-gone") ; a verdict on silence waits for a relay that is gone; what is sent once, until when
      (:file "manifests")   ; our own arm manifests, kept and sent again
      (:file "custody")  ; DEP-06 Phase 4: the ledger's operator and chain in a mixed list of updates
      (:file "acquire")  ; DEP-06 Phase 4: the acquisition rotation, and the winner's fork as its ledger's base

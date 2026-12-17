@@ -36,9 +36,7 @@ prepare() {   # prepare CL-SHA RUST-SHA — immutable builds, side by side
   if [ ! -f "$src/bin/cl-deposits.lisp" ]; then
     git -C "$CL_REPO" worktree add -q --detach "$src" "$c" && (cd "$src" && git submodule update --init --recursive -q) || die "cl worktree $src"
   fi
-  ( cd "$src" && CL_SOURCE_REGISTRY="$(cld_registry "$src")" "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --dynamic-space-size 8192 --non-interactive \
-      --eval '(require :asdf)' --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "cl-deposits"))' >/dev/null 2>&1 ) \
-    || die "cl build $src does not compile"   # compiled once here, not by every node that switches to it
+  compile_cl "$src" || die "cl build $src does not compile"   # compiled once here, not by every node that switches to it
   echo "cl $c: $src"
   b=$(rust_build "$r")
   if [ ! -x "$b/deposits-node" ]; then
