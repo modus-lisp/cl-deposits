@@ -3654,13 +3654,14 @@
   "Cheap membership pre-check from the relays (update events carry the operation discriminant as their
    `t` tag): the latest QuorumBegin some one key signed for the ledger names us.  Of any key, since who
    operates it is not known yet: taking the newest of all, one a stranger signed and dated last hid
-   the quorum we sit in.  NIL also when the relays have none."
-  (let ((latest '()))
+   the quorum we sit in.  NIL also when the relays have none; :UNKNOWN when they did not finish saying."
+  (let ((latest '()) (*cut-read* nil))
     (dolist (u (relay-updates-of-type node id-hex :quorum-begin))
       (let ((e (assoc (up:update-operator-id u) latest :test #'equalp)))
         (cond ((null e) (push (cons (up:update-operator-id u) u) latest))
               ((> (up:update-seq u) (up:update-seq (cdr e))) (setf (cdr e) u)))))
-    (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'equalp) t)) latest)))
+    (or (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'equalp) t)) latest)
+        (and *cut-read* :unknown))))
 
 (defvar *deferred-saves* nil "When a list, SAVE-RECORD queues the record here instead of writing.")
 (defvar *verify-on-load* (let ((v (uiop:getenv "CLD_VERIFY_ON_LOAD"))) (and v (plusp (length v)) (not (string= v "0"))))
@@ -3674,10 +3675,11 @@
    again ten minutes later: the replica lane spent its life on it."
   (let ((until (gethash id-hex (node-not-ours node))))
     (when (and until (< (get-universal-time) until)) (return-from refollow-if-member nil)))
-  (unless (handler-case (quorum-names-us-p node id-hex)
-            (error () (return-from refollow-if-member nil)))   ; not known: asked again, never remembered as not ours
-    (setf (gethash id-hex (node-not-ours node)) (+ (get-universal-time) 21600))
-    (return-from refollow-if-member nil))
+  (case (handler-case (quorum-names-us-p node id-hex) (error () :unknown))
+    ((t))
+    (:unknown (return-from refollow-if-member nil))   ; asked again, never remembered as not ours
+    (t (setf (gethash id-hex (node-not-ours node)) (+ (get-universal-time) 21600))
+       (return-from refollow-if-member nil)))
   (handler-case
       (let* ((rec (let ((*deferred-saves* (list nil))) (follow-ledger node id-hex)))   ; one write at the end, below
              (l (record-ledger rec)))
@@ -10986,7 +10988,11 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p (values nil (fourth miss)))))
-    (let* ((updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
+    (let* ((part nil)                   ; the relays did not give all of them: no miss is a verdict
+           (updates (judged-updates (or updates
+                                        (let ((*cut-read* nil))
+                                          (prog1 (or (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))
+                                            (setf part *cut-read*))))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
            (updates (updates-of-spent-vault (settled-updates updates (acquire-judge node)) tx (or spend-height (height node))))
@@ -11013,6 +11019,7 @@
                (manifests (let ((*cut-read* nil))
                             (prog1 (arm-manifests-of node id-hex 1 :refresh t :updates updates :spend (bytes->hex txid))
                               (setf unread *cut-read*)))))
+          (when part (setf unread t))
           (when unread (setf *cut-read* t))
           (multiple-value-bind (read pending) (judge updates manifests (null open))
             (let ((late (and open (eq read :unknown))))
@@ -11025,7 +11032,7 @@
                            (maphash (lambda (k q) (when (or (null oldest) (< (first q) (cdr oldest))) (setf oldest (cons k (first q))))) *open-questions*)
                            (remhash (car oldest) *open-questions*)))
                        (setf (gethash question *open-questions*) (list now updates manifests))))
-              ;; the manifest it rebuilds from may be among those we could not read
+              ;; the manifest or the entries it rebuilds from may be among those we could not read
               (when (and unread (null read)) (setf read :unknown))
               ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
               (cond ((eq read t)
@@ -12622,13 +12629,16 @@
 
 (defun ledgers-operated-by (node pubkey33 &key strict)
   "Ledger ids PUBKEY33 operates: its advertisements (Kind 39100, tag o) and our
-   replicas of ledgers it operates.  Second value: NIL if the relay fetch failed (so the
-   list may be incomplete); STRICT callers retry later instead of treating it as final."
+   replicas of ledgers it operates.  Second value: NIL if the relay fetch failed or was cut short (so
+   the list may be incomplete); STRICT callers retry later instead of treating it as final."
   (declare (ignore strict))
   (let ((ids '()) (ok t))
-    (dolist (e (handler-case (bus:bus-fetch (node-bus node)
-                                            (flt:make-filter :kinds (list w:+kind-advertisement+)
-                                                             :tags (list (cons "o" (list (bytes->hex pubkey33))))))
+    (dolist (e (handler-case (multiple-value-bind (events cut)
+                                 (bus:bus-fetch (node-bus node)
+                                                (flt:make-filter :kinds (list w:+kind-advertisement+)
+                                                                 :tags (list (cons "o" (list (bytes->hex pubkey33))))))
+                               (when cut (setf ok nil))
+                               events)
                  (error () (setf ok nil) '())))
       (let ((d (ev:first-tag-value e "d"))) (when (and d (= (length d) 64)) (pushnew d ids :test #'string=))))
     (loop for rec being the hash-values of (node-ledgers node)

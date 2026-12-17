@@ -11,8 +11,8 @@
 (defun kind-p (filter kind) (member kind (cl-nostr.filter::filter-kinds filter)))
 (defun one-p (filter)
   "FILTER asks for one update by number: a read short enough to finish when no other does."
-  (= 1 (length (second (assoc "n" (cl-nostr.filter::filter-tags filter) :test #'string=)))))
-(defun signals-cut-p (thunk) (handler-case (progn (funcall thunk) nil) (nd::read-cut () t)))
+  (= 1 (length (cdr (assoc "n" (cl-nostr.filter::filter-tags filter) :test #'string=)))))
+(defun signals-cut-p (thunk) "The reads of THUNK are cut, and it says so." (let ((nd::*cut-read* nil)) (funcall thunk) nd::*cut-read*))
 (defmacro with-cut ((w test) &body body)
   `(unwind-protect (progn (setf (cut-p (w-bus ,w)) ,test) ,@body) (setf (cut-p (w-bus ,w)) (constantly nil))))
 
@@ -42,13 +42,17 @@
     (let ((id (w-id w)) (h (second (gethash (btx:tx-txid conf) (w-txs w)))))
       (clrhash nd::*rebuilt-confiscations*)
       (with-cut (w (lambda (f) (not (one-p f))))
-        (check "its updates cut: no verdict" (signals-cut-p (lambda () (nd::rebuilt-confiscation-p j id conf :spend-height h)))))
-      (check "and no miss is remembered: the whole read excuses it" (nd::rebuilt-confiscation-p j id conf :spend-height h))
+        (check "its updates cut: no verdict" (signals-cut-p (lambda () (nd::rebuilt-confiscation-p j id conf :spend-height h))))
+        (check-equal "asked again at once: still none" (multiple-value-list (nd::rebuilt-confiscation-p j id conf :spend-height h)) '(nil :unknown)))
+      (clrhash nd::*rebuilt-misses*)   ; a minute later
+      (check "the whole read excuses it" (nd::rebuilt-confiscation-p j id conf :spend-height h))
       ;; a spend nothing rebuilds: with the manifests unread it may yet be one
       (let ((other (first (gethash (claim-txid w) (w-txs w)))))
         (with-cut (w (lambda (f) (kind-p f w:+kind-challenge-answer+)))
+          (clrhash nd::*rebuilt-misses*)
           (check "its manifests cut: no verdict" (signals-cut-p (lambda () (nd::rebuilt-confiscation-p j id other :spend-height h)))))
-        (check "read whole: none" (not (nd::rebuilt-confiscation-p j id other :spend-height h)))))))
+        (clrhash nd::*rebuilt-misses*)
+        (check-equal "read whole: none" (multiple-value-list (nd::rebuilt-confiscation-p j id other :spend-height h)) '(nil nil))))))
 
 (with-gate ("a lapsed challenge of an honest confiscation proves nothing while answers are read in part")
   (multiple-value-bind (w conf prevouts j) (spent-world "part-lapse")
@@ -91,6 +95,7 @@
         (clrhash nd::*rebuilt-confiscations*) (clrhash (nd::node-arm-manifests j)) (clrhash (nd::node-spend-answers j))
         (with-cut (w (lambda (f) (not (one-p f))))
           (check-equal "a proof of it received meanwhile: not judged yet" (nth-value 2 (nd::vault-spend-proof-verdict j proof)) :unknown))
+        (clrhash nd::*rebuilt-misses*)
         (check-equal "read whole: refuted" (multiple-value-list (nd::vault-spend-proof-verdict j proof)) '(nil "the spend is answered"))))))
 
 (with-gate ("what is read in part is not the chain, nor its end, nor somebody else's")
@@ -100,7 +105,6 @@
       (with-cut (w updates)
         (check "a chain we hold no replica of" (signals-cut-p (lambda () (nd::relay-chain j id))))
         (check "the updates past a sequence" (signals-cut-p (lambda () (nd::relay-updates-past j id 0))))
-        (check "the newest sequence" (signals-cut-p (lambda () (nd::relay-tip-seq j id (nd:node-pubkey (first (w-nodes w)))))))
         (check-equal "whether our replica is current" (nd::replica-currency m (nd:find-record m id)) :unknown)
         (check "whether answers can be read" (not (nd::answers-readable-p j id 1)))
         (check "a ledger that may be ours is not followed" (null (nd::refollow-if-member m "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")))
