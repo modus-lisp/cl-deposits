@@ -218,6 +218,7 @@
   ;; ledger id hex -> proofs we could not judge yet: our replica was behind the sequence they
   ;; rest on (JUDGE-LATER-P).  Each a plist (:hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
+  (crowded-proofs (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> when its parked proofs last had no room
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
@@ -7722,8 +7723,7 @@
     ;; DEP-06: every proven-uncredited payment we verified against this ledger, and any the
     ;; relays hold (one broadcast after we entered the dispute, or while we were down)
     (when base
-      (dolist (e (ignore-errors (bus:bus-fetch (node-bus node) (flt:make-filter :kinds (list w:+kind-fraud-proof+)
-                                                                                :tags (list (cons "d" (list (subseq id 0 16))))))))
+      (dolist (e (ignore-errors (fraud-events-of node id)))
         (ignore-errors (note-obligation-proof node base (fr:json->broadcast (w:parse-json-strict (ev:event-content e)))))))
     (dolist (json (gethash id (node-obligation-proofs node)))
       (handler-case
@@ -10606,7 +10606,7 @@
                    (and p (eq (getf p :type) :quorum-expired) (equal (getf p :ledger-id) id-hex)
                         (eql (getf (getf p :evidence) :quorum-expiry) expiry)))))
           (ignore-errors (bus:bus-fetch (node-bus node)
-                                        (flt:make-filter :kinds (list w:+kind-fraud-proof+)
+                                        (flt:make-filter :kinds (list w:+kind-fraud-proof+) :authors (list me)   ; no crowd hides it
                                                          :tags (list (cons "d" (list (subseq id-hex 0 16))))))))))
 
 (defun publish-expiry-proof-p (node id-hex expiry)
@@ -12129,10 +12129,40 @@
       (let* ((key (parked-proof-key proof)) (keep (remove key set :key (lambda (p) (getf p :key)) :test #'equalp)))
         (if keep (setf (gethash id (node-parked-proofs node)) keep) (remhash id (node-parked-proofs node)))))))
 
+(defparameter *fraud-event-pages* 40 "Relay pages read for the fraud broadcasts about one ledger.")
+(defun fraud-events-of (node id)
+  "Every fraud broadcast about ledger ID on the relays, oldest first.  Anyone may publish them."
+  (bus:bus-fetch-all (node-bus node) *fraud-event-pages* :kinds (list w:+kind-fraud-proof+) :tags (list (cons "d" (list (subseq id 0 16))))))
+
+(defun reread-crowded-proofs (node now)
+  "Anyone can fill a ledger's set of parked proofs with false ones that cannot be judged yet either, and a true
+   one then finds no room in it, or loses its place.  So the relays keep what we do not: of every ledger we hold
+   whose set was full, its broadcasts are read again a *CHAIN-REJUDGE-SECONDS* later, off the worker, and
+   judged.  While we still cannot judge, the set fills again and this repeats; once we can, each gets its
+   verdict and none is parked."
+  (loop for (id . at) in (loop for k being the hash-keys of (node-crowded-proofs node) using (hash-value v) collect (cons k v))
+        for due = (>= (- now at) *chain-rejudge-seconds*)
+        do (when due (remhash id (node-crowded-proofs node)))
+           (when (and due (find-record node id) (not (relay-blind-p node id)))
+             (let ((id id) (key (concatenate 'string "fraud proofs of " id)))
+               (unless (gethash key (node-proof-catch-ups node))
+                 (log! node "reading the fraud proofs of ~a again: more came than could be kept" (subseq id 0 8))
+                 (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
+                   (setf (gethash key (node-proof-catch-ups node))
+                         (bt:make-thread
+                          (lambda ()
+                            (unwind-protect
+                                 (dolist (e (ignore-errors (fraud-events-of node id)))
+                                   (let ((judge (let ((e e)) (lambda () (ignore-errors (handle-fraud node e))))))
+                                     (if (node-worker node) (enqueue node judge) (funcall judge))))
+                              (remhash key (node-proof-catch-ups node))))
+                          :name "cld-fraud-proofs"))))))))
+
 (defun park-proof (node proof needs &key (now (get-universal-time)) on-chain)
   "Park PROOF under its accused ledger, ON-CHAIN when it waits for our chain view and not for an
    update.  Returns :parked, :already-parked, :parked-displacing
-   (the set was full and PROOF reaches less far than the one it displaced) or :full."
+   (the set was full and PROOF reaches less far than the one it displaced) or :full; after either of
+   those two the relays are read again (REREAD-CROWDED-PROOFS)."
   (let* ((id (getf proof :ledger-id)) (key (parked-proof-key proof))
          (set (remove-if (lambda (p) (>= (- now (getf p :at)) *parked-proof-ttl*))
                          (gethash id (node-parked-proofs node))))
@@ -12141,7 +12171,8 @@
     (flet ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome))
       (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) (done set :already-parked))
             ((< (length set) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
-            (t (let ((worst (reduce (lambda (a b) (if (>= (proof-shortfall node (getf a :needs))
+            (t (setf (gethash id (node-crowded-proofs node)) now)
+               (let ((worst (reduce (lambda (a b) (if (>= (proof-shortfall node (getf a :needs))
                                                           (proof-shortfall node (getf b :needs)))
                                                       a b))
                                     set)))
@@ -12224,6 +12255,7 @@
                          (t (push p keep)))))
                (if keep (setf (gethash id (node-parked-proofs node)) (nreverse keep))
                    (remhash id (node-parked-proofs node)))))
+    (reread-crowded-proofs node now)
     (when (plusp expired)
       (log! node "dropped ~a parked fraud proof(s) unjudged: what they wait for did not come in ~a s" expired *parked-proof-ttl*))
     (dolist (p ready (length ready))
