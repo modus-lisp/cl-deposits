@@ -156,6 +156,11 @@
                 (check "and every member disputes on it" (every (lambda (x) (fork-of-ours w x)) ms)))
               (remhash at *forks*))))))))
 
+(defvar *cut* nil "When true, the relays do not finish answering.")
+(defmethod bus:bus-fetch :around ((b bus:mock-bus) filter)
+  (declare (ignorable filter))
+  (if *cut* (values (call-next-method) :cut) (call-next-method)))
+
 (with-gate ("the wallet makes the proof, checks its anchor itself, and publishes it when it convicts")
   (multiple-value-bind (w a ms la ln) (invoice-world "wallet")
     (let* ((wal (w-wallet w)) (id (w-id w)) (m (first ms)) (chain (nd::chain-outputs m)) (published 0)
@@ -188,6 +193,8 @@
                 (check "a block too soon" (search "not yet: the anchor is in block" (why (lambda () (finish)))))
                 (mine w 1) (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f2")))
                 (check-equal "nothing was published till then" published 0)
+                (check "relays that did not finish, though the chain verifies" (search "did not finish answering" (why (lambda () (let ((*cut* t)) (finish))))))
+                (check "nor is one made then" (search "did not finish answering" (why (lambda () (let ((*cut* t)) (nd:wallet-invoice-proof wal id invoice preimage))))))
                 (let ((now (finish)))
                   (check-equal "then it is the same proof, and cites the latest update" (list (equalp (fr:proof-hash now) (fr:proof-hash proof)) (fr::e now :proof-sequence) (fr::e now :anchor-vout))
                                (list t (up:update-seq (latest la)) 1))

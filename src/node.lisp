@@ -6479,6 +6479,7 @@
 (defun wallet-ledger (wal ledger-id-hex &key refresh)
   "What WAL knows of a ledger, read off its relays and verified (VERIFIED-LEDGER):
    (values ledger chain responders), or (values NIL NIL NIL why) when its chain cannot be built.
+   A fifth value says that the relays did not finish answering: the ledger may have gone on since.
    RESPONDERS are the x-only keys whose answer about it counts: its operator, and the delegate an
    advertisement signed by that operator names (DEP-04 §Wallet trust path).  A read the relays did
    not finish is tried again with longer to finish before it counts as a ledger that does not verify."
@@ -6488,7 +6489,8 @@
                (let ((bus:*fetch-timeout* timeout)) (%wallet-ledger wal ledger-id-hex again))
              (when (or ledger (not cut) (= timeout (* 6 bus:*fetch-timeout*)))
                (return (values ledger chain responders
-                               (if (and cut why) (format nil "~a; the relays did not finish answering" why) why)))))))
+                               (if (and cut why) (format nil "~a; the relays did not finish answering" why) why)
+                               cut))))))
 
 (defun %wallet-ledger (wal ledger-id-hex refresh)
   "One read for WALLET-LEDGER; fifth value :CUT when the relays did not finish it."
@@ -6541,7 +6543,7 @@
           ;; nothing learned from a part of a ledger is remembered against it
           (unless (and cut (null ledger)) (setf (gethash ledger-id-hex (wallet-ledgers wal)) known)))))
     (if (eq (first known) :verified)
-        (values (second known) (third known) (fourth known))
+        (values (second known) (third known) (fourth known) nil cut)
         (values nil nil nil (second known) cut))))
 
 (defparameter +wallet-questions+ '("balance_query" "offer_status" "quote_invoice")
@@ -6890,9 +6892,11 @@
 ;;; hands over the preimage.  It is in the proof and nowhere else: no error here says it.
 
 (defun accused-chain (wal ledger-id-hex)
-  "The ledger's verified updates, oldest first, read afresh; fails when there are none."
-  (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex :refresh t)
+  "The ledger's verified updates, oldest first, read afresh; fails when there are none, or when the relays did
+   not finish: the credit may be in what they did not say."
+  (multiple-value-bind (ledger chain responders why cut) (wallet-ledger wal ledger-id-hex :refresh t)
     (declare (ignore responders))
+    (when (and ledger cut) (fail "the relays did not finish answering: what the operator did lately is not known.  Run this again"))
     (unless ledger (fail "ledger ~a is UNVERIFIED (~a): its operator is not accused of anything" (subseq ledger-id-hex 0 16) why))
     (sort (copy-list chain) #'< :key #'up:update-seq)))
 
@@ -6958,9 +6962,13 @@
         proof))))
 
 (defun wallet-publish-proof (wal proof)
-  "Publish PROOF for the ledger's members to judge; returns the event's id."
+  "Publish PROOF for the ledger's members to judge; returns the event's id.  Fails when no relay holds it then."
   (let ((event (w:fraud-event (wallet-keypair wal) (getf proof :ledger-id) (getf proof :accused) (fr:broadcast->json proof))))
     (bus:bus-publish (wallet-bus wal) event)
+    (loop repeat 5 until (bus:bus-fetch (wallet-bus wal) (flt:make-filter :ids (list (ev:event-id event))))
+          do (sleep 1)
+          finally (unless (bus:bus-fetch (wallet-bus wal) (flt:make-filter :ids (list (ev:event-id event))))
+                    (fail "no relay we asked holds the proof: it may not be published.  Run this again")))
     (ev:event-id event)))
 
 ;;; ---------------------------------------------------------------------------
