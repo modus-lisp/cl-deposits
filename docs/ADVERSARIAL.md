@@ -1018,3 +1018,20 @@ No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe,
 
 Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
 `bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
+
+## One event from a stranger that ends a node (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| Rust cut ids for its log, and for a ledger's tag, as `&text[..16]`. That panics inside a character and beyond the end, in the main task, and the process ends. A fraud proof whose `accused` is no key, an update whose `d` tag has a character across byte 16, a request for such a ledger id: each ended every Rust node that read it, at the default log level, and ended it again at every start, because relays keep such events. About 1,300 places in the workspace had this form | **fixed** (Rust `no-slice-panics`). `short`, `tail` and `x_only` cut where a character ends. `clippy::string_slice` is an error in the workspace, and a test runs it; `bin/cut-text.py` rewrites what a merge brings. Behind it, a panic while an event is decoded loses that event, which is logged once with its id. The layer is only round code that changes nothing and holds no ledger's lock: what a half-done change leaves is worse than a stop | `strange_text_tests.rs`: a node beside strange text in events of 17 kinds, then started again beside what the relay kept. On the old code it dies. `no_string_slices.rs` |
+| A transfer whose release script is `sha256(`, the payer's to choose, was cut `[7..len-1]` when it was completed: a range that ends before it starts | **fixed** there too | the lint; not run on a node |
+| Every reading of a ledger's state by a deposit's descriptor (`balance`, `height`, …) was `unimplemented!()` in Rust, and a predicate with too few arguments was indexed past its end. The first withdrawal from such a deposit ended every node that judged it, and again after a restart; so did a transfer's release condition `after(1)`, which any depositor may choose | **fixed** (Rust `contain-unjudged`). Arguments are counted first, a reading we don't have is remembered, and the evaluation is then no verdict: grounds to refuse a cosignature, never to convict | `unjudged_tests.rs`, two whole nodes; both fail on the old code |
+
+cl has not the first fault. `subseq` beyond the end of a text is an `error`, and both lanes handle an event inside
+one `handler-case` that logs it and goes on; what the relay's own thread does before that (`fast-event-ledger`)
+asks for the length first. The reviewer's wave of strange events went past cl's nodes without harm. What isn't an
+`error`, a full heap or stack, would still end a lane; the one known way there, deep nesting, is refused
+(gate `stranger-events`).
+
+Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
+`overflow-checks`, so arithmetic there wraps in silence.
