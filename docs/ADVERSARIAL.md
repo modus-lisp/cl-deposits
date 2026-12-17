@@ -560,27 +560,32 @@ The wallet is to sign no second lock on a payment hash while the first can still
 to cosign one, as an honest operator's handler already refuses the request.
 `--ptlc` and the `pointlock` advertisement go until the scalar is taken.
 
-### Malformed events at a running node (2026-12-17; found by review; one crash, the rest clean)
+### Malformed events at a running node (2026-12-17; found by review; unfinished)
 
-Whole nodes as the program runs them, on a private net of the reviewer's (`ev/net`): three cl (`batch3-wip`
-`244b664`) and two deposits-rust (`batch3-wip` `e4e4879`), a cl-operated ledger and a Rust-operated one, a relay,
-bitcoind and the Esplora shim, all on their own ports and data dir. A stranger's events over the relay, every kind
-(9100, 9101, 9103, 9106, 9107, 9111, 9112, 20101, 20102), each field in turn missing, empty, 5 KB, wrong-type,
-negative, 0, 2^63, 2^64−1, and JSON nested 3,000 deep. The tool is `inspect/fuzz-running-node.mjs`; run it before a
-release. RUN below, READ where said.
+Whole nodes as the program runs them, on a private net of the reviewer's: three cl and two deposits-rust, a cl-operated
+ledger A and a Rust-operated one B, a relay, bitcoind and the Esplora shim. Two rounds:
+
+1. cl `244b664`, Rust `32cf698` (an earlier version of this section named another head), ledgers without a quorum.
+   Strange fields in the JSON requests and responses, and for the other kinds only random content.
+2. cl `7a6cc58` (one node without `--non-interactive`), Rust `ad402f7`, each ledger with a quorum of three of both kinds.
+   Correctly signed updates of every operation type with each TLV record in turn missing, empty, short, long, all 0,
+   all 1, not UTF-8; every tag; the JSON kinds field by field; requests. Text not ASCII throughout. After each part a
+   transfer lock had to go through on A and on B.
 
 | Attack | Result |
 |---|---|
-| **A kind-9100 event with a multibyte `d` tag** (15 ASCII then `€`, so byte 16 is inside the char) | **Crash, RUN, deposits-rust.** `deposits-nostr/src/lib.rs:591` `ledger_tag` slices `&ledger_id[..16]`; reached from `handle_notification` on the main task, so the whole process dies — "end byte index 16 is not a char boundary". No ledger and no deposit needed, only the tag. The event is stored, so the node dies again at every restart. cl takes it without trouble. Fixed on deposits-rust `no-slice-panics` (`short()`); the input matches its `stranger_fuzz` test. File `findings/ledgertag_charboundary.json` |
-| ~15,000 ASCII events from a stranger, then a 150 s sustained wave | **No crash, RUN, both.** Processes stay up, inboxes drain to 0 (no stuck worker), threads flat. Memory bounded: cl 575→612 MB, Rust 67→105 MB over the run, the seen-event dedup sets, no runaway |
-| `make_offer` / `make_invoice` / `ledger_history` / `balance_query` with 2^63 and 2^64−1 | Both refuse before any sum (a descriptor or a known deposit is wanted first). RUN |
-| A number sent as a JSON string | Rust reads it as a missing parameter (`as_u64()`→None), cl as a type error. Both refuse; noted, no split |
+| **A kind-9100 event with a multibyte `d` tag** (15 ASCII, then `€`) | **Crash, RUN, deposits-rust `32cf698`.** `ledger_tag` cut the text at byte 16, inside a character, on the main task. No ledger or deposit needed. Not shown: that this event ends the node again when it starts (claimed here before, wrongly; a node asks for events from 5 s before its start on, and the sender picks the date). `ad402f7` took the same class without a panic (round 2). `findings/ledgertag_charboundary.json` |
+| **A stranger's `delivery_embed` with an empty `target_ledger_id`** | **Open, RUN, cl `7a6cc58`.** The operator checks the length of `request_hash` only, builds an update no member can decode and asks for cosignatures. Its one request lane is taken for about 37 s each time. Behind ten of them a `balance_query` had no answer in 45 s; before, 0.1 s. The Rust operator refuses it at once |
+| Well-formed `delivery_embed` (known as open and unpriced) | RUN: one stranger took ledger A to sequence 1,982 in minutes, 1,952 of them `DeliveryEmbed` |
+| Round 2, a stranger: updates, tags, JSON kinds, and part of the requests (86,097 events in all) | No crash and no lane ended. deposits-rust grew to 1.4 GB under the flood and was back at 177 MB after it. The relay refused what was dated days ahead |
+| Round 2, a depositor: updates, tags, JSON kinds, through a relay that refuses nothing, also dated 10 minutes and 3 days ahead | No crash; both ledgers took a lock after each part. `delivery_embed` left out |
+| 2^63 and 2^64-1 in `make_offer`, `make_invoice` | Round 1 sent them as text, or without what the handler asks for first: both refuse before any sum |
+| A number sent as a JSON string | Rust reads it as missing, cl as a type error; both refuse |
 
-**Not run (named as that):** the authenticated arithmetic split (amount + fee overflow in a *signed* operation) —
-af9df89 does it on the update rules directly, cl against Rust's release build, where no funded deposit is needed.
-Non-ASCII text and a seated member's events (`DisputeEnter`, votes, arm manifests, consent answers) wait for
-`no-slice-panics` and go further into the code than a stranger does. The decoders alone are af9df89's half
-(`decoder-fuzz`, `stranger_fuzz.rs`, `inspect/decoder-fuzz-test.lisp`).
+**Not run:** extreme numbers behind a valid signature (amount + fee); the rest of the requests (the depositor's were cut
+off unfinished, with no check after them); everything signed by a seated member; a restart with the events still on the
+relay; exhausting the heap or the stack. `inspect/fuzz-running-node.mjs` is round 1's tool and does not run from a
+checkout yet: it imports a file of the reviewer's. Round 2's is `mkup.lisp`, `wave.mjs` and `hr.mjs` in the same place.
 
 ## Evidence made by others (2026-12)
 
