@@ -34,6 +34,7 @@ lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
 lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate swept-migration inspect/swept-migration-test.lisp
+lisp_gate expiry-wait inspect/expiry-wait-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
@@ -53,6 +54,9 @@ lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
+lisp_gate dereliction-open inspect/dereliction-open-test.lisp
+lisp_gate custodian inspect/custodian-test.lisp
+lisp_gate wallet-proof inspect/wallet-proof-vector-test.lisp
 lisp_gate deposit-depth inspect/deposit-depth-test.lisp
 lisp_gate fault-search inspect/fault-search-test.lisp
 lisp_gate credit-window inspect/credit-window-test.lisp
@@ -64,6 +68,7 @@ lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
+lisp_gate courier inspect/courier-test.lisp
 lisp_gate confiscation-vote inspect/confiscation-vote-test.lisp
 lisp_gate fork-point inspect/fork-point-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
