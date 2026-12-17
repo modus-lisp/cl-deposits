@@ -553,10 +553,11 @@ The limit itself holds: the real Rust wallet (`wallet-tip` `eef74c4`) against li
 
 | Attack | Run | Not run |
 |---|---|---|
-| **One invoice paid twice.** A bridge says nothing; the wallet gives up ("invoice may be unpaid"); the user tries again, and the wallet signs a second lock on the same payment hash. One preimage opens both | `bridge-pay`, end to end: 2,080,000 msats for an invoice of 1,000,000. `pay_invoice`: the operator answers "temporary failure, please try again" and has two signed locks; on whole Rust nodes a quorum took and paid a second `InvoiceLock` on one hash | `pay_invoice` as one piece, the wallet's two locks through a quorum |
+| **One invoice paid twice.** A bridge says nothing; the wallet gives up ("invoice may be unpaid"); the user tries again, and the wallet signs a second lock on the same payment hash. One preimage opens both | `bridge-pay`, end to end: 2,080,000 msats for an invoice of 1,000,000. `pay_invoice`: the operator answers "temporary failure, please try again" and has two signed locks. It takes a hostile operator: Rust's `pay_invoice` handler refuses such a hash (READ), but the members do not. Committed past that handler, a second `InvoiceLock` on a hash already fulfilled was cosigned, and so was its `InvoiceFulfill`; the deposit was charged twice (whole Rust nodes, no Lightning node) | `pay_invoice` as one piece, the wallet's two locks through a quorum |
 | **`route --ptlc` gives the scalar away for nothing.** A Rust operator's `transfer_complete` takes only a `preimage`, yet every Rust node advertises `pointlock`. The courier locks leg 2 on a Rust ledger, the wallet sends the scalar, readable on the relay, and is told "Missing preimage". The courier adds its blinding and opens leg 1; leg 2 goes back to it at the timeout. The capability was also believed of an advertisement by anyone | The first half, real wallet and live Rust operators: the scalar was read off the relay and, with the blinding, is the secret of leg 1's point. The second half, on cl nodes: operator and quorum pay a point lock to whoever sends the scalar | **The two halves as one route** from a cl ledger to a Rust one; leg 2's return at the timeout (READ). With leg 1 on a Rust ledger its operator refuses the scalar too (RUN), so both legs stay locked until the timeout, unless it colludes |
 
-The wallet is to sign no second lock on a payment hash while the first can still be paid, and operators are to refuse one.
+The wallet is to sign no second lock on a payment hash while the first can still be paid, and members are to refuse
+to cosign one, as an honest operator's handler already refuses the request.
 `--ptlc` and the `pointlock` advertisement go until the scalar is taken.
 
 ## Evidence made by others (2026-12)
