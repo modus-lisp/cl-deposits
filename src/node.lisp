@@ -8543,18 +8543,19 @@
                                 armers)))))
 
 (defun disputed-members (node id-hex)
-  "The keys the QuorumBegin of the disputed vault seats, as it lists them."
+  "The keys the QuorumBegin of the disputed vault seats, as it lists them, and whether there is one."
   (let* ((base (find-record node id-hex)) (lvs (dispute-last-valid-seq node id-hex))
          (qb (and base lvs (record-latest base :quorum-begin :below (1+ lvs)))))
-    (and qb (op:field (op:update-op qb) :quorum-members))))
+    (if qb (values (op:field (op:update-op qb) :quorum-members) t) (values nil nil))))
 
 (defun member-forks (node id-hex)
   "The DISPUTE-FORKS whose entries count: under the strict lottery, only the disputed quorum's members'.
    A stranger's, its proof one nobody can judge yet, stopped every shape."
   (let ((forks (dispute-forks node id-hex)))
     (if (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery)
-        (let ((members (disputed-members node id-hex)))
-          (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'equalp)) forks))
+        (multiple-value-bind (members held) (disputed-members node id-hex)
+          ;; with no QuorumBegin at the fork point nobody is seated, and there is no vault
+          (if held (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'equalp)) forks) forks))
         forks)))
 
 (defun dispute-accused-keys (node id-hex)

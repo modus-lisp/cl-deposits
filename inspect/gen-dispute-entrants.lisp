@@ -40,7 +40,7 @@
                         (setf (up:update-operator-id u) (u:cat (if (= 2 (aref (nd:node-pubkey (first ms)) 0)) (hx "03") (hx "02")) (subseq (up:update-operator-id u) 1))) u)))
         (assert (up:decode-update (up:encode-update flipped)))
         (with-open-file (o (vector-path "dispute_entrants.txt") :direction :output :if-exists :supersede)
-          (format o "# DEP-03 \"Only a member's entry counts\" (shared cl-deposits / deposits-rust), written by cl-deposits'~%# inspect/gen-dispute-entrants.lisp: a ledger its custodian acquired, rotated (seating one member anew and~%# leaving one out), and let lapse; its three members have entered for the expiry.  Each `entry <name> <update>`~%# is a further DisputeEnter at the fork point.  All but the last are on a proof nobody can judge:~%#   stranger; staged: a member added after the QuorumBegin; left_out: one that QuorumBegin no longer seats;~%#   winner_before: the ledger's first operator, deposed; custodian: its operator, whom the dispute accuses;~%#   other_parity: a seated member's own entry under its key's other parity, which still verifies.~%# With none, any or all of them, in any order, the entries that count are those of `counts`, the shape is~%# `respectful`, and the accused are `accused` (x-only).~%")
+          (format o "# DEP-03 \"Only a member's entry counts\" (shared cl-deposits / deposits-rust), written by cl-deposits'~%# inspect/gen-dispute-entrants.lisp: a ledger its custodian acquired, rotated (seating one member anew and~%# leaving one out), and let lapse; its three members have entered for the expiry.  Each `entry <name> <update>`~%# is a further DisputeEnter at the fork point.  All but the last are on a proof nobody can judge:~%#   stranger; staged: a member added after the QuorumBegin; left_out: one that QuorumBegin no longer seats;~%#   winner_before: the ledger's first operator, deposed; custodian: its operator, whom the dispute accuses;~%#   other_parity: a seated member's own entry under its key's other parity, which still verifies.~%# With none, any or all of them, in any order, the entries that count are those of `counts`, the shape is~%# `respectful`, and the accused are `accused` (x-only).~%# `early <key> <update>`: an entry naming the LedgerOpen, the first update, judged beside that alone: with no~%# QuorumBegin there is nobody to seat, and it counts.~%")
           (format o "network ~a~%ledger ~a~%counts ~{~a~^,~}~%respectful 1~%accused ~{~a~^,~}~%" (nd::node-network win) id
                   (sort (mapcar #'nd:node-pubkey-hex ms) #'string<) (list (u:bytes->hex (up:x-only (nd:node-pubkey win)))))
           (dolist (u ups) (format o "update ~a~%" (u:bytes->hex (up:encode-update u))))
@@ -51,4 +51,11 @@
                                       (list "custodian" (funcall enters (nd::node-priv win)))
                                       (list "other_parity" flipped))
                 do (format o "entry ~a ~a~%" name (u:bytes->hex (up:encode-update u))))
+          ;; on the LedgerOpen alone
+          (let* ((open (find 0 ups :key #'up:update-seq)) (key (w:even-y-privkey (tk 909090909090909091)))
+                 (u (up:make-signed-update :operator-id (up:compressed-pubkey key) :ledger-id (hx id) :seq 1 :prev-hash (up:chain-hash open)
+                                           :block-height (up:update-block-height enter) :block-hash (up:update-block-hash enter)
+                                           :message (op:encode-operation (append (list :type :dispute-enter :last-valid-sequence 0) (loop for (k v) on (cddr op) by #'cddr unless (eq k :last-valid-sequence) append (list k v)))))))
+            (up:sign-operator u key)
+            (format o "early ~a ~a~%" (u:bytes->hex (up:compressed-pubkey key)) (u:bytes->hex (up:encode-update u))))
           (format t "~&WROTE ~a updates, lvs ~a, members ~a~%" (length ups) lvs (length ms)))))))
