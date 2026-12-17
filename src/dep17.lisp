@@ -20,7 +20,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:secp #:secp256k1-fast)
                     (#:schnorr #:secp256k1-fast.schnorr))
-  (:export #:encode-value #:operation-preimage #:operation-sighash
+  (:export #:encode-value #:operation-preimage #:operation-sighash #:lock-id
            #:operation->dep16 #:pad-deposit-id #:descriptor-key
            #:verify-operation-witness #:sign-operation #:parse-pubkey #:ecdsa-compact-verify))
 (in-package #:cl-deposits.dep17)
@@ -111,6 +111,14 @@
        (values (f :transfer-id) "transfer_release"
                `(("transfer_id" . (:bytes ,(f :transfer-id)))) 0 #xffffffff))
       (t nil))))
+
+(defun lock-id (ledger-id o)
+  "DEP-09 §Transfer ID, confirmed-vault-v10: the id a TransferLock or OnchainLock on LEDGER-ID must carry, the
+   hash of its ledger-bound preimage without the id itself; NIL for any other operation."
+  (let ((name (case (op:operation-type o) (:transfer-lock "transfer_id") (:onchain-lock "withdrawal_id"))))
+    (when name
+      (multiple-value-bind (id type args nonce expiry) (operation->dep16 o)
+        (tagged-hash "dep17/lock-id" (operation-preimage ledger-id id type (remove name args :key #'car :test #'string=) nonce expiry))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; pk(K) descriptors and ECDSA witnesses.  The full descriptor calculus is

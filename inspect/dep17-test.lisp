@@ -179,4 +179,6 @@
                               (gethash id (lg:ledger-deposits l)) (lg::make-deposit :id id :descriptor descriptor))
                         (setf signed (append signed (list :witness (list (hx (gethash "signature" (gethash (gethash "signed" j) c)))))))
                         (check-equal (format nil "~a signed in ~a, on ~a under ~a" name (gethash "signed" j) (gethash "on" j) (gethash "ruleset" j))
-                                     (if (cl-deposits.conformance:violation l signed 1000) "refuse" "accept") (gethash "verdict" j)))))))
+                                     ;; (the vector's ids are no hashes of the locks: judged after the signature)
+                                     (let ((v (cl-deposits.conformance:violation l signed 1000))) (if (and v (not (search "LockIdMismatch" v))) "refuse" "accept"))
+                                     (gethash "verdict" j)))))))

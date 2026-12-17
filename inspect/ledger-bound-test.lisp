@@ -110,10 +110,12 @@
         (multiple-value-bind (ok res err) (nd::wallet-request alice ia "transfer_lock" old)
           (declare (ignore res))
           (check "the old form is refused, naming the ledger's ruleset" (and (not ok) (equal (cl-deposits.conformance:resign-ruleset err) +v10+)) err))
-        ;; what the operator already served, asked again in the new form, is the same operation
+        ;; what the operator already served has another id in the new form (DEP-09: the hash of its terms): it is
+        ;; not the same operation, and its nonce keeps it from being locked twice
         (let* ((o (op:decode-operation (u:base64-decode (w:jget old "operation")))) (seq (lg:ledger-sequence (nd:record-ledger la))))
-          (check "served before the move, signed again after it: answered as served"
-                 (nd::wallet-send-signed alice ia "transfer_lock" o #'nd::operation-params))
+          (multiple-value-bind (ok res err) (nd::wallet-send-signed alice ia "transfer_lock" o #'nd::operation-params)
+            (declare (ignore res))
+            (check "served before the move, signed again after it: refused as a replay" (and (not ok) (search "nonce replayed" err)) err))
           (check-equal "and not appended again" (lg:ledger-sequence (nd:record-ledger la)) seq)
           (check-equal "one lock still" (lb-locks la) locks)))
       (check-equal "v10, and the wallet knows: signed once" (pay) 1)
@@ -161,7 +163,8 @@
                   :amount 1000 :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 400) :transfer-id (u:sha256 (hx "a2"))
                   :nonce 9001 :expiry (+ *height* 400))))
     (flet ((due-p (form)
-             (let ((signed (append o (list :witness (d17:sign-operation form o (nd::wallet-priv alice))))))
+             (let* ((o (if form (lg::op-with o :transfer-id (d17:lock-id form o)) o))
+                    (signed (append o (list :witness (d17:sign-operation form o (nd::wallet-priv alice))))))
                (null (fr::unservable-at (w:json (nd::operation-params signed)) (reverse (nd:record-history la)) (first (nd:record-history la)))))))
       (nd:credit-onchain a la (lw-da w) 1 :txid (u:sha256 (hx "e3")))
       (check "v9: due in the old form" (due-p nil))

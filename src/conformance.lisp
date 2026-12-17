@@ -20,7 +20,7 @@
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
   (:export #:violation #:authorized-p #:ledger-form #:form-under #:witness-refusal #:resign-ruleset #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
-           #:descriptor-refusal #:pending-id-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
+           #:descriptor-refusal #:pending-id-refusal #:lock-id-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
@@ -96,9 +96,11 @@
   (if (eq (op:operation-type o) :batch)
       (batch-violation ledger o height)
       (or (operator-violation ledger o)
-          ;; DEP-09 §Transfer ID, confirmed-vault-v10: one lock for an id (until then policy alone)
-          (and (lg:ruleset-rule-p (lg:ledger-active-ruleset ledger) :one-pending-id) (pending-id-refusal ledger o))
-          (depositor-violation ledger o height))))
+          (depositor-violation ledger o height)
+          ;; DEP-09 §Transfer ID, confirmed-vault-v10: one lock for an id (until then policy alone).  After the signature:
+          ;; a wallet that signed in the form of another ruleset is told that
+          (and (lg:ruleset-rule-p (lg:ledger-active-ruleset ledger) :one-pending-id)
+               (or (lock-id-refusal (lg:ledger-id ledger) o) (pending-id-refusal ledger o))))))
 
 (defun batch-violation (ledger o height)
   "DEP-02 §Batch: every inner operation judged exactly as if it stood alone, in order, against the
@@ -196,6 +198,13 @@
       ((:onchain-fulfill :onchain-fail) (values "withdrawal_id" (f :withdrawal-id) nil nil))
       (:exit-request (values "exit_request_id" (sha256 (op:encode-operation o)) (f :deposit-id) t))
       (:exit-cancel (values "exit_request_id" (f :exit-request-id) nil nil)))))
+
+(defun lock-id-refusal (ledger-id o)
+  "NIL, or why the id of the TransferLock or OnchainLock O is not the hash of its terms (confirmed-vault-v10)."
+  (let ((id (d17:lock-id ledger-id o)))
+    (when (and id (not (equalp id (nth-value 1 (pending-id-of o)))))
+      (format nil "LockIdMismatch: ~a ~a is not the hash of the lock's terms, ~a"
+              (pending-id-of o) (bytes->hex (nth-value 1 (pending-id-of o))) (bytes->hex id)))))
 
 (defun pending-id-refusal (ledger o &optional (paid (constantly nil)))
   "NIL, or why we do not cosign (or, as operator, build) O on LEDGER: it, or an operation of the Batch it is, locks

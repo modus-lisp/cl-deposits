@@ -6420,12 +6420,14 @@
 (defun wallet-send-signed (wal ledger-id-hex action o params &key (timeout *cosign-timeout*))
   "Sign O in the form LEDGER-ID-HEX takes and send it as ACTION; PARAMS makes the request from the
    signed operation.  When the operator refuses because its ledger moved to the other form, sign again,
-   once: the same nonce, expiry and ids, so at most one of the two can ever be on the ledger.  Returns
-   what WALLET-REQUEST does."
+   once: the same nonce and expiry, so at most one of the two can ever be on the ledger.  Returns
+   what WALLET-REQUEST does, and the operation as it was sent last."
   (flet ((once ()
-           (let ((signed (copy-list o)))
-             (setf (getf signed :witness) (d17:sign-operation (wallet-form wal ledger-id-hex) o (wallet-priv wal)))
-             (multiple-value-list (wallet-request wal ledger-id-hex action (funcall params signed) :timeout timeout)))))
+           (let* ((signed (copy-list o)) (form (wallet-form wal ledger-id-hex)) (id (and form (d17:lock-id form o))))
+             ;; confirmed-vault-v10: a lock's id is the hash of its terms (DEP-09 §Transfer ID)
+             (when id (setf (getf signed (if (eq (op:operation-type o) :transfer-lock) :transfer-id :withdrawal-id)) id))
+             (setf (getf signed :witness) (d17:sign-operation form signed (wallet-priv wal)))
+             (append (multiple-value-list (wallet-request wal ledger-id-hex action (funcall params signed) :timeout timeout)) (list signed)))))
     ;; The verified chain says it best: an advertisement is anyone's to publish, and one naming an older
     ;; ruleset would have us sign version 0x01, which another ledger takes too.
     (let ((ledger (wallet-ledger wal ledger-id-hex :refresh t)))
@@ -6505,7 +6507,7 @@
     (values (w:jget res "balance_msats") (w:jget res "locked_msats"))))
 
 (defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
-  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
+  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values (getf sent :transfer-id) preimage)."
   (let* ((preimage (or preimage (random-aux)))
          (transfer-nonce (random-aux))
          (transfer-id (sha256 (cat transfer-nonce from to)))
@@ -6513,7 +6515,7 @@
                   :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err hash unverified sent)
         ;; Both shapes: our operator takes the encoded operation; the reference
         ;; operator wants the fields (and a 64-byte "signature" for the witness).
         (wallet-send-signed wal ledger-id-hex "transfer_lock" o
@@ -6523,12 +6525,12 @@
                                              "source_deposit_id" (bytes->hex from) "destination_deposit_id" (bytes->hex to)
                                              "amount" amount-msats "fee" fee
                                              "completion_script" (getf o :completion-script) "timeout_height" (getf o :timeout-height)
-                                             "transfer_id" (bytes->hex transfer-id)
+                                             "transfer_id" (bytes->hex (getf o :transfer-id))
                                              "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
                                              "signature" (bytes->hex (first (getf o :witness))))))
-      (declare (ignore res))
+      (declare (ignore res hash unverified))
       (unless ok (fail "transfer_lock: ~a" err))
-      (values transfer-id preimage))))
+      (values (getf sent :transfer-id) preimage))))
 
 (defun address->spk (address)
   "The scriptPubKey of a segwit ADDRESS (any network: the hrp is read off the address)."
@@ -6671,11 +6673,11 @@
                   :completion-script (if point (format nil "pointlock(~a)" (bytes->hex point)) (format nil "sha256(~a)" (bytes->hex hash)))
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
-    (multiple-value-bind (ok res err)
+    (multiple-value-bind (ok res err hash* unverified sent)
         (wallet-send-signed wal ledger-id-hex "transfer_lock" o #'operation-params)
-      (declare (ignore res))
+      (declare (ignore res hash* unverified))
       (unless ok (fail "transfer_lock: ~a" err))
-      transfer-id)))
+      (getf sent :transfer-id))))
 
 (defun wallet-pending-lock (node ledger-id-hex hash to-deposit &key point)
   "In a followed/replicated ledger, the pending TransferLock to TO-DEPOSIT behind HASH (or POINT), or NIL."
