@@ -559,7 +559,8 @@
                                                             :confirmed-at-block-hash (car (rassoc 150 blocks))))))
                           (check-equal (format nil "proof hash at ~a" (second w)) (u:bytes->hex (fr:proof-hash proof)) (nth 5 w))
                           (check-equal (format nil "verdict at ~a" (second w))
-                                       (if (fr:verify-proof proof :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0") (nth 3 w))))
+                                       (let ((fr:*answers-through* (and (nth 7 w) (parse-integer (nth 7 w)))))
+                                         (if (fr:verify-proof proof :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0")) (nth 3 w))))
                        (t (setf (gethash (first w) kv) (second w))))))))))
 
 (with-gate ("DEP-20 §8.3 (L4): the accept must come from a quorum-backed receiver ledger — the shared vector")
