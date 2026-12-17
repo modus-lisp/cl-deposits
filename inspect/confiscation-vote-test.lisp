@@ -86,6 +86,41 @@
                                   collect (nd::reading-supported-p (gethash :reading (nd::node-dispute-notes view))))
                             '(nil))))))
 
+;;; A confiscation from before arms were named by digest: the only manifest published for it has none.
+;;; Challenged, a member publishes the arms again by digest, and an armer that then signs another arm
+;;; at the sequence named takes nothing from it.  Without the answer that arm convicts the signers.
+(with-gate ("DEP-03 arm manifests: a challenge brings an old manifest back by digest")
+  (dolist (answered '(t nil))
+    (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v))
+           (h (1+ (gethash "height" v))) (bus (bus:make-mock-bus)) (member (cv-node v 1 bus)) (judge (cv-node v 0 bus))
+           (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
+           (tx (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (aref (gethash "unsigned_rungs" (gethash "request" v)) 0)))))
+           (txid (u:bytes->hex (btx:tx-txid tx))) (arms (w:manifest-arms-of (gethash "arms" (gethash "request" v))))
+           (anchor (make-string 64 :initial-element #\a)) (guilty (tk (parse-integer (aref (gethash "member_keys" v) 2) :radix 16)))
+           (arm (find-if (lambda (u) (and (equalp (up:update-operator-id u) (up:compressed-pubkey guilty)) (eq :dispute-armed (op:update-type u)))) ups))
+           (late (loop for n from 0 below 256
+                       for op = (let ((o (copy-list (op:update-op arm)))) (setf (getf o :commitment-hash) (make-array 20 :element-type '(unsigned-byte 8) :initial-element n)) o)
+                       for u = (up:make-signed-update :operator-id (up:compressed-pubkey guilty) :ledger-id (u:hex->bytes id) :seq (up:update-seq arm)
+                                                      :prev-hash (up:update-prev-hash arm) :block-height (up:update-block-height arm)
+                                                      :block-hash (up:update-block-hash arm) :message (op:encode-operation op))
+                       do (up:sign-operator u guilty)
+                       when (u:bytes< (up:operator-digest u) (up:operator-digest arm)) return u)))
+      (setf (nd::node-tx-fn member) (lambda (x) (and (equalp x (btx:tx-txid tx)) (values tx 1))))
+      (bus:bus-publish bus (w:challenge-answer-event (nd::node-keypair member) id txid anchor '() :arms (mapcar (lambda (a) (subseq a 0 2)) arms)))
+      (when answered
+        (nd::handle-spend-challenge member (w:spend-challenge-event (nd::node-keypair judge) id txid anchor "")))
+      (check-equal (format nil "the arms ~:[are not~;are~] published by digest" answered)
+                   (and (member arms (nd::arm-manifests-of judge id 1 :refresh t) :test #'equalp) t) answered)
+      (check "the third member signs another arm at the sequence named" (and late (= (up:update-seq late) (up:update-seq arm))))
+      ;; a relay returns the two arms in either order; with no digest the verdict may hang on it
+      (check-equal (format nil "a judge ~:[no longer ~;~]excuses the spend" answered)
+                   (loop for updates in (list (append ups (list late)) (cons late ups))
+                         always
+                     (loop for m in (nd::arm-manifests-of judge id 1 :refresh t)
+                           thereis (loop for view in (ignore-errors (nd::named-views judge id updates m :closes h))
+                                         thereis (and (ignore-errors (nd::rebuild-matches-p view id tx :manifest m)) t))))
+                   answered))))
+
 ;;; A relay that answers with its newest LIMIT events, and never more than CAP.
 (defclass capped-bus (bus:mock-bus) ())
 (defmethod bus:bus-fetch ((b capped-bus) filter)
