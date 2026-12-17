@@ -6020,7 +6020,7 @@
                        ((< h closes) (note-dispute node id "armed; arm window closes at ~a" closes))
                        ((or (equalp (first armers) (node-pubkey node)) (>= h (+ closes *proposer-grace-blocks*)))
                         (handler-case
-                            (let ((tx (dstep :confiscate (confiscate node id :respectful (expiry-reason-p (op:field enter-op :reason))))))
+                            (let ((tx (dstep :confiscate (confiscate node id))))
                               (note-dispute node id "proposed confiscation ~a~@[ with ~a of ~a armed~]" (txid-hex (btx:tx-txid tx))
                                             (and (< k q) k) q))
                           (error (e) (note-dispute node id "confiscation not yet: ~a" e))))
@@ -8992,13 +8992,16 @@
                  (broadcast node (nth i rungs))
                  i)))))))
 
-(defun confiscate (node id-hex &key respectful fee)
+(defun confiscate (node id-hex &key (respectful :as-the-dispute) fee)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
    the relay (confiscation_sign), assemble each rung that reaches the tier's threshold, and
    broadcast the one the schedule names (DEP-03 §Confiscation ladder).  Returns (values tx
-   lottery), TX rung 0."
+   lottery), TX rung 0.  RESPECTFUL: the shape, by default the dispute's, as its voters read it.
+   Read from our own DisputeEnter, a member that entered for the expiry proposed the respectful
+   shape of a punitive dispute; a one-signer tier broadcast it, and its signer was convicted."
   (let ((held (confiscation-held-p node id-hex))) (when held (fail "~a" held)))
   (multiple-value-bind (view manifest) (dispute-to-confiscate node id-hex)
+   (when (eq respectful :as-the-dispute) (setf respectful (view-respectful-p view id-hex)))
    (multiple-value-bind (tx lottery prevouts reserves tier-index rungs) (build-confiscation view id-hex :respectful respectful :fee fee)
     (setf fee (- (reduce #'+ prevouts :key #'car) (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
     (let* ((leaf (nth tier-index (rs:reserves-leaves reserves)))
