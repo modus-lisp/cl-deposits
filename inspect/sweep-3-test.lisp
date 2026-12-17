@@ -53,6 +53,26 @@
       (check-equal "the chain read is the operator's" (mapcar #'up:chain-hash (nd::relay-chain reader id)) want)
       (check-equal "whichever way round" (mapcar #'up:chain-hash (nd::chain-proved-by reader id (reverse (nd::ledger-updates-from-relays reader id)))) want))))
 
+(with-gate ("a consent request plants no replica of a ledger its history does not open")
+  (multiple-value-bind (w a ms la) (offer-world "s3-consent")
+    (declare (ignore ms a))
+    (let* ((reader (add-outsider w 50)) (id (w-id w)) (real (reverse (nd:record-history la)))
+           ;; one chain the stranger may open, under its own id and under the ledger's
+           (chain (lambda (under) (list (by-key *liar* under 0 (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)
+                                                (list :type :ledger-open :operator-id (liar-pub) :reserves-id "genesis:liar" :genesis-block 0 :reserves-amount 0 :collateral-amount 0)))))
+           (own (op:compute-ledger-id (liar-pub) "genesis:liar" 0))
+           (ask (lambda (history)
+                  (nd::handle-consent reader (w:request-event (w:nostr-keypair *liar*) (nd:record-id-hex (nd::own-ledger reader)) "consent_request" (w:json-object))
+                                      (w:json-object "operator_ledger_id" id "operator_pubkey" (u:bytes->hex (liar-pub))
+                                                     "ledger_history" (map 'vector (lambda (u) (u:base64-encode (up:encode-update u))) history))))))
+      (check "it holds no replica" (null (nd:find-record reader id)))
+      (dolist (h (list (funcall chain own) (funcall chain (hx id)) (append (subseq real 0 1) (funcall chain own))))
+        (remhash id (nd:node-ledgers reader))
+        (funcall ask h)
+        (let ((got (nd:find-record reader id)))
+          (check "nothing of the stranger's stands as its replica"
+                 (or (null got) (equalp (lg:ledger-operator-key (nd:record-ledger got)) (up:update-operator-id (first real))))))))))
+
 (defun migration-proof (la a pair h)
   (list :type :uncredited-onchain-payment :accused (nd:node-pubkey-hex a) :ledger-id (nd:record-id-hex la)
         :evidence (list :source-notice-update (u:bytes->hex (up:encode-update (first pair))) :source-qb-update (u:bytes->hex (up:encode-update (second pair)))
@@ -104,6 +124,26 @@
           (check "credited: the real pair convicts nobody" (null (first (verdict m la (migration-proof la a real h)))))
           (nd::dispatch-fraud m (migration-proof la a (forged-pair acc to (list (liar-entry 400000)) own 0) h1))
           (check "no member disputes on a stranger's" (not (disputing-p m w))))))))
+
+(defun unsourced (accept)
+  "ACCEPT without its source, signed again by its receiver."
+  (let ((o (op:update-op accept)))
+    (loop for (k v) on o by #'cddr unless (eq k :source-ledger-id) append (list k v))))
+
+(with-gate ("an accept that names no source is refused, and is evidence against nobody")
+  (multiple-value-bind (w a ms la) (offer-world "s3-unsourced")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (setf (w-nodes w) (append (w-nodes w) (list s)))
+      (let* ((m (list (liar-entry 400000))) (id (lg:ledger-id (nd:record-ledger sl))) (hash (u:sha256 (hx "0f"))))
+        (check-signals "its receiver makes none" error (nd::dormancy-accept a la m hash 400000))
+        (let ((o (progn (nd::dormancy-accept a la m hash 400000 :source-ledger id) (unsourced (nd::record-latest la :dormancy-accept)))))
+          (multiple-value-bind (ok why) (handler-case (progn (nd::check-dormancy-accept a la o (w:json-object "migration_manifest" (u:bytes->hex (op:encode-manifest m)))) t)
+                                          (error (e) (values nil (princ-to-string e))))
+            (check (format nil "nor do its members cosign one (~a)" why) (and (not ok) (search "source ledger" why))))
+          (let ((u (by-key (nd::node-priv a) (hx (w-id w)) 9 hash o)))
+            (check-signals "the source takes none" error (nd::check-accept-source u id))
+            (check-signals "nor one that names another ledger" error (nd::check-accept-source (nd::record-latest la :dormancy-accept) hash))
+            (check "and takes one that names it" (null (nd::check-accept-source (nd::record-latest la :dormancy-accept) id)))))))))
 
 (with-gate ("members cosign a MigrationCredit only of the migration its source's chain records")
   (multiple-value-bind (w a ms la) (offer-world "s3-credit")
@@ -176,6 +216,59 @@
         (check-equal "  the migration's output was swept" (length (btx:tx-inputs tx)) 2)
         (check-equal "  nobody else is" (paid-to tx (k-spk (liar-entry 1))) 0)))))
 
+
+(defun s3-drive (ms) (dolist (m ms) (nd::drive-accusations m)))
+
+(with-gate ("a receiver has its response window to answer, from when its members could first judge the proof")
+  ;; Its members judge, and the source's ledger was kept from the relays until the deadline had passed.
+  (loop for answers in '(t nil) do
+    (multiple-value-bind (w a ms la) (offer-world (format nil "s3-late-~a" answers))
+      (multiple-value-bind (s sl) (add-source w ms)
+        (setf (w-nodes w) (append (w-nodes w) (list s)))
+        (multiple-value-bind (dep txid) (migrate w s sl ms a la)
+          (mine w 80)
+          (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+          (let* ((real (pair-of w sl)) (proof (migration-proof la a real (second (gethash txid (w-txs w))))) (window (fr:answer-window proof (reverse (nd:record-history la)))) (sid (nd:record-id-hex sl))
+                 (from *height*))
+            (check-equal "the window is the receiver's own terms" window 72)
+            (dolist (m ms) (nd::dispatch-fraud m proof))
+            (check "they judge it, and do not enter yet" (and (first (verdict (first ms) la proof)) (notany (lambda (m) (disputing-p m w)) ms)))
+            (setf *height* (+ from window -1)) (s3-drive ms)
+            (check "nor a block before the window closes" (notany (lambda (m) (disputing-p m w)) ms))
+            ;; a member that restarts remembers when it saw it first
+            (when answers
+              (nd::dispatch-fraud a (fr:with-source-chain proof (reverse (nd:record-history sl))))
+              (check "the accused, shown the proof, credits the migration" (plusp (or (balance-on w a dep) 0)))
+              (check "late, it answers the proof" (null (first (verdict (first ms) la proof)))))
+            (setf *height* (+ from window)) (s3-drive ms)
+            (if answers
+                (check "nobody disputes it" (and sid (notany (lambda (m) (disputing-p m w)) ms)))
+                (progn
+                  (check "unanswered, every member disputes it" (every (lambda (m) (disputing-p m w)) ms))
+                  (check-signals "and cosigns no credit after it" error (nd::dormancy-credit a la sid))))))))))
+
+(with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
+  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)
+         (blocks (map 'list (lambda (l) (uiop:split-string l :separator " ")) (w:jget v "blocks"))) (chain nil) (source (funcall us (w:jget v "source"))))
+    (loop for o across (w:jget v "outputs") do (setf chain (output-line (uiop:split-string o :separator " ") (lambda (b) (parse-integer (third (find (u:bytes->hex b) blocks :key #'second :test #'equal)))) chain)))
+    (loop for c across (w:jget v "cases") for p = (fr:json->proof (w:jget c "proof")) do
+      (incf n)
+      (check-equal (format nil "~a: its hash" (w:jget c "name")) (u:bytes->hex (fr:proof-hash p)) (w:jget c "proof_hash"))
+      ;; whatever the chain its own caller is judged on
+      (multiple-value-bind (ok why) (fr:verify-dispute-dereliction p (funcall us (w:jget c "member_ledger")) (constantly 1) :defrauded-updates (funcall us (w:jget v "defrauded_updates")) :output-in-block chain
+                                                                   :source-chains (lambda (id carried) (declare (ignore id carried)) (list source)))
+        (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why) (if ok "ok" "not derelict") (w:jget c "expect"))))
+    (check-equal "every case" n 3)))
+
+(with-gate ("a member remembers across a restart when it first judged a proof")
+  (multiple-value-bind (w a ms la) (offer-world "s3-restart" :dirs t)
+    (declare (ignore a))
+    (let* ((m (first ms)) (proof (list :type :uncredited-onchain-payment :accused "02" :ledger-id (w-id w) :evidence (list :source-notice-update "" :source-qb-update "00" :proof-update "" :confirmed-at-block-hash (w-block 1)))))
+      (setf (gethash "k" (nd::accusations m)) (list :until 5000 :mine nil :proof (w:json (fr:proof->json proof))))
+      (nd::save-accusations m)
+      (setf (nd::node-accusations m) nil)
+      (check-equal "its window" (getf (gethash "k" (nd::accusations m)) :until) 5000)
+      (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf (gethash "k" (nd::accusations m)) :proof)))) (fr:proof-hash proof)))))))
 
 (with-gate ("a seated member's offer names a payment between strangers")
   ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address
