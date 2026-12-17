@@ -8535,6 +8535,8 @@
                         (mapcar (lambda (a)
                                   (let ((fork (find-fork node id-hex (first a))))
                                     (multiple-value-bind (verdict why) (if fork (arm-grounds node id-hex fork) (values :ungrounded "no fork"))
+                                      ;; anybody can enter on a proof nobody can judge: it stops no cut
+                                      (when (and fork (eq verdict :unknown) (not (member fork (member-forks node id-hex)))) (setf verdict :ungrounded))
                                       (list a verdict (if (eq verdict :unknown)
                                                           (format nil "armer ~a: ~a" (subseq (bytes->hex (first a)) 0 8) why)
                                                           why)))))
@@ -8548,7 +8550,7 @@
 
 (defun member-forks (node id-hex)
   "The DISPUTE-FORKS whose entries count: under the strict lottery, only the disputed quorum's members'.
-   A stranger's entry, its proof one nobody can judge yet, stopped every cut."
+   A stranger's, its proof one nobody can judge yet, stopped every shape."
   (let ((forks (dispute-forks node id-hex)))
     (if (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery)
         (let ((members (disputed-members node id-hex)))
