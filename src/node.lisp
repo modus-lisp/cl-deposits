@@ -2888,9 +2888,10 @@
           (only (and (relay-blind-p node id-hex)
                      (let ((r (find-record node id-hex)))
                        (if (and r (not (record-fork-p r))) (lg:ledger-operator-key (record-ledger r)) :none)))))
-      (dolist (u (w:events->updates events))
-        (let ((k (up:encode-update u)))
-          (when (and (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
+      (dolist (e events)
+        ;; anyone publishes under the tag: one event that did not decode failed every read of the ledger
+        (let* ((u (ignore-errors (w:event->update e))) (k (and u (ignore-errors (up:encode-update u)))))
+          (when (and k (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
@@ -3292,13 +3293,16 @@
                                             "tip_sequence" tip)))))))
 
 (defun quorum-names-us-p (node id-hex)
-  "Cheap membership pre-check from the relay: some QuorumBegin under the ledger's tag names us
-   (update events carry the operation discriminant as their `t` tag).  Not the newest alone: that is
-   whatever anyone published last.  Who is a member is the replica's to say, once we have it."
-  (some (lambda (u)
-          (let ((o (ignore-errors (op:update-op u))))
-            (and o (member (node-pubkey node) (op:field o :quorum-members) :test #'equalp))))
-        (relay-updates-of-type node id-hex :quorum-begin)))
+  "Cheap membership pre-check from the relays (update events carry the operation discriminant as their
+   `t` tag): the latest QuorumBegin some one key signed for the ledger names us.  Of any key, since who
+   operates it is not known yet: taking the newest of all, one a stranger signed and dated last hid
+   the quorum we sit in.  NIL also when the relays have none."
+  (let ((latest '()))
+    (dolist (u (relay-updates-of-type node id-hex :quorum-begin))
+      (let ((e (assoc (up:update-operator-id u) latest :test #'equalp)))
+        (cond ((null e) (push (cons (up:update-operator-id u) u) latest))
+              ((> (up:update-seq u) (up:update-seq (cdr e))) (setf (cdr e) u)))))
+    (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'equalp) t)) latest)))
 
 (defvar *deferred-saves* nil "When a list, SAVE-RECORD queues the record here instead of writing.")
 (defvar *verify-on-load* (let ((v (uiop:getenv "CLD_VERIFY_ON_LOAD"))) (and v (plusp (length v)) (not (string= v "0"))))
@@ -3312,7 +3316,8 @@
    again ten minutes later: the replica lane spent its life on it."
   (let ((until (gethash id-hex (node-not-ours node))))
     (when (and until (< (get-universal-time) until)) (return-from refollow-if-member nil)))
-  (unless (handler-case (quorum-names-us-p node id-hex) (error () nil))
+  (unless (handler-case (quorum-names-us-p node id-hex)
+            (error () (return-from refollow-if-member nil)))   ; not known: asked again, never remembered as not ours
     (setf (gethash id-hex (node-not-ours node)) (+ (get-universal-time) 21600))
     (return-from refollow-if-member nil))
   (handler-case
