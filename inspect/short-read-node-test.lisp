@@ -218,10 +218,9 @@
 
 (with-gate ("with no relay connected nothing is known")
   (check-equal "a read is cut" (nth-value 1 (bus:bus-fetch (cl-deposits.nostr-bus:make-nostr-bus '()) (cl-nostr.filter:make-filter :kinds '(1)))) :cut))
-(report)
 
 (with-gate ("vector judge_lacks.json: what a judge lacks of a ledger, and knows that it does (deposits-rust's file)")
-  (let* ((v (w:parse-json (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_lacks.json"))))
+  (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_lacks.json"))))
          (updates (map 'vector (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v))))
     (flet ((runs (numbers)
              (let ((out '()))
@@ -232,8 +231,11 @@
             for have = (map 'list (lambda (i) (aref updates i)) (gethash "has" c)) for finds = (gethash "finds" c)
             do (multiple-value-bind (lacks needed last custodians bases) (nd::chain-lacks have)
                  (declare (ignore custodians))
-                 (check-equal (gethash "name" c)
-                              (list (runs lacks) needed last (sort (remove-duplicates bases) #'<)
-                                    (sort (mapcar (lambda (g) (list (first (second g)) (car (last (second g))))) (nd::fork-gaps have)) #'< :key #'first))
-                              (list (lists (gethash "lacks" finds)) (gethash "needed" finds) (gethash "last" finds) (coerce (gethash "bases" finds) 'list)
-                                    (lists (gethash "gaps" finds)))))))))
+                 (let ((gaps (mapcar (lambda (g) (list (first (second g)) (car (last (second g))))) (nd::fork-gaps have))))
+                   (check-equal (gethash "name" c)
+                                (list (runs lacks) needed last (sort (remove-duplicates bases) #'<)
+                                      (sort gaps #'< :key (lambda (g) (+ (* 1000000 (first g)) (second g)))))
+                                (list (lists (gethash "lacks" finds)) (gethash "needed" finds) (gethash "last" finds)
+                                      (coerce (gethash "bases" finds) 'list) (lists (gethash "gaps" finds))))))))))
+
+(report)
