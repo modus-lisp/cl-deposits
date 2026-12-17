@@ -44,19 +44,20 @@
 (defun worse-read (a b) "The worse of two ends of READ-PAGES."
   (let ((order '(t :crowded :more nil))) (if (> (position a order) (position b order)) a b)))
 
-(defun read-pages (bus take kinds tags &key since authors (pages *missed-pages*) most most-bytes)
+(defun read-pages (bus take kinds tags &key since authors (pages *missed-pages*) most most-bytes unchecked)
   "Call TAKE on each page of the stored events of KINDS, TAGS and AUTHORS since SINCE as it arrives, newest
    first, its events new and authentic: a stranger's large ones are not all held at once.  A relay answers
    with its newest few hundred: ask again up to the oldest second seen, until nothing is new.  T when the
    relays finished giving them; :CROWDED when they did, but one second held more than a relay gives at once
    (anyone can date as many as it likes beside another's, and what is hidden there was not seen); :MORE when
-   PAGES, or MOST events or MOST-BYTES, were not enough; NIL when a page was cut short or failed."
+   PAGES, or MOST events or MOST-BYTES, were not enough; NIL when a page was cut short or failed.
+   UNCHECKED: the events' own signatures are not verified, for what is judged by what is in them."
   (let ((all (make-hash-table :test #'equal)) (end t))
     (dolist (relay (bus:bus-each bus) end)
-      (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages most most-bytes)))
+      (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages most most-bytes unchecked)))
       (unless end (return nil)))))
 
-(defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes)
+(defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes unchecked)
   (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0))
     (loop repeat pages
           do (let ((asked page) (start (get-internal-real-time)))
@@ -76,7 +77,7 @@
                        (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
                        ;; a fetch, unlike a subscription, hands over what the relay said unchecked
                        (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
-                         (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
+                         (when first-seen (funcall take (if unchecked first-seen (remove-if-not #'ev:valid-event-p first-seen)))))
                        (incf bytes (loop for e in new sum (length (ev:event-content e))))
                        (cond ((or (and most (> (hash-table-count seen) most)) (and most-bytes (> bytes most-bytes))) (return :more))
                              (new (setf until (reduce #'min new :key #'ev:event-created-at)))
@@ -89,6 +90,37 @@
                               (decf until))
                              (t (return end)))))))
           finally (return :more))))
+
+(defparameter *ledger-pages* 100 "Most pages read of everyone at once for one ledger's updates.")
+(defparameter *most-learned* 64
+  "Members asked by name whom only a QuorumBegin read in a flood seats: any member can sign one that names as many
+   as it likes.  Those our replica knows are asked first.")
+
+(defun read-whole-ledger (node id-hex take window)
+  "Call TAKE on the updates the relays hold of ID-HEX, those tagged WINDOW if given; whether they finished.  When
+   there is more than *LEDGER-PAGES* of them, or a second more than a page, on what the ledger's parties
+   published by their names, of a whole ledger what a dispute or a rotation is read from: nobody's flood hides
+   another's.  A party's own hides only its own, and holds off nobody."
+  (let ((bus (relay-bus node id-hex)) (d (cons "d" (list (tag-of id-hex)))) (seated '()))
+    (labels ((seats (p e)
+               (let ((u (ignore-errors (w:event->update e))))
+                 (when (and u (eq (%op-type u) :quorum-begin) (string= (bytes->hex (up:update-ledger-id u)) id-hex)
+                            (string= (bytes->hex (up:x-only (up:update-operator-id u))) p) (authentic-memo-p u))
+                   (dolist (k (op:field (op:update-op u) :quorum-members)) (pushnew (bytes->hex (up:x-only k)) seated :test #'string=)))))
+             (by-name (p)
+               (read-pages bus (lambda (es) (dolist (e es) (seats p e)) (funcall take es)) (list w:+kind-update+)
+                           (cons d (or window (list +dispute-ops+)))
+                           :unchecked t :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*)))
+      (case (read-pages bus take (list w:+kind-update+) (cons d window) :unchecked t :pages *ledger-pages*)
+        ((t) t)
+        ((nil) nil)
+        (t (let* ((ask (ledger-parties node id-hex)) (asked '()) (most (+ (length ask) *most-learned*)) (whole (and ask t)))
+             (loop while (and ask (< (length asked) most))
+                   do (let ((p (pop ask)))
+                        (push p asked)
+                        (unless (by-name p) (setf whole nil))
+                        (setf ask (append ask (remove-if (lambda (k) (or (member k ask :test #'string=) (member k asked :test #'string=))) (shiftf seated '()))))))
+             whole))))))
 
 (defun read-missed-updates (node bus d ids what &rest keys &key &allow-other-keys)
   "READ-PAGES of the updates tagged WHAT of the ledgers IDS (D, their tag), taken in by sequence once all are

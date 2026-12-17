@@ -194,12 +194,13 @@
         (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
         (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
 
-;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
-;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
-;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
-;;; answers this judge convicts them: docs/ADVERSARIAL.md.
-(with-gate ("missed: a flood that hides the dispute from a judge convicts nobody who answered")
-  (deaf-world "flood-judge"
+;;; On a relay that gives only its newest 500 a flood hides a whole dispute from a judge that asks for a ledger's
+;;; updates once, unpaged, as cl's did.  ANSWERED: what excuses the honest signers is what they answered to the
+;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Not ANSWERED: the judge
+;;; reads what the members published by their names, to the end; and while the relay does not finish it has found
+;;; nothing out.
+(defun flooded-judge (answered)
+  (deaf-world (if answered "flood-judge" "flood-judge-2")
     (lambda (w m o)
       (let* ((id (w-id w)) (ms (rest (w-nodes w))) (flooder (find-if-not (lambda (n) (or (eq n m) (eq n o))) ms)) (now (nd::unix-now)) (nd::*most-of-one* 1200)
              (stranger (cl-nostr.keys:generate-keypair)))
@@ -208,7 +209,7 @@
                                                                         :tags (cons (list "d" (subseq id 0 16)) tags) :created-at (+ now at (floor i 600))))))
           ;; of every type and sequence of the dispute, so that a read by either is full of it
           (dotimes (i 3000)
-            (apply #'junk (nd::node-keypair flooder) w:+kind-update+ i 10
+            (apply #'junk (if answered (nd::node-keypair flooder) stranger) w:+kind-update+ i 10
                    (append (loop for op in '("54" "55" "56" "57") collect (list "t" op)) (loop for q from 7 to 40 collect (list "n" (princ-to-string q))))))
           (let ((*page* 500)) (nd:read-dispute m id) (nd:read-dispute o id))
           (alone-tier w)
@@ -219,7 +220,7 @@
                  (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u)))) (btx:tx-inputs conf)))
                  (signer (find-if (lambda (n) (member (up:x-only (nd:node-pubkey n)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
                  (accuser (w:even-y-privkey (tk 77777777777777777771))))
-            (bus:bus-publish (w-bus w) (w:spend-challenge-event (cl-nostr.keys:generate-keypair) id (u:bytes->hex (btx:tx-txid conf)) (u:bytes->hex (rot:anchor-of conf)) ""))
+            (when answered (bus:bus-publish (w-bus w) (w:spend-challenge-event (cl-nostr.keys:generate-keypair) id (u:bytes->hex (btx:tx-txid conf)) (u:bytes->hex (rot:anchor-of conf)) "")))
             (dotimes (i 3000) (junk (if (evenp i) (nd::node-keypair flooder) stranger) w:+kind-challenge-answer+ i 100))
             (let* ((judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
                                         :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
@@ -232,7 +233,13 @@
               (setf (gethash id (nd::node-ledgers judge)) (nd:find-record (first (w-nodes w)) id))
               (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
               (check-equal "a judge on a capped relay, the dispute and the answers flooded"
-                           (let ((*page* 500)) (multiple-value-list (nd::vault-spend-proof-verdict judge proof))) (list nil "the spend is answered")))))))))
+                           (let ((*page* 500)) (multiple-value-list (nd::vault-spend-proof-verdict judge proof))) (list nil "the spend is answered"))
+              (unless answered
+                (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                (check-equal "on one that does not finish" (let ((*page* 500) (*fetch-fault* (lambda (f) (declare (ignore f)) :cut))) (last (multiple-value-list (nd::vault-spend-proof-verdict judge proof)))) '(:unknown))))))))))
+
+(with-gate ("missed: a flood that hides the dispute from a judge convicts nobody who answered") (flooded-judge t))
+(with-gate ("missed: nor anybody whose answer nobody published") (flooded-judge nil))
 
 (with-gate ("missed: a challenge of a confiscation it signed, sent while it was deaf, is answered")
   (deaf-world "challenge"

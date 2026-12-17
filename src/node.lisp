@@ -3181,12 +3181,15 @@
    Only the authentic ones (remembered, AUTHENTIC-MEMO-P): anyone can publish under the tag, and
    an update with a junk signature naming an honest key as its signer changed a confiscation
    judge's verdict (reader-poison gate, \"a junk-signed update on the relay\").  As deposits-rust's
-   fetchers (decode_authentic)."
-  (let ((events (relay-read node id-hex
-                            (flt:make-filter :kinds (list w:+kind-update+)
-                                                :tags (append (list (cons "d" (list (subseq id-hex 0 16))))
-                                                              (when (and from to)
-                                                                (list (cons "n" (loop for i from from to to collect (princ-to-string i))))))))))
+   fetchers (decode_authentic).
+   Read in pages, newest first, until the relays have no more, since a relay gives its newest few hundred: asked
+   once, a deep ledger came back without its beginning, and anybody's flood hid the rest.  Where there is
+   more than we read, what its parties published by their names; of the whole ledger, what they published
+   of its disputes and rotations.  Not finished: *CUT-READ*."
+  (let ((events '()))
+    (unless (read-whole-ledger node id-hex (lambda (es) (setf events (append es events)))
+                               (when (and from to) (list (cons "n" (loop for i from from to to collect (princ-to-string i))))))
+      (setf *cut-read* t))
     ;; Dedup through a hash table: REMOVE-DUPLICATES on a 6000-update list was
     ;; quadratic in EQUALP on 300-byte vectors and took minutes per ledger.
     (let ((seen (make-hash-table :test #'equalp)) (out '())
