@@ -2927,6 +2927,9 @@
                              (op:field o :consumed-notice)
                              (u:sha256 (up:update-message (find :dormancy-notice (reverse (nd:record-history la))
                                                                :key (lambda (x) (op:operation-type (op:decode-operation (up:update-message x))))))))
+                (check-signals "a migration our chain does not show is not credited" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
+                (setf (gethash (cons txid 1) chain)
+                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (check-signals "members cosign no credit of a migration our chain does not hold" error (nd::dormancy-credit b lb (nd:record-id-hex la)))
                 (nd::clear-rotation b lb)
                 (setf rotation tx)
@@ -2936,8 +2939,6 @@
                                                             (u:sha256 (hx "b1")) (- h0 200))))
                 (check-equal "the receiver credits the deposit under its descriptor"
                              (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) d1)) 400000)
-                (setf (gethash (cons txid 1) chain)
-                      (list :value-sats 400 :confirmations 3 :spk (btx:txout-script out)))
                 (stage-b)
                 (check-signals "the receiver's next rotation without the splice is refused" error
                   (progn (nd:rotate-vault b lb :timeout 20) (nd:begin-quorum b lb)))
@@ -3964,7 +3965,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:chain-fault :parked-proofs :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:chain-fault :parked-proofs :accusations :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))

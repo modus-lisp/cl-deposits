@@ -225,6 +225,7 @@
   ;; ledger id hex -> proofs we could not judge yet: our replica was behind the sequence they
   ;; rest on (JUDGE-LATER-P).  Each a plist (:hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
+  (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
@@ -1767,6 +1768,8 @@
   (let ((qb (record-latest rec :quorum-begin)) (acq (record-latest rec :dispute-acquire)))
     (and acq (or (null qb) (< (up:update-seq qb) (up:update-seq acq))))))
 
+(defvar *crediting-offers* nil "True while this thread is crediting what our offers were paid.")
+
 (defun append-operation (node rec op &key (height nil height-p) op-fn tier-floor staged-floor)
   "The operator's one entry point: chain OP onto REC's ledger with whatever
    cosignatures DEP-05 requires at HEIGHT.  With OP-FN, OP is (funcall OP-FN tip-chain-hash),
@@ -1779,6 +1782,7 @@
    HEIGHT defaults to our tip read under the append lock; a defaulted draft whose height falls out
    of the cosigners' window before its cosignatures are in is re-stamped (DRAFT-STALE-P)."
   (unless (record-owned-p rec) (fail "not our ledger"))
+  (credit-before-signing node rec)      ; before the append lock: each credit takes it
   ;; Serialised per ledger, cosign round included: the control socket (a
   ;; rotation's QuorumAddMember) and the worker (a wallet's transfer) both
   ;; append here, and an update built from a tip that moved during its own
@@ -1806,6 +1810,7 @@
      (block attempt
      (let ((height (if height-p height (height node))) (op op0))
     (when op-fn (setf op (funcall op-fn (up:chain-hash (tip rec)))))
+    (check-offers-credited node rec op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
     ;; DEP-02 §Balance Commitments: declare the post-update balances of what OP touches.
     ;; ADVERSARY :omit-commitments — an operator that declares none (red team: DEP-18's
     ;; MissingBalanceCommitment under balance-commit-v4 and balance-anchor-v6).
@@ -1828,7 +1833,7 @@
                 (getf (node-adversary node) :falsify-commitments))
       ;; The request was judged before we had the append lock: another one may since have taken its
       ;; nonce.  An operation that no longer conforms is never signed.
-      (let ((why (or (cf:descriptor-refusal (record-ledger rec) op)
+      (let ((why (or (cf:descriptor-refusal (record-ledger rec) op) (strict-member-refusal op)
                      (cf:violation (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*)
@@ -2117,7 +2122,8 @@
   "DEP-20 §4: a splice-in outpoint, confirmed to the policy depth and unspent: (values sats spk)."
   (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout))))
     (unless info (fail "splice-in outpoint ~a:~a is spent or unknown" (bytes->hex txid) vout))
-    (unless (>= (or (getf info :confirmations) 0) 1) (fail "splice-in outpoint is unconfirmed"))
+    (unless (>= (or (getf info :confirmations) 0) (deposit-depth node))
+      (fail "not yet: the splice-in outpoint has ~a of ~a confirmations" (or (getf info :confirmations) 0) (deposit-depth node)))
     (values (getf info :value-sats)
             (or (getf info :spk) (lot:p2tr-spk (up:x-only (node-pubkey node)) (octets))))))
 
@@ -2407,11 +2413,75 @@
       (when new
         (or (loop for (l . rest) on new when (some (lambda (m) (same l m)) rest)
                     return "refused: one payment credited twice in one update")
-            (loop for u in (record-hot rec)
-                  when (and (member (ignore-errors (op:update-type u)) '(:onchain-credit :batch))
-                            (let ((p (ignore-errors (op:update-op u))))
+            (loop for u in (credit-updates rec)
+                  when (and (let ((p (ignore-errors (op:update-op u))))
                               (and p (some (lambda (old) (some (lambda (l) (same l old)) new)) (op:leaves p)))))
                     return (format nil "refused: the payment this credits was credited at sequence ~a" (up:update-seq u))))))))
+
+(defun credit-updates (rec)
+  "Every update of REC's history that may credit an on-chain payment, newest first: what is credited once
+   is so for good, where RECORD-HOT forgets it with the updates that leave memory (2026-12-16: a payment
+   claimed again then was credited again, and its members cosigned it)."
+  (append (record-updates-of rec :onchain-credit) (record-updates-of rec :batch)))
+
+(defvar *require-chain-view* t
+  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
+   QuorumBegin over a vault it cannot see, or the credit of a payment it cannot.  NIL only for the offline gates whose nodes have no chain.")
+
+(defvar *deposit-depth* nil "The offline gates': one depth for every node, whose chains are a few blocks long.  NIL: the network's.")
+
+(defun deposit-depth (node)
+  "DEP-10 §Depth: the confirmations a payment needs on NODE's network before we credit it, or cosign its
+   credit.  The network's own, whatever CLD_MIN_CONFS asks of our other coins: the operator's deadline
+   counts from this depth, and a node that waited longer would be late by its own choice."
+  (or *deposit-depth* (fr::network-deposit-depth (node-network node))))
+
+(defun paid-output (node txid vout)
+  "Output VOUT of TXID (internal byte order) in our chain view, spent since or not:
+   (values scriptPubKey sats confirmations), or NIL when we do not see it."
+  (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout))))
+    (if (getf info :spk)
+        (values (getf info :spk) (getf info :value-sats) (or (getf info :confirmations) 0))
+        (multiple-value-bind (tx confs) (and (node-tx-fn node) (funcall (node-tx-fn node) txid))
+          (let ((out (and tx (nth vout (coerce (btx:tx-outputs tx) 'list)))))
+            (when out (values (btx:txout-script out) (btx:txout-value out) (or confs 0))))))))
+
+(defun credit-depth-refusal (node rec o)
+  "DEP-10 §Depth, member policy and never judged (whether an update conforms cannot hang on how deep a
+   chain was when someone looked): NIL, or why O, which credits REC's ledger with money from the chain,
+   is not credited yet.  An OnchainCredit that names a funding address must name an output that pays it,
+   worth what is credited or more, DEPOSIT-DEPTH deep; one that names none is the operator's own word
+   and is not looked at (as REPEAT-CREDIT-REFUSAL).  A MigrationCredit of an accept its operator made
+   (DEP-20 §8.3) needs the migration output as deep; one it took over with custody is owed whatever
+   became of that output (DEP-06 §Residue), and one past the accept's expiry credits nothing."
+  (let ((depth (deposit-depth node)))
+    (flet ((why (txid vout spk msats what)
+             (if (null (node-chain-fn node))
+                 (and *require-chain-view* (format nil "not yet: no chain view to see ~a in" what))
+                 (multiple-value-bind (paid sats confs) (paid-output node txid vout)
+                   (cond ((null paid) (format nil "not yet: ~a, ~a:~a, is not in our chain view" what (txid-hex txid) vout))
+                         ((not (equalp paid spk)) (format nil "refused: ~a:~a does not pay the address ~a names" (txid-hex txid) vout what))
+                         ((< (* 1000 sats) msats) (format nil "refused: ~a:~a is ~a sats, less than ~a msat" (txid-hex txid) vout sats msats))
+                         ((< confs depth) (format nil "not yet: ~a has ~a of ~a confirmations" what confs depth)))))))
+      (loop for l in (op:leaves o)
+            do (let ((r (case (op:operation-type l)
+                          (:onchain-credit
+                           (let ((address (or (op:field l :funding-address) "")))
+                             (when (plusp (length address))
+                               (why (op:field l :txid) (op:field l :vout) (ignore-errors (address-spk node address)) (op:field l :amount) "the payment"))))
+                          (:migration-credit
+                           (let* ((ledger (record-ledger rec)) (a (lg:ledger-dormancy-accept ledger)))
+                             (when (and a (not (lg::accept-taken-over ledger)))
+                               (multiple-value-bind (notice qb qu to-us)
+                                   (lg:migration-evidence ledger (op:field l :source-notice-update) (op:field l :source-qb-update))
+                                 ;; past the accept's expiry it credits nothing
+                                 (when (and to-us (op:field qb :migration-vout) (< (up:update-block-height qu) (getf a :expires)))
+                                   (why (op:field qb :new-outpoint-txid) (op:field qb :migration-vout) (getf a :spk)
+                                        (* 1000 (floor (+ (reduce #'+ (op:field qb :migration-manifest) :key (lambda (e) (getf e :amount)))
+                                                          (or (op:field notice :premium) 0))
+                                                       1000))
+                                        "the migration")))))))))
+                 (when r (return r)))))))
 
 (defun credit-onchain (node rec deposit-id amount-msats &key txid (vout 0) (funding-address "") direct)
   "An OnchainCredit on REC.  DIRECT: the operator's own word (the control socket), which must leave
@@ -3587,6 +3657,8 @@
                  (unless (member-cosigns-post-expiry-p block-height (lg:ledger-quorum-expiry ledger)
                                                        (lg::establishment-p o) *cosign-post-expiry-establishment*)
                    (fail "member policy: we do not cosign a rotation past quorum_expiry"))
+                 (unless (getf (node-adversary node) :cosign-blind)
+                   (let ((why (credit-depth-refusal node rec o))) (when why (fail "~a" why))))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -3595,7 +3667,7 @@
                                              (and (op:field leaf :confiscation-tx) (lg:accept-taken-over (record-ledger rec))
                                                   (btx:parse-tx (bw:make-reader (op:field leaf :confiscation-tx)))))))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
-                   (check-migration-receiver node o)))
+                   (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
                (let* ((mlh (member-ledger-hash node))
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
@@ -3661,6 +3733,11 @@
                          ;; or — no history sent (a long ledger) — from the relay.
                          (if history
                              (let ((b (make-record :id-hex their-id :ledger (lg:make-ledger))))
+                               ;; THEIR-ID is the asker's word: a chain that opens another ledger, its own,
+                               ;; would stand as our replica of this one (found 2026-12-16)
+                               (unless (and (fr:update-opens-ledger-p (first history) (hex->bytes their-id))
+                                            (every (lambda (u) (equalp (up:update-ledger-id u) (hex->bytes their-id))) history))
+                                 (fail "that history is not of ledger ~a" (subseq their-id 0 8)))
                                ;; its first operator's own part; what later custodians signed is on
                                ;; their forks, followed below
                                (dolist (u (loop for u in history while (equalp (up:update-operator-id u) genesis-operator) collect u))
@@ -3937,10 +4014,6 @@
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
 
-(defvar *require-chain-view* t
-  "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
-   QuorumBegin over a vault it cannot see.  NIL only for the offline gates whose nodes have no chain.")
-
 (defun check-reserves-outpoint (node rec o)
   "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it
    declares, under REC's operator (the custodian after a custody change), and its outpoint, in our own
@@ -3965,7 +4038,9 @@
               (unless (equalp (getf info :spk) spk) (fail "reserves outpoint does not pay reserves_id ~a" (op:field o :reserves-id)))
               (when *require-chain-view* (fail "not yet: our chain view does not give the reserves outpoint's script")))
           (unless (= (getf info :value-sats) want) (fail "reserves outpoint value ~a != ~a" (getf info :value-sats) want))
-          (unless (>= (getf info :confirmations) (node-min-confs node)) (fail "reserves outpoint has ~a confirmations" (getf info :confirmations)))
+          ;; DEP-03 §QuorumBegin: 6 on mainnet, 3 on signet, 1 on regtest, as deposits-rust; more if asked
+          (let ((need (max (or (node-min-confs node) 1) (deposit-depth node))))
+            (unless (>= (getf info :confirmations) need) (fail "not yet: the reserves outpoint has ~a of ~a confirmations" (getf info :confirmations) need)))
           (when acquire
             (unless (eql (op:field o :new-outpoint-vout) 0) (fail "the vault is not output 0 of its funding transaction"))
             (check-claim-vault node rec acquire (op:field o :new-outpoint-txid) want (op:field o :amount)))))))
@@ -4144,10 +4219,36 @@
 ;;; holds, and one it cannot hold at all is credited 1 msat out of a slack that nothing else may
 ;;; take: promises and our own credits stop *REPEAT-CREDIT-SLACK-MSAT* short of the reserves.  The
 ;;; rest of such a payment stays with us on the chain, owed back to its payer by hand (logged);
-;;; nothing here refunds it.  The slack is that many payments nobody was promised.
-(defparameter *repeat-credit-slack-msat* 1000
+;;; nothing here refunds it.
+;;;
+;;; The slack is that many payments nobody was promised.  Past it one is owed and cannot be credited,
+;;; and from its due block we sign nothing: whoever makes that many has stopped the ledger.  Each is an
+;;; output of 330 sats or more and its fees, kept by us.  So 1,000,000 msat (the default, 2026-12-16;
+;;; it was 1000) makes it 1,000,000 payments and 330,000,000 sats, and costs 1000 sats of room.
+(defconstant +repeat-credit-slack-default-msat+ 1000000)
+(defun slack-setting (text)
+  "What CLD_REPEAT_CREDIT_SLACK_MSAT says: a whole number below 2^64, else the default."
+  (let ((n (and text (ignore-errors (parse-integer text))))) (if (and n (<= 0 n (1- (expt 2 64)))) n +repeat-credit-slack-default-msat+)))
+(defparameter *repeat-credit-slack-msat* (slack-setting (uiop:getenv "CLD_REPEAT_CREDIT_SLACK_MSAT"))
   "Room, in msat, kept from every promise and direct credit, for the 1 msat credits that answer
-   payments the ledger has no room for.")
+   payments the ledger has no room for.  Operator policy, never judged; DEPOSITS_REPEAT_CREDIT_SLACK_MSAT
+   in deposits-rust, with the same default.")
+
+(defvar *slack-alarms* (make-hash-table :test #'equal :synchronized t) "(node pubkey . ledger id) -> the slack left when we last said it runs out.")
+
+(defun slack-alarm-p (slack left last)
+  "Whether to say that LEFT msat of SLACK are left, LAST being what was left when we last did (or NIL):
+   when half is gone, and again each time half of what was left then is."
+  (and (<= (* 2 left) slack) (plusp slack) (or (null last) (and (< left last) (<= (* 2 left) last)))))
+
+(defun note-slack (node rec left)
+  "After a credit that leaves LEFT msat of REC's reserves free: say so while there is time to act."
+  (let ((key (cons (node-pubkey-hex node) (record-id-hex rec))) (slack *repeat-credit-slack-msat*) (left (max 0 left)))
+    (cond ((> (* 2 left) slack) (remhash key *slack-alarms*))
+          ((slack-alarm-p slack left (gethash key *slack-alarms*))
+           (setf (gethash key *slack-alarms*) left)
+           (log! node "WARNING: SLACK RUNNING OUT on ledger ~a: ~a of ~a msat left.  Each payment to an offer that the ledger has no room for takes 1 msat of it; after the last, such a payment cannot be credited and stops the ledger.  Unless you have just raised the setting or lost reserves, someone is paying offers again and again to do that: make room (more reserves, or deposits paid out) and make no new offers"
+                 (subseq (record-id-hex rec) 0 16) left slack)))))
 
 (defun promisable-reserves (ledger)
   "LEDGER's reserves less the slack kept for payments nobody was promised."
@@ -4179,11 +4280,35 @@
                                     (promised-msats node rec) amount-msats "credit"))))
     (when why (fail "~a" why))))
 
+(defvar *max-promised-descriptor-bytes* 8192
+  "The longest descriptor we promise a credit under where the quorum declares no shorter limit (DEP-08):
+   its DepositOpen must still reach the members, encrypted, in one relay event.")
+
+(defun strict-member-refusal (op)
+  "Why we do not seat the member OP, a QuorumAddMember, names: its limit on descriptors is below what we
+   promise credits under, and the offers we signed outlive the quorum that would have opened their deposits."
+  (let ((max (and (eq (op:operation-type op) :quorum-add-member) (op:field op :max-descriptor-bytes))))
+    (when (and max (< max *max-promised-descriptor-bytes*))
+      (format nil "a member that takes descriptors of ~a bytes at most: we promise credits under ~a" max *max-promised-descriptor-bytes*))))
+
+(defun check-promised-descriptor (rec descriptor)
+  "Fail unless the deposit of DESCRIPTOR is open on REC, or can be.  An offer is a debt from the moment a
+   payment to it confirms, and its first credit needs the deposit: one whose DepositOpen no member cosigns
+   can never be paid, and a payment to it, of any size, convicted us, or stopped our ledger at the block it was due."
+  (unless (stringp descriptor) (fail "offer refused: a descriptor is a string"))
+  (unless (gethash (op:deposit-id descriptor) (lg:ledger-deposits (record-ledger rec)))
+    (let ((long (length (sb-ext:string-to-octets descriptor :external-format :utf-8)))
+          (why (cf:descriptor-refusal (record-ledger rec) (list :type :deposit-open :descriptor descriptor))))
+      (when (> long *max-promised-descriptor-bytes*)
+        (fail "offer refused: a descriptor of ~a bytes, the most is ~a" long *max-promised-descriptor-bytes*))
+      (when why (fail "offer refused: ~a" why)))))
+
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid &key by-owner)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
    active.  BY-OWNER: the deposit's own key asked.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
   (unless (and (integerp blocks-valid) (plusp blocks-valid)) (fail "blocks_valid must be a positive number of blocks"))
+  (check-promised-descriptor rec descriptor)
   (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
     (multiple-value-bind (address spk) (offer-address node offer-id)
@@ -4221,7 +4346,7 @@
               (setf cosign res))))
         (apply #'w:json-object
                (append terms
-                       (list "cosign_required" (and cosign t))
+                       (list "credit_confirmations" (deposit-depth node) "cosign_required" (and cosign t))
                        (when cosign (list "cosigner_pubkey" (w:jget cosign "cosigner_pubkey")
                                           "cosigner_ledger_hash" (w:jget cosign "member_ledger_hash_hex")
                                           "cosign_signature" (w:jget cosign "signature_hex")))))))))
@@ -4277,25 +4402,53 @@
 
 (defun offer-credit (rec offer txid vout)
   "What we credited output VOUT of TXID for under OFFER (msat), or NIL: by the offer's own record,
-   or by an OnchainCredit naming it in the history we hold in memory."
+   or by an OnchainCredit naming it in REC's history, however old."
   (let ((c (find-if (lambda (c) (and (equalp (first c) txid) (eql (second c) vout))) (getf offer :credits))))
     (cond (c (third c))
-          ((fr::onchain-credited-p (record-hot rec) most-positive-fixnum txid vout) (or (getf offer :credited) 0)))))
+          ((fr::onchain-credited-p (credit-updates rec) most-positive-fixnum txid vout) (or (getf offer :credited) 0)))))
 
 (define-condition offer-refused (simple-error) ()
   (:documentation "A payment an offer does not owe a credit: below its minimum, or confirmed after its deadline.
    Final for that output, where any other failure to credit is tried again."))
 
+(define-condition credit-not-yet (simple-error) ()
+  (:documentation "A payment not yet deep enough to credit (DEP-10 §Depth): the watch credits it when it is."))
+
+(defun offer-credit-room (node rec offer txid vout full)
+  "What REC can still take for output VOUT of TXID, FULL msat owed to OFFER, once every other promise is
+   kept and the slack is left alone, and what it has free with the slack: (values room free).  What OFFER
+   itself holds is this payment's to use: its maximum while it is open, then what the watch read.
+   Its first payment was promised, so it is not cut short to keep the slack: that matters only where the slack
+   was raised, or reserves were lost, after the promise."
+  (let* ((ledger (record-ledger rec))
+         (own (cond ((offer-open-p node offer) (* 1000 (getf offer :max)))
+                    ((and (node-block-outputs-fn node)
+                          (find-if (lambda (o) (and (equalp (second o) txid) (eql (third o) vout))) (ow-owed (offer-watch-state node))))
+                     full)
+                    (t 0)))
+         (free (- (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger) (- (promised-msats node rec) own)))
+         (first-p (and (null (getf offer :credits)) (not (eq (getf offer :status) :completed))
+                       ;; the offer's own record can lag the ledger after a crash
+                       (notany (lambda (u) (equal (op:field (op:update-op u) :funding-address) (getf offer :address)))
+                               (record-updates-of rec :onchain-credit))))
+         (room (- free *repeat-credit-slack-msat*)))
+    (values (if (and first-p (<= full (min free own))) full room) free)))
+
 (defun credit-offer-output (node rec offer-id txid vout sats confirmed-height)
   "DEP-10 §Completion: credit output VOUT of TXID, SATS to the offer's address, confirmed at
    CONFIRMED-HEIGHT (the caller read all three from the chain), once.  Returns the msat credited,
    and T as a second value when another caller had credited it already."
-  (let ((offer (or (gethash offer-id (record-offers rec)) (fail "unknown offer"))))
+  (let ((offer (or (gethash offer-id (record-offers rec)) (fail "unknown offer"))) (*crediting-offers* t))
     (let ((done (offer-credit rec offer txid vout))) (when done (return-from credit-offer-output done)))
     (when (> confirmed-height (getf offer :deadline))
       (error 'offer-refused :format-control "funding confirmed after the offer's deadline ~a" :format-arguments (list (getf offer :deadline))))
     (when (< sats (getf offer :min))
       (error 'offer-refused :format-control "funding ~a sats below the minimum ~a" :format-arguments (list sats (getf offer :min))))
+    ;; Before anything is recorded, the deposit it would open included: what a reorganisation takes back
+    ;; now leaves nothing on the ledger.
+    (let ((confs (1+ (- (height node) confirmed-height))))
+      (when (< confs (deposit-depth node))
+        (error 'credit-not-yet :format-control "not yet: the payment has ~a of ~a confirmations" :format-arguments (list (max 0 confs) (deposit-depth node)))))
     ;; What was paid before we took custody is the residue's to credit (DRIVE-RESIDUE), whole, where the
     ;; room below may hold less of it.  Tried again here once the residue is settled.
     (let ((acquire (record-latest rec :dispute-acquire)))
@@ -4306,7 +4459,7 @@
     ;; may take, were read before the append lock and never again under it, so two callers each
     ;; found it uncredited and each appended a credit, which the members cosigned.  Both are read
     ;; where the operation is built, under the lock, on the history the credit extends.
-    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil))
+    (let* ((full (* 1000 (min sats (getf offer :max)))) (id (getf offer :deposit-id)) (msat nil) (left nil))
       (catch 'deposit-open
         (append-operation node rec nil
                           :op-fn (lambda (tip) (declare (ignore tip))
@@ -4321,17 +4474,15 @@
                                        (done (offer-credit rec offer txid vout))
                                        (ledger (record-ledger rec)))
                                   (when done (throw 'credited done))
-                                  ;; what the ledger can still take once every other promise is kept: this
-                                  ;; offer's own maximum is held while it is open, and is this payment's to use
-                                  (let ((room (if (lg::%reserves-bind-p ledger)
-                                                  (- (promisable-reserves ledger) (lg:total-obligations ledger)
-                                                     (- (promised-msats node rec) (if (offer-open-p node offer) (* 1000 (getf offer :max)) 0)))
-                                                  full)))
-                                    (setf msat (if (<= full room) full (max 1 room))))
+                                  (setf msat full left nil)
+                                  (when (lg::%reserves-bind-p ledger)
+                                    (multiple-value-bind (room free) (offer-credit-room node rec offer txid vout full)
+                                      (setf msat (if (<= full room) full (max 1 room)) left (- free msat))))
                                   (list :type :onchain-credit :txid txid :vout vout :deposit-id id
                                         :amount msat :funding-address (getf offer :address)))))
                       nil)))
         (when before (return-from credit-offer-output (values before t))))
+      (when left (note-slack node rec left))
       (when (< msat full)
         (log! node "offer ~a: payment ~a:~a credited ~a msat of ~a: the ledger has no room for more; ~a msat of it are owed back to its payer on the chain"
               (subseq (bytes->hex offer-id) 0 16) (subseq (txid-hex txid) 0 16) vout msat full (- (* 1000 sats) msat)))
@@ -4355,7 +4506,8 @@
     (let ((info (or (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout)) (fail "no such unspent output"))))
       (unless (equalp (getf info :spk) (getf offer :spk)) (fail "the output does not pay the offer's address"))
       (let ((confs (or (getf info :confirmations) 0)))
-        (unless (plusp confs) (fail "the funding output is unconfirmed"))
+        (unless (plusp confs)
+          (error 'credit-not-yet :format-control "not yet: the payment has 0 of ~a confirmations" :format-arguments (list (deposit-depth node))))
         (credit-offer-output node rec offer-id txid vout (getf info :value-sats)
                              (or (output-block-height node info) (- (height node) (1- confs))))))))
 
@@ -4455,7 +4607,51 @@
       (log! node "offer ~a: payment ~a:~a not credited yet: ~a" (subseq (bytes->hex oid) 0 16) (subseq (txid-hex txid) 0 16) vout e)
       :owed)))
 
-(defun drive-offer-watch (node)
+(defun offer-sign-limit (node rec)
+  "The greatest block_height we may sign on REC, NIL when our offers set none.  An update dated
+   CREDIT-TERMS after a payment confirmed, by a ledger that has not credited it, is the whole proof
+   that it was left out (DEP-06 §The payment), whatever we were doing at the time: blocks may come
+   faster than our passes, and the first thing signed after them be a wallet's transfer.  So the
+   earliest payment that may be uncredited sets the limit: one the watch read and could not credit, or
+   one in the first block it has not read that an offer still open at it may have been paid in."
+  (when (and (node-block-outputs-fn node) (record-owned-p rec) (not (record-fork-p rec))
+             (plusp (hash-table-count (record-offers rec)))
+             (not (getf (node-adversary node) :withhold-credit))
+             ;; what was paid before we took custody is the residue's, whose own credits come first
+             (not (residue-pending-p node rec)))
+    (let* ((st (offer-watch-state node)) (scanned (ow-scanned st)) (first nil))
+      (flet ((paid-at (h) (when (or (null first) (< h first)) (setf first h))))
+        (loop for (nil nil o) in (remove rec (watched-offers node (height node) scanned) :key #'first :test-not #'eq)
+              ;; only what would convict us: an offer we did not sign (from before operators signed theirs)
+              ;; is no evidence, and one nobody can credit would stop us for nothing
+              when (getf o :signature)
+              do (let ((unread (if scanned (max (1+ scanned) (offer-made-at o)) (offer-made-at o))))
+                   (when (<= unread (getf o :deadline)) (paid-at unread))))
+        (loop for (oid txid vout nil h) in (ow-owed st)
+              for o = (gethash oid (record-offers rec))
+              when (and o (getf o :signature) (not (offer-credit rec o txid vout))) do (paid-at h)))
+      (and first (+ first -1 (fr::credit-terms (governing-terms (record-ledger rec)) (deposit-depth node)))))))
+
+(defun credit-before-signing (node rec)
+  "Credit what REC's offers were paid, when an update dated at our tip would leave a payment out."
+  (unless *crediting-offers*
+    (loop repeat 200
+          for limit = (offer-sign-limit node rec) for before = (ow-scanned (offer-watch-state node))
+          while (and limit (> (height node) limit))
+          do (drive-offer-watch node :again t)
+          until (eql before (ow-scanned (offer-watch-state node))))))
+
+(defun check-offers-credited (node rec op height)
+  "Refuse to sign OP at HEIGHT when that would leave out a payment owed its credit (OFFER-SIGN-LIMIT).
+   The quorum's own operations go through: past quorum_expiry no credit can be cosigned until a
+   QuorumBegin is, so nothing else could ever be signed again.  So do the credits themselves."
+  (unless (or *crediting-offers* *forging* (lg::establishment-p op)
+              (member (op:operation-type op) '(:onchain-credit :migration-credit)))
+    (let ((limit (offer-sign-limit node rec)))
+      (when (and limit (> height limit))
+        (fail "not yet: a payment to an offer of ours may still be owed its credit, due before block ~a (our tip is ~a)" (1+ limit) height)))))
+
+(defun drive-offer-watch (node &key again)
   "DEP-10 §Completion: credit what our offers' addresses were paid, without waiting to be told
    (the evidence against us needs no completion).  One read per new block (NODE-BLOCK-OUTPUTS-FN),
    whatever the number of offers: its outputs are matched against every watched address, so a
@@ -4463,14 +4659,15 @@
    offer, or offers with no scan on record, starts it at the earliest watched offer's own height;
    at most *OFFER-WATCH-BLOCKS-PER-PASS* blocks a pass.  A scanned block the chain no longer has
    is a reorganisation: the scan goes back to the fork.  A payment whose credit failed is kept
-   (persisted) and tried again at each new block, without holding the scan back.  Returns how
-   many outputs were credited."
-  (let ((n 0) (read (node-block-outputs-fn node)))
+   (persisted) and tried again at each new block (AGAIN: now), without holding the scan back.  A block
+   is read once it is DEPOSIT-DEPTH deep (DEP-10 §Depth), so nothing is noted of a payment that a
+   shallower reorganisation may still take back.  Returns how many outputs were credited."
+  (let ((n 0) (read (node-block-outputs-fn node)) (*crediting-offers* t))
     ;; ADVERSARY :withhold-credit — an operator that leaves what its offers were paid uncredited
     (when (and read (not (getf (node-adversary node) :withhold-credit)))
      (bt:with-lock-held ((node-offer-watch-lock node))
       (let* ((tip (height node))
-             (last (- tip (1- (max 1 (or (node-min-confs node) 1)))))
+             (last (- tip (1- (deposit-depth node))))   ; DEP-10 §Depth: what is in it is deep enough
              (st (offer-watch-state node))
              (watched (watched-offers node tip (ow-scanned st)))
              (dirty nil))
@@ -4480,7 +4677,7 @@
           (log! node "offer watch: block ~a was reorganised out; scanning again from the fork" (ow-scanned st))
           (offer-watch-rewind node) (setf dirty t))
         ;; what an earlier pass read and could not credit
-        (when (and (ow-owed st) (not (eql (ow-tried-at st) tip)))
+        (when (and (ow-owed st) (or again (not (eql (ow-tried-at st) tip))))
           (setf (ow-tried-at st) tip)
           (setf (ow-owed st)
                 (loop for e in (ow-owed st)
@@ -4536,6 +4733,8 @@
 (defun dormancy-accept (node rec manifest offer-event-id total &key (expiry-blocks 288) premium-deposit source-ledger)
   "DEP-20 §8.3 receiver: accept a manifest.  Cosigners check its hash, our capacity and fee floors.
    Returns the signed update (its bytes go into the source's DormancyNotice)."
+  (unless source-ledger (fail "a DormancyAccept names its source ledger (DEP-20 §8.3)"))
+  (check-migration-terms node rec)
   ;; the accept it took over may still wait for the credit of what the confiscation left (DEP-06 §Residue)
   (when (residue-pending-p node rec) (fail "the residue of its confiscation is not credited yet"))
   (let ((hash (sha256 (op:encode-manifest manifest))))
@@ -4548,12 +4747,28 @@
                                           :offer-event-id offer-event-id :accepted-total total
                                           :source-ledger-id source-ledger)))))))
 
+(defun governing-terms (ledger)
+  "DEP-05: LEDGER's service_response_blocks as it stands, the largest a seated member declared."
+  (let ((vs (loop for m in (lg:ledger-quorum-members ledger) for v = (lg::member-service-response-blocks m) when v collect v)))
+    (if vs (reduce #'max vs) fr::+default-service-response-blocks+)))
+
+(defun check-migration-terms (node rec)
+  "DEP-10 §Depth: a migration accepted is owed its credit within the terms the accept is made under
+   (DEP-20 §8.3 *Proof*), and is credited only once it is deep.  Where the terms are shorter than that
+   takes, accepting one is promising to be late: it is neither accepted nor cosigned."
+  (let* ((terms (governing-terms (record-ledger rec))) (need (fr::credit-terms 0 (deposit-depth node))))
+    (when (< terms need)
+      (fail "the ledger's service_response_blocks, ~a, leave no time to credit a migration ~a confirmations deep (~a needed)"
+            terms (deposit-depth node) need))))
+
 (defun check-dormancy-accept (node rec o params)
   "A receiver's cosigner: the accept names our current vault script, the manifest the request
    carries hashes to the accept's, and our quorum's fee floors are at or below every deposit's
    schedule (DEP-20 §8.3)."
+  (check-migration-terms node rec)
   (unless (equalp (op:field o :exit-address) (ignore-errors (rs:reserves-spk (named-reserves node rec))))
     (fail "the accept does not name our current vault script"))
+  (unless (op:field o :source-ledger-id) (fail "the accept does not name its source ledger"))
   (let* ((hex (or (w:jget params "migration_manifest") (fail "a DormancyAccept cosign must carry the manifest")))
          (m (op:decode-manifest (hex->bytes hex))))
     (unless (equalp (sha256 (hex->bytes hex)) (op:field o :manifest-hash)) (fail "manifest does not hash to the accept's"))
@@ -4639,10 +4854,17 @@
         (setf qb u)))
     (or qb (fail "the receiver's ledger has no QuorumBegin before the accept"))))
 
-(defun check-migration-receiver (node o)
+(defun check-accept-source (accept-update id)
+  "docs/RULINGS.md 15: the source ledger ID takes only an accept that names it as its source.  Asked at
+   the door and of the cosigners, not by the fold: a recorded notice replays whatever its accept says."
+  (unless (equalp (op:field (op:update-op accept-update) :source-ledger-id) id)
+    (fail "the accept does not name this ledger as its source")))
+
+(defun check-migration-receiver (node o id)
   "DEP-20 §8.3 (L4), a source cosigner: the accept is in the receiver's canonical history, the
    carried QuorumBegin is the receiver's latest (its quorum is current), and that vault is funded
    and unspent on chain."
+  (check-accept-source (up:decode-update (op:field o :dormancy-accept)) id)
   (let* ((au (up:decode-update (op:field o :dormancy-accept)))
          (qu (up:decode-update (or (op:field o :receiver-quorum-begin) (fail "no receiver_quorum_begin"))))
          (qb (op:decode-operation (up:update-message qu)))
@@ -4684,8 +4906,10 @@
   (let ((a (or (lg:ledger-dormancy-accept (record-ledger rec)) (fail "no accept to resolve"))))
     (multiple-value-bind (nu qu) (migration-source-updates node a source-ledger-hex)
       (unless qu (fail "the source has not yet consumed the notice"))
-      (append-operation node rec (list :type :migration-credit :source-notice-update (up:encode-update nu)
-                                       :source-qb-update (up:encode-update qu))))))
+      (let* ((o (list :type :migration-credit :source-notice-update (up:encode-update nu) :source-qb-update (up:encode-update qu)))
+             (why (credit-depth-refusal node rec o)))
+        (when why (fail "~a" why))
+        (append-operation node rec o)))))
 
 (defun handle-cosign-offer (node event params)
   "A member: cosign an operator's funding offer (DEP-10) unless its operator is deposed."
@@ -4799,6 +5023,7 @@
                 (raw (hex->bytes tx))
                 (oid (hex->bytes (w:jget params "offer_id"))) (vout (or (w:jget params "vout") (fail "vout required")))
                 (msat (handler-case (complete-offer node rec oid (reverse raw) vout)
+                        (credit-not-yet (e) (error e))     ; that is the payment: say how deep it is
                         (error () (complete-offer node rec oid raw vout)))))
            (respond node event t :result (w:json-object "status" "SUCCESS" "credited_msats" msat))))
         ((string= action "make_invoice") (handle-make-invoice node rec event params))
@@ -6415,6 +6640,7 @@
                (push (cons name (ms-since s0)) steps))))
       (wstep :chain-fault (lambda () (chain-fault node)))   ; asked whether or not anything needs judging
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
+      (wstep :accusations (lambda () (drive-accusations node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
@@ -8720,7 +8946,7 @@
                                 (reads-account node id-hex (up:update-operator-id u)
                                                (and l (member (up:x-only (up:update-operator-id u)) (lg:ledger-quorum-members l)
                                                               :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp))))
-                         (call-with-view-reads judge key account (or sharers 1) (lambda () (with-whole-reads (verify-received-proof judge class)))))
+                         (call-with-view-reads judge key account (or sharers 1) (lambda () (let ((fr:*answers-through* lvs)) (with-whole-reads (verify-received-proof judge class))))))
                      (cond (ok (values :grounded "its proof verifies"))
                            (unknown (values :unknown vwhy))
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))
@@ -9491,7 +9717,8 @@
                     (fail "the QuorumBegin carries ~a of the ~a cosignatures by the spent vault's tier that answer its rungs (DEP-06): signing would be a spend no judge can answer"
                           have need)))))
             (multiple-value-bind (ours prevouts cur splice)
-                (expected-ladder node view o (up:update-block-height qu) (up:update-prev-hash qu) tier-index)
+                ;; recorded: how deep its splice-in had to be was asked before it was cosigned
+                (let ((*deposit-depth* 1)) (expected-ladder node view o (up:update-block-height qu) (up:update-prev-hash qu) tier-index))
               (unless (and ours (= (length ours) (length proposed))
                            (every (lambda (a b) (equalp (btx:serialize-tx a :witness nil) (btx:serialize-tx b :witness nil))) ours proposed)
                            (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
@@ -12708,6 +12935,74 @@
       (let ((*received-broadcast* (getf p :content)))
         (ignore-errors (dispatch-fraud node (getf p :proof)))))))
 
+;;; An uncredited migration can still be answered (docs/RULINGS.md 16): by a MigrationCredit at any time.  A
+;;; member that could judge such a proof waits the accused's own service_response_blocks from then before it
+;;; enters, and looks again.  Without it a source that paid a migration and kept its QuorumBegin to itself
+;;; until the deadline had passed convicted a receiver that could not have credited it.
+
+(defun accusations-file (node) (and (node-data-dir node) (merge-pathnames "accusations.sexp" (node-data-dir node))))
+
+(defun accusations (node)
+  "Proof hash hex -> (:until HEIGHT :proof JSON :content BROADCAST :mine BOOLEAN), loaded from disk once."
+  (or (node-accusations node)
+      (let* ((f (accusations-file node)) (h (make-hash-table :test #'equal :synchronized t)))
+        (dolist (a (and f (probe-file f) (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in)))))))
+          (setf (gethash (car a) h) (cdr a)))
+        (setf (node-accusations node) h))))
+
+(defun save-accusations (node)
+  (let ((f (accusations-file node)))
+    (when f
+      (ensure-directories-exist f)
+      (let ((tmp (make-pathname :type "tmp" :defaults f)))
+        (with-open-file (out tmp :direction :output :if-exists :supersede)
+          (with-standard-io-syntax (prin1 (loop for k being the hash-keys of (accusations node) using (hash-value a)
+                                                collect (list k :until (getf a :until) :mine (getf a :mine) :proof (getf a :proof) :content (getf a :content)))
+                                          out)))
+        (uiop:rename-file-overwriting-target tmp f)))))
+
+(defun note-accusation (node rec proof &key mine)
+  "PROOF's entry, made now when it is new: its window runs from here."
+  (let ((key (bytes->hex (fr:proof-hash proof))) (h (accusations node)))
+    (or (gethash key h)
+        (prog1 (setf (gethash key h) (list :until (+ (height node) (fr:answer-window proof (reverse (record-history rec)))) :mine mine
+                                           :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
+          (save-accusations node)))))
+
+(defun forget-accusation (node proof)
+  (when (remhash (bytes->hex (fr:proof-hash proof)) (accusations node)) (save-accusations node)))
+
+(defun answer-accusation (node rec proof)
+  "We are accused of not crediting a migration.  Credit it, if we can: our members look for a credit until
+   their window closes.  What the proof carries of the source's ledger is published first, for them and
+   us to read: a source that kept it from the relays is how an honest receiver came to be accused."
+  (let* ((a (note-accusation node rec proof :mine t)) (qu (up:decode-update (hex->bytes (fr::e proof :source-qb-update)))))
+    (unless (getf a :published)
+      (setf (gethash (bytes->hex (fr:proof-hash proof)) (accusations node)) (list* :published t a))
+      (dolist (u (append (ignore-errors (fr::carried-source-chain proof)) (list (up:decode-update (hex->bytes (fr::e proof :source-notice-update))) qu)))
+        (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))))
+    (if (let ((accept (lg:ledger-dormancy-accept (record-ledger rec)))) (or (null accept) (getf accept :resolved)))
+        (forget-accusation node proof)
+        (handler-case (progn (dormancy-credit node rec (bytes->hex (up:update-ledger-id qu)))
+                             (log! node "credited the migration we were accused of not crediting on ~a" (subseq (record-id-hex rec) 0 8))
+                             (forget-accusation node proof))
+          (error (c) (log! node "accused of not crediting a migration on ~a, and cannot credit it yet: ~a" (subseq (record-id-hex rec) 0 8) c))))))
+
+(defun drive-accusations (node)
+  "Each proof whose window has closed is judged again, and acted on now if it still stands; one against us
+   is answered, once a block."
+  (let ((h (accusations node)) (tip (height node)))
+    (loop for k in (loop for k being the hash-keys of h collect k)
+          for a = (gethash k h)
+          for proof = (and a (fr:json->proof (w:parse-json (getf a :proof))))
+          for rec = (and proof (find-record node (getf proof :ledger-id)))
+          do (cond ((null a))
+                   ((or (null rec) (> tip (+ (getf a :until) 144))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
+                   ((getf a :mine) (unless (eql (getf a :tried) tip)
+                                     (setf (gethash k h) (list* :tried tip (alexandria:remove-from-plist a :tried)))
+                                     (answer-accusation node rec proof)))
+                   ((>= tip (getf a :until)) (let ((*received-broadcast* (getf a :content))) (ignore-errors (dispatch-fraud node proof))))))))
+
 (defun offer-proof-p (proof)
   (and (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update))))
 
@@ -12773,6 +13068,8 @@
     ;; (equalp accused us) itself).
     (when (and rec (self-dispute-refusal (node-pubkey node) (ignore-errors (hex->bytes (getf proof :accused)))
                                          (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l)))))
+      (when (and (record-owned-p rec) (not (record-fork-p rec)) (fr:migration-proof-p proof) (verify-proof-here node proof :history (reverse (record-history rec))))
+        (answer-accusation node rec proof))
       (return-from handle-operator-fraud nil))
     ;; Already disputing (another proof came first): an offer proof is still owed at confiscation.
     (when (and rec (not (record-owned-p rec)) (offer-proof-p proof) (live-fork node id (node-pubkey node)))
@@ -12801,6 +13098,12 @@
         (when (and ok (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update)))
           ;; DEP-06: a proven-uncredited payment is owed at confiscation: keep it to record before arming
           (pushnew (w:json (fr:proof->json proof)) (gethash id (node-obligation-proofs node)) :test #'string=))
+        (when (fr:migration-proof-p proof)
+          (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
+                 (log! node "an uncredited migration on ~a, verified: the accused has until ~a to credit it" (subseq id 0 8)
+                       (getf (note-accusation node rec proof) :until))
+                 (return-from handle-operator-fraud nil))
+                ((not unknown) (forget-accusation node proof))))
         (if ok
             (let ((last-valid (fr:dispute-fork-point proof (lg:ledger-sequence (record-ledger rec)))))
               (log! node "fraud proof ~a on ~a verified: disputing from seq ~a" (getf proof :type) (subseq id 0 8) last-valid)
