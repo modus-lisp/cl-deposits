@@ -16,7 +16,7 @@
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:latest-migration #:verify-censorship
+           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
@@ -353,10 +353,14 @@
 
 (defparameter +default-dispute-response-blocks+ 144 "DEP-11's default when a member declared none.")
 
+;; docs/RULINGS.md 16.  An entry is judged on the chain it forked from: what is signed after it answers
+;; nothing, or the accused and a majority could undo a dispute that was right when it was entered.
+(defvar *answers-through* nil "The last sequence at which a MigrationCredit answers the proof being verified; NIL: any.")
+
 (defun derelict-original-verifies-p (original chain height-of-block output-in-block source-chains)
   (if (member (getf original :type) '(:quorum-expired :dispute-dereliction))
       (values nil "the original proof is not a punitive fraud proof")
-      (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains)))
+      (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
 (defun acquired-ledger-p (updates operator33)
   "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
@@ -459,6 +463,8 @@
              (values nil "member-active update not signed by the accused at a block on our chain"))
             (t (let* ((start (up:update-block-height vis))
                       (required (member-response-blocks chain mk (up:update-seq qb)))
+                      ;; whoever was shown it first left the accused its time to answer
+                      (required (+ required (answer-window original chain)))
                       (deadline (+ start required)))
                  (cond ((< (up:update-block-height active) deadline)
                         (values nil (format nil "member-active block only ~a past visibility; its window is ~a"
@@ -720,6 +726,32 @@
     (let ((vs (loop for m in members for v = (gethash m declared) when v collect v)))
       (if vs (reduce #'max vs) +default-service-response-blocks+))))
 
+;;; DEP-10 §Depth.  A payment is credited once it is so many confirmations deep, so evidence that it
+;;; was not credited must leave the operator that wait: a ledger whose terms are shorter than the depth
+;;; convicted an operator that did as it must.
+
+(defun network-deposit-depth (network)
+  "Confirmations an on-chain payment needs before it is credited, and before its credit is cosigned:
+   DEP-03's of a vault (6 on mainnet, 1 on regtest, 3 on every other test network)."
+  (cond ((member network '("mainnet" "bitcoin" "main") :test #'string-equal) 6)
+        ((string-equal network "regtest") 1)
+        (t 3)))
+
+(defun address-deposit-depth (address)
+  "NETWORK-DEPOSIT-DEPTH of the network ADDRESS, a segwit address, is on."
+  (flet ((on (hrp) (eql 0 (search hrp address))))
+    (network-deposit-depth (cond ((on "bcrt1") "regtest") ((on "bc1") "mainnet") (t "signet")))))
+
+(defconstant +credit-margin-blocks+ 6
+  "Blocks an operator has at least to credit a payment once it is deep enough: as many as a
+   cosigner's tip may lag or lead the update it signs (DEP-02).")
+
+(defun credit-terms (terms depth)
+  "DEP-06 §The payment: the blocks after its confirming block that an offer's payment must be credited
+   within, on a ledger whose governing service_response_blocks is TERMS: those, but never fewer than
+   the DEPTH it is credited at and +CREDIT-MARGIN-BLOCKS+."
+  (max terms (+ depth +credit-margin-blocks+)))
+
 ;;; DEP-06 §The payment, §The cosigner.  An uncredited payment is the one fault whose evidence is not
 ;;; the accused's own signature, so whoever sends it may have made all of it up: the payment is read
 ;;; from our own chain, and its offer counts only when one of the accused's own quorum signed it.
@@ -924,13 +956,25 @@
   (list :hash (op:field o :manifest-hash) :spk (op:field o :exit-address) :total (op:field o :accepted-total)
         :expires (op:field o :expires-at-height) :source (op:field o :source-ledger-id)))
 
+(defun migration-proof-p (proof)
+  (and (eq (getf proof :type) :uncredited-onchain-payment) (stringp (e proof :source-qb-update)) (plusp (length (e proof :source-qb-update))) t))
+
+(defun answer-window (proof history)
+  "The blocks whoever judges PROOF leaves the accused, whose HISTORY this is, to answer it, from when it
+   could first judge it: for migration evidence the accused's own service_response_blocks at the accept."
+  (if (migration-proof-p proof)
+      (governing-service-response-blocks
+       history (up:update-seq (up:decode-update (op:field (op:update-op (up:decode-update (hex->bytes (e proof :source-notice-update)))) :dormancy-accept))))
+      0))
+
 (defun verify-uncredited-migration (proof history output-in-block &optional (source-chains #'no-source-chain))
   "DEP-20 §8.3: the accused (receiver) has a DormancyAccept on its ledger, which the source's notice
    carries; the source's QuorumBegin consumed that notice and migrated entries of the accepted manifest to
    the accused, as our own chain bears out (MIGRATION-FAULT); both are on the source ledger's verified
    chain (SOURCE-CHAINS, the proof carrying what it likes of it), which is the one the accept names; and the
    accused signed PROOF-UPDATE (carried, in its history) at least its own service_response_blocks after the
-   payment (its governing terms at the accept, never a carried value) with no MigrationCredit of it by then.
+   payment (its governing terms at the accept, never a carried value), and has recorded no MigrationCredit
+   of it, then or since (*ANSWERS-THROUGH*).
    HISTORY is the accused's; (values ok reason), third value :UNKNOWN when it cannot be judged yet."
   (handler-case
       (let* ((nu (up:decode-update (hex->bytes (e proof :source-notice-update))))
@@ -946,11 +990,13 @@
               ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (equalp (up:update-operator-id au) accused)))
                (values nil "the notice carries no DormancyAccept of the accused's"))
               ((not (funcall ours au)) (values nil "the accept is not in the accused's history"))
+              ;; docs/RULINGS.md 15: any ledger could stand for its source
+              ((null (op:field accept :source-ledger-id)) (values nil "the accept names no source ledger: it is evidence against nobody"))
               ((not to-us) (values nil "the source QuorumBegin migrates nothing to the accused"))
               ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
                (values nil "the proof update is not the accused's signed update on its ledger"))
               ((not (funcall ours pu)) (values nil "the proof update is not in the accused's history"))
-              ((migration-credited-p qb history (up:update-seq pu) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
+              ((migration-credited-p qb history (max (up:update-seq pu) (or *answers-through* most-positive-fixnum)) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
                (values nil "every migrated deposit was credited: not fraud"))
               (t
                (multiple-value-bind (fault confirmed)
@@ -1021,9 +1067,10 @@
    cosigned it (CHECK-OFFER-SIGNATURES); its descriptor hashes to its deposit_id; the output TXID:VOUT
    is in the named block of our chain, pays the offer's address the stated amount, no less than the
    offer's minimum, and confirmed by the offer's deadline; the accused
-   signed PROOF-SEQUENCE at least the ledger's governing service_response_blocks later (its own
-   terms; the carried required_confirmations is ignored, or a forger lowers it to frame an honest
-   operator); and no OnchainCredit of the payment at or before it.  HISTORY is the ledger's own chain
+   signed PROOF-SEQUENCE at least CREDIT-TERMS blocks later (the ledger's governing
+   service_response_blocks, or the depth a payment is credited at and a margin where that is more; the
+   carried required_confirmations is ignored, or a forger lowers it to frame an honest operator); and
+   no OnchainCredit of the payment at or before it.  HISTORY is the ledger's own chain
    from sequence 0."
   (handler-case
       (let* ((deposit (offer-deposit-id proof))
@@ -1042,7 +1089,7 @@
         (check-cosigner history proof cosigner pu)
         (when (onchain-credited-p history seq txid vout) (error "the payment was credited: not fraud"))
         (let ((ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
-              (srb (governing-service-response-blocks history seq)))
+              (srb (credit-terms (governing-service-response-blocks history seq) (address-deposit-depth (e proof :funding-address)))))
           (multiple-value-bind (confirmed paid-spk sats) (chain-payment output-in-block txid vout block-hash (max 0 (- ph srb)))
             (unless (equalp paid-spk spk) (error "the payment does not pay the offer's address"))
             (unless (eql sats (e proof :amount-sats)) (error "the payment is ~a sats, not the ~a the proof states" sats (e proof :amount-sats)))
@@ -1050,7 +1097,7 @@
             (when (> confirmed (e proof :deadline-block))
               (error "the payment confirmed at ~a, after the offer's deadline ~a" confirmed (e proof :deadline-block)))
             (when (< (- ph confirmed) srb)
-              (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment confirmed" srb))
+              (error "the proof update is fewer than ~a blocks (what the ledger has to credit it in) after the payment confirmed" srb))
             ;; seated by the time of the payment: no offer precedes its signer
             (check-cosigner history proof cosigner pu confirmed)
             (values sats nil))))

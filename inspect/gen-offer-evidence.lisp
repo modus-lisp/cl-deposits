@@ -15,6 +15,8 @@
 (defvar *desc* (format nil "pk(~a)" (oh (opub 120))))
 (defvar *txid* (u:sha256 (hx "0ffe")))
 (defvar *address* (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (opub 121))))
+(defvar *mainnet* (cl-consensus.encoding:segwit-encode "bc" 1 (up:x-only (opub 121))))       ; the same script
+(defvar *regtest* (cl-consensus.encoding:segwit-encode "bcrt" 1 (up:x-only (opub 121))))
 (defvar *spk* (lg:segwit-address-spk *address*))
 
 (defun chain-of (specs)
@@ -156,9 +158,22 @@
    (list "and a block less" "plain" (offer-case :block (oblock 129)) (paid :height 129) :invalid)
    (list "the ledger's own shorter terms" "short terms" (offer-case) (paid) 9000)
    (list "and a block less than those" "short terms" (offer-case :seq 3) (paid) :invalid)
-   ;; terms of 0: nothing to wait, but an update still cannot have left out a payment that confirmed
-   ;; after it was signed (an unsigned subtraction that stops at 0 read "0 blocks later" there)
-   (list "terms of none: confirmed in the block the proof update was signed at" "terms of none" (offer-case :seq 3 :block (oblock 100)) (paid :height 100) 9000)
+   ;; terms shorter than a credit takes (DEP-10 §Depth: 6, 3 or 1 confirmations by the network of the
+   ;; offer's address, and 6 blocks more): the operator has the time a credit takes
+   (list "terms of none, testnet: the proof update 9 blocks later" "terms of none" (offer-case :seq 3 :block (oblock 91)) (paid :height 91) 9000)
+   (list "terms of none, testnet: 8" "terms of none" (offer-case :seq 3 :block (oblock 92)) (paid :height 92) :invalid)
+   (list "terms of none, mainnet: 12" "terms of none" (offer-case :seq 3 :address *mainnet* :block (oblock 88)) (paid :height 88) 9000)
+   (list "terms of none, mainnet: 11" "terms of none" (offer-case :seq 3 :address *mainnet* :block (oblock 89)) (paid :height 89) :invalid)
+   (list "terms of none, regtest: 7" "terms of none" (offer-case :seq 3 :address *regtest* :block (oblock 93)) (paid :height 93) 9000)
+   (list "terms of none, regtest: 6" "terms of none" (offer-case :seq 3 :address *regtest* :block (oblock 94)) (paid :height 94) :invalid)
+   (list "terms of 10, mainnet: 12" "short terms" (offer-case :address *mainnet* :block (oblock 108)) (paid :height 108) 9000)
+   (list "terms of 10, mainnet: 11" "short terms" (offer-case :address *mainnet* :block (oblock 109)) (paid :height 109) :invalid)
+   (list "terms of 72, mainnet: 72" "plain" (offer-case :address *mainnet* :block (oblock 128)) (paid :height 128) 9000)
+   (list "terms of none: the block is unknown, below the last height it could have" "terms of none" (offer-case :seq 3) (no-block 90) :unknown)
+   (list "terms of none: the block is unknown, at that height" "terms of none" (offer-case :seq 3) (no-block 91) :invalid)
+   ;; an update cannot have left out a payment that confirmed after it was signed
+   ;; (an unsigned subtraction that stops at 0 read "0 blocks later" there)
+   (list "terms of none: confirmed in the block the proof update was signed at" "terms of none" (offer-case :seq 3 :block (oblock 100)) (paid :height 100) :invalid)
    (list "terms of none: confirmed after the proof update was signed" "terms of none" (offer-case :seq 3) (paid) :invalid)
    (list "the chain does not answer" "plain" (offer-case) (w:json-object "answer" "unread") :unknown)
    (list "the block is unknown, below the last height it could have" "plain" (offer-case) (no-block 127) :unknown)
@@ -179,11 +194,16 @@
    (list "an invoice, the ledger's chain not held from its start" "from 2 on" (invoice-case) nil :unknown)))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
-;;; offer, and the chain the rest.
+;;; offer, and the chain the rest.  And the same, signed again, over an accept that names no source.
+(let ((keep (uiop:read-file-string (vector-path "migration_proof.txt"))))
+  (load (asdf:system-relative-pathname "cl-deposits" "inspect/gen-migration-proof.lisp"))
+  (assert (string= keep (uiop:read-file-string (vector-path "migration_proof.txt")))))
 (defun migration-cases ()
   (let* ((ls (uiop:read-file-lines (vector-path "migration_proof.txt")))
          (get (lambda (pre) (subseq (find-if (lambda (l) (eql 0 (search pre l))) ls) (length pre))))
-         (history (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (credited (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
+         (through (lambda (n us) (remove-if (lambda (u) (> (up:update-seq u) n)) us)))
+         (history (funcall through 11 credited))   ; what it signed before it credited the migration
          (proof (fr:json->proof (w:jget (w:parse-json (funcall get "json ")) "proof")))
          (out (uiop:split-string (funcall get "output ") :separator " ")) (spk (hx (fourth out))) (sats (parse-integer (fifth out)))
          (qu (up:decode-update (hx (fr::e proof :source-qb-update)))) (vault (fr::migration-vault-spk qu (op:update-op qu))))
@@ -198,11 +218,18 @@
                     (c "and a block less" (paid :height 159 :spk spk :sats sats) :invalid)
                     (c "a migration, the chain silent" (w:json-object "answer" "unread") :unknown)
                     (c "a migration, its block unknown below the last height" (no-block 157) :unknown)
-                    (c "a migration, its block unknown at it" (no-block 158) :invalid))
-              (list "migration" history)))))
+                    (c "a migration, its block unknown at it" (no-block 158) :invalid)
+                    (list "a migration credited after the proof update" "migration, credited at last" proof (paid :height 150 :spk spk :sats sats) :invalid)
+                    (multiple-value-bind (notice qb history) (migration-fixture :sourced nil)
+                      (list "a migration whose accept names no source" "migration, its source unnamed"
+                            (migration-fixture-proof notice qb history 11 :block (fr::e proof :confirmed-at-block-hash))
+                            (paid :height 150 :spk spk :sats sats) :invalid)))
+              (list (list "migration" history)
+                    (list "migration, credited at last" credited)
+                    (list "migration, its source unnamed" (funcall through 11 (nth-value 2 (migration-fixture :sourced nil)))))))))
 
-(multiple-value-bind (migrations migration-history) (migration-cases)
-  (let ((hs (append (histories) (list migration-history))) (cs (append (cases) migrations)))
+(multiple-value-bind (migrations migration-histories) (migration-cases)
+  (let ((hs (append (histories) migration-histories)) (cs (append (cases) migrations)))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_evidence.json") :direction :output :if-exists :supersede)
       (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
               (mapcar (lambda (h) (format nil "~a: ~a" (w:json (first h)) (w:json (map 'vector (lambda (u) (oh (up:encode-update u))) (second h))))) hs)

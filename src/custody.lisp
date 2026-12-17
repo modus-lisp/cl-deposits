@@ -77,16 +77,24 @@
   (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u))))
 
 (defun %entry-paths (updates by begins)
-  "Each DisputeEnter's (signer lvs floor . those of BEGINS, QuorumBegins, its links pass): FLOOR the lowest
-   sequence they reach."
-  (loop with low = (if begins (reduce #'min begins :key #'up:update-seq) 0)
-        for e in updates for lvs = (%enter-lvs e)
-        when lvs
-          collect (loop with passed = '() with floor = (up:update-seq e)
-                        for at = (gethash (up:update-prev-hash e) by) then (gethash (up:update-prev-hash at) by)
-                        while (and at (< (up:update-seq at) floor) (>= (up:update-seq at) low))
-                        do (setf floor (up:update-seq at)) (when (member at begins :test #'eq) (push at passed))
-                        finally (return (list* (up:update-operator-id e) lvs floor passed)))))
+  "Where each DisputeEnter of UPDATES stands, as (signer . ats): the operator's updates its links pass at
+   the sequences of BEGINS, its QuorumBegins.  Only an entry that chains to the update it names says: its
+   parent is the operator's, at exactly the sequence the entry gives.  One appended to its signer's own
+   fork (as both implementations did until 2026-12-16), or whose parent is not held, says nothing: read
+   as beside, it dropped the very QuorumBegin it named, for a judge that held no more entries on it
+   (vector entry_chains.txt)."
+  (let ((seqs (mapcar #'up:update-seq begins)) (operators (mapcar (lambda (b) (up:x-only (up:update-operator-id b))) begins)))
+    (loop with low = (if begins (reduce #'min seqs) 0)
+          for e in updates for lvs = (%enter-lvs e)
+          for parent = (and lvs (gethash (up:update-prev-hash e) by))
+          when (and parent (= (up:update-seq parent) lvs)
+                    (member (up:x-only (up:update-operator-id parent)) operators :test #'equalp))
+            collect (cons (up:update-operator-id e)
+                          (loop with floor = (1+ lvs)
+                                for at = parent then (gethash (up:update-prev-hash at) by)
+                                while (and at (< (up:update-seq at) floor) (>= (up:update-seq at) low))
+                                do (setf floor (up:update-seq at))
+                                when (member floor seqs) collect at)))))
 
 (defun %members-in (qb paths pred)
   (length (remove-duplicates (loop with members = (%members qb)
@@ -94,14 +102,18 @@
                                    when (and (member key members :test #'equalp) (funcall pred path)) collect key)
                              :test #'equalp)))
 
-(defun %entered-onto (qb paths) "How many members of QB's quorum entered on a chain that holds QB."
-  (%members-in qb paths (lambda (p) (member qb (cdddr p) :test #'eq))))
+(defun %passes-p (path u) (and (member (up:chain-hash u) (rest path) :key #'up:chain-hash :test #'equalp) t))
 
-(defun %beside-p (u quorum paths)
-  "More of QUORUM's members entered past U's sequence on a chain that does not hold U than on one that does."
+(defun %entered-onto (qb paths) "How many members of QB's quorum entered on a chain that holds QB."
+  (%members-in qb paths (lambda (p) (%passes-p p qb))))
+
+(defun %beside-p (u quorum paths &optional tip)
+  "More of QUORUM's members entered on a chain that holds another update at U's sequence, cosigned by
+   QUORUM as U was, than on one that holds U.  One nobody cosigned is no chain to stand on: the accused
+   signs as many as it likes, and the few members it has could drop an honest QuorumBegin by them."
   (let ((seq (up:update-seq u)))
-    (> (%members-in quorum paths (lambda (p) (and (>= (second p) seq) (< (third p) seq) (not (member u (cdddr p) :test #'eq)))))
-       (%members-in quorum paths (lambda (p) (member u (cdddr p) :test #'eq))))))
+    (> (%members-in quorum paths (lambda (p) (let ((at (find seq (rest p) :key #'up:update-seq))) (and at (not (%passes-p p u)) (%follows-p at quorum tip)))))
+       (%members-in quorum paths (lambda (p) (%passes-p p u))))))
 
 (defun %without (updates gone custody)
   "UPDATES without those whose chain hashes GONE holds, nor the disputes entered on them."
@@ -138,7 +150,7 @@
                             (t (remove-if-not (lambda (v) (and (gethash v onto) (< (up:update-seq v) (up:update-seq u)))) all)))))
           (cond ((null prior)
                  (when (>= (%cosigned-by u u) (lg:majority-threshold (length (%members u)))) (setf (gethash u onto) u) (push u firsts)))
-                (t (let ((v (find-if (lambda (v) (and (gethash v onto) (%follows-p u v tip) (not (%beside-p u v paths)))) prior :from-end t)))
+                (t (let ((v (find-if (lambda (v) (and (gethash v onto) (%follows-p u v tip) (not (%beside-p u v paths tip)))) prior :from-end t)))
                      (when v (setf (gethash u onto) (gethash v onto)))))))))
     (cond ((null firsts) (values all nil))
           ((null (rest firsts)) (values (remove-if-not (lambda (u) (gethash u onto)) all) t))
