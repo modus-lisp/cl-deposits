@@ -13054,8 +13054,7 @@
    than one it displaced) or :full; after either of those two the relays are read again
    (REREAD-CROWDED-PROOFS)."
   (let* ((key (parked-proof-key proof))
-         (set (remove-if (lambda (p) (>= (- now (getf p :at)) *parked-proof-ttl*))
-                         (gethash under (node-parked-proofs node))))
+         (set (gethash under (node-parked-proofs node)))     ; expired ones too: REJUDGE-PARKED-PROOFS drops them
          (entry (list :key key :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
                       :tips (proof-need-tips node needs)
                       :size (length (or *received-broadcast* (w:json (fr:proof->json proof))))))

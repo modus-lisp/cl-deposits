@@ -4269,6 +4269,12 @@
         ;; A parked proof expires.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof) (funcall settle n)
+          ;; by the pass that says so, or waits out a chain that cannot: not unsaid, when another is parked
+          (nd::park-proof n (list :type :non-conforming-update :accused (nd:node-pubkey-hex a) :ledger-id id
+                                  :evidence (list :fault-sequence 1001 :fault-update-hex "01"))
+                          (list (cons id 1000)) :now (+ (get-universal-time) nd::*parked-proof-ttl*))
+          (check-equal "a late one is not dropped for a new one" (funcall parked n) 2)
+          (setf (gethash id (nd::node-parked-proofs n)) (remove 1001 (gethash id (nd::node-parked-proofs n)) :key (lambda (p) (getf (getf (getf p :proof) :evidence) :fault-sequence)) :test #'eql))
           (nd::rejudge-parked-proofs n (+ (get-universal-time) nd::*parked-proof-ttl*))
           (check-equal "a parked proof expires unjudged" (funcall parked n) 0)
           (check "and that is logged" (funcall logged n "unjudged")))
