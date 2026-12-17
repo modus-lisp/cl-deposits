@@ -363,8 +363,9 @@
       (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
 (defun acquired-ledger-p (updates operator33)
-  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
-  (some (lambda (u) (and (zerop (up:update-seq u)) (not (equalp (up:update-operator-id u) operator33)))) updates))
+  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it.
+   Only the LedgerOpen that derives the ledger's id says who did: anybody signs an update at sequence 0."
+  (some (lambda (u) (and (not (equalp (up:update-operator-id u) operator33)) (update-opens-ledger-p u (up:update-ledger-id u)))) updates))
 
 (defun operator-chain (updates operator33 qb)
   "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order.  One
