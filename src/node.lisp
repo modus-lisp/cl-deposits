@@ -5127,6 +5127,9 @@
 
 (defun source-chains-soon (node id-hex carried)
   "SOURCE-CHAINS, or a \"not yet\" (CHAIN-UNREAD) while they are being read in a thread of their own."
+  ;; A judge's view has no relay of its own: it reads through its node, counts what it has read for the entry it is
+  ;; at (*VIEW-READS*), is limited in it, and waits between passes (CALL-WITH-VIEW-READS).  All that is this thread's.
+  (when (or *view-reads* (null (node-bus node))) (return-from source-chains-soon (source-chains node id-hex carried)))
   (let* ((key (list* id-hex (mapcar #'up:chain-hash carried))) (h (if *on-the-worker* (node-proof-readings node) (node-readings node)))
          (wait (* (if *on-the-worker* (min *worker-reading-wait* *reading-wait*) *reading-wait*) internal-time-units-per-second))
          (at-once (if *on-the-worker* *proof-readings-at-once* *readings-at-once*)) (second internal-time-units-per-second) (mine nil))
