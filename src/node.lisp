@@ -240,7 +240,7 @@
   ;; (accused spent-ledger spend-tx governing-seq) -> (universal-time ok why): one theft yields a proof
   ;; per signer, key parity and operated ledger, and verifying fetches the spent ledger's history
   (vault-spend-verdicts (make-hash-table :test (quote equal) :synchronized t))
-  (view-read-passes (make-hash-table :test (quote equalp) :synchronized t))   ; entry -> passes that read their fill (*VIEW-READ-LIMIT*)
+  (view-read-passes (make-hash-table :test (quote equalp) :synchronized t))   ; entry -> its unfinished passes (CALL-WITH-VIEW-READS)
   (derelict-watch (make-hash-table :test (quote equal) :synchronized t))
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))
   ;; drive-migration-watch / drive-obligation-watch: watch key -> the tips (EQ) of the histories a
@@ -2852,14 +2852,36 @@
 (defparameter *view-read-limit* 16
   "The ledgers one entry's proof may have a judge read in its first pass that follows none of them, those
    its nested disputes rest on among them.  Past it the ground is not judged yet, and the next pass may
-   read twice as many (VIEW-READS-ALLOWED): a limit on a pass, never on the verdict.  One on the verdict
-   would be a rule of cl's alone: deposits-rust judges a proof however many ledgers it rests on.")
+   read twice as many: a limit on a pass, never on the verdict.  One on the verdict would be a rule of
+   cl's alone: deposits-rust judges a proof however many ledgers it rests on.")
+(defparameter *view-read-wait* 30
+  "Seconds before an entry's ground that stayed not judged is read for again; twice as long after each
+   pass.  With the limit doubling too, an entry has a judge read some 32 ledgers a minute at most, however
+   many disputes its signer nests: no number bounds those, only that each is a ledger whose vault was spent.")
+(defparameter *view-read-longest-wait* 3600 "The longest such wait for a ground that was within the limit: what it lacks may turn up.")
+(defvar *view-read-clock* #'get-universal-time)
 (defvar *view-reads-allowed* 0 "The ledgers the ground being judged may have read in this pass.")
 
 (defun root-node (node) (loop while (node-parent node) do (setf node (node-parent node))) node)
-(defun view-reads-allowed (node key)
-  "How many ledgers the entry KEY (its chain hash) may have NODE read in this pass."
-  (ash *view-read-limit* (gethash key (node-view-read-passes (root-node node)) 0)))
+
+(defun call-with-view-reads (judge key member-p judge-it)
+  "JUDGE-IT's (values ok why unknown) for the entry KEY (its chain hash), reading other ledgers by JUDGE's
+   node when MEMBER-P; or no verdict, and nothing read, while an earlier pass's wait lasts.  A pass is
+   (times past the limit, passes, earliest next), kept on the node, so a new view begins no new count."
+  (if (or *view-reads* (not member-p) (node-bus judge))     ; nested: its reads count for the entry being judged
+      (let ((*view-reads* (and member-p *view-reads*))) (funcall judge-it))
+      (let ((passes (node-view-read-passes (root-node judge))))
+        (destructuring-bind (past tries next) (gethash key passes '(0 0 0))
+          (if (< (funcall *view-read-clock*) next)
+              (values nil "not judged yet: the ledgers its proof rests on are read again later" :unknown)
+              (let ((*view-reads* (make-hash-table :test #'equal)) (*view-reads-allowed* (ash *view-read-limit* past)))
+                (multiple-value-bind (ok why unknown) (funcall judge-it)
+                  (if unknown
+                      (let ((over (gethash :past *view-reads*)) (wait (ash *view-read-wait* tries)))
+                        (setf (gethash key passes) (list (if over (1+ past) past) (1+ tries)
+                                                         (+ (funcall *view-read-clock*) (if over wait (min wait *view-read-longest-wait*))))))
+                      (remhash key passes))
+                  (values ok why unknown))))))))
 
 (defun relay-bus (node &optional id-hex)
   "NODE's relays, or, of a judge's view (DISPUTE-VIEW), those of the node it is a view of, to read ID-HEX
@@ -8537,14 +8559,10 @@
                 (:expiry (values :grounded why))
                 (:ungrounded (values :ungrounded why))
                 (t (multiple-value-bind (ok vwhy unknown)
-                       (let* ((who (up:x-only (up:update-operator-id u)))
-                              (outer *view-reads*)        ; a nested dispute's reads count for the entry being judged
-                              (*view-reads-allowed* (if outer *view-reads-allowed* (view-reads-allowed judge key)))
-                              (*view-reads* (and l (member who (lg:ledger-quorum-members l) :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp)
-                                                 (or outer (make-hash-table :test #'equal)))))
-                         (multiple-value-prog1 (with-whole-reads (verify-received-proof judge class))
-                           (when (and *view-reads* (not outer) (gethash :past *view-reads*))
-                             (incf (gethash key (node-view-read-passes (root-node judge)) 0)))))
+                       (call-with-view-reads
+                        judge key
+                        (and l (member (up:x-only (up:update-operator-id u)) (lg:ledger-quorum-members l) :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp) t)
+                        (lambda () (with-whole-reads (verify-received-proof judge class))))
                      (cond (ok (values :grounded "its proof verifies"))
                            (unknown (values :unknown vwhy))
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))

@@ -628,16 +628,22 @@
       (check-equal "past the limit nothing more is read: no verdict" (judge entry :limit 0) '(:unknown t nil))
       ;; a proof that rests on 17 ledgers where 2 may be read: deposits-rust judges it, so must we
       (let* ((node (nd:make-node :priv (tk 424242) :bus (make-instance 'counting-bus :cut nil) :network "regtest" :height-fn (lambda () 60000)))
-             (verify #'nd::verify-received-proof) (nd::*view-read-limit* 2))
-        (unwind-protect
-             (progn (setf (fdefinition 'nd::verify-received-proof)
-                          (lambda (n proof) (declare (ignore proof))
-                            (handler-case (dotimes (i 17 t) (nd::ledger-updates-from-relays n (format nil "~64,'0x" i)))
-                              (error (e) (values nil (princ-to-string e) :unknown)))))
-                    (check-equal "past the limit, each pass reads twice as far, until it is judged"
-                                 (loop repeat 5 collect (let ((v (nd::dispute-view node id ups))) (values (nd::arm-grounds v id (nd::find-fork v id (up:update-operator-id entry))))))
-                                 '(:unknown :unknown :unknown :unknown :grounded)))
-          (setf (fdefinition 'nd::verify-received-proof) verify)))
+             (verify #'nd::verify-received-proof) (nd::*view-read-limit* 2) (now 0) (nd::*view-read-clock* (lambda () now)) (lacks nil))
+        (flet ((at (time) (setf now time)
+                 (let ((v (nd::dispute-view node id ups)) (before (asked (nd::node-bus node))))
+                   (list (values (nd::arm-grounds v id (nd::find-fork v id (up:update-operator-id entry)))) (- (asked (nd::node-bus node)) before)))))
+          (unwind-protect
+               (progn (setf (fdefinition 'nd::verify-received-proof)
+                            (lambda (n proof) (declare (ignore proof))
+                              (handler-case (progn (dotimes (i 17) (nd::ledger-updates-from-relays n (format nil "~64,'0x" i))) (if lacks (values nil "lacks it" :unknown) t))
+                                (error (e) (values nil (princ-to-string e) :unknown)))))
+                      (check-equal "past the limit each pass reads twice as far, after twice the wait, until it is judged"
+                                   (mapcar #'at '(0 29 30 89 90 209 210 449 450))
+                                   '((:unknown 2) (:unknown 0) (:unknown 4) (:unknown 0) (:unknown 8) (:unknown 0) (:unknown 16) (:unknown 0) (:grounded 17)))
+                      (setf lacks t nd::*view-read-limit* 32) (clrhash (nd::node-view-read-passes node))
+                      (check-equal "within the limit a day's asking costs a pass an hour at most"
+                                   (<= 24 (loop for time from 1000 below 87400 by 10 count (plusp (second (at time)))) 32) t))
+            (setf (fdefinition 'nd::verify-received-proof) verify))))
       (check-equal "a stranger's entry makes nobody read anything" (judge stranger) '(:unknown t nil)))
     (check-equal "half a read under another judgement is none of either"
                  (multiple-value-list (nd::with-whole-reads (nd::with-whole-reads (setf nd::*cut-read* t) t) t))
