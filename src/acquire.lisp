@@ -690,7 +690,7 @@
       (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
       (when own-only (setf jsons (fr::recorded-payments history aseq))))
     (loop for json in jsons for i from 0
-          do (let* ((proof (ignore-errors (fr:json->proof (w:parse-json json))))
+          do (let* ((proof (ignore-errors (fr:json->proof (w:parse-json-strict json))))
                     (txid (and proof (offer-proof-p proof) (ignore-errors (hex->bytes (fr::e proof :txid))))) (vout (and txid (fr::e proof :vout))))
                (when (and txid (string-equal (getf proof :ledger-id) id) (not (member (cons txid vout) seen :test #'equalp))
                           (not (fr::onchain-credited-p history through txid vout)))

@@ -20,6 +20,9 @@
       (incf pos (length v)))))
 
 (defun hex->bytes (hex)
+  "The bytes HEX spells.  Signals for an odd digit or anything else that is not hex, as the reference does:
+   read leniently, a signature with a digit too many verified here and not there."
+  (unless (and (evenp (length hex)) (every (lambda (c) (and (char< c (code-char 128)) (digit-char-p c 16))) hex)) (error "not hex: ~s" hex))
   (let ((out (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))
     (dotimes (i (length out) out)
       (setf (aref out i) (parse-integer hex :start (* 2 i) :end (+ 2 (* 2 i)) :radix 16)))))

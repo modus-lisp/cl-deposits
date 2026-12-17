@@ -1099,7 +1099,7 @@
    descriptor hashing to its deposit_id, signed by the operator it names and by a member of LEDGER's
    quorum.  One that carries no operator's signature is read, as recorded forks hold some, and adds
    nothing: what is owed is judged by VERIFY-UNCREDITED-ONCHAIN."
-  (let ((proof (json->proof (w:parse-json (bytes->ascii bytes)))))
+  (let ((proof (json->proof (w:parse-json-strict (bytes->ascii bytes)))))
     (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (not (e proof :source-qb-update)) (e proof :offer-id))
       (error "not an UncreditedOnchainPayment with offer evidence"))
     (unless (equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))) (error "the proof is against another ledger"))
@@ -1160,7 +1160,7 @@
   (let ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
         (aseq (up:update-seq acquire-update)))
     (if (getf evidence :uncredited-proof)
-        (let* ((proof (json->proof (w:parse-json (getf evidence :uncredited-proof))))
+        (let* ((proof (json->proof (w:parse-json-strict (getf evidence :uncredited-proof))))
                (txid (hex->bytes (e proof :txid))) (vout (e proof :vout)) (sats (e proof :amount-sats)))
           (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (e proof :offer-id)
                        (string-equal (getf proof :ledger-id) (bytes->hex (up:update-ledger-id acquire-update))))
@@ -1346,7 +1346,6 @@
 ;;; JSON (the reference's serde shapes: externally tagged enums, hex for [u8;32])
 
 (defun kebab->snake (k) (substitute #\_ #\- (string-downcase (symbol-name k))))
-(defun snake->kebab (s) (intern (string-upcase (substitute #\- #\_ s)) :keyword))
 
 (defun proof->json (proof)
   (let ((ev (w:json-object)))
@@ -1370,27 +1369,61 @@
         (:stale-cosignature "StaleCosign") (:non-conforming-update "NonConformingUpdate")
         (t (cdr (assoc type +type-names+)))))
 
-(defparameter +hex-fields+ '(:spend-block-hash :lapse-block-hash :anchor-block-hash :confirmed-at-block-hash :claim-block-hash :deposit-id))
+(defparameter +proof-forms+
+  '((:uncredited-onchain-payment "UncreditedOnchain"
+     (:offer-id :text) (:deposit-id :text "") (:descriptor :text "") (:funding-address :text) (:accused-operator-pubkey :text) (:deadline-block :u32)
+     (:cosigner-pubkey :text) (:cosigner-ledger-hash :text) (:cosign-signature :text) (:txid :text) (:vout :u32) (:amount-sats :u64)
+     (:confirmed-at-block-hash :bytes32) (:required-confirmations :u32) (:proof-sequence :u64) (:min-sats :u64 nil) (:max-sats :u64 nil) (:operator-signature :text nil))
+    (:uncredited-onchain-payment "UncreditedMigration"
+     (:source-notice-update :text) (:source-qb-update :text) (:confirmed-at-block-hash :bytes32) (:proof-update :text))
+    (:unhonoured-obligation "UnhonouredObligation"
+     (:source-notice-update :text "") (:source-qb-update :text "") (:uncredited-proof :text "") (:acquire-update :text) (:confiscation-tx :text) (:proof-update :text))
+    (:uncredited-lightning-payment "UncreditedLightning"
+     (:invoice :text) (:payment-hash :text) (:deposit-id :bytes16) (:amount-msat :u64) (:cosigner-pubkey :text) (:cosigner-ledger-hash :text)
+     (:cosign-signature :text) (:preimage :text) (:proof-sequence :u64) (:operator-signature :text nil))
+    (:stale-cosignature "StaleCosign"
+     (:stale-update-sequence :u64) (:stale-update-hash :text) (:declared-member-hash :text) (:member-later-sequence :u64) (:member-later-hash :text) (:member-ledger-id :text))
+    (:dispute-dereliction "DisputeDereliction"
+     (:original-proof :proof) (:original-fraud-hash :text) (:disclosure-update :text) (:quorum-begin-update :text) (:visibility-update :text) (:member-ledger-id :text)
+     (:member-active-sequence :u64) (:member-pubkey :text))
+    (:winner-collateral-deviation "WinnerCollateralDeviation" (:winner-armed-update-hex :text) (:claim-txid :text) (:claim-block-hash :bytes32))
+    (:quorum-expired "QuorumExpired" (:anchor-block-hash :bytes32) (:quorum-expiry :u32))
+    (:equivocation "Equivocation" (:sequence :u64) (:update-a-hex :text) (:update-b-hex :text))
+    (:non-conforming-cosignature "NonConformingCosignature" (:fault-ledger-id :text) (:fault-sequence :u64) (:governing-quorumbegin-seq :u64) (:fault-update-hex :text))
+    (:unauthorized-vault-spend "UnauthorizedVaultSpend"
+     (:spent-ledger-id :text) (:governing-quorumbegin-seq :u64) (:spend-tx-hex :text) (:spend-block-hash :bytes32) (:prevouts :texts)
+     (:challenge-update :text nil) (:lapse-block-hash :bytes32 nil))
+    (:non-conforming-update "NonConformingUpdate" (:fault-sequence :u64) (:fault-update-hex :text)))
+  "DEP-06 §Broadcast, JSON form: each type's variants, and their fields (KEY KIND), or (KEY KIND DEFAULT) where
+   the field may be absent: with a NIL default, null as well.")
+
+(defun read-field (kind v)
+  (flet ((bytes (n) (let ((b (cond ((stringp v) (hex->bytes v))
+                                   ;; the earlier form of a block hash: an array of byte values
+                                   ((and (= n 32) (vectorp v) (every (lambda (x) (typep x '(unsigned-byte 8))) v)) (coerce v 'octets)))))
+                      (if (and b (= (length b) n)) b (error "not ~a bytes" n))))
+         (of (type) (if (typep v type) v (error "~s is not of type ~s" v type))))
+    (ecase kind
+      (:text (of 'string)) (:u32 (of '(unsigned-byte 32))) (:u64 (of '(unsigned-byte 64))) (:bytes32 (bytes 32)) (:bytes16 (bytes 16)) (:proof (json->proof v))
+      (:texts (if (and v (typep v 'sequence) (not (stringp v)) (every #'stringp v)) v (error "not an array of strings"))))))
 
 (defun json->proof (j)
-  (let* ((type (car (rassoc (w:jget j "proof_type") +type-names+ :test #'string=)))
-         (evj (w:jget j "evidence"))
-         (variant (and (hash-table-p evj) (car (loop for k being the hash-keys of evj collect k))))
-         (fields (and variant (gethash variant evj)))
-         (ev '()))
-    (when (hash-table-p fields)
-      (loop for k being the hash-keys of fields using (hash-value v)
-            do (let ((kk (snake->kebab k)))
-                 ;; optional, and null is absent; FALSE, which parses as NIL, is not (the reference refuses the proof)
-                 (when (and (null v) (member kk '(:min-sats :max-sats :operator-signature))) (error "~a is false" k))
-                 (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))
-                 (setf ev (append ev (list kk (cond ((eq kk :original-proof) (json->proof v))
-                                                     ((and (member kk +hex-fields+) (stringp v)) (hex->bytes v))
-                                                     ;; the earlier JSON form: an array of byte values
-                                                     ((and (member kk +hex-fields+) (vectorp v) (every #'integerp v))
-                                                      (coerce v '(vector (unsigned-byte 8))))
-                                                     (t v)))))))))
-    (list :type type :accused (w:jget j "accused") :ledger-id (w:jget j "ledger_id") :evidence ev)))
+  "The proof the object J (W:PARSE-JSON-STRICT's) is.  Signals for anything but the one form DEP-06 gives its
+   type, so that no two readers take it for different proofs; a field the form does not name is ignored."
+  (let* ((text (lambda (k) (let ((v (w:jget j k))) (if (stringp v) v (error "no ~a" k)))))
+         (type (or (car (rassoc (funcall text "proof_type") +type-names+ :test #'string=)) (error "no such proof type")))
+         (evidence (w:jget j "evidence")) (ev '()))
+    (unless (and (hash-table-p evidence) (= (hash-table-count evidence) 1)) (error "the evidence is not one variant"))
+    (let* ((variant (loop for k being the hash-keys of evidence return k)) (fields (gethash variant evidence))
+           (form (or (find-if (lambda (f) (and (eq (first f) type) (string= (second f) variant))) +proof-forms+) (error "~a is no evidence of ~a" variant type))))
+      (unless (hash-table-p fields) (error "the evidence is not an object"))
+      (loop for (key kind . default) in (cddr form)
+            do (multiple-value-bind (v there) (gethash (kebab->snake key) fields)
+                 (cond ((and default (null (first default)) (or (not there) (eq v 'null))))
+                       ((and default (not there)) (setf ev (list* (first default) key ev)))
+                       (there (setf ev (list* (read-field kind v) key ev)))
+                       (t (error "no ~a" key))))))
+    (list :type type :accused (funcall text "accused") :ledger-id (funcall text "ledger_id") :evidence (nreverse ev))))
 
 (defun requires-embedding-p (type)
   "DEP-06 (Embedding): whether a broadcast of TYPE must say where its proof's hash was embedded.  None

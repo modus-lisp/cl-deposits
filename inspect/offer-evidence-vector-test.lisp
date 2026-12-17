@@ -56,6 +56,19 @@
                (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature"))))))
     (check-equal "every case" n 3)))
 
+;; What two readers take for two proofs is none.  The evidence of an ObligationRecord is read by the fold,
+;; so there it would be two ledgers.
+(with-gate ("DEP-06 JSON form: a text is one proof, or none: the shared vector")
+  (let ((v (w:parse-json (uiop:read-file-string (vector-path "proof_reading.json")))))
+    (loop for c across (w:jget v "proofs")
+          do (check-equal (w:jget c "name") (handler-case (u:bytes->hex (fr:proof-hash (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))))) (error (e) (princ-to-string e)))
+                          (w:jget c "hash")))
+    (loop for c across (w:jget v "refused")
+          do (check (w:jget c "name") (handler-case (progn (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))) nil) (error () t))))
+    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(12 28)))
+  (check-signals "hex with a digit too many is none" error (u:hex->bytes "abc"))
+  (check-signals "nor hex with a sign" error (u:hex->bytes "+1")))
+
 ;; History: the offers that convicted before operators signed are evidence still, and no other is.
 (with-gate ("DEP-06 §Recorded offers: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "recorded_offers.json")))) (offers (coerce (w:jget v "offers") 'list)))

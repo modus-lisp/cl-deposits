@@ -7379,7 +7379,7 @@
   "DEP-03 §Grounded arms: the broadcast a punitive DisputeEnter carries as its grounds: the one being
    handled when its proof has FRAUD-PROOF-HASH, else FRAUD-PROOF (a proof we built) as we publish it."
   (or (and *received-broadcast* fraud-proof-hash
-           (ignore-errors (equalp (fr:proof-hash (fr:json->broadcast (w:parse-json *received-broadcast*))) fraud-proof-hash))
+           (ignore-errors (equalp (fr:proof-hash (fr:json->broadcast (w:parse-json-strict *received-broadcast*))) fraud-proof-hash))
            *received-broadcast*)
       (and fraud-proof (w:json (fr:broadcast->json fraud-proof)))))
 
@@ -7646,7 +7646,7 @@
     (when base
       (dolist (e (ignore-errors (bus:bus-fetch (node-bus node) (flt:make-filter :kinds (list w:+kind-fraud-proof+)
                                                                                 :tags (list (cons "d" (list (subseq id 0 16))))))))
-        (ignore-errors (note-obligation-proof node base (fr:json->broadcast (w:parse-json (ev:event-content e)))))))
+        (ignore-errors (note-obligation-proof node base (fr:json->broadcast (w:parse-json-strict (ev:event-content e)))))))
     (dolist (json (gethash id (node-obligation-proofs node)))
       (handler-case
           (progn (commit-update node fork (new-update node fork (list :type :obligation-record :uncredited-proof (ascii->bytes json))))
@@ -7675,7 +7675,7 @@
    restart forgets it).  While our chain cannot show it we do not arm: a fork armed without the
    record never pays the debt it was entered for."
   (let* ((u (record-latest fork :dispute-enter)) (json (and u (op:field (op:update-op u) :fraud-proof)))
-         (proof (and json (ignore-errors (fr:json->broadcast (w:parse-json json)))))
+         (proof (and json (ignore-errors (fr:json->broadcast (w:parse-json-strict json)))))
          (base (find-record node (record-id-hex fork))))
     (when (and proof base (offer-proof-p proof))
       (multiple-value-bind (kept unknown) (note-obligation-proof node base proof)
@@ -8399,7 +8399,7 @@
                (values :expiry "a quorum_expired dispute entered past the quorum_expiry")
                (values :ungrounded (format nil "a quorum_expired dispute entered at ~a, not past the quorum_expiry ~a" enter-height governing-expiry))))
           ((null body) (values :ungrounded "a punitive DisputeEnter that carries no fraud_proof"))
-          (t (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json body)))))
+          (t (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json-strict body)))))
                (cond ((null proof) (values :ungrounded "its fraud_proof does not parse"))
                      ((not (and hash (equalp (fr:proof-hash proof) hash)))
                       (values :ungrounded "its fraud_proof does not hash to its fraud_proof_hash"))
@@ -8501,7 +8501,7 @@
           (when (and u (op:field o :fraud-proof)
                      (or (not (lg:ruleset-rule-p ruleset :grounded-arms))
                          (eq (ignore-errors (arm-grounds view id-hex fork)) :grounded)))
-            (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))
+            (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json-strict (op:field o :fraud-proof))))))
               (when proof (setf keys (append (fr:proof-accused-keys proof) keys))))))))))
 
 (defun lottery-voters (node id-hex)
@@ -8803,7 +8803,7 @@
               (when (and o (op:field o :uncredited-proof)
                          (< (up:update-seq u) (sixth p)))
                 (unless hist (setf hist (reverse (record-history base))))   ; only when a proof needs judging
-                (let* ((proof (ignore-errors (fr:json->proof (w:parse-json (bytes->ascii (op:field o :uncredited-proof))))))
+                (let* ((proof (ignore-errors (fr:json->proof (w:parse-json-strict (bytes->ascii (op:field o :uncredited-proof))))))
                        (txid (and proof (ignore-errors (hex->bytes (fr::e proof :txid)))))
                        (vout (and proof (fr::e proof :vout))))
                   (when (and txid (not (member (cons txid vout) paid :test #'equalp))
@@ -10506,7 +10506,7 @@
   (let ((me (k:public-hex (node-keypair node))))
     (some (lambda (e)
             (and (string= (ev:event-pubkey e) me)
-                 (let ((p (ignore-errors (fr:json->broadcast (w:parse-json (ev:event-content e))))))
+                 (let ((p (ignore-errors (fr:json->broadcast (w:parse-json-strict (ev:event-content e))))))
                    (and p (eq (getf p :type) :quorum-expired) (equal (getf p :ledger-id) id-hex)
                         (eql (getf (getf p :evidence) :quorum-expiry) expiry)))))
           (ignore-errors (bus:bus-fetch (node-bus node)
@@ -11979,7 +11979,7 @@
   ;; operating its own ledgers.  DEP-19 §6 makes that provable dereliction; the harness
   ;; redteam/attack-dereliction.sh drives it (docs/REDTEAM.md).
   (when (getf (node-adversary node) :ignore-fraud) (return-from handle-fraud nil))
-  (let ((proof (fr:json->broadcast (w:parse-json (ev:event-content event))))
+  (let ((proof (fr:json->broadcast (w:parse-json-strict (ev:event-content event))))
         (*received-broadcast* (ev:event-content event)))
     (dispatch-fraud node proof)))
 

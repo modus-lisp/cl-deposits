@@ -18,7 +18,7 @@
            #:event-member #:event-d-tag
            #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag
            #:request-event #:response-event #:advertisement-event
-           #:event-action #:event-ledger-id #:event-request-id #:parse-json #:json
+           #:event-action #:event-ledger-id #:event-request-id #:parse-json #:parse-json-strict #:json
            #:jget #:json-object #:affected-deposit-ids #:hex-of #:even-y-privkey))
 (in-package #:cl-deposits.wire)
 
@@ -79,6 +79,19 @@ string is the key file's content)."
 
 (defun json (object) (js:stringify object))
 (defun parse-json (string) (js:parse string))
+(defun parse-json-strict (string)
+  "PARSE-JSON of what is judged: signals when an object names a key twice, which one reader would take the
+   first of and another the last."
+  (labels ((table (v)
+             (cond ((eq v :false) nil)
+                   ((listp v) (let ((h (make-hash-table :test #'equal)))
+                                (loop for (k . x) in v
+                                      do (when (nth-value 1 (gethash k h)) (error "the key ~s is there twice" k))
+                                         (setf (gethash k h) (table x)))
+                                h))
+                   ((and (vectorp v) (not (stringp v))) (map 'vector #'table v))
+                   (t v))))
+    (table (js:parse string :object-type :alist :false :false))))
 (defun jget (object &rest keys)
   "The value at KEYS, NIL when absent.  JSON null (CL:NULL from the parser) also reads
    as NIL: the reference sends optional fields as null (splice_in_outpoint), and a
