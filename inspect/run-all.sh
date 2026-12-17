@@ -49,6 +49,7 @@ lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
+lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate second-dispute inspect/second-dispute-test.lisp
 lisp_gate acquire-author inspect/acquire-author-test.lisp
 lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
