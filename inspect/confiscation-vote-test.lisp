@@ -23,7 +23,7 @@
                              :tx-fn (lambda (txid) (let ((e (assoc txid txs :test #'equalp))) (and e (values (second e) (1+ (- tip (third e)))))))
                              :pledge-fn (lambda (txid vout from) (declare (ignore from))
                                           (multiple-value-bind (o h) (funcall out txid vout)
-                                            (and o (list :created h :value-sats (btx:txout-value o) :spend :unspent))))))
+                                            (and o (list :created h :value-sats (btx:txout-value o) :script (btx:txout-script o) :spend :unspent))))))
          (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
          (view (nd::dispute-view node id ups)))
     (loop for k being the hash-keys of (nd::node-ledgers view) using (hash-value r) do (setf (gethash k (nd::node-ledgers node)) r))

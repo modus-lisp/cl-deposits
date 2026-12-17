@@ -59,6 +59,11 @@ test integer (or already such a buffer, returned as is).  Tests only."
   (if ok (format t "~&    ok    ~a~%" label) (%fail label (or detail "assertion failed")))
   ok)
 
+(defun members-coin-spk (txid)
+  "The P2TR address of the test member whose coin TXID is: the tests name a member's coin the hash of its key."
+  (loop for d from 1 to 9 for key = (up:compressed-pubkey (w:even-y-privkey (tk (parse-integer (make-string 20 :initial-element (digit-char d))))))
+        when (equalp txid (u:sha256 key)) return (lot:key-path-spk (up:x-only key))))
+
 (defun check-equal (label actual expected)
   (check label (equalp actual expected) (format nil "expected ~s, got ~s" expected actual)))
 

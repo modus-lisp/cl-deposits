@@ -9,7 +9,7 @@
 (setf nd::*drive-dispute-on-enter* nil)
 
 (let* ((*height* 1000) (bus (bus:make-mock-bus)) (hf (lambda () *height*))
-       (pf (lambda (txid vout from) (declare (ignore txid vout from)) (list :created 1 :value-sats 10000000 :spend :unspent)))
+       (pf (lambda (txid vout from) (declare (ignore vout from)) (list :created 1 :value-sats 10000000 :script (members-coin-spk txid) :spend :unspent)))
        (mk (lambda (k) (nd:make-node :priv (tk k) :bus bus :height-fn hf :pledge-fn pf)))
        (a (funcall mk 11111111111111111111)) (b (funcall mk 22222222222222222222))
        (c (funcall mk 33333333333333333333)) (d (funcall mk 44444444444444444444)) (ms (list b c d))
