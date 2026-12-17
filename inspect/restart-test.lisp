@@ -433,7 +433,7 @@
                     (dolist (f (nd::forks-of n id))
                       (dolist (u (nd::fork-own-updates f :dispute-enter))
                         (when (op:field (op:update-op u) :fraud-proof)
-                          (setf (gethash (up:chain-hash u) (nd::node-grounds-verdicts n)) (cons :grounded "taken as grounded")))))
+                          (setf (gethash (up:chain-hash u) (nd::node-grounds-verdicts n)) (list :grounded "taken as grounded")))))
                     n))
                 (judged (n)
                   (list (sort (mapcar (lambda (f) (u:bytes->hex (nd::record-fork-operator f))) (nd::dispute-forks n id)) #'string<)

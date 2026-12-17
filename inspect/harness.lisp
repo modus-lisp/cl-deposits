@@ -15,6 +15,9 @@
 
 ;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
 (setf nd::*require-chain-view* nil)
+;; Their nodes say they are on signet, over chains a few blocks long: a payment is credited at one
+;; confirmation, but in inspect/deposit-depth-test.lisp, which is about the networks' own depths.
+(setf nd::*deposit-depth* 1)
 
 ;; A fresh image's RANDOM repeats, so two suites running at once named the same scratch directory and
 ;; one deleted the other's (2026-12-16: "cannot open /tmp/cld-scan-test-404711915/fake-cli.sh").
