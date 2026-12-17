@@ -513,3 +513,100 @@ before keep the old tiers until they rotate.
 **Not checked.** The options, and the theft by outsiders, are computed from the leaves, not run; only today's tiers were run with whole
 nodes, for three members. Whether a ledger may be refused a rotation because it has too few members, or must
 be let past its expiry on the old ruleset, is part of the ruling.
+
+## 17. The winner holds the money alone (found 2026-12-17; open; nothing built)
+
+**The fault.** A lottery's claim pays the winner's own key, and the winner then moves it into a new quorum's
+vault. Nothing makes it. It can spend the output anywhere: the ledger then has no vault, its depositors lose
+everything, and no proof accuses the winner, whose claim was as declared. Run in deposits-rust
+(`a_winner_that_spends_its_claim_elsewhere_leaves_the_ledger_without_a_vault`); cl builds the same claim. Each
+member that arms gets this chance in each dispute. A punitive lottery holds the whole vault, a respectful one
+what is owed.
+
+Holding the first vault to what the claim should have paid (question 36) does not touch it. That binds a
+winner that still wants a quorum.
+
+**What can be done before v10, with nobody's script changed**
+
+| Idea | Does it work? |
+|---|---|
+| A deadline between claim and rotation | No. A judge could name one that missed it, but not stop it. An honest winner that finds no members misses it too |
+| Keep the winner's pledge at stake until it has rotated | No. The pledge is an ordinary coin at the winner's key. If the claim did not spend it, the winner could spend it just as well. To hold it, it has to sit in a script that others can spend, which is a new output and a new rule for who may arm |
+| A voter's signature on every claim | Not now. The leaf for a lottery in which everyone revealed asks for none, and the judge rebuilds that script byte for byte |
+| A new punitive proof (option A) | In part. It takes nothing back, and costs the thief what it has on other ledgers |
+
+So until v10 **every dispute ends by trusting its winner**, and the release notes have to say it. Proposed:
+"When a quorum takes a ledger from its operator, one of its members, drawn by lot, holds the money alone until
+it has set up a new vault. The protocol does not stop that member from keeping it. Until the new vault is
+recorded, a wallet should show the ledger as unsecured and not pay into it. Choose an operator by who its
+members are."
+
+**Option A: a proof that the claim's output went somewhere else**
+
+1. Anybody who sees the output spent publishes a spend challenge, as for a vault (DEP-06 §Spend challenge).
+2. The winner answers with the vault its spend paid: the members, the expiry and the ledger hash that rebuild
+   the script, and the signed consent of each member. It has the usual time.
+3. The spend is excused iff output 0 of the spend pays that script, whole but for the fee, and its members keep
+   DEP-06 "Whom it seats" (strangers alone never reach its threshold). Otherwise the lapse is a punitive proof
+   against the winner's key, on every ledger it operates or sits on.
+
+| Case | What happens |
+|---|---|
+| The output is not spent | Nothing. The money is still there, and an honest winner may be looking for members |
+| A vault of made-up members | Not excused: at least one former member's consent is needed, and two if decision 30 allows only one stranger |
+| The old quorum is gone | The proof stands without it: the chain and the missing answer are all it needs |
+| An honest winner | Must keep the consents and answer a challenge. It loses its other ledgers if it is down for the whole answer time |
+
+It deters a winner only where its other ledgers hold more collateral than the claim is worth. The winner
+decides after it has won, so the odds of winning do not count. That would mean members with more at stake each
+than the vault holds. The depositors get nothing back. It is additive: a new proof type, which older nodes ignore.
+
+**Option B (recommended, v10): the old quorum signs the claim**
+
+Bitcoin cannot make an output pay a given script, so someone has to check before signing. The old quorum's
+members without the accused (the lottery's recovery voters) already do that for a lottery in which not everyone
+revealed. In v10 every claim needs it:
+
+1. The winner is known from the reveals. It gathers consents for its new quorum *before* it claims.
+2. It sends the voters its claim: input 0 the lottery, input 1 its pledge, output 0 the **new quorum's vault**.
+   No output is ever under its key alone, and the rotation is the claim.
+3. A majority of the voters sign if that vault is one they would cosign a `QuorumBegin` for: the members, and the
+   amount of question 36.
+4. The winner broadcasts, signs its `DisputeAcquire` and, once the vault has confirmed, the `QuorumBegin`.
+
+| Case | What happens |
+|---|---|
+| The winner wants to keep the money | The voters do not sign. It has no other way to the output until 5 |
+| 5. The old quorum is gone, or won't answer | A second leaf: the winner alone, 1008 blocks after the lottery confirmed. Without it, dead voters would lock the money. From there it is trusted, as today |
+| A majority of the voters refuses an honest winner, to draw again | It must not pay. Today a majority may re-arm an unclaimed lottery after 144 blocks. Where everybody revealed, that must not be allowed before the winner's own leaf has been open for a while, so 1152 or later. The script can't tell, so it is a judge's rule: an earlier re-arm spend convicts its signers |
+| The winner does not claim at all | The others re-arm it, but from 1152 and not from 144 |
+| A majority of the voters and the winner agree to steal | They can, as they can spend the vault today. All who signed are known and can be proven against |
+
+*What an honest winner loses:* time. It needs its new members and a majority of the old ones before it can
+claim, and where the old ones are silent it waits seven days. Its claim's fee is fixed when they sign, so a
+higher one needs new signatures.
+
+*What it needs:* a new lottery script, so a new ruleset. It holds for confiscations of vaults begun under that
+ruleset. The vault's own script does not change for it, and no covenant is needed. Judges need the new script,
+the re-arm schedule above and the shape of the claim.
+
+*With ruling 29 (the tiers, entry 16):* option B is only as good as the old majority. Where one signature is
+enough to confiscate, the others are usually gone, and the winner gets the second leaf. Under option 3 of entry
+16 the members' majority acts from + 144, which is when option B holds. A thief that confiscates alone at + 4032
+also waits 1008 blocks more. *With entry 15:* the announced set decides who may win, this decides what the winner
+may do.
+
+A variant: the claim pays an interim output that the winner spends only with the old majority, and the old
+majority alone after a wait. The winner can then claim before it has found members. But nothing makes the
+claim pay that output either, so it needs the same signature, and one transaction more.
+
+| | A: proof | B: signed claim |
+|---|---|---|
+| Stops the theft | no | yes, while a majority of the old quorum answers |
+| Depositors get their money | no | yes |
+| The old quorum is gone | still proven | trusts the winner after 1008 blocks |
+| Ledgers that exist | all, once nodes know the proof | after their next rotation into v10 |
+
+**Not checked:** all of this is from the spec and the code. The heights 1008 and 1152 are proposals. Whether a
+lottery script with a majority leaf beside every claim leaf stays small enough for seven armers has not been
+counted.
