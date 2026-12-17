@@ -604,10 +604,11 @@ Only B1 changes the third row, and it alone decides where the money goes.
 - It can take the lottery output today. If one of its own armers withholds its reveal, the claim needs its
   attestation. It refuses, and 144 blocks after the confiscation its own signatures spend the output, to anywhere.
   If that spend is not the next round, it convicts them. If it is, it is a lawful redraw.
-- B1 makes that cheaper, but not by much. Today the one that withholds can be the last to reveal: it sees that it
-  has lost, and gives up a draw that was worth nothing to it. What it pays is its share, where the confiscation
-  pays shares. Under B1 they all reveal and pay nothing, and nobody has to be last. The time is the same, 144
-  blocks a round. They may repeat it until one of them wins, then as today, and no proof accuses them.
+- B1 makes that no cheaper, only easier. Today the one that withholds can be the last to reveal: it sees that it
+  has lost, and gives up a draw that was worth nothing to it. DEP-06 §Arm-and-reveal forfeiture has it lose a
+  share for that, but neither implementation's confiscation pays shares, so there is none to lose. Under B1 they
+  all reveal, and nobody has to be last. The time is the same, 144 blocks a round. They may repeat it until one
+  of them wins, then as today, and no proof accuses them.
 - It is not quite "a majority can spend the vault anyway". The lottery counts the members without the accused:
   two of three. The vault asks for three of four until + 720, so two members need the operator's key as well.
 
