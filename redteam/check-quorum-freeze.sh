@@ -10,11 +10,11 @@
 #   cl        five cl members.  The winner leaves four, so its new quorum is three of them.
 #   rust      four cl members and the reference node R.  The cl members withhold their reveals, so R is
 #             the only one that can claim: a Rust winner, its rotation cosigned by cl members.
-#   cl-rust   three cl members and the reference node R, which keeps its default 720-block grace and so
-#             enters no first-round dispute: a cl winner that leaves two cl members and R, and needs
-#             all three.  It must seat R (asked at R's own ledger, where a reference member answers).
-#   rust-cl   three cl members and R; as `rust`, with no member to spare: a Rust winner that needs
-#             every one of its three cl former members.
+#   cl-rust   four cl members and the reference node R (a quorum is 3, 5 or 7), which keeps its default
+#             720-block grace and so enters no first-round dispute.  Once a cl member has won, one other
+#             cl member is stopped: the winner is left two cl members and R, and needs all three.  It must seat R (asked at R's own ledger, where a reference member answers).
+#   rust-cl   four cl members and R; as `rust`, and once R has won one cl member is stopped: no member
+#             to spare, a Rust winner that needs every one of the three cl former members left.
 #   outsider  three cl members.  The winner leaves two, so it needs one operator from outside, with
 #             collateral on chain (DEP-06 §Phase 4 "Whom it seats"): OUT, whose own ledger is formed first.
 #   residue   five cl members, and an operator that cheats before it walks away: it never credits a wallet's
@@ -49,13 +49,15 @@ case $MODE in
   cl|residue) pick OP M1 M2 M3 M4 M5; CL=($M1 $M2 $M3 $M4 $M5); ALL=("${CL[@]}");;
   rust)     pick OP M1 M2 M3 M4;    CL=($M1 $M2 $M3 $M4);     ALL=("${CL[@]}" "$R");;
   outsider) pick OP M1 M2 M3 OUT;   CL=($M1 $M2 $M3);         ALL=("${CL[@]}");;
-  cl-rust|rust-cl) pick OP M1 M2 M3; CL=($M1 $M2 $M3);        ALL=("${CL[@]}" "$R");;
+  cl-rust|rust-cl) pick OP M1 M2 M3 M4; CL=($M1 $M2 $M3 $M4); ALL=("${CL[@]}" "$R");;
   *) echo "usage: $0 [cl|rust|outsider|residue|cl-rust|rust-cl]" >&2; exit 2;;
 esac
 RWIN=""; case $MODE in rust|rust-cl) RWIN=1;; esac   # the modes about a Rust winner
 SEATED=""                                            # a key the new quorum must seat
 RLOG="$CLD_ROOT/$R/node.log"
+SPARE=""                                             # the cl member stopped after the win (cl-rust, rust-cl)
 cleanup() {
+  [ -z "$SPARE" ] || cld_running $SPARE || start_cld $SPARE >/dev/null 2>&1
   cld_running $OP || start_cld $OP >/dev/null 2>&1
   if [ $MODE = residue ]; then cld_ctl $OP "(:adversary :set :withhold-credit nil)" >/dev/null 2>&1; fi
   [ -n "$RWIN" ] || return 0
@@ -151,6 +153,10 @@ done
 [ -n "$RWIN" ] && [ "$WIN" != "$R" ] && invalid "$WIN won the lottery, not $R: this mode is about a Rust winner"
 [ $MODE = cl-rust ] && [ "$WIN" = "$R" ] && invalid "$R won the lottery: this mode is about a cl winner that needs it"
 WK=$(pubkey_of $WIN)
+case $MODE in cl-rust|rust-cl)   # now, before the winner's claim confirms and it asks anyone
+  for n in "${CL[@]}"; do [ "$n" = "$WIN" ] || SPARE=$n; done; stop_cld $SPARE; echo "== $SPARE stopped: $WIN is left exactly three former members"
+  left=(); for n in "${CL[@]}"; do [ "$n" = "$SPARE" ] || left+=("$n"); done; CL=("${left[@]}"); ALL=("${left[@]}" "$R");;
+esac
 [ $MODE = residue ] && { echo "== killing $WIN, which has just won"; stop_cld $WIN; start_cld $WIN >/dev/null || invalid "$WIN did not restart"; }
 # the residue is due half of OWED after a QuorumBegin as late as it may be (DEP-06 §Residue)
 LAST=$((WON_AT + OWED + 6)); [ $MODE = residue ] && LAST=$((LAST + (OWED + 1) / 2))
