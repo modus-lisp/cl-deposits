@@ -197,6 +197,36 @@
               (setf (lg:ledger-dormancy-accept (nd:record-ledger fork)) nil)
               (sb-int:unencapsulate 'nd::migration-source-updates 'test) (sb-int:unencapsulate 'lg:migration-evidence 'test))))))))
 
+;; A relay that answers with its newest few, as relays do.
+(defclass capped-bus (bus:mock-bus) ((cap :initform 10 :reader cap)))
+(defmethod bus:bus-fetch ((b capped-bus) filter)
+  (let ((all (stable-sort (copy-list (call-next-method)) #'< :key #'cl-nostr.event:event-created-at))) (last all (cap b))))
+
+(with-gate ("false proofs crowd a true one out of nobody's reach")
+  (multiple-value-bind (w a ms la) (offer-world "crowd")
+    (let ((owed (owe w 3000 "a1")) (m (first ms)) (now (get-universal-time)) (nd::*parked-proofs-per-ledger* 4))
+      (mine w 80)
+      (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+      (let* ((p (apply #'offer-proof w owed))
+             ;; what anybody can make of it: the same offer, truly signed, and payments that never were
+             (false (loop for i from 1 to 24 collect (let ((c (copy-tree p))) (setf (getf (getf c :evidence) :txid) (format nil "~64,'0x" i)) c)))
+             (relay (make-instance 'capped-bus)) (parked (lambda () (gethash (w-id w) (nd::node-parked-proofs m)))))
+        (setf (bus:mock-bus-events relay)     ; newest first; the true one is the oldest
+              (reverse (loop for x in (cons p false) for at from 1800000000
+                             collect (cl-nostr.event:build-event (nd::node-keypair m) w:+kind-fraud-proof+ (w:json (fr:broadcast->json x))
+                                                                 :tags (list (list "d" (subseq (w-id w) 0 16))) :created-at at))))
+        (check-equal "one answer of the relay does not hold it" (length (bus:bus-fetch relay (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) 10)
+        (setf (nd::node-bus m) relay)
+        (check-equal "read to the end, it is there" (length (nd::fraud-events-of m (w-id w))) 25)
+        (let ((*chain-read* nil))
+          (dolist (f (subseq false 0 4)) (nd::dispatch-fraud m f))
+          (nd::dispatch-fraud m p)
+          (check-equal "the set is full of false ones" (length (funcall parked)) 4)
+          (check "and the true one is not in it" (notany (lambda (e) (equalp (fr:proof-hash (getf e :proof)) (fr:proof-hash p))) (funcall parked))))
+        (nd::rejudge-parked-proofs m (+ now 90))
+        (loop repeat 600 until (zerop (hash-table-count (nd::node-proof-catch-ups m))) do (sleep 0.05))
+        (check "the chain back, it is read again, and the member disputes" (fork-of-ours w m))))))
+
 (with-gate ("a proof our chain cannot judge yet is kept, and judged again")
   (multiple-value-bind (w a ms la) (offer-world "silent")
     (let ((owed (owe w 3000 "a1")) (m (first ms)) (now (get-universal-time)))

@@ -5,7 +5,7 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:mock-bus #:make-mock-bus
+  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:bus-fetch-all #:*fetch-timeout* #:bus-unsubscribe #:mock-bus #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
 
@@ -16,6 +16,22 @@
 (defgeneric bus-fetch (bus filter)
   (:documentation "Stored events matching FILTER, oldest first; second value :CUT when time ran out
    before every relay had finished, so that what is returned may be a part, or nothing, of what is there."))
+(defun bus-fetch-all (bus pages &rest filter)
+  "BUS-FETCH of every stored event matching FILTER, flt:make-filter's arguments: a relay answers one request
+   with its newest few hundred, and whoever publishes more than that of a kind anyone may publish hides the
+   rest.  At most PAGES requests; :CUT when that, or time, ended it."
+  (let ((seen (make-hash-table :test #'equal)) (all '()) (until nil) (cut nil))
+    (dotimes (i pages (setf cut :cut))
+      (multiple-value-bind (events short) (bus-fetch bus (apply #'flt:make-filter (append (and until (list :until until)) filter)))
+        (when short (setf cut :cut))
+        (let ((fresh (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)))
+          (dolist (e fresh) (setf (gethash (ev:event-id e) seen) t))
+          (setf all (append fresh all))
+          (when (null events) (return))
+          ;; a page of nothing new lies within one second: step past it
+          (let ((oldest (reduce #'min events :key #'ev:event-created-at)))
+            (setf until (if fresh oldest (1- oldest)))))))
+    (values (stable-sort all #'< :key #'ev:event-created-at) cut)))
 (defgeneric bus-unsubscribe (bus fn) (:documentation "Stop delivering to the handler FN.")
   (:method ((bus t) fn) (declare (ignore fn)) nil))
 (defgeneric bus-async-p (bus)

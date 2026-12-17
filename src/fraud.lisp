@@ -721,6 +721,16 @@
     (let ((vs (loop for m in members for v = (gethash m declared) when v collect v)))
       (if vs (reduce #'max vs) +default-service-response-blocks+))))
 
+(defconstant +credit-margin-blocks+ 6
+  "Blocks an operator has at least to credit a payment once it is deep enough: as many as a
+   cosigner's tip may lag or lead the update it signs (DEP-02).")
+
+(defun credit-terms (terms depth)
+  "DEP-06 §The payment: the blocks after its confirming block that an offer's payment must be credited
+   within, on a ledger whose governing service_response_blocks is TERMS: those, but never fewer than
+   the DEPTH it is credited at and +CREDIT-MARGIN-BLOCKS+."
+  (max terms (+ depth +credit-margin-blocks+)))
+
 ;;; DEP-06 §The payment, §The cosigner.  An uncredited payment is the one fault whose evidence is not
 ;;; the accused's own signature, so whoever sends it may have made all of it up: the payment is read
 ;;; from our own chain, and its offer counts only when one of the accused's own quorum signed it.
@@ -1082,13 +1092,9 @@
                                       (hex->bytes (e proof :cosign-signature)))
         (error "invoice cosignature does not verify")))))
 
-(defconstant +least-lightning-terms+ 6
-  "DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is known,
-   whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).")
-
-(defconstant +least-anchor-terms+ 12
-  "The same where a Bitcoin anchor dates the payment: six blocks for the anchor to be as deep as any network
-   asks of a payment (DEP-10 §Depth; the evidence names no network, so the deepest), and six to credit it.")
+(defconstant +anchor-depth+ 6
+  "How deep an anchor must be: as deep as any network asks of a payment (DEP-10 §Depth), since nothing its
+   operator signed names the network.")
 
 (defparameter +anchor-tag+ (ascii->bytes "DEP6") "What an anchor output's data begins with: no vault spend's does.")
 (defun anchor-root (proof-hash path)
@@ -1121,7 +1127,7 @@
    payment.  The reference's payment_known_height."
   (let ((hash (proof-hash proof)))
     (if (e proof :anchor-txid)
-        (let ((txid (hex->bytes (e proof :anchor-txid))) (path (map 'list #'hex->bytes (e proof :anchor-path))) (window (max terms +least-anchor-terms+)))
+        (let ((txid (hex->bytes (e proof :anchor-txid))) (path (map 'list #'hex->bytes (e proof :anchor-path))) (window (credit-terms terms +anchor-depth+)))
           (unless (and (= (length txid) 32) (e proof :anchor-vout) (e proof :anchor-block-hash) (<= (length path) 32) (every (lambda (s) (= (length s) 32)) path))
             (error "malformed anchor"))
           (multiple-value-bind (height spk) (chain-payment output-in-block txid (e proof :anchor-vout) (e proof :anchor-block-hash) (- (up:update-block-height pu) window))
@@ -1135,14 +1141,14 @@
                                            (:delivery-embed (equalp (op:field o :request-hash) hash))))
                                collect (up:update-block-height u))))
           (unless heights (error "the proof's hash is in no earlier update of the accused's: nothing dates the payment"))
-          (values (reduce #'min heights) (max terms +least-lightning-terms+))))))
+          (values (reduce #'min heights) (credit-terms terms 0))))))
 
 (defun verify-uncredited-lightning (proof history &optional (output-in-block #'no-chain-view))
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
    hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
    ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
    sign with, and a member an invoice its operator never made); the accused signed PROOF-SEQUENCE, at
-   least the ledger's service_response_blocks, and +LEAST-LIGHTNING-TERMS+, above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
+   least CREDIT-TERMS of the ledger's service_response_blocks and no depth above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
    before it.  Who pays an invoice can cite any update before the credit: the dating is what makes an
    uncredited one out of it."
   (handler-case
