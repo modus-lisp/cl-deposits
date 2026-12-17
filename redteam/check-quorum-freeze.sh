@@ -67,7 +67,7 @@ cleanup() {
 }
 trap cleanup EXIT
 if [ -n "$RWIN" ]; then
-  # A reference member waits 720 blocks past an expiry before it disputes; here it must be in the first round.
+  # It must be in the first round, whatever wait it was started with (DEP-05: 144 blocks by default).
   stop_ref $R >/dev/null 2>&1; REF_EXTRA_ENV="DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=3" start_ref $R >/dev/null || invalid "$R did not restart"
   RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"
   RADDR=$(bcli deriveaddresses "$(bcli getdescriptorinfo "wpkh($RPUB)" | python3 -c 'import json,sys; print(json.load(sys.stdin)["descriptor"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0])')

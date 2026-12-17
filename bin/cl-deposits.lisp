@@ -46,6 +46,7 @@
                 :spender-fn (and cli (cl-deposits.daemon:bitcoin-cli-spender-fn cli))
                 :feerate-fn (and cli (cl-deposits.daemon:bitcoin-cli-feerate-fn cli))
                 :tx-confs-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-confs-fn cli))
+                :mempool-spend-fn (and cli (cl-deposits.daemon:bitcoin-cli-mempool-spend-fn cli))
                 :tx-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-fn cli))
                 :tx-height-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-height-fn cli))
                 :utxos-fn (and cli (cl-deposits.daemon:bitcoin-cli-utxos-fn cli))

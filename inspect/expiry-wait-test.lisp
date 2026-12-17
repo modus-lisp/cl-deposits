@@ -1,0 +1,188 @@
+;;;; inspect/expiry-wait-test.lisp — DEP-05 §"The wait before an expiry dispute" and DEP-03 §"When one
+;;;; signature is enough": how long members wait past an expiry, and the race at + 720 by whole nodes.
+;;;; The Rust side: deposits-node expiry_wait_tests.rs.
+
+(in-package #:cl-deposits.test)
+
+(defun %vector (name) (gethash "cases" (json-simple:parse (uiop:read-file-string (vector-path name)))))
+
+(with-gate ("the wait before an expiry dispute, against the shared vector")
+  (check-equal "144 unless it is set" nd:*expiry-grace-blocks* 144)
+  (loop for c across (%vector "expiry_dispute_wait.json")
+        for members = (loop for d across (gethash "declared_arm_blocks" c)
+                            collect (lg::make-quorum-member :dispute-arm-blocks (and (integerp d) d)))
+        for bound = (nd::expiry-dispute-bound lg:+current-ruleset+ members)
+        do (check-equal (gethash "name" c) bound (gethash "bound" c))
+           (check-equal (gethash "name" c) (min bound (gethash "setting" c)) (gethash "wait" c))))
+
+(with-gate ("when one signature is enough: the first rung, against the shared vector")
+  (loop for c across (%vector "confiscation_first_rung.json")
+        for witness = (append (loop for i below 4 collect (if (< i (gethash "signatures" c)) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 1) (u:octets)))
+                              (list (u:octets 2 2) (u:octets 3 3)))
+        do (check-equal (gethash "name" c)
+                        (nd::ladder-first-rung
+                         (loop for sats across (gethash "outputs_sats" c)
+                               collect (btx:make-tx :version 2 :locktime 0 :segwit-p t
+                                                    :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx "01")) :prev-index 0 :script (u:octets) :sequence 0))
+                                                    :outputs (list (btx:make-txout :value 1000 :script (u:octets)) (btx:make-txout :value (- sats 1000) :script (u:octets)))
+                                                    :witnesses (list witness))))
+                        (gethash "first" c))))
+
+;;; A world of an operator and three members over one chain with a mempool: a transaction replaces what it
+;;; conflicts with only for a higher fee, and MINE confirms what is there.
+(defstruct (world (:conc-name w-)) a b c d la id (height 1000) (coins (make-hash-table :test #'equalp)) (pool '()) (confirmed '()))
+
+(defun %key (txid vout) (cons (coerce txid 'list) vout))
+(defun %ins (tx) (loop for i in (btx:tx-inputs tx) collect (%key (btx:txin-prev-hash i) (btx:txin-prev-index i))))
+(defun %fee (w tx)
+  (- (loop for k in (%ins tx) sum (car (or (gethash k (w-coins w)) (error "missing input"))))
+     (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
+(defun %conflicts (w tx) (remove-if-not (lambda (p) (intersection (%ins p) (%ins tx) :test #'equalp)) (w-pool w)))
+
+(defun %send (w bytes)
+  (let* ((tx (btx:parse-tx (cl-consensus.wire:make-reader bytes))) (rivals (%conflicts w tx)))
+    (when (> (btx:tx-locktime tx) (w-height w)) (error "non-final"))
+    (when (some (lambda (p) (>= (%fee w p) (%fee w tx))) rivals) (error "insufficient fee, rejecting replacement"))
+    (setf (w-pool w) (cons tx (set-difference (w-pool w) rivals)))
+    (btx:tx-txid tx)))
+
+(defun %mine (w to)
+  (dolist (tx (w-pool w))
+    (dolist (k (%ins tx)) (remhash k (w-coins w)))
+    (loop for o in (btx:tx-outputs tx) for i from 0
+          do (setf (gethash (%key (btx:tx-txid tx) i) (w-coins w)) (cons (btx:txout-value o) (btx:txout-script o))))
+    (push tx (w-confirmed w)))
+  (setf (w-pool w) '() (w-height w) to))
+
+(defun %world (name)
+  (let* ((w (make-world)) (bus (bus:make-mock-bus)) (hf (lambda () (w-height w)))
+         (spend (lambda (txid vout) (find-if (lambda (p) (member (%key txid vout) (%ins p) :test #'equalp)) (w-pool w))))
+         (cf (lambda (txid vout &optional (mempool t))
+               (let ((v (gethash (%key txid vout) (w-coins w))))
+                 (and v (not (and mempool (funcall spend txid vout))) (list :value-sats (car v) :confirmations 3)))))
+         (n 0))
+    (flet ((mk ()
+             (let* ((priv (tk (+ (sxhash name) (* 1000003 (incf n))))) (spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey priv)))))))
+               (nd:make-node :priv priv :bus bus :height-fn hf :chain-fn cf :mempool-spend-fn spend :broadcast-fn (lambda (b) (%send w b))
+                             :utxos-fn (lambda (addr) (declare (ignore addr))
+                                         (loop for k being the hash-keys of (w-coins w) using (hash-value v)
+                                               when (equalp (cdr v) spk)
+                                                 collect (list :txid (coerce (car k) '(vector (unsigned-byte 8))) :vout (cdr k) :sats (car v) :confirmations 3)))))))
+      (setf (w-a w) (mk) (w-b w) (mk) (w-c w) (mk) (w-d w) (mk)))
+    (let* ((a (w-a w)) (la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves 156000000 :collateral 234000000))
+           (txid (u:sha256 (u:ascii->bytes name))))
+      (setf (w-la w) la (w-id w) (nd:record-id-hex la))
+      (dolist (m (members w))
+        (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+        (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m))
+        (setf (gethash (%key (u:sha256 (nd:node-pubkey m)) 0) (w-coins w)) (cons 500000 (lot:key-path-spk (up:x-only (nd:node-pubkey m))))))
+      (setf (gethash (%key txid 0) (w-coins w)) (cons 390000 nil))   ; its script, once the vault is one
+      (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats 156000000 :collateral-msats 234000000 :expiry-blocks 100)
+      (setf (cdr (gethash (%key txid 0) (w-coins w))) (rs:reserves-spk (nd::disputed-reserves (w-b w) (nd:find-record (w-b w) (w-id w))))))
+    w))
+
+(defun members (w) (list (w-b w) (w-c w) (w-d w)))
+(defun %expiry (w) (lg:ledger-quorum-expiry (nd:record-ledger (w-la w))))
+(defun %entered (w m) (nd:find-fork m (w-id w) (nd:node-pubkey m)))
+(defun %watch (w &rest ms)
+  "What MS' own watches do at this height: enter, arm, propose."
+  (let ((nd::*drive-dispute-on-enter* nil))
+    (dolist (m ms) (nd:check-expired-quorums m :grace nil)))
+  (dolist (m ms) (nd:drive-disputes m))
+  (dolist (m ms) (nd::send-prepared-confiscations m)))
+
+(with-gate ("members wait 144 blocks past the expiry, whatever prompts them, and no longer than their quorum allows")
+  (let* ((w (%world "waits")) (b (w-b w)) (d (w-d w)) (e (%expiry w)) (nd::*drive-dispute-on-enter* nil))
+    (setf (w-height w) (+ e 144))
+    (nd:check-expired-quorums b :grace nil)
+    (check "not at + 144" (null (%entered w b)))
+    (let ((rec (nd:find-record d (w-id w))))
+      (check-equal "a setting of 3 stands" (let ((nd:*expiry-grace-blocks* 3)) (nd::expiry-dispute-wait d rec)) 3)
+      ;; d enters early, and anyone can publish its ground
+      (nd:enter-dispute d rec (lg:ledger-sequence (nd:record-ledger rec)) :reason "quorum_expired"))
+    (check "d entered" (%entered w d))
+    (nd::handle-operator-fraud b (fr:make-quorum-expired-proof (nd:node-pubkey (w-a w)) (u:hex->bytes (w-id w)) (u:sha256 (hx "aa")) e))
+    (check "a proof of the expiry does not shorten the operator's time" (null (%entered w b)))
+    (setf (w-height w) (+ e 145))
+    (nd:check-expired-quorums b :grace nil)
+    (check "at + 145 it is disputed" (%entered w b)))
+  (let* ((w (%world "cut")) (c (w-c w)) (e (%expiry w)) (nd::*drive-dispute-on-enter* nil) (nd:*expiry-grace-blocks* 720))
+      (setf (w-height w) (+ e 712)) (nd:check-expired-quorums c :grace nil)
+      (check "a setting of 720 is cut" (null (%entered w c)))
+      (setf (w-height w) (+ e 713)) (nd:check-expired-quorums c :grace nil)
+      (check "to the quorum's bound, so its arms close before + 720" (%entered w c))
+      (check "and says so" (find-if (lambda (l) (search "WARNING" l)) (nd:node-log c)))))
+
+(with-gate ("one signature at + 720: the spend held ready replaces a lower one, and gives way to the operator's rotation")
+  (dolist (first-word '(:nobody :lower-rung :rotation))
+    (let* ((w (%world (format nil "race ~a" first-word))) (b (w-b w)) (c (w-c w)) (e (%expiry w)) (id (w-id w)))
+      (sb-int:encapsulate 'nd::handle-confiscation-sign 'silent   ; the third member never signs
+                          (lambda (f n ev p) (unless (eq n (w-d w)) (funcall f n ev p))))
+      (unwind-protect
+           (progn
+             (setf (w-height w) (+ e 145)) (%watch w b c) (%watch w b c)
+             (check "both armed" (and (nd::fork-op (%entered w b) :dispute-armed) (nd::fork-op (%entered w c) :dispute-armed)))
+             (sb-int:encapsulate 'nd::send-request 'quick (lambda (f n l a p &rest r) (setf (getf r :timeout) 1) (apply f n l a p r)))
+             (setf (w-height w) (+ e 160)) (%watch w b c)
+             (check "two of four signatures are no majority" (null (w-pool w)))
+             (setf (w-height w) (+ e 719)) (%watch w b c)
+             (check "nothing goes out before its height" (null (w-pool w)))
+             (let ((ready (gethash (cons (nd:node-pubkey b) id) nd::*prepared-confiscations*)))
+               (check-equal "b's spend is ready for + 720" (first ready) (+ e 720))
+               (check-equal "its whole ladder" (length (second ready)) 4)
+               (check-equal "over both arms" (length (lot:lottery-participants (third ready))) 2)
+               (setf (w-height w) (+ e 720))
+               (ecase first-word
+                 (:nobody)
+                 ;; another's confiscation at this tier, at the fee the schedule names: c's own first rung
+                 (:lower-rung (%send w (btx:serialize-tx (first (second (gethash (cons (nd:node-pubkey c) id) nd::*prepared-confiscations*))))))
+                 ;; the operator's rotation: one output to a new vault, then the anchor
+                 (:rotation (let ((r (first (second ready))))
+                              (push (btx:parse-tx (cl-consensus.wire:make-reader
+                                                   (btx:serialize-tx
+                                                    (btx:make-tx :version 2 :locktime (btx:tx-locktime r) :segwit-p t :inputs (btx:tx-inputs r)
+                                                                 :outputs (list (first (btx:tx-outputs r)) (car (last (btx:tx-outputs r)))) :witnesses (btx:tx-witnesses r)))))
+                                    (w-pool w)))))
+               (let ((there (first (w-pool w))))
+                 (nd::send-prepared-confiscations b)
+                 (check-equal "one spend of the vault waits" (length (w-pool w)) 1)
+                 (cond ((eq first-word :rotation)
+                        (check "the operator's rotation stays" (eq (first (w-pool w)) there))
+                        (check "and ours is kept, should it go" (gethash (cons (nd:node-pubkey b) id) nd::*prepared-confiscations*))
+                        (setf (w-pool w) '())
+                        (nd::send-prepared-confiscations b)
+                        (check "it went: ours goes out" (w-pool w)))
+                       (t (check-equal "the highest rung is sent" (btx:tx-txid (first (w-pool w))) (btx:tx-txid (fourth (second ready)))))))
+               (unless (eq first-word :rotation)
+                 (%mine w (+ e 721))
+                 (check "a judge finds it a confiscation" (nd::confiscation-on-chain c id)))))
+        (sb-int:unencapsulate 'nd::handle-confiscation-sign 'silent)
+        (ignore-errors (sb-int:unencapsulate 'nd::send-request 'quick))))))
+
+;;; A late operator: its members entered at + 145, and it rotates while nothing is confiscated.
+(with-gate ("an operator that rotates after its members began to dispute keeps its ledger")
+  (dolist (late '(150 700))
+    (let* ((w (%world (format nil "late ~a" late))) (a (w-a w)) (la (w-la w)) (e (%expiry w)) (id (w-id w)))
+      (setf (w-height w) (+ e 145))
+      (let ((nd::*drive-dispute-on-enter* nil)) (dolist (m (members w)) (nd:check-expired-quorums m :grace nil)))
+      ;; at + 700 all but one have armed: the majority of armers is short, so nothing was confiscated
+      (when (= late 700) (nd:drive-disputes (w-b w)) (nd:drive-disputes (w-c w)))
+      (check "in the dispute" (every (lambda (m) (%entered w m)) (members w)))
+      (setf (w-height w) (+ e late))
+      (dolist (m (members w)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+      (nd:rotate-vault a la :timeout 20)
+      (nd:begin-quorum a la)
+      (check (format nil "at + ~a its members cosign the new quorum" late)
+             (every (lambda (m) (> (lg:ledger-quorum-expiry (nd:record-ledger (nd:find-record m id))) (w-height w))) (members w)))
+      (check "its rotation waits in the mempool" (= 1 (length (w-pool w))))
+      (%mine w (+ e late 1))
+      (dolist (m (members w))
+        (setf (nd::node-tx-confs-fn m) (lambda (txid) (and (find txid (w-confirmed w) :key #'btx:tx-txid :test #'equalp) 3)))
+        (nd:drive-disputes m))
+      (check "every member's dispute has ended" (notany (lambda (m) (nd:live-fork m id (nd:node-pubkey m))) (members w)))
+      (%mine w (+ e late 80))
+      (apply #'%watch w (members w))
+      (check "nothing is confiscated, and the operator's is the ledger" 
+             (and (null (w-pool w)) (= 1 (length (w-confirmed w))) (notany (lambda (m) (nd:live-fork m id (nd:node-pubkey m))) (members w)))))))
+
+(report)

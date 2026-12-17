@@ -18,7 +18,7 @@
   (:local-nicknames (#:nd #:cl-deposits.node) (#:lg #:cl-deposits.ledger) (#:up #:cl-deposits.update)
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
-  (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:run-cli
+  (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:bitcoin-cli-mempool-spend-fn #:run-cli
            #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn))
 (in-package #:cl-deposits.daemon)
 
@@ -568,7 +568,7 @@
     (lambda ()
       (let ((mine nil))
         (bt:with-lock-held (lock)
-          (when (and (> (- (get-universal-time) at) *height-ttl-seconds*) (not refreshing))
+          (when (and (or nd::*fresh-height* (> (- (get-universal-time) at) *height-ttl-seconds*)) (not refreshing))
             (setf refreshing t mine t)))
         (when mine
           (unwind-protect
@@ -615,6 +615,15 @@
       (when (and (plusp (length out)) (char= (char out 0) #\{))
         (let ((c (gethash "confirmations" (js:parse out))))
           (if (integerp c) c 0))))))
+
+(defun bitcoin-cli-mempool-spend-fn (cli)
+  "(txid vout) -> the unconfirmed transaction that spends it (gettxspendingprevout), or NIL."
+  (let ((tx-fn (bitcoin-cli-tx-fn cli)))
+    (lambda (txid vout)
+      (let* ((out (run-cli cli "gettxspendingprevout" (format nil "[{\"txid\":\"~a\",\"vout\":~a}]" (txid-hex txid) vout)))
+             (j (and (plusp (length out)) (char= (char out 0) #\[) (js:parse out)))
+             (by (and (plusp (length j)) (gethash "spendingtxid" (elt j 0)))))
+        (and (stringp by) (values (funcall tx-fn (txid-bytes by))))))))
 
 (defun bitcoin-cli-tx-fn (cli)
   "txid (wire bytes) -> (values the parsed transaction, its confirmations (0 in the mempool)), or
