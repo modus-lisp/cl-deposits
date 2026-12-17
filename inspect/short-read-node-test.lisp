@@ -266,6 +266,19 @@
         (setf (nd::node-data-dir m) nil)
         (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))))
 
+(with-gate ("a member's fork is taken in by one thread at a time")
+  ;; The replica lane does, and what reads what it missed.  A merge left a second definition without the lock
+  ;; (2026-12-17), and nothing but the compile gate, by its warning, said so.
+  (multiple-value-bind (w a ms) (offer-world "one-at-a-time")
+    (declare (ignore a))
+    (let* ((m (first ms)) (rec (nd:find-record m (w-id w))) (u (first (nd:record-history rec)))
+           (by (nd:node-pubkey (second ms))) (th nil))
+      (bt:with-recursive-lock-held ((nd::node-ingest-lock m))
+        (setf th (bt:make-thread (lambda () (ignore-errors (nd::ingest-member-update m rec (w-id w) by u)))))
+        (sleep 1)
+        (check "another waits" (bt:thread-alive-p th)))
+      (check "until the first is done" (loop repeat 200 thereis (not (bt:thread-alive-p th)) do (sleep 0.1))))))
+
 (with-gate ("vector judge_lacks.json: what a judge lacks of a ledger, and knows that it does (deposits-rust's file)")
   (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_lacks.json"))))
          (updates (map 'vector (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v))))

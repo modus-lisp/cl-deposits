@@ -3,7 +3,7 @@
 JSONL persistence.  Ephemeral kinds (20000-29999) are delivered but not stored;
 replaceable kinds (0, 3, 10000-19999, 30000-39999) keep the latest per
 (pubkey, kind, d).  No signature checks: the clients verify."""
-import asyncio, json, os, signal, sys, time
+import asyncio, base64, json, os, signal, sys, time
 from bisect import bisect_left, bisect_right, insort
 from collections import deque
 import websockets
@@ -41,6 +41,10 @@ FAULTS = os.environ.get("RELAY_FAULTS", STORE + ".faults.json")
                      # stored kinds).  delay: deliver/store that many seconds late.  to:
                      # only events whose "p" tag names that pubkey.  action: the request
                      # action, read from the JSON content of kinds 20101/20102.
+                     # names: bytes an update holds (hex: a key).  op: its type ("t" tag).  once: an
+                     # event's first arrival only.  every/at: of the kind's events, in the order
+                     # they first come, those whose number leaves AT when divided by EVERY.
+                     # silent: with drop, nobody is told.
                      # An empty file or absent file means no faults.
 faults_mtime = [0.0]
 
@@ -56,6 +60,8 @@ def load_faults():
     return fault_rules
 
 fault_rules = []
+arrivals = {}        # id -> [number among its kind, how often it came]: for once and every
+of_kind = {}
 
 def event_action(ev):
     if ev["kind"] in (20101, 20102):
@@ -68,16 +74,25 @@ def event_action(ev):
     return ""
 
 def fault_for(ev):
-    """The (drop, delay) a matching fault rule imposes on EV, or (False, 0)."""
+    """The (drop, delay) a matching fault rule imposes on EV, or (False, 0); drop "silent" tells nobody."""
     drop, delay = False, 0
-    for r in load_faults():
+    rules = load_faults()
+    if any("once" in r or "every" in r for r in rules):
+        if ev["id"] not in arrivals:
+            arrivals[ev["id"]] = [of_kind.get(ev["kind"], 0), 0]; of_kind[ev["kind"]] = of_kind.get(ev["kind"], 0) + 1
+        arrivals[ev["id"]][1] += 1
+    for r in rules:
+        if r.get("once") and arrivals[ev["id"]][1] > 1: continue
+        if "every" in r and arrivals[ev["id"]][0] % r["every"] != r.get("at", 0): continue
+        if "op" in r and ["t", r["op"]] not in ev.get("tags", []): continue
+        if "names" in r and bytes.fromhex(r["names"]) not in base64.b64decode(ev.get("content", "")): continue
         if "kind" in r and ev["kind"] != r["kind"]: continue
         if "author" in r and not ev["pubkey"].startswith(r["author"]): continue
         if "action" in r and event_action(ev) != r["action"]: continue
         if "to" in r:
             to = [t[1] for t in ev.get("tags", []) if len(t) >= 2 and t[0] == "p"]
             if r["to"] not in to: continue
-        drop = drop or bool(r.get("drop"))
+        if r.get("drop"): drop = "silent" if r.get("silent") else drop or True
         delay = max(delay, r.get("delay", 0))
     return drop, delay
 
@@ -203,7 +218,7 @@ async def handler(ws):
                 ev = msg[1]
                 drop, delay = fault_for(ev)
                 if drop:
-                    deliver(ws, json.dumps(["OK", ev["id"], False, "blocked: policy"]))
+                    if drop != "silent": deliver(ws, json.dumps(["OK", ev["id"], False, "blocked: policy"]))
                     continue
                 if delay:
                     asyncio.get_event_loop().call_later(delay, lambda e=ev: publish(e))
