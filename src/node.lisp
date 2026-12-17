@@ -193,6 +193,11 @@
   (superseded '())                             ; what our superseded forks still hold (NOTE-SUPERSEDED)
   ;; "ledger_disputant" -> that member's updates not on the fork we hold of it (INGEST-MEMBER-UPDATE)
   (side-forks (make-hash-table :test #'equal :synchronized t))
+  (side-saved 0) (side-dirty nil)              ; when they were last written, and whether they changed since
+  ;; "ledger_disputant" -> (bytes it may still bring us, when that was counted, the updates
+  ;; counted) (FORK-BUDGET)
+  (fork-budgets (make-hash-table :test #'equal :synchronized t))
+  (behind-forks (make-hash-table :test #'equal :synchronized t))   ; "ledger_disputant" -> (ledger id . key) to read on
   (dispute-notes (make-hash-table :test #'equal :synchronized t))   ; ledger id -> the last dispute-driver state we logged
   (parent nil)                                 ; a DISPUTE-VIEW's node: whose records judge an arm's grounds
   (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict . why)
@@ -325,6 +330,7 @@
   "Leave the bus and stop the worker: what a process exit does, for tests that
    then rebuild the node from its data dir."
   (bus:bus-unsubscribe (node-bus node) (node-subscription node))
+  (when (node-side-dirty node) (save-side-forks node :now t))
   (when (node-worker node) (ignore-errors (bt:destroy-thread (node-worker node))) (setf (node-worker node) nil))
   (when (node-fast-worker node) (ignore-errors (bt:destroy-thread (node-fast-worker node))) (setf (node-fast-worker node) nil))
   node)
@@ -371,9 +377,10 @@
   ;; on NODE).  Behind a burst of other ledgers' updates it missed the operator's window.
   (bt:with-lock-held ((node-fast-lock node))
     (setf (node-fast-inbox node)
-          (if (cosign-request-event-p event)
+          (if (and (not (functionp event)) (cosign-request-event-p event))
               (let* ((inbox (node-fast-inbox node)) (ledger (fast-event-ledger event))
-                     (after (position-if (lambda (e) (or (cosign-request-event-p e) (equal (fast-event-ledger e) ledger)))
+                     (after (position-if (lambda (e) (and (not (functionp e))
+                                                          (or (cosign-request-event-p e) (equal (fast-event-ledger e) ledger))))
                                          inbox :from-end t)))
                 (if after
                     (append (subseq inbox 0 (1+ after)) (list event) (nthcdr (1+ after) inbox))
@@ -390,8 +397,13 @@
                    (loop until (node-fast-inbox node) do (bt:condition-wait (node-fast-cv node) (node-fast-lock node)))
                    (setf (node-fast-busy node) t)
                    (pop (node-fast-inbox node)))))
-      (unwind-protect (handle-event node event)
+      ;; A function is work queued for this lane (ON-REPLICA-LANE).
+      (unwind-protect (if (functionp event) (ignore-errors (funcall event)) (handle-event node event))
         (setf (node-fast-busy node) nil)))))
+
+(defun on-replica-lane (node fn)
+  "Run FN where replicas are applied: queued behind what waits there, or here when no lane runs."
+  (if (node-fast-worker node) (enqueue-fast node fn) (funcall fn)))
 
 (defun inbox-depths (node)
   "(:inbox N :cosign-inbox N) — how far behind the two lanes are."
@@ -2623,7 +2635,67 @@
          (in (remove-if (lambda (u) (and q (< (op:field (op:update-op u) :last-valid-sequence) (up:update-seq q)))) enters)))
     (and in (counted-entry in (lambda (e) (fork-acquired-p pool e))))))
 
+(defparameter *fork-burst-bytes* (ash 1 20) "What a disputant's fork of one ledger may bring us at once.")
+(defparameter *fork-bytes-per-minute* (ash 1 18) "And what it may bring from then on.")
+
+;;; Nobody cosigns a dispute fork, so its author alone says how much of it there is: a seated member's
+;;; updates, up to the 4 MB a relay takes, were all applied, stored and held aside.  There is no rule
+;;; on the size of one.  What an author brings beyond its budget is left on the relays and read from
+;;; there as the budget grows back (READ-BEHIND-FORKS).  The longest fork on record is 231 kB in all
+;;; and 26 kB in a minute (regtest, d4cc2d4d and 9eafd734): an honest one never meets this.  It
+;;; bounds our replicas only.  A judge reads everything, or an accused could keep it from a verdict.
+(defun fork-budget (node key &key (now (get-internal-real-time)))
+  "The bytes KEY's author may still bring, at most *FORK-BURST-BYTES*; none or fewer: it waits."
+  (destructuring-bind (left at &optional counted) (or (gethash key (node-fork-budgets node)) (list *fork-burst-bytes* now))
+    (declare (ignore counted))
+    (min *fork-burst-bytes* (+ left (floor (* *fork-bytes-per-minute* (- now at)) (* 60 internal-time-units-per-second))))))
+
+(defun spend-fork-budget (node key update &key (now (get-internal-real-time)))
+  "Whether UPDATE may be taken in now.  Its size is spent whole, below nothing if it comes to that, so
+   the largest update there can be is read too; and once, for anyone can send a copy of it again."
+  (let ((left (fork-budget node key :now now)) (h (up:content-hash update))
+        (paid (or (third (gethash key (node-fork-budgets node))) (make-hash-table :test #'equalp :synchronized t))))
+    (cond ((gethash h paid) t)
+          ((plusp left)
+           (when (> (hash-table-count paid) 20000) (clrhash paid))
+           (setf (gethash h paid) t
+                 (gethash key (node-fork-budgets node)) (list (- left (length (up:encode-update update))) now paid))
+           t))))
+
 (defun ingest-member-update (node rec id signer update)
+  "A quorum member's update of its dispute fork, if its budget has room for it."
+  (let ((key (side-key id signer)) (f (find-fork node id signer)))
+    (cond ((or (and f (record-owned-p f)) (spend-fork-budget node key update))
+           (%ingest-member-update node rec id signer update))
+          ((not (gethash key (node-behind-forks node)))
+           (setf (gethash key (node-behind-forks node)) (cons id signer))
+           (log! node "fork of ~a by ~a: more than we take in at once; the rest is read as its budget allows"
+                 (subseq id 0 8) (subseq (bytes->hex signer) 0 8))
+           nil))))
+
+(defun fork-holds-p (node id signer update)
+  "UPDATE is one of SIGNER's that the fork we hold of it, or what is held aside, already has."
+  (let* ((f (find-fork node id signer)) (h (up:content-hash update)) (at (and f (record-update-at f (up:update-seq update)))))
+    (or (and at (equalp h (up:content-hash at)))
+        (find h (gethash (side-key id signer) (node-side-forks node)) :key #'up:content-hash :test #'equalp))))
+
+(defun read-behind-forks (node)
+  "Read on, from the relays, the forks whose authors brought more than their budget: a minute's worth
+   at a time, on the lane that changes replicas."
+  (loop for (key id . signer) in (loop for k being the hash-keys of (node-behind-forks node) using (hash-value v) collect (cons k v))
+        for rec = (find-record node id)
+        do (cond ((null rec) (remhash key (node-behind-forks node)))
+                 ((>= (fork-budget node key) (min *fork-bytes-per-minute* *fork-burst-bytes*))
+                  (let ((id id) (key key) (signer signer) (rec rec)
+                        (us (remove signer (ledger-updates-from-relays node id) :key #'up:update-operator-id :test-not #'equalp)))
+                    (on-replica-lane node
+                                     (lambda ()
+                                       (remhash key (node-behind-forks node))
+                                       (dolist (u us)
+                                         (unless (fork-holds-p node id signer u) (ignore-errors (ingest-member-update node rec id signer u)))
+                                         (when (gethash key (node-behind-forks node)) (return))))))))))
+
+(defun %ingest-member-update (node rec id signer update)
   "A quorum member's dispute fork (or its continuation).  The fork we hold for it is the one its
    counted DisputeEnter opens (POOL-COUNTED over everything it sent us of this ledger, whatever
    the order it arrived in); its other updates are held aside (NODE-SIDE-FORKS) until they are
@@ -2633,9 +2705,9 @@
          (f (find-fork node id signer))
          (key (side-key id signer)))
     (when (and f (record-owned-p f))
-      (return-from ingest-member-update (%ingest-on-fork node f update)))
+      (return-from %ingest-member-update (%ingest-on-fork node f update)))
     (unless (member signer (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
-      (return-from ingest-member-update (and f (%ingest-on-fork node f update))))
+      (return-from %ingest-member-update (and f (%ingest-on-fork node f update))))
     (cond ((and f (on-fork-p f update)) (%ingest-on-fork node f update))
           ((and f (not (eq (op:operation-type o) :dispute-enter)) (> (up:update-seq update) (1+ (up:update-seq (tip f))))
                 (not (side-chains-p (gethash key (node-side-forks node)) update)))
@@ -2681,7 +2753,10 @@
   (let ((side (gethash key (node-side-forks node))))
     (unless (find (up:content-hash update) side :key #'up:content-hash :test #'equalp)
       (setf (gethash key (node-side-forks node))
-            (let ((l (cons update side))) (if (> (length l) *side-fork-limit*) (subseq l 0 *side-fork-limit*) l)))
+            ;; the newest: at most *SIDE-FORK-LIMIT* of them, and *FORK-BURST-BYTES* past the first
+            (loop with bytes = 0 for u in (cons update side) for n below *side-fork-limit*
+                  while (<= bytes *fork-burst-bytes*)
+                  collect u do (incf bytes (length (up:encode-update u)))))
       (save-side-forks node))))
 
 (defun fork-own-pool (fork signer)
@@ -2746,7 +2821,15 @@
           (log! node "fork of ~a by ~a: its counted DisputeEnter is seq ~a (DEP-03, set-wise)" (subseq id 0 8)
                 (subseq (bytes->hex signer) 0 8) (up:update-seq counted)))))))
 
-(defun save-side-forks (node)
+(defun save-side-forks (node &key now)
+  "Write what is held aside: at once the first time, then at most every two seconds (the watch writes
+   the rest, NOW), for it is written whole and every update held used to rewrite it all."
+  (let ((tm (get-internal-real-time)))
+    (if (or now (> (- tm (node-side-saved node)) (* 2 internal-time-units-per-second)))
+        (progn (setf (node-side-saved node) tm (node-side-dirty node) nil) (%save-side-forks node))
+        (setf (node-side-dirty node) t))))
+
+(defun %save-side-forks (node)
   (when (node-data-dir node)
     (ensure-directories-exist (node-data-dir node))
     (with-open-file (out (merge-pathnames "side-forks.sexp" (node-data-dir node)) :direction :output :if-exists :supersede)
@@ -6237,6 +6320,7 @@
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
+      (wstep :behind-forks (lambda () (read-behind-forks node) (when (node-side-dirty node) (save-side-forks node :now t))))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
       (wstep :drive-disputes (lambda () (drive-disputes node :parallel t :rearms nil)))
       (wstep :drive-rearms (lambda () (drive-rearms node)))
