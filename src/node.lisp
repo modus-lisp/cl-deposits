@@ -5177,21 +5177,73 @@
                                        (error () :unknown))
                                      nil))))))))))
 
+(defparameter +reveal-depth+ 3
+  "Confirmations a confiscation needs before a participant reveals (DEP-06 Phase 3), as deposits-rust.")
+
+(defun tx-standing (node txid)
+  "What the chain says of TXID now: :CONFIRMED, :UNCONFIRMED (in the mempool), :ABSENT (bitcoind knows
+   no such transaction), or :UNKNOWN (no transaction source, or it did not answer).  Second value: its
+   confirmations."
+  (if (null (node-tx-fn node))
+      :unknown
+      (multiple-value-bind (tx confs why) (handler-case (funcall (node-tx-fn node) txid) (error (e) (values nil nil e)))
+        (cond ((and tx (plusp (or confs 0))) (values :confirmed confs))
+              (tx :unconfirmed)
+              (why :unknown)
+              (t :absent)))))
+
+(defvar *confiscation-standings* (make-hash-table :test #'equalp :synchronized t)
+  "(node pubkey . txid) -> (standing confirmations height asked-at), what CONFISCATION-STANDING last heard.")
+
+(defun confiscation-standing (node txid)
+  "TX-STANDING of a known confiscation, asked once a block (and a minute) until it is as deep as we
+   take for final; a chain that did not answer is asked again after 10 s."
+  (let* ((k (cons (node-pubkey node) txid)) (hit (gethash k *confiscation-standings*))
+         (h (height node)) (now (get-universal-time)))
+    (destructuring-bind (&optional standing (confs 0) at-height (asked 0)) hit
+      (if (and hit (or (and (eq standing :confirmed) (>= confs +reveal-depth+))
+                       (if (eq standing :unknown) (< (- now asked) 10) (and (eql at-height h) (< (- now asked) 60)))))
+          standing
+          (multiple-value-bind (new c) (tx-standing node txid)
+            (when (and (member new '(:absent :unconfirmed)) (not (eq new standing)))
+              (log! node "confiscation ~a is listed as confirmed and is ~:[in no block~;only in the mempool~]: not counted"
+                    (subseq (txid-hex txid) 0 16) (eq new :unconfirmed)))
+            (setf (gethash k *confiscation-standings*) (list new (or c 0) h now))
+            new)))))
+
+(defun output-spent-p (node txid vout &rest chain-args)
+  "TXID:VOUT existed in a block and is spent, as bitcoind answered it.  The chain view says NIL of an
+   output that never existed, and of any output when bitcoind does not answer, so NIL alone is not
+   'spent': its transaction must be confirmed, asked between two such answers.  CHAIN-ARGS: NIL asks
+   for a spend in a block only."
+  (flet ((gone () (null (handler-case (apply (node-chain-fn node) txid vout chain-args)
+                          (program-error () (funcall (node-chain-fn node) txid vout))))))
+    (and (node-chain-fn node) (gone) (eq (tx-standing node txid) :confirmed) (gone))))
+
 (defun current-confiscations (node id-hex)
-  "The confiscations of ID-HEX we saw confirmed (known-confiscations) less those its own chain has
-   settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
+  "The confiscations of ID-HEX we saw confirmed (known-confiscations), less those the chain does not
+   hold and those ID-HEX's own chain has settled.
+   The list is judged whenever it is read, never emptied: until 2026-12 a retired fork's confiscation was
+   listed whether or not it had confirmed (17 of 111 entries on signet name transactions in no block),
+   and a reorganisation can undo one that had.  With no answer from the chain an entry stands.
+   Settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
    next dispute's it put that dispute's whole set above its cut."
   (let* ((base (find-record node id-hex))
          (settled (and base (not (record-fork-p base))
                        (loop for u in (record-updates-of base :dispute-acquire) collect (op:field (op:update-op u) :confiscation-txid)))))
-    (remove-if (lambda (txid) (member txid settled :test #'equalp)) (gethash id-hex (node-known-confiscations node)))))
+    (remove-if (lambda (txid) (or (member txid settled :test #'equalp)
+                                  (member (confiscation-standing node txid) '(:absent :unconfirmed))))
+               (gethash id-hex (node-known-confiscations node)))))
 
 (defun lottery-output-spent-p (node id-hex)
-  "Literal: a confiscation of ID-HEX we know confirmed (known-confiscations) has its lottery
-   output (output 0) spent."
+  "Literal: a confiscation of ID-HEX is confirmed and its lottery output (output 0) is spent.  An output
+   that is merely not there was never claimed: cld2 yielded H's lottery a block after the confiscation,
+   on a listed one that had never confirmed (signet, 2026-12-16)."
   (and (node-chain-fn node)
        (loop for txid in (current-confiscations node id-hex)
-             thereis (null (funcall (node-chain-fn node) txid 0)))))
+             thereis (if (node-tx-fn node)
+                         (output-spent-p node txid 0)
+                         (null (funcall (node-chain-fn node) txid 0))))))
 
 (defun confiscation-on-chain (node id-hex)
   "The confiscation of ID-HEX whose lottery output is in the UTXO set (we
@@ -5476,9 +5528,6 @@
   "The DisputeEnter UPDATE (decoded OP) judged by its ground, GOVERNING-EXPIRY the base's."
   (dispute-ground-expiry-p (op:field op :reason) (op:field op :anchor-block-height) (op:field op :fraud-proof-hash)
                            (up:update-block-height update) governing-expiry))
-
-(defparameter +reveal-depth+ 3
-  "Confirmations a confiscation needs before a participant reveals (DEP-06 Phase 3), as deposits-rust.")
 
 (defun confiscation-depth (node tx)
   "Confirmations of TX's output 0 (0 while unconfirmed, or with no chain source)."
@@ -6807,12 +6856,15 @@
     (and f (fork-reuse-p t (unarmed-expiry-fork-p f) punitive) f)))
 
 (defun retire-fork (node fork &key superseded)
-  "Drop a fork that is no longer live so a new dispute can open in its place; what it knew of
-   a confiscation is kept (note-confiscation persists it).  SUPERSEDED: it is dropped because a
+  "Drop a fork that is no longer live so a new dispute can open in its place; a confiscation it knew
+   is kept if it confirmed (a fork holds every proposal it signs; note-confiscation persists it).  SUPERSEDED: it is dropped because a
    later DisputeEnter of its disputant replaces it (DEP-03 \"The dispute\", latest counts), which
    is not retiring it for its pledges (DEP-03 \"When a pledge is live\", ruled 2026-11-24): a fork
    of ours keeps whatever it still holds (NOTE-SUPERSEDED), and its dispute's reservation stays."
-  (when (record-confiscation fork) (note-confiscation node (record-fork-of fork) (btx:tx-txid (record-confiscation fork))))
+  (let ((txid (and (record-confiscation fork) (btx:tx-txid (record-confiscation fork)))))
+    (when (and txid (or (eq (tx-standing node txid) :confirmed)
+                        (plusp (or (getf (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid 0))) :confirmations) 0))))
+      (note-confiscation node (record-fork-of fork) txid)))
   (let* ((ours (equalp (record-fork-operator fork) (node-pubkey node)))
          (kept (and ours superseded (note-superseded node fork))))
     (remhash (fork-key (record-fork-of fork) (record-fork-operator fork)) (node-ledgers node))
@@ -7373,6 +7425,14 @@
   (when (and (reserves-confiscated-p node rec) (not (unseated-custodian-p rec last-valid-seq)))
     (note-dispute node (record-id-hex rec) "not disputing (~a): its vault was confiscated" reason)
     (return-from %enter-dispute nil))
+  ;; Nor is there a vault to take when something else spent it in a block (a theft, a rotation we do not
+  ;; hold): the dispute is over before it starts (DEP-03 "When the set is final"; deposits-rust
+  ;; dispute_vault_spent).  Unless that spend is what is disputed.
+  (when (and (not (equal reason "unauthorized_vault_spend")) (not (unseated-custodian-p rec last-valid-seq)))
+    (multiple-value-bind (r txid vout) (ignore-errors (disputed-reserves node rec))
+      (when (and r txid (ignore-errors (output-spent-p node txid vout nil)))
+        (note-dispute node (record-id-hex rec) "not disputing (~a): its vault ~a:~a is spent" reason (subseq (txid-hex txid) 0 16) vout)
+        (return-from %enter-dispute nil))))
   ;; Whoever asks (our sweep, a QuorumExpired proof anyone can broadcast): an expiry dispute needs a
   ;; quorum of the operator's own that lapsed, and a custodian yet to begin one has none (DEP-06 §Phase 4).
   (when (and (expiry-reason-p reason) (not (lg:ledger-expiry-ground-p (record-ledger rec))))
