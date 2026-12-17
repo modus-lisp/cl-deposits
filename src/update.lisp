@@ -219,15 +219,27 @@ when checking a disclosed PTLC secret against its point)."
 (defun verify-operator-signature (u)
   (and (secp:schnorr-verify (x-only (update-operator-id u)) (operator-digest u) (update-operator-sig u)) t))
 
+;;; A SHA-256 state to be copied, over public bytes only: it is on the heap, and never wiped.  natrium
+;;; exports this from aedf110 on (MAKE-SHA256-STATE, SHA256-COPY-STATE): use those once the pin has it.
+(defun %public-sha256 ()
+  (natrium::sha256-init (natrium::%make-sha256-ctx (make-array 8 :element-type 'fixnum) (make-array 64 :element-type 'fixnum)
+                                                   (make-array 64 :element-type '(unsigned-byte 8)))))
+
+(defun %copy-sha256 (from to)
+  (replace (natrium::sha256-ctx-h to) (natrium::sha256-ctx-h from))
+  (replace (natrium::sha256-ctx-buf to) (natrium::sha256-ctx-buf from))
+  (setf (natrium::sha256-ctx-buflen to) (natrium::sha256-ctx-buflen from)
+        (natrium::sha256-ctx-total to) (natrium::sha256-ctx-total from)))
+
 (defun cosignature-checker (u)
   "A function of a cosignature: whether it verifies over U.  U's header and message are hashed once,
    whatever the number asked about: they were hashed for each, and one event anyone can sign, a
    message of 1.5 MB beside 11,000 cosignatures, held a worker for minutes."
-  (let ((prefix (natrium:make-sha256-state)) (state (natrium:make-sha256-state)) (th (sha256 (ascii->bytes +cosign-tag+))))
+  (let ((prefix (%public-sha256)) (state (%public-sha256)) (th (sha256 (ascii->bytes +cosign-tag+))))
     (natrium:sha256-update prefix th) (natrium:sha256-update prefix th)
     (natrium:sha256-update prefix (coerce (cosign-data u) 'octets))
     (lambda (cosig)
-      (natrium:sha256-copy-state prefix state)
+      (%copy-sha256 prefix state)
       (natrium:sha256-update state (cosig-member-ledger-hash cosig))
       (and (secp:schnorr-verify (x-only (cosig-pubkey cosig))
                                 (natrium:sha256-final-into state (make-array 32 :element-type '(unsigned-byte 8)))

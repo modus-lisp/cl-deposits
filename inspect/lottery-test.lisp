@@ -531,6 +531,18 @@
 (with-gate ("DEP-06 authorised confiscation: the rebuild from public state, against the shared vector")
   (authorised-confiscation-vector "authorised_confiscation.txt"))
 
+(with-gate ("DEP-06 authorised confiscation: a copy whose operator signature does not verify moves no reading (unauthentic_copy.txt)")
+  (let* ((ls (uiop:read-file-lines (vector-path "unauthentic_copy.txt")))
+         (val (lambda (k) (loop for l in ls when (uiop:string-prefix-p (format nil "~a " k) l) collect (subseq l (1+ (length k))))))
+         (dec (lambda (h) (up:decode-update (hx h)))) (id (first (funcall val "ledger"))) (ups (mapcar dec (funcall val "update")))
+         (copy (funcall dec (first (funcall val "copy"))))
+         (proto (nd:make-node :priv (tk 4141414141414141) :bus (bus:make-mock-bus) :height-fn (lambda () 29600) :network "regtest")))
+    (check "the copy is not authentic" (not (nd::authentic-memo-p copy)))
+    (loop for (name all) in (list (list "last" (append ups (list copy))) (list "first" (cons copy ups)) (list "reversed" (reverse (append ups (list copy)))))
+          do (let* ((read (remove-if-not #'nd::authentic-memo-p all))
+                    (r (nd::find-record (nd::dispute-view proto id (nd::dispute-scope read)) id)) (seq (lg:ledger-sequence (nd::record-ledger r))))
+               (check-equal (format nil "with it ~a" name) (format nil "~a ~a" seq (u:bytes->hex (up:chain-hash (nd::record-update-at r seq)))) (first (funcall val "base")))))))
+
 ;;; inspect/vectors/confiscation_sibling.txt: authorised_confiscation.txt's dispute, and updates the
 ;;; accused operator signed beside its chain (below, at and above the fork point; dated before the
 ;;; dispute, between the arms and the confiscation, and after it).  None changes a verdict: the

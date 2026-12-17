@@ -64,6 +64,29 @@
           (check "one that cannot be delivered does not hold back the rest"
                  (equal (delivered 10000 (cons large (subseq all 0 6))) (sort (subseq all 0 6) #'string<))))))))
 
+(with-gate ("a disputant's flood cuts only its own end of an answer, and the newest events are one whole answer")
+  (multiple-value-bind (w a ms) (offer-world "answer-flood")
+    (declare (ignore a))
+    (let* ((m (first ms)) (id (w-id w)) (txid (u:sha256 (hx "20"))) (anchor (u:sha256 (hx "e7"))) (bus (bus:make-mock-bus)) (was (nd::node-bus m))
+           (by (lambda (k n size) (loop for i below n
+                                        collect (up:make-signed-update :operator-id (up:compressed-pubkey (tk k)) :ledger-id (u:hex->bytes id) :seq (+ 9 i)
+                                                                       :prev-hash (u:sha256 (vector k)) :message (make-array size :element-type '(unsigned-byte 8) :initial-element 7)
+                                                                       :block-height 100 :block-hash (u:sha256 (hx "08")) :operator-sig (make-array 64 :element-type '(unsigned-byte 8))))))
+           (flood (funcall by 71 2000 2000)) (honest (append (funcall by 72 12 300) (funcall by 73 12 300)))
+           (b64 (lambda (us) (mapcar (lambda (u) (w::base64-encode (up:encode-update u))) us))))
+      (setf (slot-value m 'nd::bus) bus)
+      (unwind-protect
+           (progn (nd::publish-challenge-answer m id txid anchor (funcall b64 (nd::heads-first (append flood honest))))
+                  (nd::publish-challenge-answer m id txid anchor (funcall b64 (nd::heads-first (append flood honest (funcall by 74 1 300))))))
+        (setf (slot-value m 'nd::bus) was))
+      (let* ((es (bus:mock-bus-events bus)) (dates (mapcar #'cl-nostr.event:event-created-at es))
+             (newest (subseq (stable-sort (copy-list es) #'> :key #'cl-nostr.event:event-created-at) 0 nd::*answers-per-member*))
+             (held (loop for e in newest append (coerce (w:jget (w:parse-json (cl-nostr.event:event-content e)) "updates") 'list))))
+        (check-equal "two answers, of so many events each" (length es) (* 2 nd::*answer-parts*))
+        (check-equal "dated apart" (length (remove-duplicates dates)) 2)
+        (check "the newest hold every honest update" (subsetp (funcall b64 (append honest (funcall by 74 1 300))) held :test #'string=))
+        (check "and the start of the flood" (subsetp (funcall b64 (subseq flood 0 12)) held :test #'string=))))))
+
 (with-gate ("many cosignatures beside a long message cost one hash of the message")
   (let* ((me (tk 9191)) (h (u:sha256 (hx "05")))
          (u (up:make-signed-update :operator-id (up:compressed-pubkey me) :ledger-id (u:sha256 (hx "01")) :seq 1 :prev-hash (u:sha256 (hx "02"))

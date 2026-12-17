@@ -12450,22 +12450,47 @@
     (when run (push (nreverse run) pieces))
     (nreverse pieces)))
 
+(defparameter *answer-parts* 60
+  "The most events one answer takes: a judge reads a key's newest 64 for the spend (*ANSWERS-PER-MEMBER*),
+   and our arm manifest is one of them.")
+
+(defun heads-first (updates)
+  "UPDATES (distinct) by how many bytes of the same author's come before each: the start of every
+   disputant's chain first.  What a judge rebuilds from is a chain from its DisputeEnter through an arm,
+   and an answer that cannot hold everything then leaves out the end of the longest."
+  (let ((before (make-hash-table :test #'equalp)))
+    (mapcar #'cdr
+            (stable-sort (loop for u in (sort (copy-list updates) #'< :key #'up:update-seq)
+                               for at = (gethash (up:update-operator-id u) before 0)
+                               collect (cons at u) do (setf (gethash (up:update-operator-id u) before) (+ at (length (up:encode-update u)))))
+                         #'< :key #'car))))
+
 (defun publish-challenge-answer (node id-hex txid anchor updates-b64)
-  "Publish UPDATES-B64 (Kind 9112) as the answer to the challenge of ID-HEX's spend TXID, in as many
-   events as it takes: readers put the answers of one spend together.  A piece the relays refuse is
-   halved and sent again; an update none of them takes is said so."
-  (labels ((send (piece)
+  "Publish UPDATES-B64 (Kind 9112), what matters most first (HEADS-FIRST), as the answer to the challenge of
+   ID-HEX's spend TXID, in as many events as it takes, up to *ANSWER-PARTS*: readers put the answers of one
+   spend together.  All are dated alike, and later than our last answer to it, so that a reader of the newest
+   has this one whole.  A piece the relays refuse is halved and sent again; an update none of them takes is
+   said so."
+  (let* ((seen (node-answered-challenges node)) (key (list :dated (bytes->hex txid))) (parts 0) (left-out 0)
+         (at (setf (gethash key seen) (max (- (get-universal-time) 2208988800) (1+ (gethash key seen 0))))))
+   (labels ((send (piece)
+             (when (>= parts *answer-parts*) (incf left-out (length piece)) (return-from send))
+             (incf parts)
              (bus:bus-publish-heard
               (node-bus node)
-              (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) piece)
+              (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) piece :created-at at)
               (lambda (why)
+                (decf parts)
                 (log! node "NO RELAY TOOK our answer to the challenge of ~a's spend ~a (~a updates, ~a characters): ~a"
                       (subseq id-hex 0 8) (subseq (bytes->hex txid) 0 16) (length piece) (reduce #'+ piece :key #'length) why)
                 (when (rest piece)
                   (let ((half (ceiling (length piece) 2)))
                     (send (subseq piece 0 half))
                     (send (subseq piece half))))))))
-    (mapc #'send (answer-pieces updates-b64))))
+    (mapc #'send (answer-pieces updates-b64))
+    (when (plusp left-out)
+      (log! node "our answer to the challenge of ~a's spend ~a leaves out ~a updates: ~a events hold no more"
+            (subseq id-hex 0 8) (subseq (bytes->hex txid) 0 16) left-out parts)))))
 
 (defparameter *answer-again-seconds* 3600
   "A challenge repeated within this of our answer is not answered again with the same.")
@@ -12514,13 +12539,14 @@
                 ;; Every disputant's updates we hold, not only our own fork's: a judge that missed
                 ;; some arms rebuilds the same lottery from them.
                 (when (answer-challenge node id txid anchor
-                                        (remove-duplicates
-                                         (loop for f in (forks-of node id)
-                                               append (mapcar (lambda (u) (base64-encode (up:encode-update u)))
-                                                              (remove-if (lambda (u) (equalp (up:update-operator-id u)
-                                                                                             (lg:ledger-operator-key (record-ledger rec))))
-                                                                         (fork-own-segment f))))
-                                         :test #'string=))
+                                        (mapcar (lambda (u) (base64-encode (up:encode-update u)))
+                                                (heads-first
+                                                 (remove-duplicates
+                                                  (loop for f in (forks-of node id)
+                                                        append (remove-if (lambda (u) (equalp (up:update-operator-id u)
+                                                                                              (lg:ledger-operator-key (record-ledger rec))))
+                                                                          (fork-own-segment f)))
+                                                  :test #'equalp :key #'up:chain-hash))))
                   (log! node "answered the challenge of ~a's spend ~a: its confiscation's dispute" (subseq id 0 8) (subseq (bytes->hex txid) 0 16))))))))))
 
 (defun relay-arm-manifests (node id-hex txid anchor)

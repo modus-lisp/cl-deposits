@@ -206,7 +206,7 @@ string is the key file's content)."
          unless (and (= (length k) 33) (integerp q) (>= q 0) (or (null h) (= (length h) 32))) do (return nil)
          collect (if h (list k q h) (list k q)))))
 
-(defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64 &key arms (round 1))
+(defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64 &key arms (round 1) created-at)
   "Kind 9112: the signed updates (base64 TLV) answering a challenge of the spent ledger's vault.
    ARMS, a list of (armer-pubkey33 seq &optional operator-digest): DEP-03 §Arm manifests, the arm set
    the spend TXID-HEX (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from.
@@ -216,7 +216,8 @@ string is the key file's content)."
                                "updates" (coerce updates-b64 'vector)
                                (and arms (list "round" round
                                                "arms" (manifest-json arms)))))
-                  :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)) (list "x" txid-hex))))
+                  :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)) (list "x" txid-hex))
+                  :created-at (or created-at (- (get-universal-time) 2208988800))))
 
 (defun event-member (event) (ev:first-tag-value event "member"))
 (defun event-d-tag (event) (ev:first-tag-value event "d"))
