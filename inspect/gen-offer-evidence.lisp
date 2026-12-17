@@ -210,6 +210,43 @@
           (list "invoice, credited beside the debit" (append start (list (list *a* 150 (list :type :batch :ops (list (third (o-debit *a* 150)) (third (o-paid *a* 150))))) (o-any *a* 200))))
           (list "invoice, credited after" (append start (list (o-any *a* 200) (o-paid *a* 210)))))))
 
+;;; Cases dated by a Bitcoin anchor instead (:known nil).  :ANCHOR is (chain . options) of ANCHORED, which makes
+;;; the evidence's anchor fields and the chain's answer out of the proof's hash.
+(defun anchored (hash &key (height 128) answer (with '()) (tree (cons hash with)) (spk #'identity) (path #'identity) (sats 0) (edit #'identity))
+  "(values evidence chain): an anchor of the hashes TREE in the block at HEIGHT, or the chain's other ANSWER."
+  (multiple-value-bind (root paths) (fr:anchor-tree tree)
+    (values (funcall edit (list :anchor-txid (oh (oblock 70)) :anchor-vout 1 :anchor-block-hash (oblock 128)
+                                :anchor-path (map 'vector #'oh (funcall path (first paths)))))
+            (or answer (paid :height height :spk (funcall spk (fr:anchor-spk root)) :sats sats)))))
+(defun anchor-cases ()
+  (flet ((a (name base verdict anchor &rest more) (list* name base verdict :known nil :anchor anchor (append more (list :preimage (u:sha256 (hx "b0")))))))
+    (let ((others (list (oblock 71) (oblock 72) (oblock 73) (oblock 74))))
+      (list
+       (a "an anchored invoice, never credited" "invoice" t '())
+       (a "an anchored invoice, the anchor a block less than the terms before" "invoice" :invalid '(:height 129))
+       (a "and proven by a later update" "invoice" t '(:height 129) :at 300)
+       (a "an anchor above the proof update" "invoice" :invalid '(:height 250))
+       (a "an anchor under terms of none: twelve blocks all the same" "invoice, terms of none" t '(:height 184) :at 196)
+       (a "and a block less than twelve" "invoice, terms of none" :invalid '(:height 185) :at 196)
+       (a "an anchor, the chain silent" "invoice" :unknown (list :answer (w:json-object "answer" "unread")))
+       (a "an anchor the block does not hold" "invoice" :invalid (list :answer (w:json-object "answer" "absent")))
+       (a "an anchor whose block is unknown below the last height" "invoice" :unknown (list :answer (no-block 127)))
+       (a "an anchor whose block a reorganisation took, the tip past the last height" "invoice" :invalid (list :answer (no-block 128)))
+       (a "an anchor of one proof of five" "invoice" t (list :with others))
+       (a "an anchor of one proof of five, and its path a sibling short" "invoice" :invalid (list :with others :path #'butlast))
+       (a "an anchor of one proof of five, and its path the other way up" "invoice" :invalid (list :with others :path #'reverse))
+       (a "an anchor of other proofs" "invoice" :invalid (list :tree others :path (constantly '())))
+       (a "a path of 33" "invoice" :invalid (list :path (constantly (make-list 33 :initial-element (oblock 71)))))
+       (a "a sibling a byte short" "invoice" :invalid (list :with others :path (lambda (p) (cons (subseq (first p) 1) (rest p)))))
+       (a "an anchor without its tag, as a vault spend commits" "invoice" :invalid (list :spk (lambda (s) (u:cat (u:octets #x6a #x20) (subseq s 6)))))
+       (a "an anchor with a byte after it" "invoice" :invalid (list :spk (lambda (s) (u:cat s (u:octets 0)))))
+       (a "an anchor somebody paid more than nothing for" "invoice" t '(:sats 1000))
+       (a "an anchor in no block" "invoice" :invalid (list :edit (lambda (ev) (loop for (k v) on ev by #'cddr unless (eq k :anchor-block-hash) append (list k v)))))
+       (a "an anchor with no path: the hash alone" "invoice" t (list :edit (lambda (ev) (loop for (k v) on ev by #'cddr unless (eq k :anchor-path) append (list k v)))))
+       (a "an anchored invoice credited, the chain silent" "invoice, credited at 150" :invalid (list :answer (w:json-object "answer" "unread")) :preimage (u:sha256 (hx "9e")))
+       (a "an anchored invoice its operator never signed, the chain silent" "invoice" :invalid (list :answer (w:json-object "answer" "unread")) :by nil)
+       (list "a wrong anchor beside an embedding that would do" "invoice" :invalid :anchor (list :tree others :path (constantly '())) :preimage (u:sha256 (hx "b1")))))))
+
 (defun invoice-cases ()
   (list
    (list "an invoice never credited" "invoice" t)
@@ -259,9 +296,9 @@
 
 (defun invoice-world ()
   "(values cases histories), as CASES and HISTORIES give them."
-  (let ((embeds '()) (bases (invoice-bases)) (specs (invoice-cases)))
+  (let ((embeds '()) (bases (invoice-bases)) (specs (append (invoice-cases) (anchor-cases))))
     (flet ((proof-of (args &optional (seq 0))
-             (apply #'invoice-case :seq seq (loop for (k v) on args by #'cddr unless (member k '(:known :at :by-b :with)) append (list k v)))))
+             (apply #'invoice-case :seq seq (loop for (k v) on args by #'cddr unless (member k '(:known :at :by-b :with :anchor)) append (list k v)))))
       (loop for (nil base nil . args) in specs
             for known = (getf args :known 128)
             when known
@@ -276,7 +313,13 @@
                          (let* ((at (getf args :at 200)) (hash (fr:proof-hash (proof-of args)))
                                 (seq (+ (if from (cadar from) 0)
                                         (position-if (lambda (u) (if (eq at :known) (equalp (fourth u) hash) (and (= (second u) at) (null (fourth u))))) us))))
-                           (list name base (proof-of args seq) nil verdict))))
+                           (let ((proof (proof-of args seq)))
+                             (if (eq (getf args :anchor :none) :none)
+                                 (list name base proof nil verdict)
+                                 (multiple-value-bind (fields chain) (apply #'anchored hash (getf args :anchor))
+                                   (setf (getf proof :evidence) (append (getf proof :evidence) fields))
+                                   (assert (equalp (fr:proof-hash proof) hash))      ; the anchor is outside it
+                                   (list name base proof chain verdict)))))))
          (loop for (base from us) in chains collect (list base (chain-of (append from (mapcar (lambda (u) (subseq u 0 3)) us))))))))))
 
 ;;; The migration form, on the histories of migration_proof.txt: the source's signature is its whole
@@ -304,8 +347,13 @@
   (multiple-value-bind (invoices invoice-histories) (invoice-world)
   (let ((hs (append (histories) invoice-histories (list migration-history))) (cs (append (cases) invoices migrations)))
     (with-open-file (s (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_evidence.json") :direction :output :if-exists :supersede)
-      (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
+      (format s "{\"histories\": {~%~{  ~a~^,~%~}~%},~%\"anchors\": [~%~{  ~a~^,~%~}~%],~%\"cases\": [~%~{  ~a~^,~%~}~%]}~%"
               (mapcar (lambda (h) (format nil "~a: ~a" (w:json (first h)) (w:json (map 'vector (lambda (u) (oh (up:encode-update u))) (second h))))) hs)
+              (loop for n from 1 to 6
+                    for hashes = (loop for i below n collect (oblock (+ 80 i)))
+                    collect (multiple-value-bind (root paths) (fr:anchor-tree hashes)
+                              (w:json (w:json-object "hashes" (map 'vector #'oh hashes) "script" (oh (fr:anchor-spk root))
+                                                     "paths" (map 'vector (lambda (p) (map 'vector #'oh p)) paths)))))
               (mapcar (lambda (c)
                         (destructuring-bind (name history proof chain verdict) c
                           (format nil "{\"name\": ~a, \"history\": ~a, \"chain\": ~a, \"verdict\": ~a, \"sats\": ~a, \"hash\": \"~a\", \"proof\": ~a}"

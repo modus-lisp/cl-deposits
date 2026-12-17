@@ -19,7 +19,7 @@
            #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
-           #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
+           #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:anchor-tree #:anchor-root #:anchor-spk #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
            #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
            #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof))
 (in-package #:cl-deposits.fraud)
@@ -1017,24 +1017,58 @@
   "DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is known,
    whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).")
 
-(defun payment-known-height (proof history pu)
-  "DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 PROOF is shown to
-   have been made: the lowest signed height of an update below PU that the accused signed on this ledger
-   and that holds the proof's hash, which the preimage is part of (a transfer's nonce, or a
-   DeliveryEmbed's request; neither can be in a batch).  Signals when there is none.  Nothing else dates
-   a Lightning payment.  The reference's payment_known_height."
-  (let* ((hash (proof-hash proof))
-         (heights (loop for u in history
-                        for o = (and (< (up:update-seq u) (up:update-seq pu)) (equalp (up:update-operator-id u) (up:update-operator-id pu))
-                                     (ignore-errors (op:decode-operation (up:update-message u))))
-                        when (and o (case (op:operation-type o)
-                                      (:transfer-lock (equalp (op:field o :transfer-nonce) hash))
-                                      (:delivery-embed (equalp (op:field o :request-hash) hash))))
-                          collect (up:update-block-height u))))
-    (unless heights (error "the proof's hash is in no earlier update of the accused's: nothing dates the payment"))
-    (reduce #'min heights)))
+(defconstant +least-anchor-terms+ 12
+  "The same where a Bitcoin anchor dates the payment: six blocks for the anchor to be as deep as any network
+   asks of a payment (DEP-10 §Depth; the evidence names no network, so the deepest), and six to credit it.")
 
-(defun verify-uncredited-lightning (proof history)
+(defparameter +anchor-tag+ (ascii->bytes "DEP6") "What an anchor output's data begins with: no vault spend's does.")
+(defun anchor-root (proof-hash path)
+  "The root that a proof's hash leads to by PATH, the 32-byte siblings from its leaf up.  Each pair is hashed
+   in byte order, as taproot does, so a path says no sides.  An empty path: the leaf alone."
+  (let ((node (tagged-hash "deposits/anchor/leaf" proof-hash)))
+    (dolist (sibling path node)
+      (setf node (if (bytes< node sibling) (tagged-hash "deposits/anchor/node" node sibling) (tagged-hash "deposits/anchor/node" sibling node))))))
+(defun anchor-spk (root) "OP_RETURN, one push of the tag and ROOT." (cat (octets #x6a #x24) +anchor-tag+ root))
+
+(defun anchor-tree (hashes)
+  "(values root paths): one anchor for the proof hashes HASHES, and each one's path.  An odd node goes up as it is."
+  (let ((nodes (mapcar (lambda (h) (cons (anchor-root h '()) (list h))) hashes)) (paths (make-hash-table :test #'equalp)))
+    (loop while (rest nodes)
+          do (setf nodes (loop for (a b) on nodes by #'cddr
+                               if b do (dolist (h (cdr a)) (push (car b) (gethash h paths))) (dolist (h (cdr b)) (push (car a) (gethash h paths)))
+                                    and collect (cons (if (bytes< (car a) (car b)) (tagged-hash "deposits/anchor/node" (car a) (car b)) (tagged-hash "deposits/anchor/node" (car b) (car a)))
+                                                      (append (cdr a) (cdr b)))
+                               else collect a)))
+    (values (car (first nodes)) (mapcar (lambda (h) (reverse (gethash h paths))) hashes))))
+
+(defun payment-known-height (proof history pu terms output-in-block)
+  "DEP-06 §Uncredited Lightning payments: (values height window): the height by which the payment of the
+   type-2 PROOF is shown to have been made, and the blocks the operator has from there, its ledger's TERMS
+   or the least there are.  What shows it holds the proof's hash, which the preimage is part of:
+   - the evidence's anchor, an output of our own chain, whoever paid for it, at its block's height; or
+   - with none, the lowest signed height of an update below PU that the accused signed on this ledger, the
+     hash a transfer's nonce or a DeliveryEmbed's request (neither can be in a batch).
+   Signals when there is neither, NO-VERDICT while our chain cannot say.  Nothing else dates a Lightning
+   payment.  The reference's payment_known_height."
+  (let ((hash (proof-hash proof)))
+    (if (e proof :anchor-txid)
+        (let ((txid (hex->bytes (e proof :anchor-txid))) (path (map 'list #'hex->bytes (e proof :anchor-path))) (window (max terms +least-anchor-terms+)))
+          (unless (and (= (length txid) 32) (e proof :anchor-vout) (e proof :anchor-block-hash) (<= (length path) 32) (every (lambda (s) (= (length s) 32)) path))
+            (error "malformed anchor"))
+          (multiple-value-bind (height spk) (chain-payment output-in-block txid (e proof :anchor-vout) (e proof :anchor-block-hash) (- (up:update-block-height pu) window))
+            (unless (equalp spk (anchor-spk (anchor-root hash path))) (error "the anchor is not this proof's"))
+            (values height window)))
+        (let ((heights (loop for u in history
+                             for o = (and (< (up:update-seq u) (up:update-seq pu)) (equalp (up:update-operator-id u) (up:update-operator-id pu))
+                                          (ignore-errors (op:decode-operation (up:update-message u))))
+                             when (and o (case (op:operation-type o)
+                                           (:transfer-lock (equalp (op:field o :transfer-nonce) hash))
+                                           (:delivery-embed (equalp (op:field o :request-hash) hash))))
+                               collect (up:update-block-height u))))
+          (unless heights (error "the proof's hash is in no earlier update of the accused's: nothing dates the payment"))
+          (values (reduce #'min heights) (max terms +least-lightning-terms+))))))
+
+(defun verify-uncredited-lightning (proof history &optional (output-in-block #'no-chain-view))
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
    hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
    ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
@@ -1049,10 +1083,6 @@
         (check-invoice-signatures proof)
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
-        ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
-        (let ((terms (max (governing-service-response-blocks history seq) +least-lightning-terms+)))
-          (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) terms)
-            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" terms)))
         ;; Only the credit that was promised answers: of the signed deposit, for the signed amount or
         ;; more.  An InvoiceFulfill debits who pays; its own deposit is credited beside it or not at all.
         (labels ((hit (o) (case (op:operation-type o)
@@ -1063,6 +1093,10 @@
                                        (let ((o (ignore-errors (op:decode-operation (up:update-message u))))) (and o (hit o)))))
                       history)
             (error "the payment was credited: not fraud")))
+        ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
+        (multiple-value-bind (known window) (payment-known-height proof history pu (governing-service-response-blocks history seq) output-in-block)
+          (unless (>= (- (up:update-block-height pu) known) window)
+            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" window)))
         (values t nil))
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
@@ -1350,7 +1384,7 @@
      (if (e proof :source-qb-update)
          (verify-uncredited-migration proof history output-in-block)
          (verify-uncredited-onchain proof history output-in-block)))
-    (:uncredited-lightning-payment (verify-uncredited-lightning proof history))
+    (:uncredited-lightning-payment (verify-uncredited-lightning proof history output-in-block))
     (t (values nil (format nil "cannot verify ~a here" (getf proof :type))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -1391,7 +1425,8 @@
      (:source-notice-update :text "") (:source-qb-update :text "") (:uncredited-proof :text "") (:acquire-update :text) (:confiscation-tx :text) (:proof-update :text))
     (:uncredited-lightning-payment "UncreditedLightning"
      (:invoice :text) (:payment-hash :text) (:deposit-id :bytes16) (:amount-msat :u64) (:cosigner-pubkey :text) (:cosigner-ledger-hash :text)
-     (:cosign-signature :text) (:preimage :text) (:proof-sequence :u64) (:operator-signature :text nil))
+     (:cosign-signature :text) (:preimage :text) (:proof-sequence :u64) (:operator-signature :text nil)
+     (:anchor-txid :text nil) (:anchor-vout :u32 nil) (:anchor-block-hash :bytes32 nil) (:anchor-path :texts nil))
     (:stale-cosignature "StaleCosign"
      (:stale-update-sequence :u64) (:stale-update-hash :text) (:declared-member-hash :text) (:member-later-sequence :u64) (:member-later-hash :text) (:member-ledger-id :text))
     (:dispute-dereliction "DisputeDereliction"
