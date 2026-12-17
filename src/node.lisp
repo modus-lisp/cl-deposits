@@ -9537,6 +9537,14 @@
                                                           (fr:proof-accused-keys (fr:json->broadcast (w:parse-json (op:field o :fraud-proof)))))))
                        :key #'first :test #'equalp)))
 
+(defun unjudged-strangers (view id-hex)
+  "The chain hashes of the DisputeEnters, by keys that are no members, whose grounds cannot be judged yet.
+   They give no shape and accuse nobody, but honest signers may have drawn among their arms."
+  (let ((members (member-forks view id-hex)))
+    (loop for f in (dispute-forks view id-hex)
+          for u = (and (not (member f members)) (dispute-enter-of view id-hex f))
+          when (and u (eq (arm-grounds view id-hex f) :unknown)) collect (up:chain-hash u))))
+
 (defun supposed-outcomes (entries members barred)
   "What ENTRIES (UNJUDGED-ENTRIES) can come to, as lists of (chain-hash . verdict), one for each outcome
    that differs: the shape, and which of MEMBERS (x-only) they accuse.  Never one per way of judging
@@ -9559,14 +9567,15 @@
    reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
    number of entries keeps a theft from being proven."
   (or (and (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)) t)   ; it returns the rung
-      (let ((entries (ignore-errors (unjudged-entries view id-hex))))
-        (when entries
+      (let ((entries (ignore-errors (unjudged-entries view id-hex)))
+            (strangers (mapcar (lambda (k) (cons k :grounded)) (ignore-errors (unjudged-strangers view id-hex)))))
+        (when (or entries strangers)
           (let* ((strict (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :strict-lottery))
                  (members (and strict (mapcar #'up:x-only (disputed-members view id-hex))))
                  (armers (and strict (mapcar (lambda (a) (up:x-only (first a))) (or manifest (armers-of view id-hex))))))
             (when (loop for barred in (remove-duplicates (if manifest (list armers) (list '() (set-difference armers members :test #'equalp))) :test #'equal)
                         thereis (loop for outcome in (supposed-outcomes entries members barred)
-                                      thereis (let ((*supposed-grounds* outcome))
+                                      thereis (let ((*supposed-grounds* (append strangers outcome)))
                                                 (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)))))
               :unknown))))))
 

@@ -93,4 +93,60 @@
           (clrhash nd::*rebuilt-misses*)
           (check-equal "nor do nine entries hide it" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 54) id bad :spend-height (second e))) '(nil nil)))))))
 
+;; The whole path, from the judge through the challenge watch to the accusation: a node that follows the
+;; ledger and keeps the watch, with a member's entry it cannot judge beside an honest confiscation.
+(defun watching (w node)
+  "NODE's chain view for its vault watch."
+  (setf (nd::node-spender-fn node)
+        (lambda (from to outpoints)
+          (loop for (txid . vout) in outpoints
+                for e = (let ((s (gethash (okey txid vout) (w-spent w)))) (and s (gethash s (w-txs w))))
+                when (and e (<= from (second e) to))
+                  collect (let ((tx (first e)))
+                            (list :txid txid :vout vout :tx (u:bytes->hex (btx:serialize-tx tx)) :height (second e) :block-hash (w-block (second e))
+                                  :prevouts (map 'list (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u))))
+                                                 (btx:tx-inputs tx))))))
+        (nd::node-block-hash-fn node) (lambda (h) (and (<= h *height*) (w-block h)))
+        (nd::node-height-of-block node) (lambda (b) (loop for h from *height* downto 0 when (equalp (w-block h) b) return h)))
+  node)
+(defun proofs-by (w node)
+  (count-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-fraud-proof+) (string= (cl-nostr.event:event-pubkey e) (u:bytes->hex (up:x-only (nd:node-pubkey node))))))
+            (bus:mock-bus-events (w-bus w))))
+(defun watched-through (name &key entry theft)
+  "(values proofs challenged w node): what a watching node publishes of the confiscation of the world NAME once its
+   challenge window has passed.  ENTRY: with a loser's entry nobody can judge.  THEFT: the spend moved a satoshi."
+  (let ((w nil))
+    (ignore-errors (acquired-world name :before-confiscation (lambda (world ms) (declare (ignore ms)) (setf w world))))
+    (let* ((node (watching w (add-outsider w 71))) (e (spent-vault-of w)))
+      (nd:follow-ledger node (w-id w))
+      ;; the signers' own ledgers, where an accusation would go
+      (dolist (m (rest (w-nodes w)))
+        (bus:bus-publish (w-bus w) (w:advertisement-event (nd::node-keypair m) (w:json-object "ledger_id" (nd::node-member-ledger-hex m) "operator_pubkey" (nd:node-pubkey-hex m))
+                                                          :network (nd::node-network m))))
+      (when entry (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past 1))
+      (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+      (setf (nd::node-vault-scanned node) (1- (second e)))
+      (let ((unexcused (lambda (f &rest r) (if theft nil (apply f r)))))
+        (sb-int:encapsulate 'nd::rebuild-matches-p 'theft unexcused)
+        (unwind-protect
+             (progn (mine w 10) (nd::drive-vault-watch node)
+                    (loop repeat 4 do (mine w 100) (clrhash nd::*rebuilt-misses*) (nd::drive-vault-watch node)))
+          (sb-int:unencapsulate 'nd::rebuild-matches-p 'theft)))
+      (values (proofs-by w node)
+              (and (loop for v being the hash-values of (nd::node-reported-vault-spend node) thereis (getf v :challenge)) t)
+              w node))))
+(with-gate ("the vault watch accuses nobody of a spend it cannot judge")
+  (check-equal "an honest confiscation: not challenged, nobody accused" (subseq (multiple-value-list (watched-through "watch-plain")) 0 2) '(0 nil))
+  (multiple-value-bind (proofs challenged w node) (watched-through "watch-entry" :entry t)
+    (check-equal "with an entry it cannot judge: challenged, and when that lapses nobody is accused" (list proofs challenged) '(0 t))
+    (check "the challenge stays owed" (loop for v being the hash-values of (nd::node-reported-vault-spend node) thereis (and (getf v :challenge) (not (getf v :done)))))
+    ;; the evidence turns up, and shows the entry to be bad: the next pass finds the confiscation
+    (sb-int:encapsulate 'nd::verify-received-proof 'found (lambda (f n p) (declare (ignore f n p)) (values nil "its evidence says otherwise")))
+    (unwind-protect (progn (mine w 1) (clrhash nd::*rebuilt-misses*) (nd::drive-vault-watch node))
+      (sb-int:unencapsulate 'nd::verify-received-proof 'found))
+    (check-equal "once it can judge: answered, and nobody accused"
+                 (list (proofs-by w node) (loop for v being the hash-values of (nd::node-reported-vault-spend node) thereis (and (getf v :answered) t))) '(0 t)))
+  (check "a spend no way of judging it rebuilds: its signers are accused"
+         (plusp (watched-through "watch-theft" :entry t :theft t))))
+
 (report)
