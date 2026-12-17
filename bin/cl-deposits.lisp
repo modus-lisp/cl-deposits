@@ -6,9 +6,8 @@
 ;;;;   CLD_BITCOIN_CLI   e.g. "bitcoin-cli -signet -datadir=/x"  (chain height + outpoint checks)
 ;;;;   CLD_MIN_CONFS     confirmations a cosigner requires on a QuorumBegin outpoint (default 1)
 ;;;;   CLD_LN_CONTROL    host:port of a cl-payments daemon's control socket (the Lightning rail)
-(require :asdf)
 (require :sb-posix)
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((dir (uiop:ensure-directory-pathname (or (env "CLD_DIR") (error "set CLD_DIR"))))
        (keyfile (merge-pathnames "node.key" dir)))
@@ -47,6 +46,7 @@
                 :feerate-fn (and cli (cl-deposits.daemon:bitcoin-cli-feerate-fn cli))
                 :chain-state-fn (and cli (cl-deposits.daemon:bitcoin-cli-chain-state-fn cli))
                 :tx-confs-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-confs-fn cli))
+                :mempool-spend-fn (and cli (cl-deposits.daemon:bitcoin-cli-mempool-spend-fn cli))
                 :tx-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-fn cli))
                 :tx-height-fn (and cli (cl-deposits.daemon:bitcoin-cli-tx-height-fn cli))
                 :utxos-fn (and cli (cl-deposits.daemon:bitcoin-cli-utxos-fn cli))
@@ -70,6 +70,7 @@
     ;; ran first silently did nothing (cld2 sat at seq 11605 of 84k).
     (unless (cl-deposits.nostr-bus:wait-for-bus bus :seconds 20) (format t "~&relay not connected after 20 s; catching up later on demand~%"))
     (cl-deposits.node:catch-up-all node)   ; replicas may have missed updates while we were down
+    (cl-deposits.node:read-missed node)   ; and who entered, armed, proved or challenged anything on them
     (cl-deposits.node:start-transfer-timeout-poller node)   ; DEP-11: TransferFail past timeout_height
     (setf cl-deposits.node:*drive-dispute-async* t)   ; a dispute entered drives on its own thread, not the worker
     (setf cl-deposits.node::*acquisition-async* t)   ; consents take minutes; the watch pass does not wait for them

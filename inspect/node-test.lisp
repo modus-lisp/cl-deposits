@@ -281,7 +281,7 @@
             (let ((u (car (last chron))))
               (lg:apply-update (nd:record-ledger rec) u)
               (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger rec) d1)) 7)   ; as a double apply would
-              (nd::record-push rec u))))
+              (let ((nd::*verify-indexes* nil)) (nd::record-push rec u)))))
           ;; The same off the append path: the live state is copied at the checkpoint, the worker
           ;; replays and compares, and the repair lands at the owner's next push.
           (let ((arec (nd::index-record (nd::make-record :id-hex id :ledger (lg:make-ledger) :history '())))
@@ -295,7 +295,9 @@
               (let ((u (car (last chron))))
                 (lg:apply-update (nd:record-ledger arec) u)
                 (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger arec) d1)) 7)
-                (nd::record-push arec u))
+                ;; the index check (index-test.lisp) looks at a random sequence: one run in seven it
+                ;; was the one corrupted here, and the gate failed for it
+                (let ((nd::*verify-indexes* nil)) (nd::record-push arec u)))
               (check "and finish again" (nd::checkpoint-quiesce 60))
               (check-equal "a background checkpoint catches the corrupted live state" (nd::record-ckpt-mismatches arec) 1)
               (check "logged, accusing no one" (some (lambda (m) (search "CHECKPOINT MISMATCH" m)) (nd::record-ckpt-events arec)))
@@ -850,12 +852,12 @@
         (check-equal "route fee = fee_out(A) + fee_in(E)" (cr:route-fee k ida ide 100000) (+ 100 300 100 100))
         (multiple-value-bind (leg1 preimage forward) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*)
           (check-equal "forward amount = amount - fee" forward (- 100000 600))
-          (check-equal "leg 1 locked on A" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100000))
+          (check-equal "leg 1 locked on A, with the operator's fee" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100202))
           ;; The courier saw leg 1 and locked leg 2 on E.
           (let ((leg2 (nd:wallet-pending-lock kn ide (u:sha256 preimage) d2)))
             (check "courier locked leg 2 to w2 on E behind the same hash" (and leg2 t))
             (check-equal "leg 2 amount is the forward amount" (getf leg2 :amount) forward)
-            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 144)))
+            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 288)))
             ;; w2 claims leg 2 with the preimage; the courier completes leg 1.
             (check "w2 completes leg 2" (nd:wallet-complete-transfer w2 ide (getf leg2 :transfer-id) preimage))
             (check-equal "w2 received the forward amount" (nd:wallet-balance w2 ide d2) forward)
@@ -1049,6 +1051,9 @@
 ;; a test reason), and a yielded fork takes no further arm of its round (DEP-06 Phase 4 fold, as
 ;; deposits-rust's Tombstoned).
 (setf cl-deposits.node::*drive-dispute-on-enter* nil)
+;; Nor do they wait for the operator (DEP-05, 144 blocks; inspect/expiry-wait-test.lisp): they dispute
+;; a block or a few past the expiry, some of them on another member's proof.
+(setf nd:*expiry-grace-blocks* 0)
 (with-gate ("respectful dispute on quorum expiry; the winner re-establishes a quorum on its fork")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
@@ -1399,10 +1404,11 @@
 
 ;; DEP-03 "The dispute": the fork a member holds for a disputant is a function of the SET of that
 ;; disputant's updates, never of the order they arrived in.  b enters (fork A) and arms, the operator
-;; moves on, b enters again and arms: as a continuation of A (A live: ENTER-DISPUTE appends to it),
-;; or, A yielded first, on a new fork B that supersedes A.  A fresh member is handed b's updates in
+;; moves on, b enters again and arms: on a new fork B that supersedes A, whether A yielded first or
+;; not; or (CONTINUED) as a continuation appended to A, as ENTER-DISPUTE wrote it while A was live
+;; until 2026-12-16 (it chains to no update its entry names, so it names no fork point now).  A fresh member is handed b's updates in
 ;; every order and must end on the fork holding b's later entry and its arm.
-(defun %arrival-order-gate (yield-first tag)
+(defun %arrival-order-gate (yield-first tag &key continued)
   (let ((lg:+current-ruleset+ "yield-evidence-v9"))
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111194) :bus bus :height-fn hf))
@@ -1425,13 +1431,16 @@
                      (nd::commit-update b fa (nd::new-update b fa (list :type :dispute-yield :lost-to (u:sha256 (hx "c1a9")))))
                      (own fa :dispute-yield))))
           (nd:add-member a la (nd:node-pubkey d) :member-ledger-id (nd::node-member-ledger-hex d))
-          (let* ((fb (nd::enter-dispute b (nd:find-record b id) (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))) :reason "quorum_expired"))
+          (let* ((tip (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))))
+                 (fb (if continued
+                         (progn (nd::commit-update b fa (nd::new-update b fa (nd::punitive-enter-op tip "quorum_expired" nil nil nil nil))) fa)
+                         (nd::enter-dispute b (nd:find-record b id) tip :reason "quorum_expired")))
                  (e2 (progn (arm fb 2) (own fb :dispute-enter))) (a2 (own fb :dispute-armed))
                  (four (remove nil (list e1 a1 y1 e2 a2)))
                  (base (nd:find-record c id)) (hist (nd::record-history base))
                  (wrong 0) (orders 0))
             (check "b's updates: two entries, two arms" (and e1 a1 e2 a2 (not (eq e1 e2))))
-            (check "the second entry is on a new fork iff A yielded first" (eq (null yield-first) (eq fa fb)))
+            (check "the second entry is on a new fork, unless it was appended" (eq (and continued t) (eq fa fb)))
             (labels ((perms (l) (if (null l) (list nil) (loop for x in l append (mapcar (lambda (p) (cons x p)) (perms (remove x l)))))))
               (dolist (ord (perms four))
                 (let ((m (nd:make-node :priv (tk 55555555555555555594) :bus (bus:make-mock-bus) :height-fn hf)))
@@ -1449,7 +1458,9 @@
             (check-equal "every order ends on the later entry's fork, with its arm" wrong 0))))))))
 
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a continuation (DEP-03)")
-  (%arrival-order-gate nil "genesis:ao"))
+  (%arrival-order-gate nil "genesis:ao" :continued t))
+(with-gate ("a member's fork of a disputant is the same in every arrival order: a new fork past a live one (DEP-03)")
+  (%arrival-order-gate nil "genesis:aq"))
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a superseding fork (DEP-03)")
   (%arrival-order-gate t "genesis:ap"))
 
@@ -2473,13 +2484,19 @@
             (nd:enter-dispute c (nd:find-record c id) (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence)
                               :reason "non_conforming_update" :fraud-proof-hash (fr:proof-hash original)))
           (let* ((before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+            (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; b was offline when c entered
+            (let ((*height* (+ *height* 21)) (read (fdefinition 'nd::relay-read)))
+              (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+              (unwind-protect (nd::drive-dereliction b) (setf (fdefinition 'nd::relay-read) read)))
+            (check-equal "a read cut short: nobody is reported yet"
+                         (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) before)
             (let ((*height* (+ *height* 21))) (nd::drive-dereliction b))
             (let* ((after (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))
                    (der (remove-if-not (lambda (p) (eq :dispute-dereliction (getf p :type)))
                                        (mapcar (lambda (e) (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))) (subseq after before))))
                    (pd (find (nd:node-pubkey-hex d) der :key (lambda (p) (getf p :accused)) :test #'string=))
                    (dhist (lambda (n) (reverse (nd::record-history (nd:find-record b (nd::node-member-ledger-hex n))))))
-                   (all (nd::updates-of-ledger b id))
+                   (all (append (nd::updates-of-ledger b id) (nd::dispute-acts-on-relays b id '())))
                    (verify (lambda (p n) (fr:verify-dispute-dereliction p (funcall dhist n) hob :defrauded-updates all)))
                    (mut (lambda (p &rest kvs) (let ((q (copy-tree p))) (loop for (k v) on kvs by #'cddr do (setf (getf (getf q :evidence) k) v)) q))))
               (check "drive-dereliction reports d, which saw the fraud and stayed active past its window" pd)
@@ -2530,6 +2547,29 @@
                     (destructuring-bind (name p expect n) k
                       (multiple-value-bind (ok why) (funcall verify p n)
                         (check (format nil "~a: ~:[rejected~;verifies~]~@[ (~a)~]" name expect (and (not expect) why)) (eq (and ok t) expect)))))
+                  ;; b, a judge that never heard c enter, asks the relays before it convicts
+                  (flet ((judged (p n) (multiple-value-list (nd::dereliction-verdict b p (nd:find-record b (nd::node-member-ledger-hex n)) hob))))
+                    (let ((against-c (second (car (last cases)))) (read (fdefinition 'nd::relay-read)))
+                      (check "a judge that missed the accused's entry acquits it" (null (first (judged against-c c))))
+                      (check "and convicts the one that sat idle" (first (judged pd d)))
+                      ;; large entries a relay cannot give in time: a stranger's hide c's from nobody, and the
+                      ;; idle one's own hold off no verdict on it
+                      (flet ((flooded-by (who p n)
+                               (setf (fdefinition 'nd::relay-read)
+                                     (lambda (node id-hex filter)
+                                       (let ((by (cl-nostr.filter::filter-authors filter)))
+                                         (if (or (null by) (equal by (list (nd::node-author who))))
+                                             (progn (setf nd::*cut-read* t)
+                                                    (list (cl-nostr.event:build-event (nd::node-keypair who) w:+kind-update+ (make-string 300000 :initial-element #\A)
+                                                                                      :tags (list (list "d" (subseq id 0 16)) (list "t" "54")))))
+                                             (funcall read node id-hex filter)))))
+                               (unwind-protect (let ((v (judged p n))) (list (and (first v) t) (third v))) (setf (fdefinition 'nd::relay-read) read))))
+                        (check-equal "a stranger floods: c is acquitted" (flooded-by o against-c c) '(nil nil))
+                        (check-equal "a stranger floods: d is convicted" (flooded-by o pd d) '(t nil))
+                        (check-equal "d floods: it is convicted all the same" (flooded-by d pd d) '(t nil)))
+                      (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+                      (unwind-protect (check-equal "with the read cut short: no verdict" (let ((v (judged against-c c))) (list (first v) (third v))) '(nil :unknown))
+                        (setf (fdefinition 'nd::relay-read) read))))
                   ;; the shared vector: every case, the histories, and the block heights
                   (let ((path (vector-path "dereliction.json"))
                         (doc (w:json-object
@@ -3965,7 +4005,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:chain-fault :parked-proofs :accusations :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:chain-fault :missed :manifests :parked-proofs :accusations :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
@@ -4195,6 +4235,14 @@
         (check-equal "the proof needs the update before its fault" (fr:proof-history-needs proof)
                      (list (cons id tip)))
         (check "on a caught-up replica the proof verifies" (fr:verify-proof proof :history history))
+        ;; A catch-up that ends before its starter has stored the thread leaves nothing behind.
+        (let ((n (funcall behind (bus:make-mock-bus))))
+          (sb-int:encapsulate 'bt:make-thread 'late
+                              (lambda (f fn &rest r) (prog1 (apply f fn r) (sleep 1/2))))
+          (unwind-protect (nd::kick-proof-catch-up n id tip)
+            (sb-int:unencapsulate 'bt:make-thread 'late))
+          (loop repeat 40 until (zerop (hash-table-count (nd::node-proof-catch-ups n))) do (sleep 0.05))
+          (check "a catch-up that ends at once is not kept as running" (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
         ;; A catch-up may end before the call that started it returns: it leaves no entry behind.
         (let ((n (nd:make-node :priv (tk 44444444444444444483) :bus (bus:make-mock-bus) :height-fn hf)))
           (dotimes (i 2000) (nd::kick-proof-catch-up n (format nil "~64,'0x" i) 1))
@@ -4260,7 +4308,21 @@
                             (list (cons id (+ 999 k)))))
           (check-equal "the parked set is bounded" (funcall parked n) 2)
           (check-equal "a nearer proof displaces the furthest-reaching" (nd::park-proof n proof (list (cons id tip)))
-                       :parked-displacing))
+                       :parked-displacing)
+          ;; Copies of one hash have one place together, and put nothing out (a stale cosignature's sequences are
+          ;; no part of its hash): neither another proof nor one of themselves.
+          (flet ((copy (k) (nd::park-proof n (list :type :stale-cosignature :accused (nd:node-pubkey-hex a) :ledger-id id
+                                                   :evidence (list :stale-update-sequence k :stale-update-hash "aa" :declared-member-hash "bb"
+                                                                   :member-later-sequence 9 :member-later-hash "cc" :member-ledger-id id))
+                                           (list (cons id (+ tip k)))))
+                 (waits (p) (find (nd::parked-proof-key p) (gethash id (nd::node-parked-proofs n)) :key (lambda (e) (getf e :key)) :test #'equalp)))
+            (check-equal "four copies wait, however many come" (loop for k from 1 to 9 collect (copy k))
+                         '(:parked-displacing :parked :parked :parked :full :full :full :full :full))
+            (check "the proof that waited still does" (waits proof))
+            (check-equal "in two places of two" (funcall parked n) 5))
+          ;; by the pass that says so, or waits out a chain that cannot answer
+          (nd::park-proof n proof (list (cons id tip)) :now (+ (get-universal-time) nd::*parked-proof-ttl*))
+          (check-equal "a late one is not dropped because another comes" (funcall parked n) 5))
         ;; Every need met and it still fails: refused, as before.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (funcall catch-up n)
@@ -4728,7 +4790,7 @@
                             (list (and (gethash "verified" c) t)
                                   (gethash "operator" c)
                                   (coerce (gethash "chain" c #()) 'list)))))
-    (check-equal "verified_chain: every case read" n 10)))
+    (check-equal "verified_chain: every case read" n 15)))
 
 ;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
 (with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
@@ -4786,6 +4848,17 @@
               (refused "does not name" "nor one that names another operator" (offer member "bcrt1qfund" "bcrt1qfund" :operator (up:compressed-pubkey (tk 6666666666666666))))
               (refused "no cosignature" "nor one with no cosignature"
                        (let ((o (offer member "bcrt1qfund" "bcrt1qfund"))) (remhash "cosign_signature" o) o)))))
+        ;; an event says itself when it was made: one dated ahead (a stranger's, for nothing) had the
+        ;; wallet ask from then on, so that it read nothing newer until that day came
+        (let* ((chain (sort (updates (case-of "the chain, as a relay returns it")) #'< :key #'up:update-seq)) (bus (bus:make-mock-bus))
+               (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (seq (lambda () (lg:ledger-sequence (nd:wallet-ledger wal id :refresh t)))))
+          (dolist (u (butlast chain)) (bus:bus-publish bus (w:update-event pub u)))
+          (let ((before (funcall seq)))
+            (bus:bus-publish bus (w:update-event stranger (find :transfer-lock (updates forged) :key #'op:update-type)
+                                                 :created-at (+ (- (get-universal-time) 2208988800) 600)))
+            (check-equal "a stranger's update dated ahead changes nothing" (funcall seq) before)
+            (bus:bus-publish bus (w:update-event pub (car (last chain))))
+            (check-equal "and what comes after it is read" (funcall seq) (1+ before))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator
@@ -4904,6 +4977,10 @@
       (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
                    (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
       (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
+      (let ((read (fdefinition 'nd::relay-read)))
+        (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (prog1 (apply read a) (setf nd::*cut-read* t))))
+        (unwind-protect (check-equal "a lookup cut short may lack the operator's next: unknown" (nd::replica-currency b (nd:find-record b id)) :unknown)
+          (setf (fdefinition 'nd::relay-read) read)))
       ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
       ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
       (let* ((rc (nd:find-record c id))
@@ -5072,6 +5149,196 @@
             (check "the dispute resumes: on to arming" (and note (not (search "holding" note))
                                                             (or (search "waiting for collateral" note) (search "armed" note)))
                    note)))))))
+
+;;; Signet L and B (rehearsed 2026-12-16): the operator broadcast the rungs of a re-establishment, and
+;;; within seconds, before any confirmed, a member still disputing the old quorum's expiry proposed a
+;;; confiscation of the vault they make, and two others signed it.  DEP-06 §Authorised confiscation:
+;;; only the vault governing the fork point is this dispute's.
+(with-gate ("an expiry dispute never confiscates the vault a later QuorumBegin made: no arm, proposal or signature")
+  (let* ((lg:+current-ruleset+ "yield-evidence-v9") (bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111161) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (b (nd:make-node :priv (tk 22222222222222222262) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333363) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444464) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:offground" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (unspent (make-hash-table :test #'equalp)) (broadcasts 0))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "0ff0")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+    (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:rotate-vault a la :timeout 20)
+    (nd:begin-quorum a la)
+    (let* ((rb (nd:find-record b id))
+           (qbs (nd::record-updates-of rb :quorum-begin))
+           (rungs (fr:rotation-rungs (op:update-op (first qbs)))))
+      (setf (nd::node-chain-fn b) (lambda (txid vout &optional (mempool t)) (declare (ignore mempool)) (gethash (list txid vout) unspent))
+            (nd::node-broadcast-fn b) (lambda (bytes) (declare (ignore bytes)) (incf broadcasts) t))
+      (let ((nd::*drive-dispute-on-enter* nil))
+        (nd:enter-dispute b rb (1- (up:update-seq (first qbs))) :reason "quorum_expired"))
+      (let ((fork (nd:find-fork b id (nd:node-pubkey b))))
+        (check "b disputes from below the re-establishment" fork)
+        (setf (nd::node-tx-confs-fn b) (lambda (txid) (getf (gethash (list txid 0) unspent) :confirmations)))
+        ;; rung 1 is in the mempool: the dispute stands, and the vault there is the new one
+        (setf (gethash (list (second rungs) 0) unspent) (list :value-sats 38500 :confirmations 0))
+        (check "the C3 hold is off: the vault named exists" (null (nd::confiscation-held-p b id)))
+        (check "but it is not this dispute's" (nd::confiscation-off-ground b id))
+        (nd::drive-dispute b fork)
+        (let ((note (gethash id (nd::node-dispute-notes b))))
+          (check "the drive waits, and says why" (and note (search "after the dispute's fork point" note)) note))
+        (check "no arm" (null (nd::fork-op fork :dispute-armed)))
+        (check "and no pledge tied up" (notany (lambda (v) (equal v id)) (alexandria:hash-table-values (nd::node-pledges b))))
+        (flet ((why (thunk) (handler-case (progn (funcall thunk) "done") (error (e) (princ-to-string e)))))
+          (let ((arm (why (lambda () (nd::arm-dispute b fork :replacement (list (u:sha256 (hx "0fb0")) 0 10000000)))))
+                (propose (why (lambda () (nd::confiscate b id))))
+                (sign (second (%capture-respond b (lambda ()
+                                                    (nd::handle-confiscation-sign
+                                                     b (w:request-event (nd::node-keypair c) id "confiscation_sign" (w:json-object "unsigned_tx" "00"))
+                                                     (w:json-object "unsigned_tx" "00")))))))
+            (check "arming is refused" (search "fork point" arm) arm)
+            (check "proposing is refused" (search "fork point" propose) propose)
+            (check "another's proposal is not signed, whatever it says" (search "fork point" sign) sign)))
+        (check-equal "nothing broadcast" broadcasts 0)
+        (check-equal "no confiscation signed" (gethash id (nd::node-signed-confiscations b)) nil)
+        ;; a dispute from at or past the re-establishment does reach its vault
+        (sb-int:encapsulate 'nd::dispute-last-valid-seq 'later (lambda (f n i) (declare (ignore f n i)) (up:update-seq (first qbs))))
+        (unwind-protect (check "a dispute of the new quorum may confiscate it" (null (nd::confiscation-off-ground b id)))
+          (sb-int:unencapsulate 'nd::dispute-last-valid-seq 'later))))))
+
+;;; DEP-03 Rotation ordering.  Members that answer after the 30 s round (signet: 60-90 s) are counted.
+(with-gate ("a rung signature that answers after its round counts in the next")
+  (let* ((lg:+current-ruleset+ "yield-evidence-v9") (bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111161) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (ms (loop for k in '(22222222222222222262 33333333333333333363 44444444444444444464)
+                   collect (nd:make-node :priv (tk k) :bus bus :height-fn hf)))
+         (la (nd:open-ledger a :reserves-id "genesis:latesig" :reserves 15600000 :collateral 23400000))
+         (asked 0) (slow t) (late '()))
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (flet ((seat () (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))))
+      (seat)
+      (nd:begin-quorum a la :funding-txid (u:sha256 (hx "1a7e51")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+      (seat))
+    (nd:rotate-vault a la :timeout 20)
+    ;; every answer to a rotation_sign is held back past its round
+    (sb-int:encapsulate 'nd::handle-response 'slow
+                        (lambda (f n e)
+                          (if (and slow (eq n a) (gethash (w:event-request-id e) (nd::node-rung-requests a)))
+                              (push e late)
+                              (funcall f n e))))
+    (sb-int:encapsulate 'nd::send-request 'count
+                        (lambda (f n l act p &rest r)
+                          (when (string= act "rotation_sign") (incf asked) (setf (getf r :timeout) 3))
+                          (apply f n l act p r)))
+    (unwind-protect
+         (progn
+           (check "the round falls short" (null (nth-value 2 (nd:begin-quorum a la))))
+           (check "the rotation waits, recorded" (getf (nd::pending-rotation a la) :qb-seq))
+           (check "the members had signed" late)
+           (setf slow nil)
+           (dolist (e late) (nd::handle-response a e))
+           (let ((n asked)) 
+             (nd::drive-rotation-rebroadcast a)
+             (check "the next pass broadcasts it" (null (nd::pending-rotation a la)))
+             (check-equal "without asking again" asked n))
+           (check "and nothing of it is kept" (and (zerop (hash-table-count (nd::node-rung-answers a)))
+                                                   (zerop (hash-table-count (nd::node-rung-requests a))))))
+      (sb-int:unencapsulate 'nd::handle-response 'slow)
+      (sb-int:unencapsulate 'nd::send-request 'count))
+    ))
+
+;;; DEP-05 §"After a late rotation".  Signet B, H and J (2026-12): the operator's lost rotation completes
+;;; long past the expiry it records, and the members that had entered confiscated the new vault within
+;;; two blocks, before the next rotation could be landed.
+(with-gate ("after a late rotation members wait service_response_blocks before acting on the expiry")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "expiry_wait.json")))))
+    (loop for c across (gethash "cases" v)
+          do (check-equal (gethash "name" c)
+                          (nd::expiry-wait-until (let ((x (gethash "confirmed_at" c))) (and (integerp x) x))
+                                                 (let ((x (gethash "first_seen" c))) (and (integerp x) x))
+                                                 (gethash "service_response_blocks" c))
+                          (gethash "from" c)))
+    (loop for c across (gethash "terms" v)
+          do (let ((l (lg:make-ledger)))
+               (setf (lg:ledger-quorum-members l)
+                     (loop for d across (gethash "declared" c) collect (lg::make-quorum-member :service-response-blocks (and (integerp d) d))))
+               (check-equal (gethash "name" c) (nd::seated-service-response-blocks l) (gethash "service_response_blocks" c)))))
+  (let* ((lg:+current-ruleset+ "yield-evidence-v9") (tip *height*) (bus (bus:make-mock-bus)) (hf (lambda () tip))
+         (a (nd:make-node :priv (tk 11111111111111111141) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) bytes t)))
+         (b (nd:make-node :priv (tk 22222222222222222242) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333343) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (e (nd:make-node :priv (tk 55555555555555555545) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:latewait" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (block nil) (nd::*drive-dispute-on-enter* nil))
+    (dolist (m (list b c d e)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "1a7e0a")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+    (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:rotate-vault a la :timeout 20)
+    (nd:begin-quorum a la)
+    (let* ((rb (nd:find-record b id)) (qb (op:update-op (first (nd::record-updates-of rb :quorum-begin))))
+           (rungs (fr:rotation-rungs qb)) (expiry (op:field qb :quorum-expiry)))
+      (dolist (m (list b c))
+        (setf (nd::node-tx-height-fn m) (lambda (txid) (and block (equalp txid (second rungs)) block))
+              (nd::node-chain-fn m) (lambda (txid vout &optional mempool) (declare (ignore mempool))
+                                      (and (eql vout 0) (equalp txid (second rungs))
+                                           (list :value-sats 38500 :confirmations (if block (1+ (- tip block)) 0))))))
+      (flet ((late (h) (setf tip h))
+             (why (thunk) (handler-case (progn (funcall thunk) "done") (error (x) (princ-to-string x))))
+             (entered (m) (nd:find-fork m id (nd:node-pubkey m))))
+        ;; in the mempool, long past its expiry
+        (late (+ expiry 5000))
+        (nd:check-expired-quorums b)
+        (check "in the mempool: not entered" (null (entered b)))
+        (check "and it says why" (search "has not confirmed" (gethash id (nd::node-dispute-notes b))) (gethash id (nd::node-dispute-notes b)))
+        (late (+ expiry 5071)) (nd:check-expired-quorums b)
+        (check "nor 71 blocks later" (null (entered b)))
+        ;; it confirms: counted from there
+        (late (+ expiry 5080)) (setf block tip)
+        (nd:check-expired-quorums b)
+        (check "confirmed: still not entered" (null (entered b)))
+        (nd::handle-operator-fraud b (fr:make-quorum-expired-proof (nd:node-pubkey a) (u:hex->bytes id) (u:sha256 (hx "aa")) expiry))
+        (check "nor on another member's proof of the expiry" (null (entered b)))
+        (check "nor by hand" (null (nd:enter-dispute b rb (lg:ledger-sequence (nd:record-ledger rb)) :reason "quorum_expired")))
+        (late (+ block 71))
+        (check "the last block of the wait" (nd::expiry-wait b rb))
+        (late (+ block 72))
+        (check "and it is over" (null (nd::expiry-wait b rb)))
+        (nd:check-expired-quorums b)
+        (check "then the expiry is disputed" (entered b))
+        ;; one that entered before the rotation confirmed neither arms, proposes nor signs during it
+        (sb-int:encapsulate 'nd::expiry-wait 'before (lambda (f n r) (declare (ignore f n r)) nil))
+        (unwind-protect (nd:enter-dispute c (nd:find-record c id) (lg:ledger-sequence (nd:record-ledger (nd:find-record c id))) :reason "quorum_expired")
+          (sb-int:unencapsulate 'nd::expiry-wait 'before))
+        (late (+ block 1))
+        (let ((fork (entered c)))
+          (check "c had entered" fork)
+          (nd::drive-dispute c fork)
+          (check "its drive waits" (search "the operator's to answer until" (gethash id (nd::node-dispute-notes c))) (gethash id (nd::node-dispute-notes c)))
+          (check "no pledge" (notany (lambda (x) (equal x id)) (alexandria:hash-table-values (nd::node-pledges c))))
+          (let ((arm (why (lambda () (nd::arm-dispute c fork :replacement (list (u:sha256 (hx "0fb1")) 0 10000000)))))
+                (propose (why (lambda () (nd::confiscate c id))))
+                (sign (second (%capture-respond c (lambda ()
+                                                    (nd::handle-confiscation-sign
+                                                     c (w:request-event (nd::node-keypair b) id "confiscation_sign" (w:json-object "unsigned_tx" "00"))
+                                                     (w:json-object "unsigned_tx" "00")))))))
+            (check "arming waits" (search "to answer until" arm) arm)
+            (check "proposing waits" (search "to answer until" propose) propose)
+            (check "signing waits" (search "to answer until" sign) sign))
+          (late (+ block 72))
+          (check "after it nothing of this holds c" (null (nd::confiscation-refusal c id)) (nd::confiscation-refusal c id))
+          ;; a punitive dispute never waits
+          (late (+ block 1))
+          (sb-int:encapsulate 'nd::dispute-respectful-p 'punitive (lambda (f n i) (declare (ignore f n i)) nil))
+          (unwind-protect (check "a punitive dispute does not wait" (null (nd::confiscation-refusal c id)) (nd::confiscation-refusal c id))
+            (sb-int:unencapsulate 'nd::dispute-respectful-p 'punitive))
+          ;; membership comes first
+          (sb-int:encapsulate 'nd::dispute-respectful-p 'punitive (lambda (f n i) (declare (ignore f n i)) nil))
+          (sb-int:encapsulate 'nd::find-record 'theirs (lambda (f n i) (declare (ignore n)) (funcall f b i)))
+          (unwind-protect
+               (check "who is not in the vault's quorum neither proposes nor signs"
+                      (search "not a member of the vault" (or (nd::confiscation-refusal e id) "")) (nd::confiscation-refusal e id))
+            (sb-int:unencapsulate 'nd::find-record 'theirs)
+            (sb-int:unencapsulate 'nd::dispute-respectful-p 'punitive)))))))
 
 (with-gate ("ledger_history: answers are budgeted per member, strangers share one budget and cannot starve a member")
   (multiple-value-bind (a d la id) (%gap-setup "c1f")

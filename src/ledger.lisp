@@ -30,7 +30,7 @@
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
-           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
+           #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:cosignatures-asked #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
            #:speculate #:fill-balance-commitments #:commitment-targets))
 (in-package #:cl-deposits.ledger)
 
@@ -97,6 +97,7 @@
 (defun signed-header-applies-p (ledger update)
   "DEP-18: does the signed-header rule judge UPDATE?  Under LEDGER's active ruleset before it;
    a LedgerOpen (sequence 0) under the ruleset it names itself."
+  (declare (notinline ledger-active-ruleset))   ; its DEFSTRUCT is below
   (ruleset-rule-p (if (zerop (up:update-seq update))
                       (ignore-errors (op:field (op:update-op update) :protocol-version))
                       (ledger-active-ruleset ledger))
@@ -105,6 +106,7 @@
 (defun member-supported-rulesets (m)
   "The rulesets M declared in its signed QuorumMemberResponse (TLV 7: length-prefixed names);
    NIL without one."
+  (declare (notinline member-member-response))
   (let ((blob (member-member-response m)))
     (when blob
       (let ((v (cdr (assoc 7 (ignore-errors (cl-deposits.tlv:decode blob))))) (out '()))
@@ -154,6 +156,7 @@
 (defun member-declaration (ledger pubkey)
   "The rulesets PUBKEY last declared to LEDGER (a staged member's response, else a seated one's);
    NIL when none is known."
+  (declare (notinline ledger-next-quorum-members ledger-quorum-members))
   (let ((m (or (find pubkey (ledger-next-quorum-members ledger) :key #'member-pubkey :test #'equalp)
                (find pubkey (ledger-quorum-members ledger) :key #'member-pubkey :test #'equalp))))
     (and m (member-supported-rulesets m))))
@@ -313,6 +316,15 @@
       (when (and (consp p) (integerp (car p)) (integerp (cdr p)))
         (setf s (nonce-set-insert s (car p) (cdr p)))))))
 
+(defstruct deposit
+  id descriptor (balance 0) (locked-balance 0)
+  (fees (op:make-fees)) (transfer-fees (default-transfer-fees))
+  (receive-requires-sig nil) fee-change-after-blocks fee-change-notice-blocks fee-change-limit-bps
+  (opened-at-block 0) pending-fee-change (last-fee-assessment 0)
+  (last-activity-block 0) (last-received-block 0)
+  (last-signed-activity 0)                     ; DEP-20 §8: latest depositor-signed op's height
+  (seen-nonces +empty-nonce-set+))
+
 (defun deposit-nonces (d)
   "D's seen nonces as a NONCE-SET (a checkpoint written before 2026-12-08 held a list)."
   (let ((s (deposit-seen-nonces d)))
@@ -322,15 +334,6 @@
   "Record a depositor-signed operation's (NONCE . EXPIRY) on deposit D."
   (when (and (integerp nonce) (integerp expiry))
     (setf (deposit-seen-nonces d) (nonce-set-insert (deposit-nonces d) nonce expiry))))
-
-(defstruct deposit
-  id descriptor (balance 0) (locked-balance 0)
-  (fees (op:make-fees)) (transfer-fees (default-transfer-fees))
-  (receive-requires-sig nil) fee-change-after-blocks fee-change-notice-blocks fee-change-limit-bps
-  (opened-at-block 0) pending-fee-change (last-fee-assessment 0)
-  (last-activity-block 0) (last-received-block 0)
-  (last-signed-activity 0)                     ; DEP-20 §8: latest depositor-signed op's height
-  (seen-nonces +empty-nonce-set+))
 
 (defun deposit-available-balance (d) (max 0 (- (deposit-balance d) (deposit-locked-balance d))))
 
@@ -638,6 +641,7 @@
   "DEP-20 §8.3: at a rotating QuorumBegin with exit_cutoff_height CUTOFF that consumes a notice
    naming a receiver, the migrated deposits (manifest-shaped plists, ascending id, capped by the
    accept's total) and the output: (values entries spk sats).  NIL if no migration."
+  (declare (ignore nspins))
   (let ((n (ledger-dormancy-notice ledger)))
     (when (and n (getf n :receiver) (ledger-vault-current-p ledger) (>= cutoff (getf n :rotation-height))
                ;; nothing migrates at or past the accept's expiry
@@ -649,7 +653,6 @@
                         (maphash (lambda (k e) (declare (ignore k)) (setf (gethash (getf e :deposit-id) h) t)) (ledger-pending-exits ledger))
                         h))
              (cands '()) (total 0) (premium (or (getf n :premium) 0)) (out '()))
-        (declare (ignore nspins))
         (maphash (lambda (id d)
                    (when (and (plusp (deposit-balance d)) (zerop (deposit-locked-balance d)) (not (gethash id pending))
                               (<= (deposit-last-signed-activity d) bound)
@@ -670,6 +673,7 @@
   "DEP-20 §3 due set: pending requests appended at block_height <= CUTOFF whose output clears the
    dust floor of its address type (dust-floor-sats) after its own cost, unexpired, in append
    order, as a list of (id . plist)."
+  (declare (ignore height))
   (let ((due '()) (f (rotation-feerate ledger)))
     (maphash (lambda (id e)
                (when (and (<= (getf e :block-height) cutoff)
@@ -1445,6 +1449,14 @@
    rotation\"; vector acquisition_quorum.json, expiry_ground)."
   (not (and (null (ledger-quorum-members ledger)) (ledger-quorum-at-fork ledger))))
 
+(defun cosignatures-asked (op n ruleset expiry height)
+  "DEP-05 §Lifecycle: the cosignatures OP needs at HEIGHT of a quorum of N begun under RULESET to last
+   until EXPIRY; NIL when none can be enough (a value-moving operation past expiry).  Whoever asks what
+   a quorum cosigned asks this: a replica by its state, a judge by the QuorumBegin (custody.lisp)."
+  (let ((tier (if (member ruleset +rulesets+ :test #'equal) (lifecycle-tier-at expiry height) :tier0)))
+    (cond ((eq tier :tier0) (majority-threshold n))
+          ((establishment-p op) (establishment-requirement n tier)))))
+
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the
    member list the signatures must come from: the active quorum, or for the
@@ -1458,10 +1470,9 @@
       (return-from cosign-requirement (values 0 '() :tier0 nil t)))
     (let ((tier (if (member (ledger-active-ruleset ledger) +rulesets+ :test #'string=)
                     (lifecycle-tier ledger height)
-                    :tier0)))
-      (cond ((eq tier :tier0) (values (majority-threshold (length signers)) signers tier nil t))
-            ((not (establishment-p op)) (values 0 signers tier nil nil))
-            (t (values (establishment-requirement (length signers) tier) signers tier (eq tier :tier3) t))))))
+                    :tier0))
+          (asked (cosignatures-asked op (length signers) (ledger-active-ruleset ledger) (ledger-quorum-expiry ledger) height)))
+      (values (or asked 0) signers tier (and asked (eq tier :tier3)) (and asked t)))))
 
 (defun establishment-requirement (n tier)
   "DEP-05: the cosignatures, of a quorum of N, an establishment (a QuorumBegin among them)

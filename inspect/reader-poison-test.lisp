@@ -52,6 +52,39 @@
 
 (defun chain= (a b) (equalp (mapcar #'up:encode-update a) (mapcar #'up:encode-update b)))
 
+;;; 0. Events under the ledger's tag that are no update at all.
+
+(defun publish-junk (w &optional (at 1000))
+  "What anyone can publish under W's ledger's tag: no base64, too short, an update nobody signed, and
+   a stranger's authentic update whose operation does not decode; each under the tags reads ask for."
+  (let* ((k (w:even-y-privkey (tk 424242424242424242))) (id (hx (w-id w)))
+         (u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id id :seq 3 :prev-hash (u:sha256 (hx "5e")) :block-height 1
+                                   :block-hash (u:sha256 (hx "01")) :message (coerce '(9 9 9 9) '(vector (unsigned-byte 8)))))
+         (unsigned (u:base64-encode (up:encode-update u))))
+    (up:sign-operator u k)
+    (assert (up:authentic-p u))
+    (dolist (content (list "no base64 ???" (u:base64-encode (hx "010203")) unsigned (u:base64-encode (up:encode-update u))))
+      (dolist (type '(nil :ledger-open :quorum-begin :dispute-enter :dispute-armed :dispute-acquire))
+        (bus:bus-publish (w-bus w) (cl-nostr.event:build-event (w:nostr-keypair (tk 424242424242424242)) w:+kind-update+ content
+                                                               :tags (append (list (list "d" (w:ledger-tag id)) (list "n" "3"))
+                                                                             (and type (list (list "t" (princ-to-string (op:discriminant type))))))
+                                                               :created-at at))))))
+
+(with-gate ("junk under a ledger's tag on the relay: the dispute runs, its winner is seated, and an outsider reads the ledger")
+  (let* ((w (acquired-world "rp-junk" :before-confiscation (lambda (w ms) (declare (ignore ms)) (publish-junk w))))
+         (out (add-outsider w 50)) (win (winner w)))
+    (check "the vault is confiscated and a member wins it" win)
+    (publish-junk w 2000000000)
+    (check "the relays' reads pass it by" (nd::ledger-updates-from-relays out (w-id w)))
+    (drive-all w 4)
+    (check "the winner is seated, an outsider among its members" (and win (settled-p w win) (settled-p w out)))
+    (let ((late (add-outsider w 51 :advertise nil)))
+      (check "one that holds nothing of it follows it from the relays"
+             (equalp (lg:ledger-chain-tip (nd:record-ledger (nd::follow-ledger late (w-id w))))
+                     (lg:ledger-chain-tip (nd:record-ledger (base win w)))))
+      (check "and a member it names finds itself named" (nd::quorum-names-us-p out (w-id w)))
+      (check "one it does not name does not" (not (nd::quorum-names-us-p late (w-id w)))))))
+
 ;;; 1. The stranger's sequence 0.
 
 (with-gate ("a stranger's sequence 0 on the relay: the dispute runs, and an honest confiscation signer is not convicted")
@@ -83,6 +116,8 @@
              (multiple-value-list (nd::vault-spend-proof-verdict judge proof))))
       (check "an honest signer was picked" signer)
       (check-equal "the relay clean: the proof against the signer fails, the spend is answered" (verdict) '(nil "the spend is answered"))
+      (publish-junk w 450)
+      (check-equal "events that are no update on the relay: the same verdict" (verdict) '(nil "the spend is answered"))
       (publish-as-stranger w (strangers-seq0 id) 500)
       (check-equal "the stranger's event on the relay, older than everything: the same verdict" (verdict) '(nil "the spend is answered"))
       ;; a stranger's LedgerOpen under the id, and its DisputeAcquire below the vault's QuorumBegin
@@ -250,6 +285,45 @@
                           (and (equal hexes (coerce (gethash "chain" c) 'list)) (equal operator (gethash "operator" c))
                                (eql tip (gethash "tip" c)) (equal custody (gethash "custody_operator" c))))))))))
 
+(with-gate ("DEP-06 an acquisition whose claim never landed neither seats an armer nor stops a confiscation")
+  ;; A November deposits-rust build took two armers that stood on one, and no judge rebuilds that (regtest
+  ;; cb8c96d5).  The first member signs one for a claim nobody has seen, and a QuorumBegin past it; the third
+  ;; enters and arms on it.  Until 2026-12-17 every other member's reading followed them, found no arm of
+  ;; the dispute, and nobody confiscated: one member saved a thieving operator.
+  (dolist (lone '(nil t))
+   (let* ((w (acquired-world (format nil "dead-claim~a" lone) :before-confiscation
+              (lambda (w ms)
+                (let* ((id (w-id w)) (first* (first ms)) (third* (third ms)) (fork (nd:find-fork first* id (nd:node-pubkey first*)))
+                       (tip (first (nd:record-history fork))) (base-seq (lg:ledger-sequence (nd:record-ledger (nd:find-record (second ms) id))))
+                       (arm-op (op:update-op (nth-value 0 (nd::fork-op (nd:find-fork third* id (nd:node-pubkey third*)) :dispute-armed))))
+                       (sign (lambda (n prev op)
+                               (let ((u (up:make-signed-update :operator-id (nd:node-pubkey n) :ledger-id (u:hex->bytes id) :seq (1+ (up:update-seq prev))
+                                                               :prev-hash (up:chain-hash prev) :block-height (up:update-block-height tip)
+                                                               :block-hash (up:update-block-hash tip) :message (op:encode-operation op))))
+                                 (up:sign-operator u (nd::node-priv n))
+                                 (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair n) u)) u)))
+                       (acquire (funcall sign first* tip (list :type :dispute-acquire :new-custodian (nd:node-pubkey first*)
+                                                               :claim-txid (u:sha256 (hx "dead")) :new-reserves-address "bcrt1qneverlanded")))
+                       (enter (funcall sign third* acquire (list :type :dispute-enter :last-valid-sequence (up:update-seq acquire) :reason "quorum_expired"))))
+                  (funcall sign third* enter (lg::op-with arm-op :commitment-hash (make-array 20 :element-type '(unsigned-byte 8) :initial-element 7)))
+                  ;; its own QuorumBegin, over the vault that is there, seats it on every replica were the claim counted
+                  (funcall sign first* acquire (lg::op-with (op:update-op (nd::record-latest (nd:find-record (second ms) id) :quorum-begin)) :quorum-expiry 5000))
+                  (check "each holds that QuorumBegin" (nd::rotated-acquire-p (nd:find-fork (second ms) id (nd:node-pubkey first*))))
+                  (when lone                ; a second one enters on it too: what the two armers of cb8c96d5 did
+                    (funcall sign (second ms) (funcall sign (second ms) acquire (list :type :dispute-enter :last-valid-sequence (up:update-seq acquire) :reason "quorum_expired")) arm-op))
+                  (check-equal "no member's replica follows it" (lg:ledger-sequence (nd:record-ledger (nd:find-record (second ms) id))) base-seq)))))
+         (id (w-id w))
+         ;; the claim that landed, on its author's own fork: WINNER-FORK may be the dead one's
+         (claim (loop for n in (rest (w-nodes w)) for f = (nd:find-fork n id (nd:node-pubkey n)) for u = (and f (nd::record-latest f :dispute-acquire))
+                      for c = (and u (op:field (op:update-op u) :claim-txid)) when (and c (gethash c (w-txs w))) return c))
+         (conf (first (gethash (btx:txin-prev-hash (elt (btx:tx-inputs (first (gethash claim (w-txs w)))) 0)) (w-txs w))))
+         (h (second (gethash (btx:tx-txid conf) (w-txs w))))
+         (judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
+                              :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                              :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout)) :output-in-block (w-output w))))
+    (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+    (check "and what they confiscated a judge excuses" (nd::rebuilt-confiscation-p judge id conf :spend-height h)))))
+
 (with-gate ("a junk-signed update on the relay changes no confiscation verdict")
   ;; the confiscation is honest and confirmed; a lapsed challenge of it names a signer
   (let* ((w (acquired-world "rp-verdict")) (id (w-id w)) (win (winner w))
@@ -288,7 +362,10 @@
                      (if junk (setf (up::update-operator-sig u) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7))
                          (up:sign-operator u priv))
                      u)))
-             (pub (lambda (u) (bus:bus-publish bus (w:update-event (w:nostr-keypair (tk 4242)) u :created-at 900)))))
+             (pub (lambda (u) (bus:bus-publish bus (if (ignore-errors (op:update-op u))
+                                                        (w:update-event (w:nostr-keypair (tk 4242)) u :created-at 900)
+                                                        (cl-nostr.event:build-event (w:nostr-keypair (tk 4242)) w:+kind-update+ (u:base64-encode (up:encode-update u))
+                                                                                    :created-at 900 :tags (list (list "d" (subseq id 0 16)) (list "n" (princ-to-string (up:update-seq u))))))))))
         (declare (ignorable zero me k))
         (flet ((try (name &rest us)
                  (setf (bus:mock-bus-events bus) (copy-list saved))
@@ -308,6 +385,23 @@
                  (setf (up::update-operator-sig c) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) c))
           (try "a stranger's own DisputeEnter at the fork point changes nothing"
                (funcall mk me k (1+ lvs) (up:chain-hash (nd::record-update-at rec lvs)) (list :type :dispute-enter :last-valid-sequence lvs :reason "quorum_expired")))
+          ;; anyone signs an operation that does not decode: its type is its first bytes, and the judges read
+          ;; the fields of these.  One made every judge fail, which left the challenge unanswered.
+          (let ((relay (nd::ledger-updates-from-relays judge id)))
+            (dolist (type '(:dispute-enter :quorum-begin :dispute-armed :dispute-acquire :dispute-yield :deposit-open))
+              (let* ((like (find type relay :key #'op:update-type)) (m (up:update-message like)))
+                (loop for (name by priv) in (list (list "a stranger" me k) (list "a member" (nd:node-pubkey honest) (nd::node-priv honest))
+                                                  (list "the accused" (nd:node-pubkey op) (nd::node-priv op)))
+                      do (let ((u (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq (up:update-seq like) :prev-hash (up:update-prev-hash like)
+                                                         :block-height (up:update-block-height like) :block-hash (u:sha256 (hx "01")) :message (subseq m 0 (min 6 (1- (length m)))))))
+                           (up:sign-operator u priv)
+                           (check "it does not decode" (and (eq (op:update-type u) type) (not (ignore-errors (op:update-op u)))))
+                           (try (format nil "a ~(~a~) that does not decode, signed by ~a, changes nothing" type name) u)
+                           ;; below its author's own: whoever looks for its first of that type finds this one
+                           (let ((low (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq 1 :prev-hash (u:sha256 (hx "77"))
+                                                             :block-height 1 :block-hash (u:sha256 (hx "01")) :message (up:update-message u))))
+                             (up:sign-operator low priv)
+                             (try (format nil "nor one below all of its own, a ~(~a~) by ~a" type name) low)))))))
           ;; these are the accused operator's own, signed after the confiscation: the judge's chain is
           ;; the one the dispute forked from, not "the LedgerOpen's until it forks"
           (try "the accused signing a second update at sequence 2 afterwards does not void the confiscation"
