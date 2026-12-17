@@ -7531,9 +7531,33 @@
                 (and c (plusp c))))
              (t t))))))
 
+;;; Software of before the rule recorded winners' first QuorumBegins that no quorum had cosigned, and
+;;; files from then still hold them: a load takes a file as it is.  None is accepted from a relay.
+(defun under-cosigned (rec)
+  "The sequence of a QuorumBegin in REC's log, the first of its custody, that fewer than a majority of
+   the quorum it seats cosigned (DEP-05 §Lifecycle); NIL when there is none."
+  (let ((starts (mapcar #'up:update-seq (record-updates-of rec :dispute-acquire)))
+        (begins (reverse (record-updates-of rec :quorum-begin))))   ; oldest first
+    (loop for (before u) on (cons nil begins) while u
+          for members = (mapcar #'up:x-only (op:field (op:update-op u) :quorum-members))
+          when (and (or (null before) (some (lambda (s) (< (up:update-seq before) s (up:update-seq u))) starts))
+                    (< (length (remove-duplicates (loop for c in (up:update-cosignatures u) for k = (up:x-only (up:cosig-pubkey c))
+                                                        when (member k members :test #'equalp) collect k)
+                                                  :test #'equalp))
+                       (lg:majority-threshold (length members))))
+            return (up:update-seq u))))
+
+(defun check-vouched (rec)
+  "A member vouches for nothing that stands on an update its ledger's quorum did not cosign: no
+   consent, no cosignature (DEP-05).  Mirrors deposits-rust's unvouched."
+  (let ((seq (and (not (record-owned-p rec)) (under-cosigned rec))))
+    (when seq (fail "our log of ~a holds seq ~a short of its cosignatures (DEP-05 §Lifecycle); we vouch for nothing on it"
+                    (subseq (record-id-hex rec) 0 8) seq))))
+
 (defun check-fork-custody (node rec)
   "A member extends a fork past its DisputeAcquire only once that binds (DEP-06: one that does not is
    absent): a lottery's loser that named the winner's claim seated a quorum of the winner's own members."
+  (check-vouched rec)
   (when (and (record-fork-p rec) (fork-op rec :dispute-acquire) (not (acquire-binds-p node rec)))
     (fail "not yet: the DisputeAcquire on this fork of ~a does not bind here (its claim unconfirmed, or not its author's)"
           (subseq (record-id-hex rec) 0 8))))
@@ -7578,6 +7602,7 @@
    and an acquire only once its claim confirmed; see COSIGN-REFUSAL).  A dispute from before the
    chain's latest DisputeAcquire was of the operator custody was taken from, and that settled it:
    the members that deposed a cheat otherwise cosigned nothing for its successor, ever."
+  (check-vouched rec)
   (let* ((qb-seq (or (let ((u (record-latest rec :quorum-begin))) (and u (up:update-seq u)))
                      0))
          (expiry (lg:ledger-quorum-expiry (record-ledger rec)))
