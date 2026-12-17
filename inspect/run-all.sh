@@ -56,6 +56,9 @@ lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
+lisp_gate deposit-depth inspect/deposit-depth-test.lisp
+lisp_gate fault-search inspect/fault-search-test.lisp
+lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate signed-invoice inspect/signed-invoice-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp

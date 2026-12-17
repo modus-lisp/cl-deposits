@@ -15,6 +15,8 @@
 (defvar *desc* (format nil "pk(~a)" (oh (opub 120))))
 (defvar *txid* (u:sha256 (hx "0ffe")))
 (defvar *address* (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (opub 121))))
+(defvar *mainnet* (cl-consensus.encoding:segwit-encode "bc" 1 (up:x-only (opub 121))))       ; the same script
+(defvar *regtest* (cl-consensus.encoding:segwit-encode "bcrt" 1 (up:x-only (opub 121))))
 (defvar *spk* (lg:segwit-address-spk *address*))
 
 (defun chain-of (specs)
@@ -164,9 +166,22 @@
    (list "and a block less" "plain" (offer-case :block (oblock 129)) (paid :height 129) :invalid)
    (list "the ledger's own shorter terms" "short terms" (offer-case) (paid) 9000)
    (list "and a block less than those" "short terms" (offer-case :seq 3) (paid) :invalid)
-   ;; terms of 0: nothing to wait, but an update still cannot have left out a payment that confirmed
-   ;; after it was signed (an unsigned subtraction that stops at 0 read "0 blocks later" there)
-   (list "terms of none: confirmed in the block the proof update was signed at" "terms of none" (offer-case :seq 3 :block (oblock 100)) (paid :height 100) 9000)
+   ;; terms shorter than a credit takes (DEP-10 §Depth: 6, 3 or 1 confirmations by the network of the
+   ;; offer's address, and 6 blocks more): the operator has the time a credit takes
+   (list "terms of none, testnet: the proof update 9 blocks later" "terms of none" (offer-case :seq 3 :block (oblock 91)) (paid :height 91) 9000)
+   (list "terms of none, testnet: 8" "terms of none" (offer-case :seq 3 :block (oblock 92)) (paid :height 92) :invalid)
+   (list "terms of none, mainnet: 12" "terms of none" (offer-case :seq 3 :address *mainnet* :block (oblock 88)) (paid :height 88) 9000)
+   (list "terms of none, mainnet: 11" "terms of none" (offer-case :seq 3 :address *mainnet* :block (oblock 89)) (paid :height 89) :invalid)
+   (list "terms of none, regtest: 7" "terms of none" (offer-case :seq 3 :address *regtest* :block (oblock 93)) (paid :height 93) 9000)
+   (list "terms of none, regtest: 6" "terms of none" (offer-case :seq 3 :address *regtest* :block (oblock 94)) (paid :height 94) :invalid)
+   (list "terms of 10, mainnet: 12" "short terms" (offer-case :address *mainnet* :block (oblock 108)) (paid :height 108) 9000)
+   (list "terms of 10, mainnet: 11" "short terms" (offer-case :address *mainnet* :block (oblock 109)) (paid :height 109) :invalid)
+   (list "terms of 72, mainnet: 72" "plain" (offer-case :address *mainnet* :block (oblock 128)) (paid :height 128) 9000)
+   (list "terms of none: the block is unknown, below the last height it could have" "terms of none" (offer-case :seq 3) (no-block 90) :unknown)
+   (list "terms of none: the block is unknown, at that height" "terms of none" (offer-case :seq 3) (no-block 91) :invalid)
+   ;; an update cannot have left out a payment that confirmed after it was signed
+   ;; (an unsigned subtraction that stops at 0 read "0 blocks later" there)
+   (list "terms of none: confirmed in the block the proof update was signed at" "terms of none" (offer-case :seq 3 :block (oblock 100)) (paid :height 100) :invalid)
    (list "terms of none: confirmed after the proof update was signed" "terms of none" (offer-case :seq 3) (paid) :invalid)
    (list "the chain does not answer" "plain" (offer-case) (w:json-object "answer" "unread") :unknown)
    (list "the block is unknown, below the last height it could have" "plain" (offer-case) (no-block 127) :unknown)

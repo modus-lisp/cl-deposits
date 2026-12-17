@@ -402,9 +402,66 @@
         (multiple-value-bind (txid block) (pay-offer w offer max :seed "e9")
           (loop repeat 80 do (nd::drive-offer-watch a) (mine w 1))
           (check-equal "with no slack left a payment stays owed" (length (nd::ow-owed (nd::offer-watch-state a))) 1)
-          (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w)) id)
+          (let ((other (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w))))
+            (check-signals "which the operator signs nothing to prove" nd:node-error (nd:wallet-open-deposit other id))
+            (setf (getf (nd::node-adversary a) :withhold-credit) t)
+            (nd:wallet-open-deposit other id))
           (check "and still convicts (OPEN: what such a payment is owed needs a ruling)"
                  (nd::verify-proof-here (first ms) (offer-proof w offer desc txid block max) :history (reverse (nd:record-history la)))))))))
+
+;;; The slack as a setting, and the operator told while there is time (2026-12-16).
+(with-gate ("the slack is a setting, and the operator is told when half of it is gone")
+  (check-equal "1,000,000 msat unless it is set" (mapcar #'nd::slack-setting '(nil "" "x" "-1" "18446744073709551616")) (loop repeat 5 collect 1000000))
+  (check-equal "what is set, zero too" (mapcar #'nd::slack-setting '("0" "1000" "18446744073709551615")) (list 0 1000 (1- (expt 2 64))))
+  (check-equal "said at half, and at each half of that, once"
+               (let ((last nil)) (loop for left from 10 downto 0 when (nd::slack-alarm-p 10 left last) do (setf last left) and collect left)) '(5 2 1 0))
+  (check "a slack of nothing says nothing" (not (nd::slack-alarm-p 0 0 nil)))
+  (multiple-value-bind (w a ms la) (offer-world "alarm")
+    (declare (ignore ms))
+    (let* ((nd::*repeat-credit-slack-msat* 6) (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+           (id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (floor res 2000)) (offer (nd:wallet-make-offer payer id max))
+           (said (lambda () (last-log a "SLACK RUNNING OUT")))
+           (pay (lambda (i) (pay-offer w offer max :seed (format nil "a~a" i)) (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1)))))
+      (dolist (i '(1 2 3 4)) (funcall pay i))
+      (check "a full ledger and two payments past it: a third is gone, nothing said" (not (funcall said)))
+      (funcall pay 5)
+      (check "a third payment: half is gone, and it says so" (and (funcall said) (search "3 of 6 msat left" (funcall said))) (funcall said))
+      (funcall pay 6)
+      (check "not again at once" (search "3 of 6" (funcall said)))
+      (funcall pay 7)
+      (check "again when half of that is gone" (search "1 of 6" (funcall said)) (funcall said))))
+  ;; Raised under a promise already made: whoever pays what was promised is credited it, not 999 sats less.
+  (multiple-value-bind (w a ms la) (offer-world "raised")
+    (declare (ignore ms))
+    (let* ((id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (1- (floor res 2000)))
+           (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (dep (nd:wallet-open-deposit payer id)) (offer nil)
+           (credits (lambda () (loop for u in (reverse (nd::record-history la))
+                                     when (eq (op:update-type u) :onchain-credit) collect (op:field (op:update-op u) :amount)))))
+      (let ((nd::*repeat-credit-slack-msat* 1000))
+        (setf offer (nd:wallet-make-offer payer id max))
+        (nd:credit-onchain a la dep (- res (* 1000 max) 1000) :txid (u:sha256 (hx "c0"))))   ; the rest of the room
+      (pay-offer w offer max :seed "c1")
+      (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "the first payment whole, out of the slack" (second (funcall credits)) (* 1000 max))
+      (check "and the operator is told what is left" (last-log a "1000 of 1000000 msat left"))
+      (pay-offer w offer max :seed "c9")
+      (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "a second payment of one takes 1 msat" (third (funcall credits)) 1)))
+  ;; A payment whose credit failed when it was read, tried again after its offer closed, is held as a
+  ;; promise: that room is its own to use.
+  (multiple-value-bind (w a ms la) (offer-world "late")
+    (declare (ignore ms))
+    (let* ((id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (1- (floor res 2000)))
+           (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (dep (nd:wallet-open-deposit payer id))
+           (offer (nd:wallet-make-offer payer id max)) (owed (- res nd::*repeat-credit-slack-msat*)))
+      (nd:credit-onchain a la dep (- owed (* 1000 max)) :txid (u:sha256 (hx "c0")))
+      (let ((txid (pay-offer w offer max :seed "c1")) (h (nd::height a)) (st (nd::offer-watch-state a)))
+        (mine w (+ 100 (- (w:jget offer "deadline_block") h)))
+        (setf (nd::ow-scanned st) (nd::height a) (nd::ow-hashes st) nil
+              (nd::ow-owed st) (list (list (hx (w:jget offer "offer_id")) txid 0 max h))))
+      (nd::drive-offer-watch a)
+      (check-equal "a payment credited after its offer closed is credited whole"
+                   (lg:total-obligations (nd:record-ledger la)) owed))))
 
 ;;; One payment, credited once (2026-12-16, found by review).  A wallet names its payment (complete_offer)
 ;;; as the operator's watch reads the block.  Each found the output uncredited before the append lock
