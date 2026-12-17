@@ -30,7 +30,7 @@
 
 ;;; A world of an operator and three members over one chain with a mempool: a transaction replaces what it
 ;;; conflicts with only for a higher fee, and MINE confirms what is there.
-(defstruct (world (:conc-name w-)) a b c d la id (height 1000) (coins (make-hash-table :test #'equalp)) (pool '()) (confirmed '()))
+(defstruct (world (:conc-name w-)) a b c d la id fund (height 1000) (coins (make-hash-table :test #'equalp)) (pool '()) (confirmed '()))
 
 (defun %key (txid vout) (cons (coerce txid 'list) vout))
 (defun %ins (tx) (loop for i in (btx:tx-inputs tx) collect (%key (btx:txin-prev-hash i) (btx:txin-prev-index i))))
@@ -54,7 +54,8 @@
     (push tx (w-confirmed w)))
   (setf (w-pool w) '() (w-height w) to))
 
-(defun %world (name)
+(defun %world (name &key keys (network "signet"))
+  "KEYS: the members' private keys, for a world whose members deposits-rust runs too."
   (let* ((w (make-world)) (bus (bus:make-mock-bus)) (hf (lambda () (w-height w)))
          (spend (lambda (txid vout) (find-if (lambda (p) (member (%key txid vout) (%ins p) :test #'equalp)) (w-pool w))))
          (cf (lambda (txid vout &optional (mempool t))
@@ -62,23 +63,28 @@
                  (and v (not (and mempool (funcall spend txid vout))) (list :value-sats (car v) :confirmations 3)))))
          (n 0))
     (flet ((mk ()
-             (let* ((priv (tk (+ (sxhash name) (* 1000003 (incf n))))) (spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey priv)))))))
-               (nd:make-node :priv priv :bus bus :height-fn hf :chain-fn cf :mempool-spend-fn spend :broadcast-fn (lambda (b) (%send w b))
+             (let* ((priv (let ((k (and (plusp n) (nth (1- n) keys)))) (incf n) (if k (gossamer:pooled-copy k) (tk (+ (sxhash name) (* 1000003 n)))))) (spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey priv)))))))
+               (nd:make-node :priv priv :network network :bus bus :height-fn hf :chain-fn cf :mempool-spend-fn spend :broadcast-fn (lambda (b) (%send w b))
                              :utxos-fn (lambda (addr) (declare (ignore addr))
                                          (loop for k being the hash-keys of (w-coins w) using (hash-value v)
                                                when (equalp (cdr v) spk)
                                                  collect (list :txid (coerce (car k) '(vector (unsigned-byte 8))) :vout (cdr k) :sats (car v) :confirmations 3)))))))
       (setf (w-a w) (mk) (w-b w) (mk) (w-c w) (mk) (w-d w) (mk)))
     (let* ((a (w-a w)) (la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves 156000000 :collateral 234000000))
-           (txid (u:sha256 (u:ascii->bytes name))))
+           (fund nil) (txid nil))
       (setf (w-la w) la (w-id w) (nd:record-id-hex la))
       (dolist (m (members w))
         (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
         (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m))
         (setf (gethash (%key (u:sha256 (nd:node-pubkey m)) 0) (w-coins w)) (cons 500000 (lot:key-path-spk (up:x-only (nd:node-pubkey m))))))
-      (setf (gethash (%key txid 0) (w-coins w)) (cons 390000 nil))   ; its script, once the vault is one
-      (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats 156000000 :collateral-msats 234000000 :expiry-blocks 100)
-      (setf (cdr (gethash (%key txid 0) (w-coins w))) (rs:reserves-spk (nd::disputed-reserves (w-b w) (nd:find-record (w-b w) (w-id w))))))
+      (setf fund (btx:parse-tx (cl-consensus.wire:make-reader
+                                (btx:serialize-tx (btx:make-tx :version 2 :locktime 0
+                                                               :inputs (list (btx:make-txin :prev-hash (u:sha256 (u:ascii->bytes name)) :prev-index 0 :script (u:octets) :sequence 0))
+                                                               :outputs (list (btx:make-txout :value 390000 :script (rs:reserves-spk (nd:prepare-quorum a la :expiry-blocks 100))))))))
+            txid (btx:tx-txid fund)
+            (w-fund w) fund
+            (gethash (%key txid 0) (w-coins w)) (cons 390000 (btx:txout-script (first (btx:tx-outputs fund)))))
+      (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats 156000000 :collateral-msats 234000000 :expiry-blocks 100))
     w))
 
 (defun members (w) (list (w-b w) (w-c w) (w-d w)))
@@ -160,29 +166,83 @@
         (ignore-errors (sb-int:unencapsulate 'nd::send-request 'quick))))))
 
 ;;; A late operator: its members entered at + 145, and it rotates while nothing is confiscated.
+(defun %late-rotation (w late)
+  "The members enter at + 145, two of them arm, and at LATE the operator re-establishes.  (values the
+   third member's dispute updates, the operator's requests in order as (action . params), its updates)"
+  (let* ((a (w-a w)) (la (w-la w)) (e (%expiry w)) (id (w-id w)) (asked '()) (at nil) (disputes nil))
+    (setf (w-height w) (+ e 145))
+    (let ((nd::*drive-dispute-on-enter* nil)) (dolist (m (members w)) (nd:check-expired-quorums m :grace nil)))
+    ;; two of three arm: short of a majority, so nothing is confiscated meanwhile
+    (nd:drive-disputes (w-c w)) (nd:drive-disputes (w-d w))
+    (check "its members are in the dispute" (every (lambda (m) (%entered w m)) (members w)))
+    (setf disputes (loop for type in '(:dispute-enter :dispute-armed) append (reverse (nd::fork-own-updates (%entered w (w-d w)) type))))
+    (check-equal "the third entered and armed" (length disputes) 2)
+    (setf (w-height w) (+ e late) at (lg:ledger-sequence (nd:record-ledger la)))
+    (sb-int:encapsulate 'nd::send-request 'heard
+                        (lambda (f n l action params &rest r)
+                          (when (eq n a) (push (cons action (w:json params)) asked))
+                          (apply f n l action params r)))
+    (unwind-protect
+         (progn
+           (dolist (m (members w)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+           (nd:rotate-vault a la :timeout 20)
+           (nd:begin-quorum a la))
+      (sb-int:unencapsulate 'nd::send-request 'heard))
+    (check (format nil "at + ~a its members cosign the new quorum" late)
+           (every (lambda (m) (> (lg:ledger-quorum-expiry (nd:record-ledger (nd:find-record m id))) (w-height w))) (members w)))
+    (check-equal "its rotation waits in the mempool" (length (w-pool w)) 1)
+    (values disputes (reverse asked)
+            (remove-if (lambda (u) (<= (up:update-seq u) at)) (reverse (nd:record-history la))))))
+
 (with-gate ("an operator that rotates after its members began to dispute keeps its ledger")
   (dolist (late '(150 700))
-    (let* ((w (%world (format nil "late ~a" late))) (a (w-a w)) (la (w-la w)) (e (%expiry w)) (id (w-id w)))
-      (setf (w-height w) (+ e 145))
-      (let ((nd::*drive-dispute-on-enter* nil)) (dolist (m (members w)) (nd:check-expired-quorums m :grace nil)))
-      ;; at + 700 all but one have armed: the majority of armers is short, so nothing was confiscated
-      (when (= late 700) (nd:drive-disputes (w-b w)) (nd:drive-disputes (w-c w)))
-      (check "in the dispute" (every (lambda (m) (%entered w m)) (members w)))
-      (setf (w-height w) (+ e late))
-      (dolist (m (members w)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
-      (nd:rotate-vault a la :timeout 20)
-      (nd:begin-quorum a la)
-      (check (format nil "at + ~a its members cosign the new quorum" late)
-             (every (lambda (m) (> (lg:ledger-quorum-expiry (nd:record-ledger (nd:find-record m id))) (w-height w))) (members w)))
-      (check "its rotation waits in the mempool" (= 1 (length (w-pool w))))
+    (let* ((w (%world (format nil "late ~a" late))) (e (%expiry w)) (id (w-id w)))
+      (%late-rotation w late)
       (%mine w (+ e late 1))
-      (dolist (m (members w))
-        (setf (nd::node-tx-confs-fn m) (lambda (txid) (and (find txid (w-confirmed w) :key #'btx:tx-txid :test #'equalp) 3)))
-        (nd:drive-disputes m))
-      (check "every member's dispute has ended" (notany (lambda (m) (nd:live-fork m id (nd:node-pubkey m))) (members w)))
-      (%mine w (+ e late 80))
-      (apply #'%watch w (members w))
-      (check "nothing is confiscated, and the operator's is the ledger" 
-             (and (null (w-pool w)) (= 1 (length (w-confirmed w))) (notany (lambda (m) (nd:live-fork m id (nd:node-pubkey m))) (members w)))))))
+      (flet ((ended () (notany (lambda (m) (nd:live-fork m id (nd:node-pubkey m))) (members w))))
+        (dolist (m (members w))
+          (setf (nd::node-tx-confs-fn m) (lambda (txid) (and (find txid (w-confirmed w) :key #'btx:tx-txid :test #'equalp) 3)))
+          (nd:drive-disputes m))
+        (check "every member's dispute has ended" (ended))
+        (setf (w-height w) (+ e late 80))
+        (apply #'%watch w (members w))
+        (check "nothing is confiscated, and the operator's is the ledger"
+               (and (null (w-pool w)) (= 1 (length (w-confirmed w))) (ended)))))))
+
+;;; The same with deposits-rust among the members: what this operator and its third member (cl) said,
+;;; for two Rust members to answer (deposits-node expiry_wait_tests.rs), in late_rotation.json.
+;;; WRITE_LATE=file writes it anew.
+(defun %write-late (file)
+  (let ((keys (map 'list #'u:hex->bytes (gethash "member_keys" (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))))))
+    (flet ((hex (u) (u:bytes->hex (up:encode-update u))) (vec (l) (coerce l 'vector)) (tx (x) (u:bytes->hex (btx:serialize-tx x))))
+      (with-open-file (out file :direction :output :if-exists :supersede)
+        (write-string
+         (w:json
+          (w:json-object
+           "note" "DEP-05: an operator (cl-deposits) that re-establishes 150 and 700 blocks past its quorum's expiry, 5 and 555 after its members entered a dispute. member_keys: the members', in order; deposits-rust runs the first two, the third is cl-deposits. updates: the ledger up to the dispute; disputes: the third member's own entry and arm; requests: what the operator asked its members, in order; late_updates: what it then published, cosigned; rotation: the spend of the old vault."
+           "member_keys" (vec (mapcar #'u:bytes->hex keys))
+           "cases" (vec (loop for late in '(150 700)
+                              collect (let ((w (%world (format nil "mixed late ~a" late) :keys keys :network "regtest")))
+                                        (let ((before (reverse (nd:record-history (w-la w)))) (e (%expiry w)))
+                                          (multiple-value-bind (disputes asked updates) (%late-rotation w late)
+                                            (w:json-object "late" late "ledger" (w-id w) "operator" (nd:node-pubkey-hex (w-a w)) "quorum_expiry" e
+                                                           "funding" (tx (w-fund w)) "updates" (vec (mapcar #'hex before)) "disputes" (vec (mapcar #'hex disputes))
+                                                           "requests" (vec (loop for (action . params) in asked collect (w:json-object "action" action "params" (w:parse-json params))))
+                                                           "late_updates" (vec (mapcar #'hex updates)) "rotation" (tx (first (w-pool w)))))))))))
+         out)
+        (terpri out)))))
+(let ((f (uiop:getenv "WRITE_LATE"))) (when (plusp (length f)) (with-gate ("writing the mixed quorum's vector") (%write-late f))))
+
+(with-gate ("a late rotation in a mixed quorum, against the shared vector")
+  (loop for c across (%vector "late_rotation.json")
+        for ups = (loop for k in '("updates" "late_updates")
+                        append (map 'list (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash k c)))
+        for l = (lg:replay ups) for at = (+ (gethash "quorum_expiry" c) (gethash "late" c))
+        do (check-equal "the ledger is its operator's" (u:bytes->hex (lg:ledger-operator-key l)) (gethash "operator" c))
+           (check "under a quorum that has not expired" (> (lg:ledger-quorum-expiry l) at))
+           (check-equal "cosigned by a majority at least" (>= (length (up:update-cosignatures (car (last ups)))) 2) t)
+           (check "its rotation spends the old vault"
+                  (equalp (btx:txin-prev-hash (first (btx:tx-inputs (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (gethash "rotation" c)))))))
+                          (btx:tx-txid (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (gethash "funding" c)))))))))
 
 (report)
