@@ -1018,9 +1018,39 @@
     (multiple-value-bind (tx fee) (acquisition-spend node fork plan (acquisition-feerate node) (if replaces (getf replaces :fee) 0))
       (save-acquisition-plan node id (list* :fee fee :txs (list (bytes->hex (btx:serialize-tx tx))) plan)))))
 
+(defvar *kept-claims* (make-hash-table :test #'equalp :synchronized t)
+  "(node pubkey . claim txid) -> the claim, for a node without a data dir.")
+
+(defun claim-file (node txid)
+  (and (node-data-dir node) (merge-pathnames (format nil "lottery_claim_~a.hex" (txid-hex txid)) (node-data-dir node))))
+
+(defun keep-claim (node tx)
+  "Keep TX, a lottery claim of ours, durably before it is broadcast: our acquire names its txid."
+  (let ((f (claim-file node (btx:tx-txid tx))))
+    (if f
+        (progn
+          (ensure-directories-exist f)
+          (with-open-file (out f :direction :output :if-exists :supersede)
+            (write-string (bytes->hex (btx:serialize-tx tx)) out)
+            (fsync-stream out))
+          (fsync-dir (node-data-dir node)))
+        (setf (gethash (cons (node-pubkey node) (btx:tx-txid tx)) *kept-claims*) (btx:serialize-tx tx)))))
+
+(defun resend-claim (node txid)
+  "Send our claim TXID again: it is not in a block.  We are done with a lottery once our acquire is
+   signed, so a claim that fell out of the mempool was gone for good, and the vault with it."
+  (let* ((f (claim-file node txid))
+         (tx (if f
+                 (and (probe-file f) (hex->bytes (string-trim '(#\Newline #\Space) (uiop:read-file-string f))))
+                 (gethash (cons (node-pubkey node) txid) *kept-claims*))))
+    (when (and tx (node-broadcast-fn node))
+      (handler-case (funcall (node-broadcast-fn node) tx) (error () nil)))))
+
 (defun claim-output-sats (node claim)
-  "The value of our confirmed, unspent claim output, or a signalled reason."
+  "The value of our confirmed, unspent claim output, or a signalled reason.  An unconfirmed claim is
+   sent again."
   (let ((info (funcall (node-chain-fn node) claim 0)) (ours (lot:key-path-spk (up:x-only (node-pubkey node)))))
+    (unless (and info (plusp (or (getf info :confirmations) 0))) (resend-claim node claim))
     (unless info (fail "the claim output ~a:0 is spent or unknown to our chain view, and no plan of ours spent it" (txid-hex claim)))
     (unless (plusp (or (getf info :confirmations) 0)) (fail "the claim ~a is not confirmed yet" (txid-hex claim)))
     (when (and (getf info :spk) (not (equalp (getf info :spk) ours)))
