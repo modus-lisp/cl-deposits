@@ -326,3 +326,104 @@ answer", DEP-05 §Cosignature Threshold, DEP-18 §strict-lottery-v8.
 answer"; that stays true of every judge that is not v8-aware, and the floor is what the operator
 records at anyway.  Proofs already published against C's signers stay published; the oracle rows for
 them stay resolved.
+
+## 15. The vault's spending tiers in ruleset v10 (open, 2026-12-17: nothing built; ruling 29)
+
+**Why.** Two things the tiers of today allow (docs/ADVERSARIAL.md "After an expiry: who can take the vault,
+and when"), found by running them:
+
+- The operator's key is in the script of every tier, though DEP-03 says it is excluded from Tiers 0-2.
+  With up to three members its signature alone spends the vault from `quorum_expiry + 720`, with more from
+  `+ 4032`.
+- One silent member of three keeps the other two short of a majority (3 of 4 voters), and at + 720 its own
+  signature is enough. It is a race that it can win, and no judge faults it.
+
+More generally, the members that can withhold a majority are always as many as the tier at + 720 asks for.
+
+**The options.** `m` members, `n = m + 1` voters, `maj = floor(m/2) + 1` (2 of 3, 3 of 5, 4 of 7). Each
+keeps "one member at + 4032" and "the operator alone at + 8064". Heights are counted from `quorum_expiry`.
+
+| | Tier 0, at any time | Next tier | Operator's key |
+|---|---|---|---|
+| **Today** | `floor(n/2) + 1` voters | `max(1, ceil(n/2) - 1)` voters at + 720 | in all |
+| **1.** Key out of the later tiers, majority of members | as today | `maj` members at + 720 | Tier 0 only |
+| **2.** Members only | `maj` members | `m - maj` members, at least 1, at + 720 | + 8064 only |
+| **3.** The operator counts before the expiry, members alone after it | as today | `maj` members at **+ 144** | Tier 0 only |
+
+**Who can steal, and when** (signatures needed; "O" is the operator; computed from the leaves):
+
+| Members | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 1 | O + 1 any time; O alone or the member alone + 720 | O + 1 any time; the member + 720 | **the member any time** | O + 1 any time; the member + 144 |
+| 2 | O + 1 or 2 any time; O alone or 1 + 720 | O + 1 or 2 any time; 1 + 4032 | 2 any time; 1 + 720 | as 1 |
+| 3 | O + 2 or 3 any time; O alone or 1 + 720 | O + 2 or 3 any time; 2 + 720; 1 + 4032 | **2 any time**; 1 + 720 | O + 2 or 3 any time; 2 + 144; 1 + 4032 |
+| 5 | O + 3 or 4 any time; O + 1 or 2 + 720; O alone or 1 + 4032 | O + 3 or 4 any time; 3 + 720; 1 + 4032 | **3 any time**; 2 + 720; 1 + 4032 | O + 3 or 4 any time; 3 + 144; 1 + 4032 |
+| 7 | O + 4 or 5 any time; O + 2 or 3 + 720; O alone or 1 + 4032 | O + 4 or 5 any time; 4 + 720; 1 + 4032 | **4 any time**; 3 + 720; 1 + 4032 | O + 4 or 5 any time; 4 + 144; 1 + 4032 |
+
+**Silent or dead members, the operator gone: from when the others can confiscate.** "Race" means that
+the silent ones, if they act together, can spend at that height too.
+
+| Members, silent | Today | 1 | 2 | 3 |
+|---|---|---|---|---|
+| 2, one | + 720, race | + 4032, race | + 720, race | + 4032, race |
+| 3, one | **+ 720, race** | + 720, no race | any time | + 144, no race |
+| 3, two | + 720, race | + 4032; two silent spend first | + 720; two silent spend first | + 4032; two silent spend first |
+| 5, one | any time | any time | any time | any time |
+| 5, two | + 720, race | + 720, no race | any time | + 144, no race |
+| 7, two | any time | any time | any time | any time |
+| 7, three | + 720, race | + 720, no race | any time | + 144, no race |
+
+So with an honest majority of the members, all three options end the race. Without one, none does. One
+dishonest member and one gone for good, of three: the vault is stuck until + 4032 under 1 and 3, which is
+3,312 blocks or about 23 days longer than today, and then the honest member races. Under 2 it races at
++ 720, as today.
+
+**A late but honest operator** re-establishes through Tier 0, which never closes:
+
+| Members | Today | 1 and 3 | 2 |
+|---|---|---|---|
+| 1, 2 | one member | one member | one, or both of two |
+| 3 | two members; one from + 720 | two members; one from + 4032 | two members; one from + 720 |
+| 5 | three; two from + 720; one from + 4032 | three; one from + 4032 | three; two from + 720; one from + 4032 |
+| 7 | four; three from + 720; one from + 4032 | four; one from + 4032 | four; three from + 720; one from + 4032 |
+
+The off-chain thresholds of DEP-05 §Lifecycle follow the script. An operator that can reach only a minority
+of its members waits until + 4032 under 1 and 3.
+
+**Routine rotations.** Unchanged under 1 and 3: the operator and half its members, rounded down. Under 2 the
+operator's signature no longer counts: three, five and seven members need as many members as today, two
+members need both instead of one.
+
+**Punishing a live operator that cheats, with one member of three silent.** Today, and under 1 and 3, the
+two others cannot: before the expiry they need all three. They can from + 720 today and under 1, and from
++ 144 under 3. Under 2 they can at once. This is what 2 does better than 3. Requiring the operator's
+signature before the expiry would be worse than any of them: it would veto its own punishment.
+
+**The price of 2** is the theft it opens on a ledger that is healthy: any two of three members, at any time,
+instead of all three or two with the operator.
+
+**What none of them solves.** One or two members. With two, one honest and one dishonest member are alike to
+any threshold; it can only choose when they race. With one, that member is the quorum. At + 4032 one
+signature is enough for every size, so a vault still unclaimed there is raced for.
+
+**Recommendation: option 3, and v10 requires at least three members.**
+
+- It has the thresholds of 1, and its members can act from + 144 instead of + 720. The operator's day of
+  grace is then in the script, where no setting and no early entrant can shorten it against a minority;
+  a Tier 0 majority of the members alone (three of three) could still act before.
+- It asks of thieves what today's Tier 0 asks while the ledger is live.
+- Odd sizes: four members tolerate one silent member, as three do, and six tolerate two, as five do. Even
+  sizes stay allowed.
+- Three at least, because the guarantee does not exist below. The cost: an operator must find three members
+  with collateral, and a ledger whose quorum shrinks to two must find a third before it can rotate under
+  v10. Ledgers of one and two members can stay under their present ruleset, with a warning of what that means.
+
+**What it needs.** A new tier table in the ruleset (`tiers-for`, `tier_config_factory`), the operator's key
+left out of the leaves of Tiers 1 and 2, and the same counts in the off-chain thresholds and in who may
+answer a spend challenge. The scripts differ, so a ledger moves to it by a rotation on chain, not by a
+`QuorumUpgrade`. The members' wait becomes the script's 144 and their arm window falls after it. Vaults made
+before keep the old tiers until they rotate.
+
+**Not checked.** The options are computed from the leaves, not run; only today's tiers were run with whole
+nodes, for three members. Whether a ledger may be refused a rotation because it has too few members, or must
+be let past its expiry on the old ruleset, is part of the ruling.
