@@ -596,6 +596,20 @@ enough to confiscate, the others are usually gone, and the winner gets the secon
 also waits 1008 blocks more. *With entry 15:* the announced set decides who may win, this decides what the winner
 may do.
 
+*With proposal 33* (docs/ADVERSARIAL.md "What a winner owes: the confiscation's whole arm set"), which says
+*what* a winner owes, while this entry asks what makes it pay:
+
+- **Option A works without 33.** The proof reads the claim's spend and the vault it paid, and no arm set.
+- **Option B works without 33 too.** The voters look at the vault's script and its amount. The records the winner
+  owes on top are credited after its `QuorumBegin`, and proven against it afterwards, as today. With 33 they
+  could also check the amount against every record beneath the set: each voter signed the confiscation, so it has
+  the set, and the commitment shows it is the right one.
+- **An output the old quorum can recover needs no commitment of its own.** Its script names the winner and the
+  voters, and neither depends on the arm set. But a recovery from it starts another round, and under 33 every
+  round's spend commits to its set, so that one must as well.
+- Both 33 and option B change what a judge rebuilds of a confiscation. If both are wanted, they belong in one
+  ruleset.
+
 A variant: the claim pays an interim output that the winner spends only with the old majority, and the old
 majority alone after a wait. The winner can then claim before it has found members. But nothing makes the
 claim pay that output either, so it needs the same signature, and one transaction more.
