@@ -68,3 +68,6 @@ before the ruling.  "v10" means it would come with the next ruleset, `confirmed-
 | 41 | A lock under an id that is pending already (v10; members refuse one now; `pending-id-v10`) | Non-conforming, and the id of a transfer or withdrawal is the hash of the lock's terms, so nobody can take it first |
 | 42 | A dispute entry names an update that isn't on any relay: a judge without a replica (`short-reads-node`) | No verdict, for this release; for v10 a proposal that the accused supplies it in a set time |
 | 43 | The work limit when evaluating a descriptor (DEP-16) | A rule, no local policy: 100,000 steps and 1,000 trials |
+| 44 | How long does a verdict that rests on silence wait for a relay that is gone? (DEP-06; `lasting-events`) | Half of `dispute_response_blocks`, 72 blocks at most |
+| 45 | From when does a judge count the time for an answer to a spend challenge? (`hidden-challenge`) | From its own first sight of the challenge or of the proof, never from the date the challenger wrote |
+| 46 | The shares of a forfeited vault for the armers (DEP-06 contradicts itself and DEP-03) | No shares: the section goes, and the command that builds such a spend (`no-forfeit-shares`) |
