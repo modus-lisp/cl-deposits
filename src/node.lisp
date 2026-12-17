@@ -6020,7 +6020,7 @@
                        ((< h closes) (note-dispute node id "armed; arm window closes at ~a" closes))
                        ((or (equalp (first armers) (node-pubkey node)) (>= h (+ closes *proposer-grace-blocks*)))
                         (handler-case
-                            (let ((tx (dstep :confiscate (confiscate node id :respectful (expiry-reason-p (op:field enter-op :reason))))))
+                            (let ((tx (dstep :confiscate (confiscate node id))))
                               (note-dispute node id "proposed confiscation ~a~@[ with ~a of ~a armed~]" (txid-hex (btx:tx-txid tx))
                                             (and (< k q) k) q))
                           (error (e) (note-dispute node id "confiscation not yet: ~a" e))))
@@ -7859,8 +7859,17 @@
    was entered on at 34763, and its proof convicted c30c1b29, the only armer of round 2)."
   (let ((c (confiscation-height node id-hex)))
     (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) (record-fork-operator fork))
-                                    (or (null c) (<= (up:update-block-height u) c))))
+                                    (or (null c) (<= (up:update-block-height u) c))
+                                    (not (unjudged-entry-p node id-hex u))))
                    (fork-own-updates fork :dispute-enter))))
+
+(defun unjudged-entry-p (node id-hex u)
+  "Whether U, a DisputeEnter, carries a proof NODE cannot judge yet: it reads as if it had not been
+   published, until it can (strict-lottery-v8 and later, by the ruleset at the sequence U names)."
+  (let* ((o (op:update-op u)) (base (find-record node id-hex)) (lvs (op:field o :last-valid-sequence)))
+    (and (op:field o :fraud-proof) base lvs
+         (let ((l (ignore-errors (ledger-at base lvs)))) (and l (lg:ruleset-rule-p (lg:ledger-active-ruleset l) :strict-lottery)))
+         (eq (entry-grounds node id-hex u o) :unknown))))
 
 (defun dispute-top (node id-hex)
   "The highest last_valid_sequence of any DisputeEnter that may count in ID-HEX's dispute (every
@@ -8139,10 +8148,22 @@
                                updates)
                            :of q))))
 
+(defun judged-entries (node id-hex updates &key closes)
+  "UPDATES without the DisputeEnters whose proof NODE cannot judge yet, as if they had not been
+   published.  Before DISPUTE-SCOPE, which keeps each member's latest: one nobody can judge would
+   stand in for the one it judged."
+  (loop
+    (let* ((scope (dispute-scope updates))
+           (view (and (some (lambda (u) (and (eq (%op-type u) :dispute-enter) (op:field (op:update-op u) :fraud-proof))) scope)
+                      (ignore-errors (dispute-view node id-hex scope :confiscated-at closes))))
+           (unjudged (and view (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-enter) (unjudged-entry-p view id-hex u))) scope))))
+      (if unjudged (setf updates (remove-if (lambda (u) (member (up:chain-hash u) unjudged :key #'up:chain-hash :test #'equalp)) updates))
+          (return updates)))))
+
 (defun named-view (node id-hex updates manifest &key closes)
   "DISPUTE-VIEW of the dispute MANIFEST names among UPDATES (NAMED-DISPUTE).  Its :COUNTED note is
    the view of every entry's, which the shape and the accused are read from too."
-  (multiple-value-bind (named counted) (named-dispute (judged-updates updates) manifest :closes closes)
+  (multiple-value-bind (named counted) (named-dispute (judged-entries node id-hex (judged-updates updates) :closes closes) manifest :closes closes)
     (let ((view (dispute-view node id-hex named :confiscated-at closes)))
       (setf (gethash :counted (node-dispute-notes view)) (dispute-view node id-hex counted :confiscated-at closes))
       view)))
@@ -8469,13 +8490,17 @@
   "(values verdict why) for FORK's DisputeEnter (DISPUTE-ENTER-OF), VERDICT :GROUNDED, :UNGROUNDED
    or :UNKNOWN."
   (multiple-value-bind (u o) (dispute-enter-of node id-hex fork)
-    (unless u (return-from arm-grounds (values :ungrounded "no DisputeEnter on its fork")))
+    (if u (entry-grounds node id-hex u o) (values :ungrounded "no DisputeEnter on its fork"))))
+
+(defun entry-grounds (node id-hex u o)
+  "ARM-GROUNDS of the DisputeEnter U, whose operation is O."
+  (progn
     ;; Judged by the node the view belongs to when it holds the ledger, else by the view itself,
     ;; whose base record is the chain the relay gave (a judge that never followed the ledger).
     (let* ((judge (if (and (node-parent node) (find-record (node-parent node) id-hex)) (node-parent node) node))
            (key (up:chain-hash u))
            (hit (gethash key (node-grounds-verdicts judge))))
-      (when hit (return-from arm-grounds (values (car hit) (cdr hit))))
+      (when hit (return-from entry-grounds (values (car hit) (cdr hit))))
       (let* ((base (find-record node id-hex))
              (lvs (op:field o :last-valid-sequence))
              (l (and base (ignore-errors (ledger-at base lvs))))
@@ -8992,13 +9017,17 @@
                  (broadcast node (nth i rungs))
                  i)))))))
 
-(defun confiscate (node id-hex &key respectful fee)
+(defun confiscate (node id-hex &key (respectful :as-the-dispute) fee)
   "Build the confiscation's fee ladder, gather the recovery quorum's signatures on every rung over
    the relay (confiscation_sign), assemble each rung that reaches the tier's threshold, and
    broadcast the one the schedule names (DEP-03 §Confiscation ladder).  Returns (values tx
-   lottery), TX rung 0."
+   lottery), TX rung 0.  RESPECTFUL: the shape, by default the dispute's, as its voters read it:
+   read from our own DisputeEnter, a member that entered for the expiry proposed the respectful
+   shape of a punitive dispute, which its voters refuse and which a one-signer tier broadcast."
   (let ((held (confiscation-held-p node id-hex))) (when held (fail "~a" held)))
   (multiple-value-bind (view manifest) (dispute-to-confiscate node id-hex)
+   (when (eq respectful :as-the-dispute)
+     (setf respectful (if manifest (view-respectful-p view id-hex) (dispute-respectful-p node id-hex))))
    (multiple-value-bind (tx lottery prevouts reserves tier-index rungs) (build-confiscation view id-hex :respectful respectful :fee fee)
     (setf fee (- (reduce #'+ prevouts :key #'car) (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
     (let* ((leaf (nth tier-index (rs:reserves-leaves reserves)))
@@ -9514,7 +9543,7 @@
    The current dispute (DISPUTE-SCOPE) first.  A confiscation built before that rule, over every
    DisputeEnter a disputant ever made, is excused too: that reading only ever excuses more,
    never convicts more, so it holds under every ruleset (DEP-18)."
-  (let ((scoped (dispute-scope updates)))
+  (let ((scoped (dispute-scope (judged-entries node id-hex updates :closes spend-height))))
     (or (let ((view (and scoped (ignore-errors (dispute-view node id-hex scoped :confiscated-at spend-height)))))
           (and view (forks-of view id-hex) (ignore-errors (rebuild-matches-p view id-hex tx))))
         ;; no confiscation of a ledger that had changed hands was built under that reading
