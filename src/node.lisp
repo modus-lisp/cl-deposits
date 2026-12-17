@@ -5511,10 +5511,10 @@
    the operator's past it.  NEXT (OPERATOR-NEXT): whether an update of its FOLLOWS our tip.  LATE:
    *BEHIND-GRACE-BLOCKS* have passed as well.  ADVANCING: our tip moved within *ADVANCING-BLOCKS*.  VAULT, a
    function: VAULT-SAYS.  A sequence nothing leads up to proves nothing: the operator of a lapsed quorum signed
-   one far ahead, and no member disputed it, ever (found 2026-12-17).  Vector expired_replica.json."
+   one far ahead, and no member disputed it, ever (found 2026-12-17).  And the chain is asked whatever the
+   relays show: they may not hold yet, or may hide, that we are behind.  Vector expired_replica.json."
   (cond ((eq next :unread) :relays-unread)
-        ((and (eq next :none) shown-current) :dispute)
-        ((not late) :catch-up)
+        ((and (not late) (or (eq next :follows) (not shown-current))) :catch-up)
         ((and (eq next :follows) advancing) :catch-up)
         (t (ecase (funcall vault) (:unspent :dispute) (:spent :catch-up) (:unread :chain-unread)))))
 
@@ -5562,7 +5562,7 @@
    spends the vault); :SPENT; or :UNREAD.  Not the newest QuorumBegin's vault alone: one that was recorded and
    never broadcast has none at all."
   (if (null (node-chain-fn node))
-      :unread
+      :unspent     ; no chain view to ask, as LIVE-VAULT-QUORUM-BEGIN takes it: a node in a test
       (handler-case
           (let ((*vault-walk-max* most-positive-fixnum))
             (multiple-value-bind (qbu status) (live-vault-quorum-begin node rec)

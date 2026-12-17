@@ -5,7 +5,7 @@
 
 (with-gate ("a replica that is behind: the rule, against the shared vector")
   (let ((cases (w:jget (w:parse-json (uiop:read-file-string (vector-path "expired_replica.json"))) "cases")))
-    (check-equal "cases" (length cases) 15)
+    (check-equal "cases" (length cases) 17)
     (loop for c across cases
           do (check-equal (w:jget c "name")
                           (nd::judge-lapse (eq t (w:jget c "shown_current")) (intern (string-upcase (w:jget c "next")) :keyword)
@@ -53,6 +53,8 @@
                                 (one (nd:node-pubkey b) (nd::node-priv b) (1+ seq) (up:chain-hash tip))
                                 (one op nil (+ seq 5000000) nowhere t)))
           (check-equal "nobody else puts it off: not a stranger, a member, nor a signature that is not the operator's" (disputing due) 3)
+          (forget) (begin '()) (setf chain :unread)
+          (check-equal "the relays show nothing past us and the chain does not answer: no dispute" (list (disputing due) (disputing late)) '(0 0))
           (forget) (begin (list (one op op-priv (+ seq 5000000) nowhere)))
           (setf chain :unread) (check-equal "the chain does not answer: no dispute" (disputing late) 0)
           (check "and the node says from which block waiting is dangerous"
