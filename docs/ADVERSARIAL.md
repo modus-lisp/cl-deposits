@@ -417,7 +417,12 @@ operation, must name the ledger too. The check itself is one comparison; the gat
 | Whoever paid an invoice that was credited convicts its operator (both) | **fixed** (2026-12-16; DEP-06, proposed) | Run on a whole Rust node: the payer cites an update from before the credit, and nothing tied that update to when the payment was known. No colluding member is needed: the invoice is genuine. Read on 2026-11-04 (docs/CHAOS.md) and left then |
 | A spoiled copy makes a member forget a proof it keeps (both) | **fixed** (2026-12-16) | A proof that waits for an update or for the chain was kept under its proof hash, which covers neither signatures, nor the block, nor the proof update. Anyone who saw it could publish a copy with a false cosignature: refused, and the genuine one dropped with it. Run in both (`offer-evidence-test.lisp`, `offer_evidence_tests.rs`); kept by every term now |
 | False proofs leave no room for a true one (both) | **fixed, one limit** (2026-12-16) | Proofs of every type that cannot be judged yet wait in one place, 32 to a ledger, so 32 false ones a stranger made (one true offer, payments that never were) kept a true one out, or took its place by needing less. After a set was full the member reads the ledger's proofs from the relays again each minute until it can judge them. Run on whole nodes in both (`offer-evidence-test.lisp`, `false_proofs_crowd_no_true_one_out`). The same crowd hid a true proof from the readers that asked a relay once: what a confiscation owes (Rust read the newest 200, cl the relay's one answer) and a confiscation's proof type (Rust, the newest 50). They read to the end now, 40 pages at most. **Limits:** more than 20,000 events, or more than a page of them stamped with the very second of the true one, still hide it; its sender must publish it again. A dropped proof is judged up to a minute late |
-| Memory for proofs about ledgers nobody holds (both) | **open** | A proof that rests on a ledger we hold no replica of is kept for an hour, 32 to a ledger, and anybody can name any number of ledgers. Read, not run |
+| Memory for proofs about ledgers nobody holds (both) | **fixed** (2026-12-16) | Anybody can open ledgers and name them in proofs. *cl* kept a contagion proof under whatever ledger it named, 32 to each. *Rust* fetched every ledger a proof named and held it for good, in memory and on disk, fetched each again in the background, and kept a time for each. Now both keep a proof only under a ledger they cosign, 32 proofs and 256 KiB to each; Rust holds at most 8 ledgers, and 64 MiB, for proofs alone. Run as a flood of 300 proofs, and 12 real ledgers, in both or where it applies (`offer-evidence-test.lisp`, `a_flood_of_strangers_ledgers_takes_bounded_room`) |
+| A proof published before we cosign the ledger is lost (both) | **fixed** (2026-12-16) | Found with the one above: a proof about a ledger we do not cosign was dropped, and nothing looked for it when we came to cosign that ledger. Its proofs are read from the relays then. Run on whole nodes in both |
+| Reading a crowd of proofs takes memory for all of it (both) | **fixed** (2026-12-16) | Every reader of a ledger's proofs held up to 40 pages of 500 at once, as large as a relay takes them: over 1 GB. They hold one page now, and the next waits until it is judged |
+| cl: verdicts on vault spends, answers and arm manifests about any ledger, and log lines, kept for ever | **fixed** (2026-12-16) | Read, then run except the verdicts: 1,024 verdicts, by digest and not by the proof's text; answers and manifests of 64 ledgers we do not hold; the newest 50,000 to 100,000 log lines in memory (`node.log` has all). deposits-rust holds answers for a ledger only when there are any |
+| A restart forgets the proofs that wait, and no node reads those published while it was down (both) | **open** | The subscription starts a few seconds (Rust) or a minute (cl) back, and what is loaded at the start is not taken for newly cosigned. Read, not run. Reading every ledger's proofs at the start would close it, at the price of judging old ones again |
+| Proofs that come faster than they are judged (both) | **open** | They queue without a bound, like every other kind of event. Read, not run |
 | One proof read two ways (cl and Rust) | **fixed** (2026-12-16) | A JSON key named twice, a missing or mistyped term, a migration's field beside an offer's, hex with a digit too many. "One reading" below; `proof_reading.json` |
 | A payment recorded under another proof than the one that convicts (both) | **fixed** (2026-12-16) | Proof 11 asked whether *a* record named the payment. A participant could record a copy that shows nothing owed (an unsigned offer, another amount, an update too early), keep the true proof to itself until the residue was due, and convict the honest winner. The proof must be on record byte for byte. `unhonoured_obligation.txt` "late-unsigned-on-a-fork", "late-other-amount-on-a-fork" |
 | An altered copy of an honest update as an `Equivocation` (both) | **fixed** | The operator's signature covers the cosignatures' bytes, not the `member_ledger_hash` beside each, which `content_hash` covers. Anyone could alter one and convict the operator of signing twice. The operator digests are compared now. DEP-06 §What a signature covers; `equivocation_detect.json` |
@@ -597,7 +602,22 @@ ignores changed cl's verdict; and its `hex->bytes` dropped an odd last digit and
 signature of 129 digits verified here and not there. The reference read a struct from an array, which cl does not, and
 refused a whole broadcast for a malformed embedding that nothing is judged by. Both read by one strict form now
 (`json->proof`, `OneReading`), whose rule is DEP-06's and whose vector is `proof_reading.json`.
-Not compared: how the two parsers treat nesting near 128 levels, and text that is not valid UTF-8.
+
+*Depth, numbers and bytes (2026-12-16).* Compared then: 61,141 texts, by hand and by mutation, as a broadcast and as the
+evidence of an `ObligationRecord`. Before: 327 of 25,141 read differently, each enough to fork a ledger when a member
+records it. The reference refused 128 levels and cl took them; 1.7976931348623159e308 and 10^309 were numbers here and not
+there, 1e-400 the other way; bytes that are no UTF-8 were text here; and what is not ASCII had another hash, or none, here. Now
+both refuse any number that is not whole, from 0 to 2^64-1 and in digits, at any depth (which also ends cl's quadratic
+reading of long ones), and no text differs.
+
+*Text in a ledger.* Looking for the cause: `bytes->ascii` took a byte for a character, so cl applied an update whose reason,
+descriptor or address was not UTF-8 and the reference refused it: two ledgers, for an operator that signs one such update. cl
+decodes strictly now. The other way, the reference took a `QuorumBegin`'s list of member ledgers that is cut short or
+no UTF-8, and cl did not: strict there too. And an offer's address of more than 255 bytes was signed with its length
+modulo 256 there, and refused here: no evidence in either. Vector: `proof_reading.json` (`records`, `operations`).
+
+Still open, read only: the reference skips a public key it cannot read in a `QuorumBegin`'s members, and cl keeps its bytes;
+whether a fold then differs was not run.
 
 **Type 7: what is still open.**
 
@@ -766,6 +786,20 @@ is not checkable: its transaction is not in the blocks we hold. The six regtest 
 (ledgers 4230c3dd, 614ad205, f0f92443, e01262f0, 9eafd734, 56e4d915) were each judged whole in cl, from the recorded
 events and blocks: each still rebuilds byte for byte, with the old judge and with the new, and the same spend with one
 output altered does not. No recorded `DisputeEnter` rests on a migration proof.
+
+### Events of a stranger's under a ledger's tag (2026-12-16; branch `stranger-events`)
+
+Anyone may publish an update event under any ledger's `d` tag. Gates: `inspect/stranger-events-test.lisp`
+here; in the reference `a_strangers_events_stop_nobody_following` (`reader_poison_tests.rs`, a live node
+on a relay) and `a_batch_inside_a_batch_is_refused_at_any_depth` (`tlv_codec.rs`).
+
+| Attack | Status | Notes |
+|---|---|---|
+| One event that does not decode (empty, not base64, cut, a huge declared length) under a ledger's tag makes every read of that ledger fail: nobody catches up on it or judges a spend of it | fixed here | `ledger-updates-from-relays` and `relay-updates-of-type` decoded unguarded; such an event is now passed over. The reference already passed over them |
+| An update whose message is thousands of batches, one inside the other, aborts the process | fixed in both | The nested batch was refused only after it was decoded, so every level cost a stack frame. In the reference 3,000 levels (under 48 KB, one event) overflow a 2 MiB stack and abort the process; here 12,000 exhausted the heap. The inner discriminant is now read first |
+| A stranger's `QuorumBegin`, dated last, hides a member's own quorum from it | fixed here | `quorum-names-us-p` took the newest of any author; it now takes each author's latest |
+| A membership the relays could not tell is remembered as "not ours" for six hours | fixed here | `refollow-if-member`: an error is no answer |
+| An event tagged with one ledger and signed for another | have | The id inside the signed update decides; same gates |
 
 ## Infrastructure attacks
 
