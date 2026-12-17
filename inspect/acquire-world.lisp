@@ -270,18 +270,45 @@
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
     (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
 
-(defun owed-world (name)
+(defun owed-world (name &key lie)
   "An operator that left three payments uncredited, two of them to one deposit, and the member that
-   proved them: (values world members proofs), every member having entered, armed, and its arms closed."
+   proved them: (values world members proofs), every member having entered, armed, and its arms closed.
+   With LIE, the second member has one more on its record, and in PROOFS last: 9000 sats between strangers,
+   under an offer it cosigned and the operator never made."
   (multiple-value-bind (w a ms la) (offer-world name)
     (let* ((other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
-           (owed (list (owe w 3000 "a1") (owe w 2000 "a2") (owe w 1500 "a3" :wallet other))))
+           (owed (list (owe w 3000 "a1") (owe w 2000 "a2") (owe w 1500 "a3" :wallet other)))
+           (strangers (when lie
+                        (let ((offer (made-up-offer w a (nd::node-priv (second ms)) (cl-consensus.encoding:segwit-encode "bcrt" 1 (up:x-only (up:compressed-pubkey (tk 777777)))) :wallet other)))
+                          (multiple-value-bind (txid block) (pay-offer w offer 9000 :seed "a4") (list offer txid block))))))
       (mine w 80)
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
       (let ((proofs (mapcar (lambda (o) (apply #'offer-proof w o)) owed)))
+        (when lie
+          (destructuring-bind (offer txid block) strangers
+            (setf lie (offer-proof w offer (nd::wallet-descriptor other) txid block 9000))
+            (push (w:json (fr:proof->json lie)) (gethash (w-id w) (nd::node-obligation-proofs (second ms))))))
         ;; all of them out before any member can judge one: entering arms, and records what the relays hold
         (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
         (dolist (p proofs) (dolist (m ms) (nd::dispatch-fraud m p)))
         (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
         (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
-        (values w ms proofs)))))
+        (values w ms (if lie (append proofs (list lie)) proofs))))))
+
+(defun fork-of-ours (w m) (nd:find-fork m (w-id w) (nd:node-pubkey m)))
+(defun send-proof (ms p) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
+
+(defun made-up-offer (w a signer address &key operator-key (id "01") (wallet (w-wallet w)) (min 1) (max 100000) (deadline 1500) (signed-address address))
+  "An offer in A's name that A never made, with the cosignature of SIGNER (a private key).  It carries no
+   operator's signature, or OPERATOR-KEY's, over SIGNED-ADDRESS."
+  (let* ((zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+         (oid (u:sha256 (hx id))) (mlh (u:sha256 (hx "02"))) (key (w:even-y-privkey signer)) (op33 (nd:node-pubkey a))
+         (terms (lambda (address) (lg:offer-digest (w-id w) oid dep address deadline min max)))
+         (signed (and operator-key (secp256k1-fast.schnorr:schnorr-sign operator-key (funcall terms signed-address) zero)))
+         (cosigned (secp256k1-fast.schnorr:schnorr-sign key (if signed (lg:signed-offer-cosign-digest (funcall terms address) op33 signed mlh)
+                                                                (lg:offer-cosign-digest (w-id w) oid dep op33 address deadline mlh))
+                                                        zero)))
+    (apply #'w:json-object "offer_id" (u:bytes->hex oid) "deposit_id" (u:bytes->hex dep) "operator_id" (u:bytes->hex op33)
+           "funding_address" address "deadline_block" deadline "min_sats" min "max_sats" max "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey key))
+           "cosigner_ledger_hash" (u:bytes->hex mlh) "cosign_signature" (u:bytes->hex cosigned)
+           (and signed (list "operator_signature" (u:bytes->hex signed))))))

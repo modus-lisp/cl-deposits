@@ -59,15 +59,6 @@ test integer (or already such a buffer, returned as is).  Tests only."
   (if ok (format t "~&    ok    ~a~%" label) (%fail label (or detail "assertion failed")))
   ok)
 
-(defun check-open-fault (label sound closes-it)
-  "A fault we know of and have not closed: SOUND, what must hold once it is, does not yet.  Reported, and
-   no failure, until it does; then this fails, so that whoever closes it (CLOSES-IT) makes it a CHECK."
-  (incf *checks*)
-  (if sound
-      (%fail label (format nil "holds now: make it a CHECK (it waited for ~a)" closes-it))
-      (format t "~&    OPEN  ~a (expected to fail until ~a)~%" label closes-it))
-  sound)
-
 (defun check-equal (label actual expected)
   (check label (equalp actual expected) (format nil "expected ~s, got ~s" expected actual)))
 
