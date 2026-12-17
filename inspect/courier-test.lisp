@@ -150,4 +150,17 @@
       (courier-down w)
       (check "a courier whose routes do not read does not start" (handler-case (progn (courier-up w) nil) (error () t))))))
 
+(with-gate ("courier: what the sender agrees to")
+  (with-courier-world (w)
+    (flet ((route (&rest keys)
+             (handler-case (apply #'cr:wallet-route (cw-w1 w) (nd:node-pubkey-hex (cw-kn w)) (cw-ida w) (cw-ide w)
+                                  (cw-d1 w) (cw-d2 w) 1000000 :height *courier-height* keys)
+               (error (e) (princ-to-string e))))
+           (leg1s () (loop for p being the hash-values of (lg:ledger-pending-transfers (nd:record-ledger (cw-la w)))
+                           collect (list (getf p :amount) (getf p :fee) (getf p :timeout-height)))))
+      (check "a fee above the sender's limit" (search "nothing was locked" (route :max-fee 1)))
+      (check-equal "locks nothing" (leg1s) '())
+      (check "one within it is paid" (not (stringp (route))))
+      (check-equal "behind a lock with the operator's fee and room for both legs" (leg1s) (list (list 1000000 2002 (+ 100 288)))))))
+
 (report)

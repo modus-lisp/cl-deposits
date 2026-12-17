@@ -192,12 +192,16 @@
                ((:done :failed) (>= (route-age r) +route-kept-secs+)))
           do (remhash key (courier-routes c))))
 
+(defun transfer-fee (ledger deposit-id amount)
+  "What LEDGER's operator takes for DEPOSIT-ID's sending AMOUNT: the deposit's schedule there, or the
+   protocol's default if LEDGER cannot be read."
+  (let* ((d (and ledger (gethash deposit-id (lg:ledger-deposits ledger))))
+         (f (if d (lg:deposit-transfer-fees d) (lg::default-transfer-fees))))
+    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))
+
 (defun leg2-fee (c dest amount)
-  "What the operator of DEST takes for our sending AMOUNT: our deposit's schedule there."
-  (let* ((rec (nd:find-record (courier-node c) dest))
-         (d (and rec (gethash (getf (gethash dest (courier-ledgers c)) :deposit-id) (lg:ledger-deposits (nd:record-ledger rec)))))
-         (f (and d (lg:deposit-transfer-fees d))))
-    (if f (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000)) 0)))
+  (let ((rec (nd:find-record (courier-node c) dest)))
+    (transfer-fee (and rec (nd:record-ledger rec)) (getf (gethash dest (courier-ledgers c)) :deposit-id) amount)))
 
 (defun leg-outcome (c ledger-hex tid)
   "Where transfer TID stands on our replica: :UNREAD (no replica), :ABSENT, :PENDING, :FAILED, or
@@ -338,10 +342,12 @@
 
 ;;; The sender's side
 
-(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc)
+(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc max-fee)
   "Request a route, lock leg 1 to the courier.  HTLC: returns (values leg1-id preimage forward).
    PTLC: the secret is a scalar s; leg 1 locks to P_b = P + T, leg 2 to P = s*G.
-   Returns (values leg1-id s forward point-p)."
+   Returns (values leg1-id s forward point-p).
+   Nothing is locked if the courier keeps more than MAX-FEE msats (3 % and 100 sats unless given).  What
+   is locked comes back at HEIGHT + 288 if the route fails, not sooner (DEP-09 TransferFail)."
   (let* ((secret (or preimage (nd::random-aux)))
          (hash (and (not ptlc) (sha256 secret)))
          (point-p (and ptlc (up:scalar-point secret))))
@@ -353,7 +359,11 @@
                            :extra-tags (list (list "p" (subseq courier-pubkey-hex 2))))
       (unless ok (error "request_route: ~a" err))
       (when ptlc (unless (equalp (hex->bytes (w:jget res "point_p")) point-p) (error "courier substituted our point")))
+      (let ((fee (- amount (or (w:jget res "forward_amount_msats") 0))))
+        (when (> fee (or max-fee (+ (floor (* amount 3) 100) 100000)))
+          (error "the courier keeps ~d of ~d msats: nothing was locked" fee amount)))
       (let* ((point-b (and ptlc (point-add point-p (hex->bytes (w:jget res "blinding_point")))))
              (tid (nd:wallet-lock-to wal source from-deposit (hex->bytes (w:jget res "courier_deposit_id")) amount hash
-                                     :point point-b :height height)))
+                                     :point point-b :height height :timeout-blocks 288
+                                     :fee (transfer-fee (nd::wallet-ledger wal source) from-deposit amount))))
         (values tid secret (w:jget res "forward_amount_msats") point-p)))))
