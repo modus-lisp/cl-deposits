@@ -335,7 +335,7 @@
 
 (with-gate ("a chain of which anybody copied every update is walked once")
   ;; One with a cosigner's parity byte flipped has its update's hash and verifies, so each is a fork, and at each
-  ;; fork both branches were walked to their ends: 300 copies in a ledger of 1,000 updates took 26 s to read, not 1.4.
+  ;; fork both branches were walked to their ends: 300 copies in a ledger of 1,000 updates made 1.5 s of reading 21.
   (let* ((id (hx (format nil "~64,'0x" 5))) (us '()) (prev (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (n 1000))
     (dotimes (i n)
       (let ((u (by-key *liar* id i prev (list :type :quorum-join :operator-id (hx "02") :ledger-id "x" :membership-expires i))))
