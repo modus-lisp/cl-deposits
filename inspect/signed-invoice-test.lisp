@@ -116,5 +116,44 @@
           (when fork
             ;; Open (docs/ADVERSARIAL.md): unlike an on-chain payment, this one is recorded nowhere as owed.
             (check-equal "the payment itself is owed by nobody" (nd::record-updates-of fork :obligation-record) '())))))))
+;; Option A: who has no balance on the ledger has the hash in no update of it, and anchors it in Bitcoin.
+(defun anchor-proofs (w proofs seed)
+  "PROOFS with their anchor: one transaction for all, which anybody may send, in the block at the tip."
+  (multiple-value-bind (root paths) (fr:anchor-tree (mapcar #'fr:proof-hash proofs))
+    (let ((txid (u:sha256 (hx seed))))
+      (setf (gethash txid (w-txs w)) (list (btx:make-tx :version 2 :locktime 0 :outputs (list (btx:make-txout :value 0 :script (fr:anchor-spk root)))) *height*))
+      (loop for p in proofs for path in paths
+            collect (let ((p (copy-list p)))
+                      (setf (getf p :evidence) (append (getf p :evidence) (list :anchor-txid (u:bytes->hex txid) :anchor-vout 0 :anchor-block-hash (w-block *height*)
+                                                                                :anchor-path (map 'vector #'u:bytes->hex path))))
+                      p)))))
+
+(with-gate ("a theft is proven without the operator's help: the proof's hash in a Bitcoin transaction")
+  (multiple-value-bind (w a ms la ln) (invoice-world "anchored")
+    (flet ((unpaid () (let ((invoice (nth-value 2 (nd:wallet-make-invoice (w-wallet w) (w-id w) (w-dep w) 1000000))))
+                        (invoice-proof w invoice (gethash (hx (w:jget invoice "payment_hash")) (open-ln-preimages ln))))))
+      (let ((proofs (list (unpaid) (unpaid) (unpaid))) (m (first ms)))
+        (mine w 1)
+        (let ((anchored (anchor-proofs w proofs "a0")))
+          (mine w 71) (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+          (check "a block inside the window" (search "fewer than 72" (judged m w (cited (second anchored) (latest la)))))
+          (mine w 1) (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f2")))
+          (let ((now (mapcar (lambda (p) (cited p (latest la))) anchored)))
+            (check "without the anchor nothing dates it" (search "nothing dates" (judged m w (cited (second proofs) (latest la)))))
+            (check "each of the three is proven" (every (lambda (p) (null (judged m w p))) now))
+            (let ((*chain-read* nil))
+              (send-proof ms (second now))
+              (check "no verdict while the chain is silent" (and (null (fork-of-ours w m)) (gethash (w-id w) (nd::node-parked-proofs m)))))
+            ;; the anchor's block goes, and another holds the transaction
+            (let* ((txid (hx (getf (getf (second now) :evidence) :anchor-txid))) (e (gethash txid (w-txs w))) (at (second e)))
+              (setf (gethash at *forks*) "ee")
+              (check "reorganised away, it is refused" (search "not in the verifier's chain" (judged m w (second now))) (judged m w (second now)))
+              (let ((again (copy-tree (second now))))
+                (setf (getf (getf again :evidence) :anchor-block-hash) (w-block at))
+                (check "named in its new block, the same proof" (equalp (fr:proof-hash again) (fr:proof-hash (second now))))
+                (check-equal "is proven" (judged m w again) nil)
+                (send-proof ms again)
+                (check "and every member disputes on it" (every (lambda (x) (fork-of-ours w x)) ms)))
+              (remhash at *forks*))))))))
 
 (report)

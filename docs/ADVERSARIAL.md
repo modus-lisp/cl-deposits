@@ -562,6 +562,11 @@ second hole behind it.
   `max(service_response_blocks, 6)`. `payment-known-height` (cl) and `payment_known_height` (Rust) hold all of the
   dating, so that another anchor can take its place. An embedding on another ledger counts for nothing: neither
   implementation ever checked that a causal link came after what it linked to.
+- *The anchor (option A).* `OP_RETURN "DEP6" ‖ root`, the root a proof's leaf or that of a tree of them. It dates the
+  payment at its block's height on the judge's own chain, and the cited update must be `max(service_response_blocks, 12)`
+  blocks later: so the anchor is as deep as any network asks of a payment when it first convicts, without a depth of its
+  own to agree on. Reorganised away it is no evidence, and named in its new block it is the same proof again. A silent
+  chain is no verdict. `offer_evidence.json` (24 cases, six trees), and on whole nodes in both.
 - *One judgement.* Rust asked a broadcast for an embedding and a `DisputeEnter` carrying the same proof for none; cl
   entered on no Lightning proof and took any as grounds. Both judge the evidence alone now, and cl enters. The code that
   walked embeddings and causal chains is gone: no type needed it.
@@ -575,7 +580,7 @@ second hole behind it.
 
 | Left open | |
 |---|---|
-| **A first depositor cannot prove a theft** | The embedding is an update of the accused's that the depositor needs a balance to make, or the operator's help. Someone whose first payment is the one that was stolen has neither. And an operator that knows which invoice it did not credit can compute the hash and refuse the update that holds it. A ruling is awaited: anchor the hash in a Bitcoin transaction (which costs a depositor one on-chain fee, or somebody who sends it for several), or have members sign that they saw it (v10) |
+| **A first depositor's cost** | With option A (this branch, awaiting a ruling) the proof's hash may be in a Bitcoin transaction instead of an update of the accused's, so neither a balance nor the operator's help is needed. It costs an on-chain fee, or a share of one: a tree anchors any number of proofs, and anybody may send it. A theft smaller than that is not worth proving. Nothing anchors for others yet, and no wallet builds the proof |
 | **A stolen Lightning payment is not repaid** | `ObligationRecord` holds on-chain payments only. The operator loses its collateral and its vault, and the depositor whose payment it was gets nothing of it. Both implementations agree; the gate `signed-invoice` states it. A ruling is awaited |
 | An operator that signs nothing more | Nobody can cite an update of it. The ledger expires, which is a respectful dispute: its collateral goes back to it and the payment is on no record. The same for a payment on the chain |
 | A deposit closed with an invoice or offer open | Could not be credited, and would convict. Only the operator closes a deposit, and no node does. Read, not run |
