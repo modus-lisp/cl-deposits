@@ -4,11 +4,12 @@
 (in-package #:cl-deposits.test)
 
 (defun vector-chain (c)
-  "The chain view C (a case's \"chain\") gives, to whoever asks."
+  "The chain view C (a case's \"chain\") gives, to whoever asks; of a migration, output 0 is the source's vault."
   (let ((answer (and c (w:jget c "answer"))))
     (lambda (txid vout block)
-      (declare (ignore txid vout block))
+      (declare (ignore txid block))
       (cond ((null c) (error "nothing to ask the chain"))
+            ((and (string= answer "paid") (eql vout 0) (stringp (w:jget c "vault"))) (values :paid (w:jget c "height") (hx (w:jget c "vault")) 39000))
             ((string= answer "paid") (values :paid (w:jget c "height") (hx (w:jget c "script")) (w:jget c "sats")))
             ((string= answer "absent") :absent)
             ((string= answer "no_block") (values :no-block (w:jget c "tip")))
@@ -24,7 +25,10 @@
           do (incf n)
              (check-equal (format nil "~a: its hash" (w:jget c "name")) (u:bytes->hex (fr:proof-hash proof)) (w:jget c "hash"))
              (multiple-value-bind (ok why unknown)
-                 (fr:verify-proof proof :history (cdr (assoc (w:jget c "history") histories :test #'string=)) :output-in-block (vector-chain chain))
+                 (fr:verify-proof proof :history (cdr (assoc (w:jget c "history") histories :test #'string=)) :output-in-block (vector-chain chain)
+                                   ;; the source ledger's chain, as verified
+                                   :source-chains (lambda (id carried) (declare (ignore id carried))
+                                                    (list (list (up:decode-update (hx (fr::e proof :source-notice-update))) (up:decode-update (hx (fr::e proof :source-qb-update)))))))
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
@@ -65,7 +69,7 @@
                           (w:jget c "hash")))
     (loop for c across (w:jget v "refused")
           do (check (w:jget c "name") (handler-case (progn (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))) nil) (error () t))))
-    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(12 28))
+    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(14 30))
     (loop for c across (w:jget v "records")
           for ledger = (lg::%make-ledger :id (hx (w:jget c "ledger_id")) :quorum-members (list (lg::make-quorum-member :pubkey (hx (w:jget c "member")))))
           do (check-equal (w:jget c "name") (handler-case (and (fr::check-uncredited-record ledger (u:ascii->bytes (w:jget c "evidence"))) t) (error () nil)) (w:jget c "read")))
