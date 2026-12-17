@@ -196,6 +196,33 @@
           (incf n) (unjudgeable-entry w m loser :past n) (ask)
           (check "one given up is asked anew, on what is published now" (> (asked-on) then)))))))
 
+;; An answer rebuts a lapsed challenge however late.  The verdict on an entry entered on one was kept for good, so
+;; the accusation stood in our own cut after the answer had come (deposits-rust judges it afresh each time).
+(with-gate ("an entry on a lapsed challenge is judged again: the answer may have come")
+  (let ((w nil) (answered nil))
+    (ignore-errors (acquired-world "rebutted" :before-confiscation (lambda (world ms) (declare (ignore ms)) (setf w world))))
+    (let* ((m (second (w-nodes w))) (loser (nd::node-priv (a-loser w))) (id (w-id w)))
+      (unjudgeable-entry w m loser :past 1)
+      (let* ((node (add-outsider w 59)) (view (nd::dispute-view node id (nd::ledger-updates-from-relays node id)))
+             (fork (find-if (lambda (f) (eq (nd::arm-grounds view id f) :unknown)) (nd::dispute-forks view id))))
+        (check "an entry on a proof to judge" fork)
+        (when fork
+          (sb-int:encapsulate 'nd::verify-received-proof 'late (lambda (f &rest r) (declare (ignore f r)) (if answered (values nil "answered") t)))
+          (sb-int:encapsulate 'nd::call-with-view-reads 'late (lambda (f judge key account sharers judge-it) (declare (ignore f judge key account sharers)) (funcall judge-it)))
+          (unwind-protect
+               (flet ((ground () (values (nd::arm-grounds view id fork))))
+                 (dolist (lapsed '(t nil))
+                   (clrhash (nd::node-grounds-verdicts view)) (setf answered nil)
+                   (sb-int:encapsulate 'nd::lapsed-ground-p 'late (lambda (f o) (declare (ignore f o)) lapsed))
+                   (unwind-protect
+                        (let ((nd::*lapsed-ground-seconds* 0))
+                          (check-equal "it holds while there is no answer" (ground) :grounded)
+                          (setf answered t)
+                          (check-equal (if lapsed "and not once there is one" "any other proof's verdict is kept") (ground) (if lapsed :ungrounded :grounded)))
+                     (sb-int:unencapsulate 'nd::lapsed-ground-p 'late))))
+            (sb-int:unencapsulate 'nd::verify-received-proof 'late)
+            (sb-int:unencapsulate 'nd::call-with-view-reads 'late)))))))
+
 ;; A bitcoind that does not answer for a pledge says nothing of it.  It read as "not found", kept for good
 ;; once the snapshot was six deep: the arm did not count, and the honest confiscation was none.
 (defun a-bitcoind (answers)
@@ -279,7 +306,15 @@
       (sb-int:unencapsulate 'nd::verify-received-proof 'found))
     (check-equal "once it can judge: answered, and nobody accused"
                  (list (proofs-by w node) (loop for v being the hash-values of (nd::node-reported-vault-spend node) thereis (and (getf v :answered) t))) '(0 t)))
-  (check "a spend no way of judging it rebuilds: its signers are accused"
-         (plusp (watched-through "watch-theft" :entry t :theft t))))
+  (multiple-value-bind (proofs challenged w) (watched-through "watch-theft" :entry t :theft t)
+    (declare (ignore challenged))
+    (check "a spend no way of judging it rebuilds: its signers are accused" (plusp proofs))
+    (check-equal "an entry that carries such a proof stands on a lapsed challenge, one that carries another does not"
+                 (loop for e in (bus:mock-bus-events (w-bus w)) for text = (cl-nostr.event:event-content e)
+                       when (= (cl-nostr.event:event-kind e) w:+kind-fraud-proof+)
+                         count (nd::lapsed-ground-p (list :type :dispute-enter :fraud-proof text)) into lapsed
+                         and count (search "UnauthorizedVaultSpend" text) into thefts
+                       finally (return (list lapsed (= thefts proofs))))
+                 (list proofs t))))
 
 (report)

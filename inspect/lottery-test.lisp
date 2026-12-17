@@ -1998,7 +1998,7 @@
                (dolist (f (nd::forks-of node id))
                  (dolist (u (nd::fork-own-updates f :dispute-enter))
                    (when (op:field (op:update-op u) :fraud-proof)
-                     (setf (gethash (up:chain-hash u) (nd::node-grounds-verdicts node)) (cons :grounded "taken as grounded")))))
+                     (setf (gethash (up:chain-hash u) (nd::node-grounds-verdicts node)) (list :grounded "taken as grounded")))))
                (let ((chash (gethash "confiscation_height" (gethash "chain" c))))
                  (dolist (arm '("final" "control"))
                    (let ((e (gethash arm c)))

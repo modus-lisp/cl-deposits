@@ -199,7 +199,7 @@
   (side-forks (make-hash-table :test #'equal :synchronized t))
   (dispute-notes (make-hash-table :test #'equal :synchronized t))   ; ledger id -> the last dispute-driver state we logged
   (parent nil)                                 ; a DISPUTE-VIEW's node: whose records judge an arm's grounds
-  (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict . why)
+  (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict why . until), UNTIL NIL for good
   (refused (make-hash-table :test #'equal :synchronized t))   ; ledger id -> seq whose update the rules rejected
   ;; DEP-05 §Cosign Rounds, catching up to answer: replica key -> (inflight-p . start-ms) of the
   ;; last relay catch-up a cosign request started (CATCHUP-ADMIT-P; vector catchup_gate.json).
@@ -8702,7 +8702,7 @@
     (let* ((judge (if (and (node-parent node) (find-record (node-parent node) id-hex)) (node-parent node) node))
            (key (up:chain-hash u))
            (hit (gethash key (node-grounds-verdicts judge))))
-      (when hit (return-from arm-grounds (values (car hit) (cdr hit))))
+      (when (and hit (or (null (cddr hit)) (< (get-universal-time) (cddr hit)))) (return-from arm-grounds (values (car hit) (cadr hit))))
       (let* ((base (find-record node id-hex))
              (lvs (op:field o :last-valid-sequence))
              (l (and base (ignore-errors (ledger-at base lvs))))
@@ -8725,7 +8725,17 @@
                            (t (values :ungrounded (format nil "its proof does not verify: ~a" vwhy)))))))
             (if (eq verdict :unknown)
                 (values (or (cdr (assoc key *supposed-grounds* :test #'equalp)) :unknown) why)
-                (progn (setf (gethash key (node-grounds-verdicts judge)) (cons verdict why)) (values verdict why)))))))))
+                ;; A lapsed challenge is rebutted by an answer however late, so it grounds an entry only as
+                ;; long as it has none.  Kept for good, the accusation outlived the answer in our own cut.
+                (progn (setf (gethash key (node-grounds-verdicts judge))
+                             (list* verdict why (and (lapsed-ground-p o) (+ (get-universal-time) *lapsed-ground-seconds*))))
+                       (values verdict why)))))))))
+
+(defparameter *lapsed-ground-seconds* 60 "How long a verdict on an entry's lapsed proof stands before it is judged again.")
+(defun lapsed-ground-p (o)
+  "Whether the DisputeEnter O carries a vault spend's proof in its lapsed form."
+  (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))
+    (and proof (getf (getf proof :evidence) :challenge-update) t)))
 
 (defun cut-by-grounds (ruleset entries)
   "DEP-03 §Grounded arms over ENTRIES ((item verdict why) ...), VERDICT :GROUNDED, :UNGROUNDED or
