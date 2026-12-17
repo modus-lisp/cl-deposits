@@ -78,7 +78,20 @@ string is the key file's content)."
     ht))
 
 (defun json (object) (js:stringify object))
-(defun parse-json (string) (js:parse string))
+(defconstant +max-json-number+ 64 "The most characters of a JSON number we read: a u64 has 20 digits.")
+(defun parse-json (string)
+  "The value STRING spells.  Refuses a number longer than +MAX-JSON-NUMBER+ before the parser meets it:
+   reading one is quadratic in its digits, and 200,000 of them, in one event anyone can publish, held
+   a worker for seconds."
+  (loop with in-string = nil and run = 0 and escaped = nil
+        for c across string
+        do (cond (escaped (setf escaped nil))
+                 (in-string (case c (#\\ (setf escaped t)) (#\" (setf in-string nil))))
+                 ((char= c #\") (setf in-string t run 0))
+                 ((or (digit-char-p c) (find c "+-.eE"))
+                  (when (> (incf run) +max-json-number+) (error "JSON: a number of more than ~a characters" +max-json-number+)))
+                 (t (setf run 0))))
+  (js:parse string))
 (defun jget (object &rest keys)
   "The value at KEYS, NIL when absent.  JSON null (CL:NULL from the parser) also reads
    as NIL: the reference sends optional fields as null (splice_in_outpoint), and a

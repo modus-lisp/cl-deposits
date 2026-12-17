@@ -2982,8 +2982,17 @@
   (sb-thread:with-recursive-lock ((record-apply-lock fork)) (%catch-up-fork node fork upto)))
 
 (defun %catch-up-fork (node fork upto)
-  (let* ((ledger (record-ledger fork)) (lo (1+ (lg:ledger-sequence ledger))) (n 0))
-    (dolist (u (handler-case (ledger-updates-from-relays node (record-id-hex fork) :from lo :to (or upto (+ lo 199)))
+  ;; Windows of 200 until one adds nothing: UPTO is what an update says its number is, and the list
+  ;; of every sequence up to 2^63 filled the heap.
+  (loop with n = 0
+        for lo = (1+ (lg:ledger-sequence (record-ledger fork)))
+        for got = (%catch-up-fork-window node fork lo (if upto (min upto (+ lo 199)) (+ lo 199)))
+        do (incf n got)
+        when (or (zerop got) (null upto) (> (lg:ledger-sequence (record-ledger fork)) (1- upto))) return n))
+
+(defun %catch-up-fork-window (node fork lo hi)
+  (let* ((ledger (record-ledger fork)) (n 0))
+    (dolist (u (handler-case (ledger-updates-from-relays node (record-id-hex fork) :from lo :to hi)
                  (error (e) (log! node "fork catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex fork) 0 8) e) '()))
                n)
       (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
