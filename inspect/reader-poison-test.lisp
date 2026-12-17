@@ -288,7 +288,10 @@
                      (if junk (setf (up::update-operator-sig u) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7))
                          (up:sign-operator u priv))
                      u)))
-             (pub (lambda (u) (bus:bus-publish bus (w:update-event (w:nostr-keypair (tk 4242)) u :created-at 900)))))
+             (pub (lambda (u) (bus:bus-publish bus (if (ignore-errors (op:update-op u))
+                                                        (w:update-event (w:nostr-keypair (tk 4242)) u :created-at 900)
+                                                        (cl-nostr.event:build-event (w:nostr-keypair (tk 4242)) w:+kind-update+ (u:base64-encode (up:encode-update u))
+                                                                                    :created-at 900 :tags (list (list "d" (subseq id 0 16)) (list "n" (princ-to-string (up:update-seq u))))))))))
         (declare (ignorable zero me k))
         (flet ((try (name &rest us)
                  (setf (bus:mock-bus-events bus) (copy-list saved))
@@ -308,6 +311,18 @@
                  (setf (up::update-operator-sig c) (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) c))
           (try "a stranger's own DisputeEnter at the fork point changes nothing"
                (funcall mk me k (1+ lvs) (up:chain-hash (nd::record-update-at rec lvs)) (list :type :dispute-enter :last-valid-sequence lvs :reason "quorum_expired")))
+          ;; anyone signs an operation that does not decode: its type is its first bytes, and the judges read
+          ;; the fields of these.  One made every judge fail, which left the challenge unanswered.
+          (let ((relay (nd::ledger-updates-from-relays judge id)))
+            (dolist (type '(:dispute-enter :quorum-begin :dispute-armed :dispute-acquire :dispute-yield :deposit-open))
+              (let* ((like (find type relay :key #'op:update-type)) (m (up:update-message like)))
+                (loop for (name by priv) in (list (list "a stranger" me k) (list "a member" (nd:node-pubkey honest) (nd::node-priv honest))
+                                                  (list "the accused" (nd:node-pubkey op) (nd::node-priv op)))
+                      do (let ((u (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq (up:update-seq like) :prev-hash (up:update-prev-hash like)
+                                                         :block-height (up:update-block-height like) :block-hash (u:sha256 (hx "01")) :message (subseq m 0 (min 6 (1- (length m)))))))
+                           (up:sign-operator u priv)
+                           (check "it does not decode" (and (eq (op:update-type u) type) (not (ignore-errors (op:update-op u)))))
+                           (try (format nil "a ~(~a~) that does not decode, signed by ~a, changes nothing" type name) u))))))
           ;; these are the accused operator's own, signed after the confiscation: the judge's chain is
           ;; the one the dispute forked from, not "the LedgerOpen's until it forks"
           (try "the accused signing a second update at sequence 2 afterwards does not void the confiscation"
