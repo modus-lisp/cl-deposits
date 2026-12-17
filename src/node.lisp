@@ -215,7 +215,7 @@
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
   (tx-fn nil)                                  ; (lambda (txid)) -> (values parsed-tx confirmations), or NIL when unknown
   (chain-state-fn nil)                         ; (lambda ()) -> plist :blocks :headers :ibd :tip-time :chain (CHAIN-FAULT)
-  (chain-state (list :at 0 :answered (get-universal-time)))   ; what CHAIN-FAULT last found
+  (chain-state (list :at 0))   ; what CHAIN-FAULT last found
   (awaited (make-hash-table :test (quote equal) :synchronized t))   ; what -> (since why logged-at), AWAIT-VERDICT
   (feerate-fn nil)                             ; (lambda (height)) -> block feerate (DEP-03 Reference feerate)
   (vault-scanned nil)                          ; the last block height scanned for vault spends
@@ -440,11 +440,11 @@
     (let* ((now (get-universal-time)) (st (node-chain-state node)))
       (when (>= (- now (getf st :at)) 20)
         (let ((state (ignore-errors (funcall (node-chain-state-fn node)))))
-          (setf st (list* :at now :answered (if state now (getf st :answered)) :state (or state (getf st :state))
-                          (alexandria:remove-from-plist st :at :answered :state))
+          (setf st (list* :at now :silent-since (if state nil (or (getf st :silent-since) now)) :state (or state (getf st :state))
+                          (alexandria:remove-from-plist st :at :silent-since :state))
                 (node-chain-state node) st)))
       (multiple-value-bind (why cosign-too)
-          (chain-fault-of (getf st :state) (- now 2208988800) (- (getf st :at) (getf st :answered)) (string-equal (node-network node) "regtest"))
+          (chain-fault-of (getf st :state) (- now 2208988800) (- (getf st :at) (or (getf st :silent-since) (getf st :at))) (string-equal (node-network node) "regtest"))
         (cond (why (when (> (- now (or (getf st :said) 0)) 600)
                      (setf (getf (node-chain-state node) :said) now)
                      (log! node "OUR CHAIN VIEW IS NOT TO BE TRUSTED: ~a.  Not judging, entering, arming or confiscating~:[~;, nor cosigning~] until it is" why cosign-too)))
@@ -11937,18 +11937,21 @@
 (defparameter *vault-unread-blocks* 288
   "How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.")
 
-(defun spends-in-blocks (node from to outpoints)
-  "The spends of OUTPOINTS in blocks FROM..TO, and the lowest of those blocks that was not read, or NIL."
-  (handler-case (funcall (node-spender-fn node) from to outpoints)
-    (error (e)
-      (log! node "vault watch: blocks ~a..~a were not all read (~a)" from to e)   ; at once, not after the wait
-      (if (= from to)
-          (values '() from)
-          (let ((unread nil))
-            (values (loop for h from from to to
-                          append (handler-case (funcall (node-spender-fn node) h h outpoints)
-                                   (error () (unless unread (setf unread h)) '())))
-                    unread))))))
+(defun spends-in-blocks (node from to outpoints tip)
+  "(values spends hold blind): the spends of OUTPOINTS in blocks FROM..TO; the lowest of those blocks that was
+   not read and that a chain at TIP should still give (all of them, when it does not give TIP's either); and the
+   highest not read that a pruned one no longer does.  One such block stopped the scan for good."
+  (flet ((scan (from to) (funcall (node-spender-fn node) from to outpoints)))
+    (handler-case (scan from to)
+      (error (e)
+        (log! node "vault watch: blocks ~a..~a were not all read (~a)" from to e)   ; at once, not after the wait
+        (if (handler-case (progn (scan tip tip) nil) (error () t))
+            (values '() from nil)
+            (let ((hold nil) (blind nil))
+              (values (loop for h from from to to
+                            append (handler-case (scan h h)
+                                     (error () (if (> h (- tip *vault-unread-blocks*)) (unless hold (setf hold h)) (setf blind h)) '())))
+                      hold blind)))))))
 
 (defun drive-vault-watch (node)
   "Scan the blocks that are now GRACE deep for spends of any vault outpoint we replicate.
@@ -11968,14 +11971,14 @@
         (loop for (rec seq txid vout) in (vault-watch-targets node)
               do (push (cons rec seq) (gethash (cons txid vout) watched))
                  (pushnew (cons txid vout) outpoints :test #'equalp))
-        (dolist (spend (multiple-value-bind (spends unread) (spends-in-blocks node from to outpoints)
-                         ;; a block not read holds the scan below it while a bitcoind could still give it; what
-                         ;; was found above it is owed all the same
-                         (when unread
-                           (if (> unread (- to *vault-unread-blocks*))
-                               (progn (await-verdict node "the spends of our vaults" (format nil "block ~a is not read" unread)) (setf hold unread))
-                               (log! node "VAULT WATCH BLIND: block ~a cannot be read and is ~a below the tip; a theft in it goes unseen" unread (- (height node) unread))))
-                         (unless unread (verdict-reached node "the spends of our vaults"))
+        (dolist (spend (multiple-value-bind (spends unread blind) (spends-in-blocks node from to outpoints (height node))
+                         ;; what was found above a block not read is owed all the same
+                         (when blind
+                           (log! node "VAULT WATCH BLIND: block ~a cannot be read and is ~a below the tip; a theft in it goes unseen"
+                                 blind (- (height node) blind)))
+                         (if unread
+                             (progn (await-verdict node "the spends of our vaults" (format nil "block ~a is not read" unread)) (setf hold unread))
+                             (verdict-reached node "the spends of our vaults"))
                          spends))
           (dolist (w (gethash (cons (getf spend :txid) (getf spend :vout)) watched))
             (destructuring-bind (rec . qb-seq) w
