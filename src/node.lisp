@@ -149,6 +149,7 @@
   (height-fn (lambda () 0))
   (log '()) (log-dropped 0)   ; newest first, and how many older ones LOG! let go
   data-dir
+  (fraud-queued 0) (fraud-queued-bytes 0) (fraud-missed nil)   ; proofs in INBOX, under INBOX-LOCK; since when some found no room
   (inbox '()) (inbox-lock (bt:make-lock "inbox")) (inbox-cv (bt:make-condition-variable)) (worker nil) (busy nil)
   ;; The replica lane: other operators' updates and their cosign requests, in
   ;; arrival order.  Neither ever waits on anyone, but an operator request does
@@ -326,6 +327,7 @@
                                (cond ((or (null (node-worker node)) (= (ev:event-kind event) w:+kind-response+))
                                       (handle-event node event))
                                      ((replica-lane-event-p event) (enqueue-fast node event))
+                                     ((= (ev:event-kind event) w:+kind-fraud-proof+) (enqueue-fraud node event))
                                      (t (enqueue node event))))))
     node))
 
@@ -341,6 +343,25 @@
   (bt:with-lock-held ((node-inbox-lock node))
     (setf (node-inbox node) (append (node-inbox node) (list event)))
     (bt:condition-notify (node-inbox-cv node))))
+
+(defparameter *fraud-queue* 128 "How many fraud proofs that came wait for the worker.")
+(defparameter *fraud-queue-bytes* (* 8 1024 1024) "The same, in bytes of their content.")
+
+(defun enqueue-fraud (node event)
+  "Anyone can publish proofs faster than they are judged.  One that finds no room is not kept: the relays keep it,
+   and REREAD-DROPPED-PROOFS reads them again from the time it bears."
+  (let ((size (length (ev:event-content event))))
+    (bt:with-lock-held ((node-inbox-lock node))
+      (cond ((or (>= (node-fraud-queued node) *fraud-queue*)
+                 (and (plusp (node-fraud-queued node)) (> (+ (node-fraud-queued-bytes node) size) *fraud-queue-bytes*)))
+             (setf (node-fraud-missed node) (min (ev:event-created-at event) (or (node-fraud-missed node) most-positive-fixnum))))
+            (t (incf (node-fraud-queued node)) (incf (node-fraud-queued-bytes node) size)
+               (setf (node-inbox node) (append (node-inbox node)
+                                               (list (lambda ()
+                                                       (bt:with-lock-held ((node-inbox-lock node))
+                                                         (decf (node-fraud-queued node)) (decf (node-fraud-queued-bytes node) size))
+                                                       (handle-event node event)))))
+               (bt:condition-notify (node-inbox-cv node)))))))
 
 (defun worker-loop (node)
   (loop while (node-loading node) do (sleep 0.1))   ; see make-node
@@ -12285,12 +12306,12 @@
   (if set (setf (gethash id (node-parked-proofs node)) set) (remhash id (node-parked-proofs node))))
 
 (defparameter *fraud-event-pages* 40 "Relay pages read for the fraud broadcasts about one ledger.")
-(defun map-fraud-events (node id fn)
-  "FN on each page of the fraud broadcasts about ledger ID on the relays, newest page first.  Anyone may publish
+(defun map-fraud-events (node id fn &key since)
+  "FN on each page of the fraud broadcasts about ledger ID, or about any, on the relays, newest page first.  Anyone may publish
    them, so no more than a page is held at a time.  :SHORT when a relay did not answer in full, :CUT when there
    were more pages than *FRAUD-EVENT-PAGES*, else NIL."
-  (bus:bus-map-pages (node-bus node) *fraud-event-pages* fn
-                     :kinds (list w:+kind-fraud-proof+) :tags (list (cons "d" (list (subseq id 0 16))))))
+  (apply #'bus:bus-map-pages (node-bus node) *fraud-event-pages* fn
+         :kinds (list w:+kind-fraud-proof+) (append (and id (list :tags (list (cons "d" (list (subseq id 0 16)))))) (and since (list :since since)))))
 
 (defun cosigned-by-us-p (node rec)
   (and (not (record-owned-p rec)) (not (record-fork-p rec))
@@ -12372,6 +12393,26 @@
                                 outcome (if (or (eq worst entry) (eq outcome :full)) :full :parked-displacing))))))
       (keep-parked node under set)
       outcome)))
+
+(defun reread-dropped-proofs (node)
+  "Read again, off the worker and no faster than it judges, the proofs that found no room in its queue
+   (ENQUEUE-FRAUD).  More may be missed meanwhile, and a relay may not answer: then the next pass does it again."
+  (let ((key "missed proofs"))
+    (when (and (node-fraud-missed node) (not (gethash key (node-proof-catch-ups node))))
+      (let ((since (bt:with-lock-held ((node-inbox-lock node)) (shiftf (node-fraud-missed node) nil))))
+        (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
+          (setf (gethash key (node-proof-catch-ups node))
+                (bt:make-thread
+                 (lambda ()
+                   (unwind-protect
+                        (progn
+                          (log! node "more fraud proofs came than are judged: reading them on the relays")
+                          (when (eq :short (handler-case (map-fraud-events node nil (lambda (page) (judge-page node page)) :since since)
+                                             (error () :short)))
+                            (bt:with-lock-held ((node-inbox-lock node))
+                              (setf (node-fraud-missed node) (min since (or (node-fraud-missed node) since))))))
+                     (remhash key (node-proof-catch-ups node))))
+                 :name "cld-missed-proofs")))))))
 
 (defun relay-blind-p (node id-hex)
   "FAULT :blind-relay (a ledger id prefix, redteam): true when NODE must read none of ID-HEX's updates
@@ -12499,6 +12540,7 @@
            (let ((own (find-fork node id us)))
              (when (and own (not (eq own chain)))
                (retire-fork node own :superseded t)))
+    (reread-dropped-proofs node)
            (enter-dispute node chain (lg:ledger-sequence l) :reason "unhonoured_obligation"
                                                             :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))))
 
