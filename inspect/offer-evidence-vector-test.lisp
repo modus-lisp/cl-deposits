@@ -28,7 +28,7 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 115)))
+    (check-equal "every case" n 117)))
 
 (with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
   (let ((n 0))
@@ -65,7 +65,11 @@
                           (w:jget c "hash")))
     (loop for c across (w:jget v "refused")
           do (check (w:jget c "name") (handler-case (progn (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))) nil) (error () t))))
-    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(12 28)))
+    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(12 28))
+    (loop for c across (w:jget v "records")
+          for ledger = (lg::%make-ledger :id (hx (w:jget c "ledger_id")) :quorum-members (list (lg::make-quorum-member :pubkey (hx (w:jget c "member")))))
+          do (check-equal (w:jget c "name") (handler-case (and (fr::check-uncredited-record ledger (u:ascii->bytes (w:jget c "evidence"))) t) (error () nil)) (w:jget c "read")))
+    (check-equal "every record" (length (w:jget v "records")) 6))
   (check-signals "hex with a digit too many is none" error (u:hex->bytes "abc"))
   (check-signals "nor hex with a sign" error (u:hex->bytes "+1")))
 

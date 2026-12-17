@@ -413,7 +413,9 @@ operation, must name the ledger too. The check itself is one comparison; the gat
 |---|---|---|
 | An uncredited-payment proof made of nothing (both) | **fixed** | A stranger with a key of its own and a made-up txid had every member enter a punitive dispute against an honest operator, and was paid `amount_sats` from the vault. Now the offer's or invoice's cosigner must have been seated by the accused, and the payment is read from the verifier's own chain: in the named block, to the offer's address, before its deadline, at least `required_confirmations` deep at the proof's update. The amount owed is the chain's. A chain that cannot be read is no verdict: the proof is parked and judged again. DEP-06 §The cosigner, §The payment; `offer-evidence-test.lisp`, `offer_evidence.json`, `offer_confiscation.json` |
 | The same by one seated member, with an offer (both) | **fixed** (2026-12-16, ruling 3) | It cosigned an offer its operator never made, for a payment of its own, or for one that happened between strangers: every member confiscated an honest operator's vault and paid that member 8,914 sats of it. The operator signs its offers now, and an offer it did not sign is no evidence. "Signed offers" below; `signed-offer-test.lisp`, `signed_offer_tests.rs` |
-| The same with an invoice (both) | **open** | A seated member cosigns an invoice its operator never made, with a preimage of its own. The digest (`deposits/invoice_cosign`) holds nothing of the operator's. cl enters no dispute on a Lightning proof; Rust does once it is embedded. The same change would close it: the operator signs the payment hash, deposit and amount, the member that signature. Read, not run |
+| The same with an invoice (both) | **fixed** (2026-12-16) | Run on a whole Rust node: a seated member cosigned an invoice its operator never made, with any preimage (a payment between two strangers gives one to both), and an honest member disputed the honest operator. "Signed invoices" below; `signed-invoice-test.lisp`, `signed_invoice_tests.rs` |
+| Whoever paid an invoice that was credited convicts its operator (both) | **fixed** (2026-12-16; DEP-06, proposed) | Run on a whole Rust node: the payer cites an update from before the credit, and nothing tied that update to when the payment was known. No colluding member is needed: the invoice is genuine. Read on 2026-11-04 (docs/CHAOS.md) and left then |
+| One proof read two ways (cl and Rust) | **fixed** (2026-12-16) | A JSON key named twice, a missing or mistyped term, a migration's field beside an offer's, hex with a digit too many. "One reading" below; `proof_reading.json` |
 | A payment recorded under another proof than the one that convicts (both) | **fixed** (2026-12-16) | Proof 11 asked whether *a* record named the payment. A participant could record a copy that shows nothing owed (an unsigned offer, another amount, an update too early), keep the true proof to itself until the residue was due, and convict the honest winner. The proof must be on record byte for byte. `unhonoured_obligation.txt` "late-unsigned-on-a-fork", "late-other-amount-on-a-fork" |
 | An altered copy of an honest update as an `Equivocation` (both) | **fixed** | The operator's signature covers the cosignatures' bytes, not the `member_ledger_hash` beside each, which `content_hash` covers. Anyone could alter one and convict the operator of signing twice. The operator digests are compared now. DEP-06 §What a signature covers; `equivocation_detect.json` |
 | An honest armer written into a fault (both) | **fixed** | The keys a dispute's grounds convict (DEP-03: out of the lottery) were read from the faulty update's cosigner pubkeys, and from any 64 bytes in a vault spend's witness. A disputant could rename a cosigner, or fill a rival's empty slot, in the copy its `DisputeEnter` carries. Only signatures that verify count. `lottery_accused.txt` |
@@ -544,6 +546,51 @@ no member, verifier or wallet checked; cl's carried none.
   it now keeps what a true one needs. An operator and a member together can still make any offer, which is the
   operator's own debt.
 
+**Signed invoices (built 2026-12-16, both implementations).** The same attack and the same answer as for offers, and a
+second hole behind it.
+
+- *What is signed.* The operator: `tag("deposits/invoice/v2")` over `ledger_id`, `payment_hash`, `deposit_id` and
+  `amount_msat`. The member: `tag("deposits/invoice_cosign/v2")` over that digest, the operator's key and signature, and
+  its own tip. Vector: `signed_invoice.json`. No list of old invoices is kept: no recorded ledger holds a Lightning proof
+  (regtest scanned whole; its only hits are the name of the type in an error message of five node logs).
+- *Who checks it.* The member before it cosigns; the operator, of the member's answer; every wallet before it shows or
+  pays a BOLT11, which must ask for the signed hash and amount itself (cl, the Rust command line, the web wallet's five
+  callers, the LNURL gateway); and one function for a received proof, a `DisputeEnter`'s grounds and the confiscation.
+- *What dates a payment.* A preimage does not say when it was learned. The proof's hash holds the preimage, so an update
+  the accused signed with that hash in it is later than the payment, and the proof update must be a window later still:
+  `max(service_response_blocks, 6)`. `payment-known-height` (cl) and `payment_known_height` (Rust) hold all of the
+  dating, so that another anchor can take its place. An embedding on another ledger counts for nothing: neither
+  implementation ever checked that a causal link came after what it linked to.
+- *One judgement.* Rust asked a broadcast for an embedding and a `DisputeEnter` carrying the same proof for none; cl
+  entered on no Lightning proof and took any as grounds. Both judge the evidence alone now, and cl enters. The code that
+  walked embeddings and causal chains is gone: no type needed it.
+- *What answers a proof.* A credit of the signed deposit, for the signed amount or more. Before, any credit of the hash
+  did, to whatever deposit and of whatever size, and the debit of a payer on the same ledger.
+- *Looked at for the same gap.* What is owed at a confiscation and as residue takes offer evidence only, with the
+  operator's signature; refunds are rebuilt from the ledger by whoever signs them; an `InvoiceCredit` is the operator's
+  own word and its depositor's where the deposit asks for one. Nothing else rests on a member's signature alone.
+- *Invoices open at the upgrade* are unsigned: credited as before, evidence of nothing, gone within the hour. DEP-10 tells
+  an operator with real money to drain first.
+
+| Left open | |
+|---|---|
+| **A first depositor cannot prove a theft** | The embedding is an update of the accused's that the depositor needs a balance to make, or the operator's help. Someone whose first payment is the one that was stolen has neither. And an operator that knows which invoice it did not credit can compute the hash and refuse the update that holds it. A ruling is awaited: anchor the hash in a Bitcoin transaction (which costs a depositor one on-chain fee, or somebody who sends it for several), or have members sign that they saw it (v10) |
+| **A stolen Lightning payment is not repaid** | `ObligationRecord` holds on-chain payments only. The operator loses its collateral and its vault, and the depositor whose payment it was gets nothing of it. Both implementations agree; the gate `signed-invoice` states it. A ruling is awaited |
+| An operator that signs nothing more | Nobody can cite an update of it. The ledger expires, which is a respectful dispute: its collateral goes back to it and the payment is on no record. The same for a payment on the chain |
+| A deposit closed with an invoice or offer open | Could not be credited, and would convict. Only the operator closes a deposit, and no node does. Read, not run |
+| The load-test bot (Rust `deposit-bot`) pays its own invoices unchecked | It pays from one of its own deposits to another |
+| The web wallet's own fraud proof | Its type 2 hash is right now; it still sends no proof a verifier reads |
+
+**One reading (2026-12-16, both implementations).** The reference refused a proof that names a JSON key twice and cl took
+the last of the two, so one message was two proofs. The evidence of an `ObligationRecord` is read by the fold: there one
+message would have been two ledgers. Looking for the rest of it found more of the kind. cl read a missing or mistyped
+term as nothing; chose between an offer's evidence and a migration's by whether a key was there, so a key the reference
+ignores changed cl's verdict; and its `hex->bytes` dropped an odd last digit and took a sign or a space for a digit, so a
+signature of 129 digits verified here and not there. The reference read a struct from an array, which cl does not, and
+refused a whole broadcast for a malformed embedding that nothing is judged by. Both read by one strict form now
+(`json->proof`, `OneReading`), whose rule is DEP-06's and whose vector is `proof_reading.json`.
+Not compared: how the two parsers treat nesting near 128 levels, and text that is not valid UTF-8.
+
 **Type 7: what is still open.**
 
 | Case | Today | Options |
@@ -556,18 +603,18 @@ no member, verifier or wallet checked; cl's carried none.
 
 | What | Notes |
 |---|---|
-| A causal link's `member_ledger_hash` is not checked against the source ledger's history (Rust) | The link's cosignature must verify (fixed), but the hash it declares is not looked up. Type 2 and the censorship proofs rest on links |
+| A causal link's `member_ledger_hash` is not checked against the source ledger's history (Rust) | Closed 2026-12-16: no proof rests on a causal link any more, and the code is gone. The censorship proof (DEP-11, DEP-12) is not a proof type in either implementation; it will need this |
 | `operator_id` parity is in no digest (both) | BIP-340 verifies x-only, and `content_hash` and `chain_hash` do not cover the parity byte: a copy with it flipped has the same hashes. Verdicts fail closed. What a store keyed by `content_hash` keeps when it sees both is not checked |
 | A payment proven after a member armed (both) | Its `ObligationRecord` is below no `DisputeArmed`, so the confiscation does not pay it; only the winner's residue credit does |
 | A debt vouched by a member since replaced (both) | The proof convicts (the cosigner was seated by the payment), but the fold accepts an `ObligationRecord` only for a cosigner in the quorum at the fork point, so it cannot be recorded |
 | A payment after the operator's last update (both) | The proof needs an update of the accused's at least `service_response_blocks` after the payment. An operator that stops signing is reached by expiry, not by this proof |
 | The Electrum backend (Rust) | Sees 2016 blocks back: older evidence is "no verdict" there for ever, never a verdict |
-| Lightning embeddings (cl) | cl verifies none, so it declines to enter on type 2 |
+| Lightning embeddings (cl) | Closed 2026-12-16: the verifier dates the payment itself, and cl enters on type 2 ("Signed invoices" above) |
 | `OnchainFulfill`'s txid byte order (both) | Not verified against the chain by either; `OnchainCredit` was (and Rust recorded the display order before 2026-12) |
 | `deposits-wallet` prints a raw-order txid (`payments.rs:1879`) | Cosmetic, and confusing beside an explorer |
 | `complete_offer` parameters (Rust) | DEP-10 names `offer_id`, `txid`, `vout`. Rust requires `amount_sats`, ignores it and `vout`, and credits every output of `txid` that pays the address; cl takes `vout`. The same payments are credited; the request differs |
 | Three recorded `DisputeDereliction` proofs | Found in the 2026-12 rescan, not judged again under the new rules |
-| The lightning invoice digest does not name the operator (both) | A member's cosignature on an invoice binds no operator. Closed by the design above |
+| The lightning invoice digest does not name the operator (both) | Closed 2026-12-16 ("Signed invoices" above) |
 | The type-3 end-to-end test has not run since it was rewritten | `deposits-test` `fraud_proof_stale_cosig` (`#[ignore]`) asserts that a forged stale cosignature arms nobody. It needs the docker cluster of `./bin/setup.sh 3` (bitcoind, electrs, two relays, the node daemons); without it the test prints "skipping" and passes, which is all it did here (no docker on this host) |
 | A signer of a rung whose `QuorumBegin` cannot be found | Proof 10's answer rests on DEP-03 §Rotation ordering: a member signs rungs only for a final `QuorumBegin`, and so holds the answer. Both `rotation_sign` handlers refuse one that is not final (read 2026-12). A member that loses its replica, with the relays' copies gone, has no answer left: its rung is safe now only because it must also be in the block the proof names |
 | The offer watch over Electrum sees no spent payment | Fixed for bitcoind and Esplora in both implementations (2026-12): the watch reads each new block once and matches it against every watched address (no `scantxoutset`, which flushed the chainstate under `cs_main` and stalled `getblockcount` 13 s on regtest; no call per offer; a payment spent before the watch looked is credited; persisted height, 24 blocks a pass, rescan from the fork). The Electrum protocol serves no block, so Rust over Electrum still asks the index for the unspent outputs of each offer, once per offer per block, and misses a payment spent before it looked. `blockchain.scripthash.get_history` would see it |

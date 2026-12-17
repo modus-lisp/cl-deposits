@@ -197,6 +197,7 @@
   (let ((start (list (o-open) (o-add *a* *m1* 55) (o-quorum *a* 60 *m1*))))
     (list (list "invoice" (append start (list (o-any *a* 100) (o-any *a* 200) (o-any *a* 300))))
           (list "invoice, short terms" (list (o-open) (o-add *a* *m1* 55 10) (o-quorum *a* 60 *m1*) (o-any *a* 200)))
+          (list "invoice, terms of none" (list (o-open) (o-add *a* *m1* 55 0) (o-quorum *a* 60 *m1*) (o-any *a* 195) (o-any *a* 196)))
           (list "invoice, from 2 on" (list '(:from 2) (o-quorum *a* 60 *m1*) (o-any *a* 200)))
           (list "invoice, replaced its member at 90" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200))))
           (list "invoice, changed hands at 250" (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 200) (o-acquire 250) (o-any *b* 350) (o-any *b* 480))))
@@ -243,6 +244,8 @@
    (list "an invoice, dated by the proof update itself" "invoice" :invalid :known 200 :at :known :preimage (u:sha256 (hx "a3")))
    (list "an invoice, under the ledger's own shorter terms" "invoice, short terms" t :known 190)
    (list "an invoice, and a block less than those" "invoice, short terms" :invalid :known 191 :preimage (u:sha256 (hx "a4")))
+   (list "an invoice, under terms of none: six blocks all the same" "invoice, terms of none" t :known 190 :at 196)
+   (list "an invoice, and a block less than six" "invoice, terms of none" :invalid :known 190 :at 195)
    (list "an invoice, dated only by the next operator's update" "invoice, changed hands at 250" :invalid :signer *m2* :known 350 :by-b t :preimage (u:sha256 (hx "a5")))
    ;; credited
    (list "an invoice credited" "invoice, credited at 150" :invalid)

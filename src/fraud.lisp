@@ -918,14 +918,22 @@
    signed their offers (regtest, 2026-12).  Their disputes, confiscations and residue are history and are
    judged as they were; no other unsigned offer is evidence.  Vector: recorded_offers.json.")
 
+(defun evidence-key (hex)
+  "The compressed public key HEX spells.  Signals when it is none, a point off the curve too: the reference
+   reads no such key, and an offer without its operator's signature asks nothing else of the key it names."
+  (let ((b (hex->bytes hex)))
+    (unless (and (= (length b) 33) (member (aref b 0) '(2 3)) (progn (secp256k1-fast:secp-init) (schnorr:lift-x (be->int b :start 1))))
+      (error "~a: expected a compressed public key" hex))
+    b))
+
 (defun check-offer-signatures (proof &key on-record)
   "The offer PROOF's evidence carries is the accused operator's, by its signature, and the stated
    cosigner's, by its own, over one set of terms (DEP-10).  Signals otherwise.  Returns the least the
    operator signed to credit, in sats.  An unsigned offer passes only when it is one of
    *RECORDED-UNSIGNED-OFFERS*, or ON-RECORD: where a record is read, not judged."
-  (let* ((operator (hex->bytes (e proof :accused-operator-pubkey))) (signature (e proof :operator-signature))
+  (let* ((operator (evidence-key (e proof :accused-operator-pubkey))) (signature (e proof :operator-signature))
          (offer-id (hex->bytes (e proof :offer-id))) (deposit (offer-deposit-id proof)) (hash (hex->bytes (e proof :cosigner-ledger-hash)))
-         (sane (or (and (= (length operator) 33) (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
+         (sane (or (and (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
                         (typep (e proof :deadline-block) '(unsigned-byte 32))
                         (every (lambda (k) (typep (e proof k) (if signature '(unsigned-byte 64) '(or null (unsigned-byte 64))))) '(:min-sats :max-sats))
                         (typep signature '(or null string)))
@@ -940,7 +948,7 @@
                        (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
                          (error "the operator's signature on the offer does not verify"))
                        (lg:signed-offer-cosign-digest terms operator signature hash)))))
-    (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (e proof :cosigner-pubkey))) digest (hex->bytes (e proof :cosign-signature)))
+    (unless (schnorr:schnorr-verify (up:x-only (evidence-key (e proof :cosigner-pubkey))) digest (hex->bytes (e proof :cosign-signature)))
       (error "offer cosignature does not verify"))
     (when (and legacy (not on-record) (not (member (bytes->hex legacy) *recorded-unsigned-offers* :test #'string=)))
       (error "the operator did not sign the offer"))
@@ -992,19 +1000,22 @@
 (defun check-invoice-signatures (proof)
   "The invoice PROOF's evidence carries is the accused's, by its signature, and the stated cosigner's, by
    its own over that, on one set of terms (DEP-10).  Signals otherwise."
-  (let ((operator (hex->bytes (getf proof :accused))) (signature (e proof :operator-signature)) (hash (hex->bytes (e proof :payment-hash)))
+  (let ((operator (evidence-key (getf proof :accused))) (signature (e proof :operator-signature)) (hash (hex->bytes (e proof :payment-hash)))
         (deposit (offer-deposit-id proof)) (tip (hex->bytes (e proof :cosigner-ledger-hash))))
-    (unless (and (= (length operator) 33) (= (length hash) 32) (= (length deposit) 16) (= (length tip) 32)
-                 (typep (e proof :amount-msat) '(unsigned-byte 64)) (typep signature '(or null string)))
+    (unless (and (= (length hash) 32) (= (length deposit) 16) (= (length tip) 32))
       (error "malformed invoice"))
     (unless signature (error "the operator did not sign the invoice"))
     (let ((terms (cl-deposits.lightning::invoice-digest (getf proof :ledger-id) hash deposit (e proof :amount-msat))) (signature (hex->bytes signature)))
       (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
         (error "the operator's signature on the invoice does not verify"))
-      (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (e proof :cosigner-pubkey)))
+      (unless (schnorr:schnorr-verify (up:x-only (evidence-key (e proof :cosigner-pubkey)))
                                       (cl-deposits.lightning::invoice-cosign-digest terms operator signature tip)
                                       (hex->bytes (e proof :cosign-signature)))
         (error "invoice cosignature does not verify")))))
+
+(defconstant +least-lightning-terms+ 6
+  "DEP-06 §Uncredited Lightning payments: blocks an operator has at least to credit a payment that is known,
+   whatever terms a member declared: as many as a cosigner's tip may be from its own (DEP-02).")
 
 (defun payment-known-height (proof history pu)
   "DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 PROOF is shown to
@@ -1028,7 +1039,7 @@
    hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
    ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
    sign with, and a member an invoice its operator never made); the accused signed PROOF-SEQUENCE, at
-   least the ledger's service_response_blocks above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
+   least the ledger's service_response_blocks, and +LEAST-LIGHTNING-TERMS+, above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
    before it.  Who pays an invoice can cite any update before the credit: the dating is what makes an
    uncredited one out of it."
   (handler-case
@@ -1039,9 +1050,9 @@
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
         ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
-        (let ((srb (governing-service-response-blocks history seq)))
-          (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) srb)
-            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" srb)))
+        (let ((terms (max (governing-service-response-blocks history seq) +least-lightning-terms+)))
+          (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) terms)
+            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" terms)))
         ;; Only the credit that was promised answers: of the signed deposit, for the signed amount or
         ;; more.  An InvoiceFulfill debits who pays; its own deposit is credited beside it or not at all.
         (labels ((hit (o) (case (op:operation-type o)

@@ -58,8 +58,24 @@
                       (list "another type's evidence" (b (proof "UncreditedLightningPayment" "QuorumExpired" expired)))
                       (list "a type nobody knows" (b (proof "Nonsense" "QuorumExpired" expired)))
                       (list "text after it" (concatenate 'string (b (lt lightning)) " x")))))
+      ;; what a fold takes as the evidence of an ObligationRecord: an unsigned offer is read (and owes nothing)
+      (let* ((zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (o (w:even-y-privkey (tk 101))) (m (w:even-y-privkey (tk 111)))
+             (dep (op:deposit-id "pk(x)")) (off-curve (format nil "02~64,'0x" 5)) (member (u:bytes->hex (up:compressed-pubkey m)))
+             (record (lambda (operator &key (text (lambda (x) x)))
+                       (let* ((op33 (u:hex->bytes operator)) (digest (lg:offer-cosign-digest h (hx h) dep op33 "tb1q" 500 (hx h))))
+                         (funcall text (format nil "{\"proof_type\":\"UncreditedOnchainPayment\",\"accused\":\"~a\",\"ledger_id\":\"~a\",\"evidence\":{\"UncreditedOnchain\":{\"offer_id\":\"~a\",\"deposit_id\":\"~a\",\"descriptor\":\"pk(x)\",\"funding_address\":\"tb1q\",\"accused_operator_pubkey\":\"~a\",\"deadline_block\":500,\"cosigner_pubkey\":\"~a\",\"cosigner_ledger_hash\":\"~a\",\"cosign_signature\":\"~a\",\"txid\":\"~a\",\"vout\":0,\"amount_sats\":9000,\"confirmed_at_block_hash\":\"~a\",\"required_confirmations\":6,\"proof_sequence\":4}}}"
+                                               operator h h (u:bytes->hex dep) operator member h (u:bytes->hex (secp256k1-fast.schnorr:schnorr-sign m digest zero)) h h)))))
+             (key (u:bytes->hex (up:compressed-pubkey o)))
+             (records (list (list "a record of an unsigned offer" (funcall record key) t)
+                            (list "its operator's key of the other parity: still one" (funcall record (format nil "03~a" (subseq key 2))) t)
+                            (list "its operator's key on no curve" (funcall record off-curve) nil)
+                            (list "its operator's key with no such prefix" (funcall record (format nil "04~a" (subseq key 2))) nil)
+                            (list "its payment there twice" (funcall record key :text (lambda (x) (swap x "\"vout\":0" "\"vout\":1,\"vout\":0"))) nil)
+                            (list "a signature with a digit too many" (funcall record key :text (lambda (x) (swap x "\",\"txid\"" "0\",\"txid\""))) nil))))
       (with-open-file (s (vector-path "proof_reading.json") :direction :output :if-exists :supersede)
-        (format s "{\"proofs\": [~%~{  ~a~^,~%~}~%],~%\"refused\": [~%~{  ~a~^,~%~}~%]}~%"
+        (format s "{\"proofs\": [~%~{  ~a~^,~%~}~%],~%\"refused\": [~%~{  ~a~^,~%~}~%],~%\"records\": [~%~{  ~a~^,~%~}~%]}~%"
                 (loop for (name text) in good
                       collect (w:json (w:json-object "name" name "broadcast" text "hash" (u:bytes->hex (fr:proof-hash (fr:json->broadcast (w:parse-json-strict text)))))))
-                (loop for (name text) in bad collect (w:json (w:json-object "name" name "broadcast" text))))))))
+                (loop for (name text) in bad collect (w:json (w:json-object "name" name "broadcast" text)))
+                (loop for (name text read) in records
+                      collect (let ((r (w:json-object "name" name "ledger_id" h "member" member "evidence" text))) (setf (gethash "read" r) read) (w:json r)))))))))
