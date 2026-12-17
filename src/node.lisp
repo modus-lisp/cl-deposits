@@ -8179,7 +8179,16 @@
   (let ((lvs (dispute-fork-point node id-hex fork)))
     (remove-if-not (lambda (u) (> (up:update-seq u) lvs)) (fork-own-updates fork type))))
 
-(defun %op-type (u) (ignore-errors (op:update-type u)))
+(defparameter +custody-ops+ '(:quorum-begin :dispute-enter :dispute-armed :dispute-acquire :dispute-yield :obligation-record)
+  "The operations a judge reads a dispute and its custodians from.")
+(defun %op-type (u)
+  "The type of U's operation, NIL if it can't be told.  Anyone signs an update under a ledger's id, and the
+   type is its first bytes: of +CUSTODY-OPS+, whose fields the judges go on to read, one that does not
+   decode is of no type.  A stranger's stopped every judge, and a confiscation nobody could judge was one
+   nobody answered for, its honest signers convicted when the challenge lapsed.  As deposits-rust's
+   custody.rs, which decodes first."
+  (let ((type (ignore-errors (op:update-type u))))
+    (if (and (member type +custody-ops+) (not (ignore-errors (op:update-op u)))) nil type)))
 
 (defun fork-from (updates enter)
   "The updates on the fork ENTER opens: its author's non-DisputeEnter updates in UPDATES chained
