@@ -130,6 +130,33 @@
         (let ((*page* 2)) (check "the dispute is read whole" (nd:read-dispute m (w-id w))))
         (check-equal "every member's arm is in it" (armers m w) 3)))))
 
+(with-gate ("missed: a stranger's events too large for a full page to arrive in time cut no read")
+  (deaf-world "large"
+    (lambda (w m o)
+      (declare (ignore o))
+      (let ((*page* 8)
+            (*fetch-fault* (lambda (f) (let ((n (cl-nostr.filter::filter-limit f))) (and (or (null n) (> n 8)) :cut)))))
+        (check "the dispute is read whole" (nd:read-dispute m (w-id w))))
+      (check-equal "every member's arm is in it" (armers m w) 3))))
+
+(with-gate ("missed: a stranger's events dated into the second of a member's arm do not hide it")
+  (deaf-world "crowd"
+    (lambda (w m o)
+      (let* ((stranger (w-node w 424242424243))
+             (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                            (let ((u (ignore-errors (w:event->update e))))
+                                              (and u (eq (op:update-type u) :dispute-armed) (equalp (up:update-operator-id u) (nd:node-pubkey o))))))
+                           (bus:mock-bus-events (w-bus w)))))
+        (loop for i below 600
+              do (bus:bus-publish (w-bus w)
+                                  (cl-nostr.event:build-event (nd::node-keypair stranger) w:+kind-update+ (format nil "junk ~a" i)
+                                                              :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (cl-nostr.event:event-created-at arm))))
+        (let ((*page* 500))
+          (check-equal "read of everyone, it says what it did not see"
+                       (nd::read-pages (w-bus w) #'identity (list w:+kind-update+) (list (cons "d" (list (subseq (w-id w) 0 16))))) :crowded)
+          (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
+        (check-equal "every member's arm is in it" (armers m w) 3)))))
+
 (with-gate ("missed: a challenge of a confiscation it signed, sent while it was deaf, is answered")
   (deaf-world "challenge"
     (lambda (w m o)
