@@ -543,6 +543,34 @@
   (authorised-confiscation-vector "confiscation_entries.txt"))
 (with-gate ("DEP-03 arm manifests: nor does one that had not entered")
   (authorised-confiscation-vector "confiscation_newcomer.txt"))
+(with-gate ("DEP-03 only a member's entry counts: a stranger's, on a proof nobody can judge, changes no verdict")
+  (authorised-confiscation-vector "confiscation_unjudgeable.txt"))
+
+;;; inspect/vectors/dispute_entrants.txt: whose entry counts on a ledger that changed hands (a member
+;;; staged after the QuorumBegin, one it left out, the deposed operator, the custodian, a copy of a
+;;; seated member's under its key's other parity).
+(with-gate ("DEP-03 only a member's entry counts: the disputed QuorumBegin's members, and no other")
+  (let* ((ls (uiop:read-file-lines (vector-path "dispute_entrants.txt")))
+         (val (lambda (k) (let ((l (find-if (lambda (l) (uiop:string-prefix-p (format nil "~a " k) l)) ls))) (subseq l (1+ (length k))))))
+         (keys (lambda (k) (sort (uiop:split-string (funcall val k) :separator ",") #'string<)))
+         (dec (lambda (h) (up:decode-update (hx h)))) (id (funcall val "ledger"))
+         (ups (loop for l in ls when (uiop:string-prefix-p "update " l) collect (funcall dec (subseq l 7))))
+         (entries (loop for l in ls when (uiop:string-prefix-p "entry " l)
+                        collect (destructuring-bind (name h) (cdr (uiop:split-string l)) (list name (funcall dec h)))))
+         (proto (nd:make-node :priv (tk 4141414141414141) :bus (bus:make-mock-bus) :height-fn (lambda () 5000) :network (funcall val "network"))))
+    (check-equal "six entries" (length entries) 6)
+    (loop for (name late) in (append (list (list "nothing" '())) (loop for (n u) in entries collect (list n (list u)))
+                                     (list (list "all of them" (mapcar #'second entries))))
+          do (loop for with in (list (append ups late) (append late ups) (reverse (append ups late)))
+                   for order in '("last" "first" "reversed")
+                   do (let ((view (nd::dispute-view proto id (nd::dispute-scope with))))
+                        (check-equal (format nil "with ~a ~a: (counts, shape, accused)" name order)
+                                     (handler-case
+                                         (list (sort (mapcar (lambda (f) (u:bytes->hex (nd::record-fork-operator f))) (nd::member-forks view id)) #'string<)
+                                               (nd::grounded-shape-respectful view id)
+                                               (sort (mapcar #'u:bytes->hex (nd::dispute-accused-keys view id)) #'string<))
+                                       (error (e) (princ-to-string e)))
+                                     (list (funcall keys "counts") (if (string= (funcall val "respectful") "1") :respectful :punitive) (funcall keys "accused"))))))))
 
 ;;; inspect/vectors/confiscation_respectful_spread.txt: entries naming different sequences, in the
 ;;; respectful shape.  The lottery output is what is owed at the fork point: cl used to build and
