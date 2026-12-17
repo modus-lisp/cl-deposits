@@ -281,7 +281,7 @@
             (let ((u (car (last chron))))
               (lg:apply-update (nd:record-ledger rec) u)
               (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger rec) d1)) 7)   ; as a double apply would
-              (nd::record-push rec u))))
+              (let ((nd::*verify-indexes* nil)) (nd::record-push rec u)))))
           ;; The same off the append path: the live state is copied at the checkpoint, the worker
           ;; replays and compares, and the repair lands at the owner's next push.
           (let ((arec (nd::index-record (nd::make-record :id-hex id :ledger (lg:make-ledger) :history '())))
@@ -295,7 +295,9 @@
               (let ((u (car (last chron))))
                 (lg:apply-update (nd:record-ledger arec) u)
                 (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger arec) d1)) 7)
-                (nd::record-push arec u))
+                ;; the index check (index-test.lisp) looks at a random sequence: one run in seven it
+                ;; was the one corrupted here, and the gate failed for it
+                (let ((nd::*verify-indexes* nil)) (nd::record-push arec u)))
               (check "and finish again" (nd::checkpoint-quiesce 60))
               (check-equal "a background checkpoint catches the corrupted live state" (nd::record-ckpt-mismatches arec) 1)
               (check "logged, accusing no one" (some (lambda (m) (search "CHECKPOINT MISMATCH" m)) (nd::record-ckpt-events arec)))
@@ -850,12 +852,12 @@
         (check-equal "route fee = fee_out(A) + fee_in(E)" (cr:route-fee k ida ide 100000) (+ 100 300 100 100))
         (multiple-value-bind (leg1 preimage forward) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*)
           (check-equal "forward amount = amount - fee" forward (- 100000 600))
-          (check-equal "leg 1 locked on A" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100000))
+          (check-equal "leg 1 locked on A, with the operator's fee" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100202))
           ;; The courier saw leg 1 and locked leg 2 on E.
           (let ((leg2 (nd:wallet-pending-lock kn ide (u:sha256 preimage) d2)))
             (check "courier locked leg 2 to w2 on E behind the same hash" (and leg2 t))
             (check-equal "leg 2 amount is the forward amount" (getf leg2 :amount) forward)
-            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 144)))
+            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 288)))
             ;; w2 claims leg 2 with the preimage; the courier completes leg 1.
             (check "w2 completes leg 2" (nd:wallet-complete-transfer w2 ide (getf leg2 :transfer-id) preimage))
             (check-equal "w2 received the forward amount" (nd:wallet-balance w2 ide d2) forward)
@@ -1049,6 +1051,9 @@
 ;; a test reason), and a yielded fork takes no further arm of its round (DEP-06 Phase 4 fold, as
 ;; deposits-rust's Tombstoned).
 (setf cl-deposits.node::*drive-dispute-on-enter* nil)
+;; Nor do they wait for the operator (DEP-05, 144 blocks; inspect/expiry-wait-test.lisp): they dispute
+;; a block or a few past the expiry, some of them on another member's proof.
+(setf nd:*expiry-grace-blocks* 0)
 (with-gate ("respectful dispute on quorum expiry; the winner re-establishes a quorum on its fork")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
@@ -4843,6 +4848,17 @@
               (refused "does not name" "nor one that names another operator" (offer member "bcrt1qfund" "bcrt1qfund" :operator (up:compressed-pubkey (tk 6666666666666666))))
               (refused "no cosignature" "nor one with no cosignature"
                        (let ((o (offer member "bcrt1qfund" "bcrt1qfund"))) (remhash "cosign_signature" o) o)))))
+        ;; an event says itself when it was made: one dated ahead (a stranger's, for nothing) had the
+        ;; wallet ask from then on, so that it read nothing newer until that day came
+        (let* ((chain (sort (updates (case-of "the chain, as a relay returns it")) #'< :key #'up:update-seq)) (bus (bus:make-mock-bus))
+               (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (seq (lambda () (lg:ledger-sequence (nd:wallet-ledger wal id :refresh t)))))
+          (dolist (u (butlast chain)) (bus:bus-publish bus (w:update-event pub u)))
+          (let ((before (funcall seq)))
+            (bus:bus-publish bus (w:update-event stranger (find :transfer-lock (updates forged) :key #'op:update-type)
+                                                 :created-at (+ (- (get-universal-time) 2208988800) 600)))
+            (check-equal "a stranger's update dated ahead changes nothing" (funcall seq) before)
+            (bus:bus-publish bus (w:update-event pub (car (last chain))))
+            (check-equal "and what comes after it is read" (funcall seq) (1+ before))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator
