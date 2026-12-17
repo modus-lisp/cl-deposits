@@ -8983,12 +8983,25 @@
                    (:dispute-dereliction
                     (let ((original (getf (getf proof :evidence) :original-proof)))
                       (if original
-                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node) :source-chains (source-chains-fn node)
-                                                         :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
+                          (dereliction-verdict node proof rec hob)
                           (values nil "no original proof"))))
                    (t (verify-proof-here node proof :history (reverse (record-history rec))
                                              :prefix-ledger-fn (prefix-ledger-fn rec))))))))
       (error (e) (values nil (format nil "not judged yet: ~a" e) :unknown)))))
+
+(defun dereliction-verdict (node proof rec height-of-block)
+  "FR:VERIFY-DISPUTE-DERELICTION of PROOF against REC, the accused's ledger, by what we hold of the
+   defrauded one; and where it stands, by what the relays hold too: the accused may have entered or armed
+   while we were away.  Third value :UNKNOWN when the relays did not finish saying who acted."
+  (let* ((id (getf (getf (getf proof :evidence) :original-proof) :ledger-id)) (held (updates-of-ledger node id)))
+    (flet ((verdict (updates)
+             (fr:verify-dispute-dereliction proof (reverse (record-history rec)) height-of-block :output-in-block (chain-outputs node)
+                                                  :source-chains (source-chains-fn node) :defrauded-updates updates)))
+      (multiple-value-bind (ok why unknown) (verdict held)
+        (if (not ok)
+            (values ok why unknown)
+            (multiple-value-bind (acts all) (dispute-acts-on-relays node id)
+              (if all (verdict (append held acts)) (values nil "not judged yet: the relays did not finish saying who acted" :unknown))))))))
 
 (defun grounds-class (enter-op enter-height governing-expiry fork-point-operator)
   "DEP-03 §Grounded arms from the DisputeEnter alone: :EXPIRY (grounded), :UNGROUNDED, or a proof to
@@ -13275,8 +13288,7 @@
             (if (eq (getf proof :type) :dispute-dereliction)
                 (let ((original (getf (getf proof :evidence) :original-proof)))
                   (if original
-                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node) :source-chains (source-chains-fn node)
-                                                     :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
+                      (dereliction-verdict node proof rec hob)
                       (values nil "no original proof")))
                 (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))))
         (unless unknown (settle-parked-proof node proof))
