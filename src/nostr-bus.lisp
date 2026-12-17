@@ -31,7 +31,9 @@
   ;; only when every relay has finished, so the time it took tells the two apart.
   (let* ((start (get-internal-real-time))
          (events (reverse (pool:fetch-events (nostr-bus-pool bus) filter :timeout bus:*fetch-timeout*))))
-    (if (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second))
+    ;; with no relay at all it returns at once, and nobody has said anything
+    (if (or (null (pool::%relays (nostr-bus-pool bus)))
+            (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second)))
         (values events :cut)
         events)))
 
