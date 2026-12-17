@@ -6352,12 +6352,18 @@
                                       do (setf (gethash k seen) t) and collect u)))
              (checked (wallet-checked wal)))
         (setf (gethash ledger-id-hex (wallet-read wal))
-              (cons (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0)) updates))
+              ;; No later than now: an event is dated by whoever signs it, and one dated next year
+              ;; would have us ask for nothing that comes before it.
+              (cons (min (reduce #'max events :key #'ev:event-created-at :initial-value (if had (car had) 0))
+                         (- (get-universal-time) 2208988800))
+                    updates))
         (multiple-value-bind (ledger chain why)
-            (verified-ledger updates ledger-id-hex
-                             :authentic (lambda (u) (let ((h (up:encode-update u)))
-                                                      (or (gethash h checked)
-                                                          (and (up:authentic-p u) (setf (gethash h checked) t))))))
+            (if (and (eq (first known) :verified) (= (length updates) (length (cdr had))))
+                (values (second known) (third known))          ; nothing new: judged already
+                (verified-ledger updates ledger-id-hex
+                                 :authentic (lambda (u) (let ((h (up:encode-update u)))
+                                                          (or (gethash h checked)
+                                                              (and (up:authentic-p u) (setf (gethash h checked) t)))))))
           (setf known
                 (if ledger
                     (let* ((operator (lg:ledger-operator-key ledger)) (x (bytes->hex (up:x-only operator)))
@@ -6487,21 +6493,8 @@
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
-        ;; Both shapes: our operator takes the encoded operation; the reference
-        ;; operator wants the fields (and a 64-byte "signature" for the witness).
-        (wallet-request wal ledger-id-hex "transfer_lock"
-                        (w:json-object "operation" (base64-encode (op:encode-operation o))
-                                       "transfer_nonce" (bytes->hex transfer-nonce)
-                                       "source_deposit_id" (bytes->hex from) "destination_deposit_id" (bytes->hex to)
-                                       "amount" amount-msats "fee" fee
-                                       "completion_script" (getf o :completion-script) "timeout_height" (getf o :timeout-height)
-                                       "transfer_id" (bytes->hex transfer-id)
-                                       "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
-                                       "signature" (bytes->hex (first (getf o :witness)))))
-      (declare (ignore res))
-      (unless ok (fail "transfer_lock: ~a" err))
-      (values transfer-id preimage))))
+    (wallet-send-lock wal ledger-id-hex o)
+    (values transfer-id preimage)))
 
 (defun address->spk (address)
   "The scriptPubKey of a segwit ADDRESS (any network: the hrp is read off the address)."
@@ -6636,22 +6629,41 @@
     (unless ok (fail "delivery_embed: ~a" err))
     res))
 
-(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point)
-  "A TransferLock behind an externally chosen sha256 HASH, or a POINT (33 bytes)
-   for a PTLC leg.  Returns the transfer id."
+(defun sign-lock (wal from to amount-msats hash &key (fee 0) point timeout-height nonce expiry)
+  "A TransferLock of WAL's behind an externally chosen sha256 HASH, or a POINT (33 bytes) for a PTLC leg."
   (let* ((transfer-nonce (random-aux))
-         (transfer-id (sha256 (cat transfer-nonce from to)))
          (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
                   :amount amount-msats :fee fee
                   :completion-script (if point (format nil "pointlock(~a)" (bytes->hex point)) (format nil "sha256(~a)" (bytes->hex hash)))
-                  :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
-                  :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
+                  :timeout-height timeout-height :transfer-id (sha256 (cat transfer-nonce from to))
+                  :nonce nonce :expiry expiry :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (multiple-value-bind (ok res err)
-        (wallet-request wal ledger-id-hex "transfer_lock" (w:json-object "operation" (base64-encode (op:encode-operation o))))
-      (declare (ignore res))
-      (unless ok (fail "transfer_lock: ~a" err))
-      transfer-id)))
+    o))
+
+(defun wallet-send-lock (wal ledger-id-hex o)
+  "Send the signed TransferLock O; its transfer id, or an error if it was refused or not answered.
+   Both shapes: our operator takes the encoded operation; the reference operator wants the fields
+   (and a 64-byte \"signature\" for the witness)."
+  (multiple-value-bind (ok res err)
+      (wallet-request wal ledger-id-hex "transfer_lock"
+                      (w:json-object "operation" (base64-encode (op:encode-operation o))
+                                     "transfer_nonce" (bytes->hex (getf o :transfer-nonce))
+                                     "source_deposit_id" (bytes->hex (getf o :source-deposit-id))
+                                     "destination_deposit_id" (bytes->hex (getf o :destination-deposit-id))
+                                     "amount" (getf o :amount) "fee" (getf o :fee)
+                                     "completion_script" (getf o :completion-script) "timeout_height" (getf o :timeout-height)
+                                     "transfer_id" (bytes->hex (getf o :transfer-id))
+                                     "op_nonce" (getf o :nonce) "op_expiry" (getf o :expiry)
+                                     "signature" (bytes->hex (first (getf o :witness)))))
+    (declare (ignore res))
+    (unless ok (fail "transfer_lock: ~a" err))
+    (getf o :transfer-id)))
+
+(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point)
+  "SIGN-LOCK and send it.  Returns the transfer id."
+  (wallet-send-lock wal ledger-id-hex
+                    (sign-lock wal from to amount-msats hash :fee fee :point point :timeout-height (+ height timeout-blocks)
+                                                             :nonce (incf (wallet-nonce wal)) :expiry (+ height 144))))
 
 (defun wallet-pending-lock (node ledger-id-hex hash to-deposit &key point)
   "In a followed/replicated ledger, the pending TransferLock to TO-DEPOSIT behind HASH (or POINT), or NIL."

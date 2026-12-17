@@ -4699,6 +4699,17 @@
               (check-signals "nor one with no cosignature" error
                              (nd::wallet-check-offer wal id (w:json-object "operator_id" (u:bytes->hex op33)
                                                                            "funding_address" "bcrt1qthief" "deadline_block" 400))))))
+        ;; an event says itself when it was made: one dated ahead (a stranger's, for nothing) had the
+        ;; wallet ask from then on, so that it read nothing newer until that day came
+        (let* ((chain (sort (updates (case-of "the chain, as a relay returns it")) #'< :key #'up:update-seq)) (bus (bus:make-mock-bus))
+               (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (seq (lambda () (lg:ledger-sequence (nd:wallet-ledger wal id :refresh t)))))
+          (dolist (u (butlast chain)) (bus:bus-publish bus (w:update-event pub u)))
+          (let ((before (funcall seq)))
+            (bus:bus-publish bus (w:update-event stranger (find :transfer-lock (updates forged) :key #'op:update-type)
+                                                 :created-at (+ (- (get-universal-time) 2208988800) 600)))
+            (check-equal "a stranger's update dated ahead changes nothing" (funcall seq) before)
+            (bus:bus-publish bus (w:update-event pub (car (last chain))))
+            (check-equal "and what comes after it is read" (funcall seq) (1+ before))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator
