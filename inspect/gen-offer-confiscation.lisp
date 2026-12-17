@@ -1,13 +1,14 @@
 ;;;; inspect/gen-offer-confiscation.lisp — writes inspect/vectors/offer_confiscation.json, shared with
 ;;;; deposits-rust: the confiscation of a ledger whose operator left three payments uncredited, two of
 ;;;; them to one deposit, on a ledger that never accepted a migration (DEP-06 §Confiscation
-;;;; obligations).  Whole nodes make it (inspect/acquire-world.lisp).  Run after harness.lisp.
+;;;; obligations).  One member's fork has a fourth on record, between strangers, under an offer the operator
+;;;; never signed: it is owed nothing.  Whole nodes make it (inspect/acquire-world.lisp).  Run after harness.lisp.
 (in-package #:cl-deposits.test)
 (load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (defvar *drawn* 0)
 (defun nd::random-aux () (u:sha256 (hx (format nil "~8,'0x" (incf *drawn*)))))   ; a vector, not a wallet
 
-(multiple-value-bind (w ms proofs) (owed-world "owed")
+(multiple-value-bind (w ms proofs) (owed-world "owed" :lie t)
   (let* ((id (w-id w)) (m (first ms)) (b (base m w)) (hex #'u:bytes->hex) (txid (lambda (x) (u:bytes->hex (reverse x))))
          (updates (map 'vector (lambda (u) (funcall hex (up:encode-update u))) (nd::ledger-updates-from-relays (first (w-nodes w)) id))))
     (multiple-value-bind (tx lottery prevouts reserves tier rungs) (nd::build-confiscation m id :respectful (nd::dispute-respectful-p m id))

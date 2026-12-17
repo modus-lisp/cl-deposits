@@ -64,7 +64,11 @@
               ;; DEP-10: the deposit the offer names, as hex text (JSON may have decoded it to bytes)
               (let ((d (getf ev :deposit-id))) (ascii->bytes (cond ((stringp d) d) (d (bytes->hex d)) (t ""))))
               (int->le (getf ev :deadline-block) 4) (s :txid) (int->le (getf ev :vout) 4)
-              (int->le (getf ev :amount-sats) 8) (b :confirmed-at-block-hash))))
+              (int->le (getf ev :amount-sats) 8) (b :confirmed-at-block-hash)
+              ;; DEP-10: the terms the operator signed; evidence recorded before it did has none
+              (if (getf ev :min-sats) (int->le (getf ev :min-sats) 8) #())
+              (if (getf ev :max-sats) (int->le (getf ev :max-sats) 8) #())
+              (if (getf ev :operator-signature) (s :operator-signature) #()))))
         (:dispute-dereliction
          (cat (s :original-fraud-hash) (s :disclosure-update) (s :quorum-begin-update) (s :visibility-update)
               (s :member-ledger-id) (s :member-pubkey) (int->le (getf ev :member-active-sequence) 8)))
@@ -988,13 +992,55 @@
   "The offer evidence's deposit id as bytes (JSON may give hex text or bytes)."
   (let ((d (e proof :deposit-id))) (if (stringp d) (hex->bytes d) d)))
 
+(defparameter *recorded-unsigned-offers* '("f35c645c52cba39a13138a11ed2dc6abe19d66773a782a9a7bac8ab1ea6db31b"
+    "af828903ae5003480cfd083ab7db87acbdd76de8691b0dfb5de97c120ca0511c"
+    "1ec5fdb192c75fb3f280ae9f84587af028ba3cd49d4052de7a38d8d42e274501"
+    "caeb8e6e19f59f3e29060b17f521af67db9f8916b16d89c81459d196edd60e8e"
+    "94d1cf865af4ca20acc618f6890a9da574c24e3d4503d135b3ab5e76eed43d1a"
+    "626476dcebadf9294a441d72fb4190b5ad0cd95d23713968c157feaebd31bb9f"
+    "577cee55219b89f14d03f9509c09fc5aff6c9ad0f47009997b4ecf7c743b47cf"
+    "39f6b27957b3964021e156ecf91380f2aa31e9ec15d5ae89c7ffb0bf2de48229"
+    "e2b04bdd8990b571fc66208be2e86a1beca06ed0157dbb033b3ddf1bcbbff5b5"
+    "6f7769b49abf28c9aeb6175b455af11c3d1f17bbd90ea530f3c6fbee4e409104")
+  "DEP-06 §Recorded offers: the cosign digests of the offers that convicted an operator before operators
+   signed their offers (regtest, 2026-12).  Their disputes, confiscations and residue are history and are
+   judged as they were; no other unsigned offer is evidence.  Vector: recorded_offers.json.")
+
+(defun check-offer-signatures (proof &key on-record)
+  "The offer PROOF's evidence carries is the accused operator's, by its signature, and the stated
+   cosigner's, by its own, over one set of terms (DEP-10).  Signals otherwise.  Returns the least the
+   operator signed to credit, in sats.  An unsigned offer passes only when it is one of
+   *RECORDED-UNSIGNED-OFFERS*, or ON-RECORD: where a record is read, not judged."
+  (let* ((operator (hex->bytes (e proof :accused-operator-pubkey))) (signature (e proof :operator-signature))
+         (offer-id (hex->bytes (e proof :offer-id))) (deposit (offer-deposit-id proof)) (hash (hex->bytes (e proof :cosigner-ledger-hash)))
+         (sane (or (and (= (length operator) 33) (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
+                        (typep (e proof :deadline-block) '(unsigned-byte 32))
+                        (every (lambda (k) (typep (e proof k) (if signature '(unsigned-byte 64) '(or null (unsigned-byte 64))))) '(:min-sats :max-sats))
+                        (typep signature '(or null string)))
+                   (error "malformed offer")))
+         (legacy (and sane (null signature)
+                      (lg:offer-cosign-digest (getf proof :ledger-id) offer-id deposit operator (e proof :funding-address)
+                                              (e proof :deadline-block) hash)))
+         (digest (or legacy
+                     (let ((terms (lg:offer-digest (getf proof :ledger-id) offer-id deposit (e proof :funding-address) (e proof :deadline-block)
+                                                   (e proof :min-sats) (e proof :max-sats)))
+                           (signature (hex->bytes signature)))
+                       (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
+                         (error "the operator's signature on the offer does not verify"))
+                       (lg:signed-offer-cosign-digest terms operator signature hash)))))
+    (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (e proof :cosigner-pubkey))) digest (hex->bytes (e proof :cosign-signature)))
+      (error "offer cosignature does not verify"))
+    (when (and legacy (not on-record) (not (member (bytes->hex legacy) *recorded-unsigned-offers* :test #'string=)))
+      (error "the operator did not sign the offer"))
+    (if legacy 0 (e proof :min-sats))))
+
 (defun verify-uncredited-onchain (proof history output-in-block)
   "DEP-06 offer evidence (mirrors the reference's judge_uncredited_onchain): (values sats nil), the
    payment as our chain holds it, or (values nil reason), third value :UNKNOWN when our chain cannot
-   say yet.  The offer is the accused's, its descriptor hashes to its deposit_id, its cosignature
-   verifies over the DEP-10 digest (which binds that deposit) and is by a member of a quorum the
-   accused had by the time of the payment; the output TXID:VOUT is in the named block of our chain,
-   pays the offer's address the stated amount, and confirmed by the offer's deadline; the accused
+   say yet.  The accused signed the offer and a member of a quorum it had by the time of the payment
+   cosigned it (CHECK-OFFER-SIGNATURES); its descriptor hashes to its deposit_id; the output TXID:VOUT
+   is in the named block of our chain, pays the offer's address the stated amount, no less than the
+   offer's minimum, and confirmed by the offer's deadline; the accused
    signed PROOF-SEQUENCE at least the ledger's governing service_response_blocks later (its own
    terms; the carried required_confirmations is ignored, or a forger lowers it to frame an honest
    operator); and no OnchainCredit of the payment at or before it.  HISTORY is the ledger's own chain
@@ -1005,16 +1051,11 @@
              (cosigner (hex->bytes (e proof :cosigner-pubkey)))
              (spk (offer-address-spk (e proof :funding-address)))
              (block-hash (let ((b (e proof :confirmed-at-block-hash))) (if (stringp b) (hex->bytes b) b)))
-             (seq (e proof :proof-sequence))
-             (digest (lg:offer-cosign-digest (getf proof :ledger-id) (hex->bytes (e proof :offer-id)) deposit
-                                             (hex->bytes (e proof :accused-operator-pubkey)) (e proof :funding-address)
-                                             (e proof :deadline-block) (hex->bytes (e proof :cosigner-ledger-hash))))
+             (seq (e proof :proof-sequence)) (least (check-offer-signatures proof))
              (pu (find seq history :key #'up:update-seq)))
         (unless (string-equal (getf proof :accused) (e proof :accused-operator-pubkey)) (error "the offer is not the accused's"))
         (unless (and (stringp (e proof :descriptor)) (equalp (op:deposit-id (e proof :descriptor)) deposit))
           (error "descriptor does not hash to the offer's deposit_id"))
-        (unless (schnorr:schnorr-verify (up:x-only cosigner) digest (hex->bytes (e proof :cosign-signature)))
-          (error "offer cosignature does not verify"))
         (unless (and (= (length txid) 32) (= (length block-hash) 32)) (error "txid and block hash are 32 bytes"))
         (unless pu (error "proof_sequence not in the accused's history"))
         ;; who cosigned, before anything is asked of the chain
@@ -1025,6 +1066,7 @@
           (multiple-value-bind (confirmed paid-spk sats) (chain-payment output-in-block txid vout block-hash (max 0 (- ph srb)))
             (unless (equalp paid-spk spk) (error "the payment does not pay the offer's address"))
             (unless (eql sats (e proof :amount-sats)) (error "the payment is ~a sats, not the ~a the proof states" sats (e proof :amount-sats)))
+            (when (< sats least) (error "the payment is ~a sats, below the offer's minimum ~a" sats least))
             (when (> confirmed (e proof :deadline-block))
               (error "the payment confirmed at ~a, after the offer's deadline ~a" confirmed (e proof :deadline-block)))
             (when (< (- ph confirmed) srb)
@@ -1080,17 +1122,22 @@
 (defun make-uncredited-offer-proof (ledger-id-hex offer descriptor txid vout amount-sats confirmed-block-hash
                                     required-confirmations proof-update)
   "DEP-06 offer evidence (a wallet's): OFFER is the cosigned offer as the operator returned it
-   (JSON object: offer_id, deposit_id, operator_id, funding_address, deadline_block,
-   cosigner_pubkey, cosigner_ledger_hash, cosign_signature); PROOF-UPDATE the operator's update
+   (JSON object: offer_id, deposit_id, operator_id, funding_address, deadline_block, min_sats,
+   max_sats, operator_signature, cosigner_pubkey, cosigner_ledger_hash, cosign_signature); PROOF-UPDATE the operator's update
    past the payment's confirmations that does not credit it."
   (list :type :uncredited-onchain-payment :accused (w:jget offer "operator_id") :ledger-id ledger-id-hex
-        :evidence (list :offer-id (w:jget offer "offer_id") :deposit-id (w:jget offer "deposit_id") :descriptor descriptor
+        :evidence (append
+                   (list :offer-id (w:jget offer "offer_id") :deposit-id (w:jget offer "deposit_id") :descriptor descriptor
                         :funding-address (w:jget offer "funding_address") :accused-operator-pubkey (w:jget offer "operator_id")
-                        :deadline-block (w:jget offer "deadline_block") :cosigner-pubkey (w:jget offer "cosigner_pubkey")
+                        :deadline-block (w:jget offer "deadline_block")
+                        :cosigner-pubkey (w:jget offer "cosigner_pubkey")
                         :cosigner-ledger-hash (w:jget offer "cosigner_ledger_hash") :cosign-signature (w:jget offer "cosign_signature")
                         :txid (bytes->hex txid) :vout vout :amount-sats amount-sats
                         :confirmed-at-block-hash confirmed-block-hash :required-confirmations required-confirmations
-                        :proof-sequence (up:update-seq proof-update))))
+                        :proof-sequence (up:update-seq proof-update))
+                   (when (w:jget offer "operator_signature")
+                     (list :min-sats (w:jget offer "min_sats") :max-sats (w:jget offer "max_sats")
+                           :operator-signature (w:jget offer "operator_signature"))))))
 
 (defun payment-entry (proof &optional (sats (e proof :amount-sats)))
   "The owed entry of an offer-evidence proof: (:deposit-id :amount msat :descriptor).  SATS is the
@@ -1100,7 +1147,9 @@
 
 (defun check-uncredited-record (ledger bytes)
   "DEP-06 ObligationRecord (payment form), self-contained: offer evidence against LEDGER, its
-   descriptor hashing to its deposit_id, its cosignature by a member of LEDGER's quorum."
+   descriptor hashing to its deposit_id, signed by the operator it names and by a member of LEDGER's
+   quorum.  One that carries no operator's signature is read, as recorded forks hold some, and adds
+   nothing: what is owed is judged by VERIFY-UNCREDITED-ONCHAIN."
   (let ((proof (json->proof (w:parse-json (bytes->ascii bytes)))))
     (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (not (e proof :source-qb-update)) (e proof :offer-id))
       (error "not an UncreditedOnchainPayment with offer evidence"))
@@ -1112,12 +1161,7 @@
       (unless (member cosigner (or (lg:ledger-quorum-at-fork ledger) (lg:ledger-quorum-members ledger))
                       :key #'lg:member-pubkey :test #'equalp)
         (error "the offer's cosigner is not a member of the ledger's quorum"))
-      (unless (schnorr:schnorr-verify (up:x-only cosigner)
-                                      (lg:offer-cosign-digest (getf proof :ledger-id) (hex->bytes (e proof :offer-id)) deposit
-                                                              (hex->bytes (e proof :accused-operator-pubkey)) (e proof :funding-address)
-                                                              (e proof :deadline-block) (hex->bytes (e proof :cosigner-ledger-hash)))
-                                      (hex->bytes (e proof :cosign-signature)))
-        (error "offer cosignature does not verify")))
+      (check-offer-signatures proof :on-record t))
     proof))
 
 (setf lg:*uncredited-proof-checker* #'check-uncredited-record)
@@ -1208,12 +1252,6 @@
                  (eq (ignore-errors (op:update-type u)) :quorum-begin))
         (setf best u)))))
 
-(defun record-names-payment-p (json txid vout)
-  "JSON, an ObligationRecord's uncredited_proof, is about the payment TXID:VOUT."
-  (ignore-errors
-   (let ((p (json->proof (w:parse-json json))))
-     (and (equalp (hex->bytes (e p :txid)) txid) (eql (e p :vout) vout)))))
-
 (defun custody-vault-seq (history aseq)
   "The sequence of the QuorumBegin in HISTORY whose vault was confiscated before the DisputeAcquire at
    ASEQ: the last one below it; -1 with none."
@@ -1258,10 +1296,11 @@
       updates)))))
 
 (defun payment-recorded-p (history aseq uncredited-proof records)
-  "The payment UNCREDITED-PROOF (JSON) proves is on record: on the custodian's own chain, or in
-   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue)."
-  (let* ((p (json->proof (w:parse-json uncredited-proof))) (txid (hex->bytes (e p :txid))) (vout (e p :vout)))
-    (some (lambda (json) (record-names-payment-p json txid vout)) (append records (recorded-payments history aseq)))))
+  "UNCREDITED-PROOF (a JSON text) is on record, byte for byte: on the custodian's own chain, or in
+   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue).  The record is what the custodian
+   had to judge: one of the same payment under an offer nobody signed, or with another amount, showed it
+   nothing owed, and would convict it on a proof that was kept from it."
+  (and (member uncredited-proof (append records (recorded-payments history aseq)) :test #'string=) t))
 
 (defun unhonoured-obligation-proof (history acquire-update confiscation-tx &key notice-update qb-update uncredited-proof records)
   "DEP-06 producer: an UnhonouredObligation against the new operator (ACQUIRE-UPDATE's custodian)
@@ -1396,12 +1435,15 @@
     (when (hash-table-p fields)
       (loop for k being the hash-keys of fields using (hash-value v)
             do (let ((kk (snake->kebab k)))
+                 ;; optional, and null is absent; FALSE, which parses as NIL, is not (the reference refuses the proof)
+                 (when (and (null v) (member kk '(:min-sats :max-sats :operator-signature))) (error "~a is false" k))
+                 (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))
                  (setf ev (append ev (list kk (cond ((eq kk :original-proof) (json->proof v))
                                                      ((and (member kk +hex-fields+) (stringp v)) (hex->bytes v))
                                                      ;; the earlier JSON form: an array of byte values
                                                      ((and (member kk +hex-fields+) (vectorp v) (every #'integerp v))
                                                       (coerce v '(vector (unsigned-byte 8))))
-                                                     (t v))))))))
+                                                     (t v)))))))))
     (list :type type :accused (w:jget j "accused") :ledger-id (w:jget j "ledger_id") :evidence ev)))
 
 (defun requires-embedding-p (type)

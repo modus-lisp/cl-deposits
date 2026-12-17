@@ -3848,8 +3848,20 @@
 ;;; ---------------------------------------------------------------------------
 ;;; DEP-10 funding offers (we are the operator, or a member cosigning one)
 
-(defun offer-cosign-digest (ledger-id-hex offer-id deposit-id operator33 address deadline member-ledger-hash)
-  (lg:offer-cosign-digest ledger-id-hex offer-id deposit-id operator33 address deadline member-ledger-hash))
+(defun offer-terms-digest (ledger-id-hex offer operator33)
+  "DEP-10: the digest OPERATOR33 signed of OFFER, a JSON object that names its terms (an answer of
+   make_offer or a cosign_offer request), by the signature the object carries; fails unless it verifies.
+   Second value: that signature."
+  (flet ((bytes (k n) (let ((b (ignore-errors (hex->bytes (w:jget offer k))))) (if (= (length b) n) b (fail "the offer has no ~a" k))))
+         (int (k bits) (let ((v (w:jget offer k))) (if (typep v `(unsigned-byte ,bits)) v (fail "the offer has no ~a" k)))))
+    (let* ((address (w:jget offer "funding_address")) (sig (bytes "operator_signature" 64))
+           (digest (progn (unless (and (stringp address) (< 0 (length address) 256) (every (lambda (c) (< (char-code c) 128)) address))
+                            (fail "the offer has no funding_address"))
+                          (lg:offer-digest ledger-id-hex (bytes "offer_id" 32) (bytes "deposit_id" 16) address
+                                           (int "deadline_block" 32) (int "min_sats" 64) (int "max_sats" 64)))))
+      (unless (ignore-errors (schnorr:schnorr-verify (up:x-only operator33) digest sig))
+        (fail "the operator's signature on the offer does not verify"))
+      (values digest sig))))
 
 (defun offer-address (node offer-id)
   "A key-path P2TR of our key committing OFFER-ID (tweaked by it), so each offer's payments are its own."
@@ -4027,34 +4039,44 @@
   (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
     (multiple-value-bind (address spk) (offer-address node offer-id)
-      (let ((offer (list :offer-id offer-id :descriptor descriptor :deposit-id (op:deposit-id descriptor)
-                         :address address :spk spk :deadline deadline :min min-sats :max max-sats :status :pending
-                         :created (- deadline blocks-valid) :by-owner by-owner))
-            (cosign nil))
-        (when (eq (lg:ledger-quorum-state (record-ledger rec)) :active)
-          (let ((r (first (send-request node (record-id-hex rec) "cosign_offer"
-                                        (w:json-object "offer_id" (bytes->hex offer-id) "operator_id" (node-pubkey-hex node)
-                                                       "deposit_id" (bytes->hex (op:deposit-id descriptor))
-                                                       "funding_address" address "deadline_block" deadline)
-                                        :want 1 :successes-only t))))
-            (let ((res (and r (w:jget r "result"))))
-              (when (stringp res) (setf res (w:parse-json res)))
-              (unless res (fail "no member cosigned the offer"))
-              (let ((pk (hex->bytes (w:jget res "cosigner_pubkey"))) (sig (hex->bytes (w:jget res "signature_hex")))
-                    (mlh (hex->bytes (w:jget res "member_ledger_hash_hex"))))
-                (unless (schnorr:schnorr-verify (up:x-only pk)
-                                                (offer-cosign-digest (record-id-hex rec) offer-id (op:deposit-id descriptor) (node-pubkey node) address deadline mlh) sig)
-                  (fail "offer cosignature does not verify"))
-                (setf cosign res)))))
-        (setf (gethash offer-id (record-offers rec)) offer)
+      (let* ((id (record-id-hex rec)) (deposit-id (op:deposit-id descriptor))
+             ;; ADVERSARY :offer-signature — an operator whose offers are no evidence against it: :none
+             ;; sends them unsigned, :bad under its signature on other terms.
+             (how (getf (node-adversary node) :offer-signature))
+             (sig (schnorr:schnorr-sign (node-priv node) (lg:offer-digest id offer-id deposit-id address deadline min-sats
+                                                                          (if (eq how :bad) (1+ max-sats) max-sats))
+                                        (random-aux)))
+             (terms (append (list "offer_id" (bytes->hex offer-id) "operator_id" (node-pubkey-hex node)
+                                  "deposit_id" (bytes->hex deposit-id) "funding_address" address "deadline_block" deadline
+                                  "max_sats" max-sats "min_sats" min-sats)
+                            (unless (eq how :none) (list "operator_signature" (bytes->hex sig)))))
+             (cosign nil))
+        ;; Kept before anyone sees our signature: with it, any member we ever seat can cosign the offer,
+        ;; whether or not it answers us, and a payment to it is then owed (DEP-10 §Completion).
+        (setf (gethash offer-id (record-offers rec))
+              (list :offer-id offer-id :descriptor descriptor :deposit-id deposit-id
+                    :address address :spk spk :deadline deadline :min min-sats :max max-sats :status :pending
+                    :created (- deadline blocks-valid) :by-owner by-owner :signature sig))
         (save-offers node rec)
-        (apply #'w:json-object "offer_id" (bytes->hex offer-id) "operator_id" (node-pubkey-hex node)
-               "deposit_id" (bytes->hex (op:deposit-id descriptor))
-               "funding_address" address "deadline_block" deadline "max_sats" max-sats "min_sats" min-sats
-               "cosign_required" (and cosign t)
-               (when cosign (list "cosigner_pubkey" (w:jget cosign "cosigner_pubkey")
-                                  "cosigner_ledger_hash" (w:jget cosign "member_ledger_hash_hex")
-                                  "cosign_signature" (w:jget cosign "signature_hex"))))))))
+        (when (eq (lg:ledger-quorum-state (record-ledger rec)) :active)
+          (let* ((r (first (send-request node id "cosign_offer" (apply #'w:json-object terms) :want 1 :successes-only t)))
+                 (res (and r (w:jget r "result"))))
+            (when (stringp res) (setf res (w:parse-json res)))
+            (unless res (fail "no member cosigned the offer"))
+            (let ((pk (hex->bytes (w:jget res "cosigner_pubkey"))) (cosig (hex->bytes (w:jget res "signature_hex")))
+                  (mlh (hex->bytes (w:jget res "member_ledger_hash_hex"))))
+              (unless (schnorr:schnorr-verify (up:x-only pk) (lg:signed-offer-cosign-digest
+                                                              (lg:offer-digest id offer-id deposit-id address deadline min-sats max-sats)
+                                                              (node-pubkey node) sig mlh)
+                                              cosig)
+                (fail "offer cosignature does not verify"))
+              (setf cosign res))))
+        (apply #'w:json-object
+               (append terms
+                       (list "cosign_required" (and cosign t))
+                       (when cosign (list "cosigner_pubkey" (w:jget cosign "cosigner_pubkey")
+                                          "cosigner_ledger_hash" (w:jget cosign "member_ledger_hash_hex")
+                                          "cosign_signature" (w:jget cosign "signature_hex")))))))))
 
 ;;; An offer is a debt for as long as its evidence can convict us (DEP-06 §The payment): the member's
 ;;; cosignature and any output paying its address by its deadline, whether or not a completion was
@@ -4079,6 +4101,7 @@
                                         :spk (bytes->hex (getf o :spk)) :deadline (getf o :deadline)
                                         :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
                                         :created (getf o :created) :by-owner (getf o :by-owner)
+                                        :signature (and (getf o :signature) (bytes->hex (getf o :signature)))
                                         :credits (loop for (txid vout msat) in (getf o :credits)
                                                        collect (list (bytes->hex txid) vout msat))))))
         (with-open-file (out tmp :direction :output :if-exists :supersede)
@@ -4100,6 +4123,7 @@
                                     :address (getf o :address) :spk (hex->bytes (getf o :spk)) :deadline (getf o :deadline)
                                     :min (getf o :min) :max (getf o :max) :status (getf o :status) :credited (getf o :credited)
                                     :created (getf o :created) :by-owner (getf o :by-owner)
+                                    :signature (and (getf o :signature) (hex->bytes (getf o :signature)))
                                     :credits (loop for (txid vout msat) in (getf o :credits)
                                                    collect (list (hex->bytes txid) vout msat))))))))))))
 
@@ -4533,19 +4557,19 @@
           (check-not-deposed node rec)
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'equalp)
             (fail "not a quorum member"))
-          (let* ((offer-id (hex->bytes (w:jget params "offer_id")))
-                 (operator (hex->bytes (w:jget params "operator_id")))
-                 (address (w:jget params "funding_address")) (deadline (w:jget params "deadline_block"))
-                 (deposit-id (hex->bytes (or (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))))
-                 (mlh (member-ledger-hash node)))
-            (unless (equalp operator (lg:ledger-operator-key (record-ledger rec))) (fail "not this ledger's operator"))
-            (unless (and (= (length offer-id) 32) (stringp address) (integerp deadline)) (fail "malformed offer"))
-            (respond node event t
-                     :result (w:json-object "signature_hex" (bytes->hex (schnorr:schnorr-sign (node-priv node)
-                                                                                            (offer-cosign-digest id offer-id deposit-id operator address deadline mlh)
-                                                                                            (random-aux)))
-                                            "cosigner_pubkey" (node-pubkey-hex node)
-                                            "member_ledger_hash_hex" (bytes->hex mlh)))))
+          (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node)))
+            (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
+            (unless (equalp (hex->bytes (w:jget params "operator_id")) operator) (fail "not this ledger's operator"))
+            ;; Our signature makes the offer evidence against the operator, so it goes only on what the
+            ;; operator itself signed: not on the word of a key it speaks with.
+            (multiple-value-bind (terms signature) (offer-terms-digest id params operator)
+              (unless (<= (w:jget params "min_sats") (w:jget params "max_sats")) (fail "malformed offer: its minimum is above its maximum"))
+              (respond node event t
+                       :result (w:json-object "signature_hex" (bytes->hex (schnorr:schnorr-sign (node-priv node)
+                                                                                              (lg:signed-offer-cosign-digest terms operator signature mlh)
+                                                                                              (random-aux)))
+                                              "cosigner_pubkey" (node-pubkey-hex node)
+                                              "member_ledger_hash_hex" (bytes->hex mlh))))))
       (error (e) (respond node event nil :error (princ-to-string e))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -5225,21 +5249,73 @@
                                        (error () :unknown))
                                      nil))))))))))
 
+(defparameter +reveal-depth+ 3
+  "Confirmations a confiscation needs before a participant reveals (DEP-06 Phase 3), as deposits-rust.")
+
+(defun tx-standing (node txid)
+  "What the chain says of TXID now: :CONFIRMED, :UNCONFIRMED (in the mempool), :ABSENT (bitcoind knows
+   no such transaction), or :UNKNOWN (no transaction source, or it did not answer).  Second value: its
+   confirmations."
+  (if (null (node-tx-fn node))
+      :unknown
+      (multiple-value-bind (tx confs why) (handler-case (funcall (node-tx-fn node) txid) (error (e) (values nil nil e)))
+        (cond ((and tx (plusp (or confs 0))) (values :confirmed confs))
+              (tx :unconfirmed)
+              (why :unknown)
+              (t :absent)))))
+
+(defvar *confiscation-standings* (make-hash-table :test #'equalp :synchronized t)
+  "(node pubkey . txid) -> (standing confirmations height asked-at), what CONFISCATION-STANDING last heard.")
+
+(defun confiscation-standing (node txid)
+  "TX-STANDING of a known confiscation, asked once a block (and a minute) until it is as deep as we
+   take for final; a chain that did not answer is asked again after 10 s."
+  (let* ((k (cons (node-pubkey node) txid)) (hit (gethash k *confiscation-standings*))
+         (h (height node)) (now (get-universal-time)))
+    (destructuring-bind (&optional standing (confs 0) at-height (asked 0)) hit
+      (if (and hit (or (and (eq standing :confirmed) (>= confs +reveal-depth+))
+                       (if (eq standing :unknown) (< (- now asked) 10) (and (eql at-height h) (< (- now asked) 60)))))
+          standing
+          (multiple-value-bind (new c) (tx-standing node txid)
+            (when (and (member new '(:absent :unconfirmed)) (not (eq new standing)))
+              (log! node "confiscation ~a is listed as confirmed and is ~:[in no block~;only in the mempool~]: not counted"
+                    (subseq (txid-hex txid) 0 16) (eq new :unconfirmed)))
+            (setf (gethash k *confiscation-standings*) (list new (or c 0) h now))
+            new)))))
+
+(defun output-spent-p (node txid vout &rest chain-args)
+  "TXID:VOUT existed in a block and is spent, as bitcoind answered it.  The chain view says NIL of an
+   output that never existed, and of any output when bitcoind does not answer, so NIL alone is not
+   'spent': its transaction must be confirmed, asked between two such answers.  CHAIN-ARGS: NIL asks
+   for a spend in a block only."
+  (flet ((gone () (null (handler-case (apply (node-chain-fn node) txid vout chain-args)
+                          (program-error () (funcall (node-chain-fn node) txid vout))))))
+    (and (node-chain-fn node) (gone) (eq (tx-standing node txid) :confirmed) (gone))))
+
 (defun current-confiscations (node id-hex)
-  "The confiscations of ID-HEX we saw confirmed (known-confiscations) less those its own chain has
-   settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
+  "The confiscations of ID-HEX we saw confirmed (known-confiscations), less those the chain does not
+   hold and those ID-HEX's own chain has settled.
+   The list is judged whenever it is read, never emptied: until 2026-12 a retired fork's confiscation was
+   listed whether or not it had confirmed (17 of 111 entries on signet name transactions in no block),
+   and a reorganisation can undo one that had.  With no answer from the chain an entry stands.
+   Settled: one a DisputeAcquire on the base names is the past custody change's, and judged as the
    next dispute's it put that dispute's whole set above its cut."
   (let* ((base (find-record node id-hex))
          (settled (and base (not (record-fork-p base))
                        (loop for u in (record-updates-of base :dispute-acquire) collect (op:field (op:update-op u) :confiscation-txid)))))
-    (remove-if (lambda (txid) (member txid settled :test #'equalp)) (gethash id-hex (node-known-confiscations node)))))
+    (remove-if (lambda (txid) (or (member txid settled :test #'equalp)
+                                  (member (confiscation-standing node txid) '(:absent :unconfirmed))))
+               (gethash id-hex (node-known-confiscations node)))))
 
 (defun lottery-output-spent-p (node id-hex)
-  "Literal: a confiscation of ID-HEX we know confirmed (known-confiscations) has its lottery
-   output (output 0) spent."
+  "Literal: a confiscation of ID-HEX is confirmed and its lottery output (output 0) is spent.  An output
+   that is merely not there was never claimed: cld2 yielded H's lottery a block after the confiscation,
+   on a listed one that had never confirmed (signet, 2026-12-16)."
   (and (node-chain-fn node)
        (loop for txid in (current-confiscations node id-hex)
-             thereis (null (funcall (node-chain-fn node) txid 0)))))
+             thereis (if (node-tx-fn node)
+                         (output-spent-p node txid 0)
+                         (null (funcall (node-chain-fn node) txid 0))))))
 
 (defun confiscation-on-chain (node id-hex)
   "The confiscation of ID-HEX whose lottery output is in the UTXO set (we
@@ -5524,9 +5600,6 @@
   "The DisputeEnter UPDATE (decoded OP) judged by its ground, GOVERNING-EXPIRY the base's."
   (dispute-ground-expiry-p (op:field op :reason) (op:field op :anchor-block-height) (op:field op :fraud-proof-hash)
                            (up:update-block-height update) governing-expiry))
-
-(defparameter +reveal-depth+ 3
-  "Confirmations a confiscation needs before a participant reveals (DEP-06 Phase 3), as deposits-rust.")
 
 (defun confiscation-depth (node tx)
   "Confirmations of TX's output 0 (0 while unconfirmed, or with no chain source)."
@@ -6607,34 +6680,37 @@
                       :timeout (* 4 *cosign-timeout*))
     (unless ok (fail "make_offer: ~a" err))
     (let ((offer (if (stringp res) (w:parse-json res) res)))
-      (wallet-check-offer wal ledger-id-hex offer)
+      (wallet-check-offer wal ledger-id-hex offer :min-sats min-sats :max-sats max-sats)
       offer)))
 
-(defun wallet-check-offer (wal ledger-id-hex offer)
-  "DEP-10: an offer's funding address is taken only if the offer names the ledger's operator and a
-   seated member's cosignature over exactly this offer verifies.  The answer alone is the word of
-   whoever holds the operator's messaging key.  A ledger with no quorum has nobody to cosign:
-   returns :UNVOUCHED for it, T otherwise, and fails when the address must not be used."
-  (let ((ledger (or (wallet-ledger wal ledger-id-hex) (fail "make_offer: ledger is UNVERIFIED"))))
+(defun wallet-check-offer (wal ledger-id-hex offer &key min-sats max-sats)
+  "DEP-10: an offer's funding address is taken only if the operator the ledger's verified chain ends
+   with signed exactly this offer, for our deposit and for payments of MIN-SATS to MAX-SATS, and a
+   seated member cosigned it.  The answer alone is the word of whoever holds the operator's messaging
+   key, and a payment to an offer the operator did not sign is no evidence against it.  A ledger with
+   no quorum has nobody to cosign: returns :UNVOUCHED for it, T otherwise, and fails when the address
+   must not be used."
+  (multiple-value-bind (ledger chain) (wallet-ledger wal ledger-id-hex)
+   (let ((operator (lg:ledger-operator-key (or ledger (fail "make_offer: ledger is UNVERIFIED")))))
     (flet ((bytes (k n) (let ((b (ignore-errors (hex->bytes (w:jget offer k))))) (and b (= (length b) n) b)))
            (refuse (why) (fail "make_offer: the offer is not vouched for (~a): its funding address is not used" why)))
-      (unless (equalp (bytes "operator_id" 33) (lg:ledger-operator-key ledger)) (refuse "it does not name this ledger's operator"))
-      (if (null (lg:ledger-quorum-members ledger))
-          :unvouched
-          (let ((pk (bytes "cosigner_pubkey" 33)) (sig (bytes "cosign_signature" 64))
-                (hash (bytes "cosigner_ledger_hash" 32)) (offer-id (bytes "offer_id" 32)))
-            (unless (and pk sig hash offer-id) (refuse "it carries no cosignature"))
-            (unless (member pk (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
-              (refuse "its cosigner is not in the ledger's quorum"))
-            (unless (ignore-errors
-                     (schnorr:schnorr-verify (up:x-only pk)
-                                             (lg:offer-cosign-digest ledger-id-hex offer-id (op:deposit-id (wallet-descriptor wal))
-                                                                     (lg:ledger-operator-key ledger)
-                                                                     (or (w:jget offer "funding_address") "")
-                                                                     (or (w:jget offer "deadline_block") 0) hash)
-                                             sig))
-              (refuse "its cosignature does not verify"))
-            t)))))
+      (unless (equalp (bytes "operator_id" 33) operator) (refuse "it does not name this ledger's operator"))
+      (multiple-value-bind (terms signature)
+          (handler-case (offer-terms-digest ledger-id-hex offer operator) (node-error (e) (refuse e)))
+        (unless (equalp (bytes "deposit_id" 16) (op:deposit-id (wallet-descriptor wal))) (refuse "it is for another deposit"))
+        (when (or (and min-sats (> (w:jget offer "min_sats") min-sats)) (and max-sats (< (w:jget offer "max_sats") max-sats)))
+          (refuse (format nil "it credits ~a to ~a sats, not what was asked" (w:jget offer "min_sats") (w:jget offer "max_sats"))))
+        (when (<= (w:jget offer "deadline_block") (reduce #'max chain :key #'up:update-block-height :initial-value 0))
+          (refuse "its deadline has passed"))
+        (if (null (lg:ledger-quorum-members ledger))
+            :unvouched
+            (let ((pk (bytes "cosigner_pubkey" 33)) (sig (bytes "cosign_signature" 64)) (hash (bytes "cosigner_ledger_hash" 32)))
+              (unless (and pk sig hash) (refuse "it carries no cosignature"))
+              (unless (member pk (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+                (refuse "its cosigner is not in the ledger's quorum"))
+              (unless (ignore-errors (schnorr:schnorr-verify (up:x-only pk) (lg:signed-offer-cosign-digest terms operator signature hash) sig))
+                (refuse "its cosignature does not verify"))
+              t)))))))
 
 (defun wallet-complete-offer (wal ledger-id-hex offer-id-hex txid-hex vout)
   "DEP-10 §Completion: name the payment (TXID-HEX display order, VOUT) of an offer on LEDGER-ID-HEX."
@@ -6853,12 +6929,15 @@
     (and f (fork-reuse-p t (unarmed-expiry-fork-p f) punitive) f)))
 
 (defun retire-fork (node fork &key superseded)
-  "Drop a fork that is no longer live so a new dispute can open in its place; what it knew of
-   a confiscation is kept (note-confiscation persists it).  SUPERSEDED: it is dropped because a
+  "Drop a fork that is no longer live so a new dispute can open in its place; a confiscation it knew
+   is kept if it confirmed (a fork holds every proposal it signs; note-confiscation persists it).  SUPERSEDED: it is dropped because a
    later DisputeEnter of its disputant replaces it (DEP-03 \"The dispute\", latest counts), which
    is not retiring it for its pledges (DEP-03 \"When a pledge is live\", ruled 2026-11-24): a fork
    of ours keeps whatever it still holds (NOTE-SUPERSEDED), and its dispute's reservation stays."
-  (when (record-confiscation fork) (note-confiscation node (record-fork-of fork) (btx:tx-txid (record-confiscation fork))))
+  (let ((txid (and (record-confiscation fork) (btx:tx-txid (record-confiscation fork)))))
+    (when (and txid (or (eq (tx-standing node txid) :confirmed)
+                        (plusp (or (getf (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid 0))) :confirmations) 0))))
+      (note-confiscation node (record-fork-of fork) txid)))
   (let* ((ours (equalp (record-fork-operator fork) (node-pubkey node)))
          (kept (and ours superseded (note-superseded node fork))))
     (remhash (fork-key (record-fork-of fork) (record-fork-operator fork)) (node-ledgers node))
@@ -7419,6 +7498,14 @@
   (when (and (reserves-confiscated-p node rec) (not (unseated-custodian-p rec last-valid-seq)))
     (note-dispute node (record-id-hex rec) "not disputing (~a): its vault was confiscated" reason)
     (return-from %enter-dispute nil))
+  ;; Nor is there a vault to take when something else spent it in a block (a theft, a rotation we do not
+  ;; hold): the dispute is over before it starts (DEP-03 "When the set is final"; deposits-rust
+  ;; dispute_vault_spent).  Unless that spend is what is disputed.
+  (when (and (not (equal reason "unauthorized_vault_spend")) (not (unseated-custodian-p rec last-valid-seq)))
+    (multiple-value-bind (r txid vout) (ignore-errors (disputed-reserves node rec))
+      (when (and r txid (ignore-errors (output-spent-p node txid vout nil)))
+        (note-dispute node (record-id-hex rec) "not disputing (~a): its vault ~a:~a is spent" reason (subseq (txid-hex txid) 0 16) vout)
+        (return-from %enter-dispute nil))))
   ;; Whoever asks (our sweep, a QuorumExpired proof anyone can broadcast): an expiry dispute needs a
   ;; quorum of the operator's own that lapsed, and a custodian yet to begin one has none (DEP-06 §Phase 4).
   (when (and (expiry-reason-p reason) (not (lg:ledger-expiry-ground-p (record-ledger rec))))

@@ -270,10 +270,10 @@
       (check-equal "its window" (getf (gethash "k" (nd::accusations m)) :until) 5000)
       (check "and the proof" (and la (equalp (fr:proof-hash (fr:json->proof (w:parse-json (getf (gethash "k" (nd::accusations m)) :proof)))) (fr:proof-hash proof)))))))
 
-(with-gate ("OPEN FAULT: a seated member's offer names a payment between strangers")
+(with-gate ("a seated member's offer names a payment between strangers")
   ;; The evidence shows that a seated member cosigned an offer naming an address, and that the address
-  ;; was paid: not that the operator made the offer, nor that anyone paid the operator.  Expected to
-  ;; fail until offers carry the operator's signature (docs/RULINGS.md 3, branch signed-offers).
+  ;; was paid: not that the operator made the offer, nor that anyone paid the operator.  The operator's
+  ;; own signature is missing (DEP-10; docs/RULINGS.md 3).
   (multiple-value-bind (w a ms la) (offer-world "s3-offer")
     (let* ((m (first ms)) (payee (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 777777))))) (txid (w-fund w (hx "ee01") 9000 payee)))
       (incf *height*) (setf (second (gethash txid (w-txs w))) *height*)
@@ -287,11 +287,11 @@
         (let ((proof (offer-proof w offer desc txid block 9000)) (vault (base-vault la)))
           (nd::broadcast-fraud m proof)
           (dolist (x ms) (nd::dispatch-fraud x proof))
-          (check-open-fault "no member disputes the honest operator" (notany (lambda (x) (disputing-p x w)) ms) "signed-offers")
+          (check "no member disputes the honest operator" (notany (lambda (x) (disputing-p x w)) ms))
           (dolist (x ms) (nd:drive-disputes x))
           (mine w 1)
           (when (nd:find-fork m (w-id w) (nd:node-pubkey m))
             (setf *height* (max *height* (1+ (nd:dispute-arm-closes m (nd:find-record m (w-id w))))))
             (second-winner w ms))
           (let ((tx (apply #'spender-of w vault)))
-            (check-open-fault "its vault pays the liar nothing" (or (null tx) (zerop (paid-to tx (k-spk (liar-entry 1))))) "signed-offers")))))))
+            (check "its vault pays the liar nothing" (or (null tx) (zerop (paid-to tx (k-spk (liar-entry 1))))))))))))
