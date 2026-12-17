@@ -65,5 +65,5 @@ before the ruling.  "v10" means it would come with the next ruleset, `confirmed-
 | 38 | Does a depositor's signature name the network as well as the ledger? (v10) | Yes |
 | 39 | Reopening a closed deposit (v10; until then members may refuse) | Not before every signature accepted on it has expired |
 | 40 | Descriptors that read what neither implementation records | Not ready: recorded data is being read |
-| 41 | A lock under an id that is pending already (v10; members refuse one now) | Non-conforming |
+| 41 | A lock under an id that is pending already (v10; members refuse one now; `pending-id-v10`) | Non-conforming, and the id of a transfer or withdrawal is the hash of the lock's terms, so nobody can take it first |
 | 42 | A dispute entry names an update that isn't on any relay: a judge without a replica (`short-reads-node`) | No verdict, for this release; for v10 a proposal that the accused supplies it in a set time |
