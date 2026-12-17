@@ -233,8 +233,21 @@
             (check-equal "the window is the receiver's own terms" window 72)
             (dolist (m ms) (nd::dispatch-fraud m proof))
             (check "they judge it, and do not enter yet" (and (first (verdict (first ms) la proof)) (notany (lambda (m) (disputing-p m w)) ms)))
+            ;; a copy that anybody can spoil (the chain it carries is no part of its hash) ends nothing, before it or after
+            (dolist (m ms)
+              (dolist (copy (spoiled proof))
+                (check "the copy has its hash" (equalp (fr:proof-hash copy) (fr:proof-hash proof)))
+                (ignore-errors (nd::dispatch-fraud m copy))))
+            (check "the proof still waits for its answer" (every (lambda (m) (= 1 (hash-table-count (nd::accusations m)))) ms))
             (setf *height* (+ from window -1)) (s3-drive ms)
             (check "nor a block before the window closes" (notany (lambda (m) (disputing-p m w)) ms))
+            ;; one that was down, or could not judge, past the time it is kept once judged still has it
+            (unless answers
+              (let ((m (first ms)))
+                (setf *height* (+ from window 200))
+                (let ((*chain-read* nil)) (s3-drive (list m)))
+                (check "not judged, it is held" (= 1 (hash-table-count (nd::accusations m))))
+                (check "and nothing entered" (not (disputing-p m w)))))
             ;; a member that restarts remembers when it saw it first
             (when answers
               (nd::dispatch-fraud a (fr:with-source-chain proof (reverse (nd:record-history sl))))
@@ -246,6 +259,32 @@
                 (progn
                   (check "unanswered, every member disputes it" (every (lambda (m) (disputing-p m w)) ms))
                   (check-signals "and cosigns no credit after it" error (nd::dormancy-credit a la sid))))))))))
+
+(with-gate ("the window is the receiver's own terms, though memory holds its ledger's newest update alone")
+  (sb-int:encapsulate 'nd:append-operation 'terms
+                      (lambda (f node rec o &rest more) (apply f node rec (if (eq (op:operation-type o) :quorum-add-member) (append o (list :service-response-blocks 160)) o) more)))
+  (unwind-protect
+       (multiple-value-bind (w a ms la) (offer-world "s3-cold" :dirs t)
+         (multiple-value-bind (s sl) (add-source w ms)
+           (setf (w-nodes w) (append (w-nodes w) (list s)))
+           (multiple-value-bind (dep txid) (migrate w s sl ms a la)
+             (declare (ignore dep))
+             (mine w 170)
+             (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+             (let ((proof (migration-proof la a (pair-of w sl) (second (gethash txid (w-txs w))))) (from *height*) (m (first ms)))
+               (dolist (m ms)
+                 (let ((rec (base m w)) (nd::*history-retain* 1) (nd::*compact-threshold* 0))
+                   (nd::save-record m rec)
+                   (nd::compact-record rec (merge-pathnames (nd::record-file-name rec) (nd:node-data-dir m)) :force t)
+                   (check-equal "a member holds the newest update alone" (length (nd::record-hot rec)) 1)))
+               (check-equal "of itself that says nothing of the terms" (fr:answer-window proof (nd::record-hot (base m w))) 72)
+               (dolist (m ms) (nd::dispatch-fraud m proof))
+               (check-equal "the accused has its own 160 blocks" (loop for x being the hash-values of (nd::accusations m) collect (getf x :until)) (list (+ from 160)))
+               (setf *height* (+ from 159)) (s3-drive ms)
+               (check "nobody disputes it before" (notany (lambda (m) (disputing-p m w)) ms))
+               (setf *height* (+ from 160)) (s3-drive ms)
+               (check "and then all do" (every (lambda (m) (disputing-p m w)) ms))))))
+    (sb-int:unencapsulate 'nd:append-operation 'terms)))
 
 (with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)

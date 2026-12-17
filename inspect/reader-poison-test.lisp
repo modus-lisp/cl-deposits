@@ -52,6 +52,39 @@
 
 (defun chain= (a b) (equalp (mapcar #'up:encode-update a) (mapcar #'up:encode-update b)))
 
+;;; 0. Events under the ledger's tag that are no update at all.
+
+(defun publish-junk (w &optional (at 1000))
+  "What anyone can publish under W's ledger's tag: no base64, too short, an update nobody signed, and
+   a stranger's authentic update whose operation does not decode; each under the tags reads ask for."
+  (let* ((k (w:even-y-privkey (tk 424242424242424242))) (id (hx (w-id w)))
+         (u (up:make-signed-update :operator-id (up:compressed-pubkey k) :ledger-id id :seq 3 :prev-hash (u:sha256 (hx "5e")) :block-height 1
+                                   :block-hash (u:sha256 (hx "01")) :message (coerce '(9 9 9 9) '(vector (unsigned-byte 8)))))
+         (unsigned (u:base64-encode (up:encode-update u))))
+    (up:sign-operator u k)
+    (assert (up:authentic-p u))
+    (dolist (content (list "no base64 ???" (u:base64-encode (hx "010203")) unsigned (u:base64-encode (up:encode-update u))))
+      (dolist (type '(nil :ledger-open :quorum-begin :dispute-enter :dispute-armed :dispute-acquire))
+        (bus:bus-publish (w-bus w) (cl-nostr.event:build-event (w:nostr-keypair (tk 424242424242424242)) w:+kind-update+ content
+                                                               :tags (append (list (list "d" (w:ledger-tag id)) (list "n" "3"))
+                                                                             (and type (list (list "t" (princ-to-string (op:discriminant type))))))
+                                                               :created-at at))))))
+
+(with-gate ("junk under a ledger's tag on the relay: the dispute runs, its winner is seated, and an outsider reads the ledger")
+  (let* ((w (acquired-world "rp-junk" :before-confiscation (lambda (w ms) (declare (ignore ms)) (publish-junk w))))
+         (out (add-outsider w 50)) (win (winner w)))
+    (check "the vault is confiscated and a member wins it" win)
+    (publish-junk w 2000000000)
+    (check "the relays' reads pass it by" (nd::ledger-updates-from-relays out (w-id w)))
+    (drive-all w 4)
+    (check "the winner is seated, an outsider among its members" (and win (settled-p w win) (settled-p w out)))
+    (let ((late (add-outsider w 51 :advertise nil)))
+      (check "one that holds nothing of it follows it from the relays"
+             (equalp (lg:ledger-chain-tip (nd:record-ledger (nd::follow-ledger late (w-id w))))
+                     (lg:ledger-chain-tip (nd:record-ledger (base win w)))))
+      (check "and a member it names finds itself named" (nd::quorum-names-us-p out (w-id w)))
+      (check "one it does not name does not" (not (nd::quorum-names-us-p late (w-id w)))))))
+
 ;;; 1. The stranger's sequence 0.
 
 (with-gate ("a stranger's sequence 0 on the relay: the dispute runs, and an honest confiscation signer is not convicted")
@@ -83,6 +116,8 @@
              (multiple-value-list (nd::vault-spend-proof-verdict judge proof))))
       (check "an honest signer was picked" signer)
       (check-equal "the relay clean: the proof against the signer fails, the spend is answered" (verdict) '(nil "the spend is answered"))
+      (publish-junk w 450)
+      (check-equal "events that are no update on the relay: the same verdict" (verdict) '(nil "the spend is answered"))
       (publish-as-stranger w (strangers-seq0 id) 500)
       (check-equal "the stranger's event on the relay, older than everything: the same verdict" (verdict) '(nil "the spend is answered"))
       ;; a stranger's LedgerOpen under the id, and its DisputeAcquire below the vault's QuorumBegin

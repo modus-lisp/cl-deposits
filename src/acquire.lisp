@@ -416,7 +416,8 @@
 (defun vault-collateral (node operator qb)
   "The msats of collateral behind the QuorumBegin QB of a ledger OPERATOR operates, as our chain view
    shows it: a rung of it is confirmed and unspent at the script OPERATOR's key and QB's own fields give,
-   and what it holds beyond the reserves, at most the collateral QB declares.  0 when any of that fails."
+   and what it holds beyond the reserves, at most the collateral QB declares.  0 when any of that fails.
+   Second value: that output, (txid vout)."
   (let ((spk (rs:reserves-spk (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
                                                  :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
                                                  :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")
@@ -425,27 +426,39 @@
           for info = (funcall (node-chain-fn node) txid (op:field qb :new-outpoint-vout))
           when info
             return (if (and (equalp (getf info :spk) spk) (>= (or (getf info :confirmations) 0) (acquisition-min-confs node)))
-                       (max 0 (min (op:field qb :collateral-amount) (- (* 1000 (getf info :value-sats)) (op:field qb :amount))))
+                       (values (max 0 (min (op:field qb :collateral-amount) (- (* 1000 (getf info :value-sats)) (op:field qb :amount))))
+                               (list txid (op:field qb :new-outpoint-vout)))
                        0)
           finally (return 0))))
 
 (defun operator-collateral (node operator &optional except)
   "The msats OPERATOR has at stake on ledgers of its own (DEP-05 min_member_collateral): the sum of
    VAULT-COLLATERAL over the newest QuorumBegin of each ledger we hold that it operates, or that the
-   relays advertise as its (then read from the relays: its signature, and the chain).  Not EXCEPT's."
-  (let ((ids '()))
+   relays advertise as its, whose chain then has to prove that QuorumBegin (VERIFIED-LEDGER): its
+   operator's signature alone let it declare depositors' reserves to be its own stake, in a QuorumBegin of
+   a ledger that does not exist copied from the real one.  A vault counts once, however many ledgers name
+   it, at the least any of them shows.  Not EXCEPT's."
+  (let ((ids '()) (vaults (make-hash-table :test #'equalp)))
     (loop for r being the hash-values of (node-ledgers node)
           when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) operator))
             do (pushnew (record-id-hex r) ids :test #'string=))
     (dolist (a (advertised-ledgers node)) (when (equalp (car a) operator) (pushnew (cdr a) ids :test #'string=)))
-    (loop for id in (remove except ids :test #'equal)
-          for held = (find-record node id)
-          for qu = (if held
-                       (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin))
-                       (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
-                                                   (ignore-errors (relay-updates-of-type node id :quorum-begin)))
-                                    #'> :key #'up:update-seq)))
-          when qu sum (or (ignore-errors (vault-collateral node operator (op:update-op qu))) 0))))
+    (flet ((at-stake (qu) (if qu (handler-case (vault-collateral node operator (op:update-op qu)) (error () 0)) 0)))
+      (loop for id in (remove except ids :test #'equal)
+            for held = (find-record node id)
+            do (multiple-value-bind (msats vault)
+                   (if held
+                       (at-stake (and (equalp (lg:ledger-operator-key (record-ledger held)) operator) (record-latest held :quorum-begin)))
+                       ;; its whole chain is read only where the newest it signed shows something at stake
+                       (if (plusp (at-stake (first (sort (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+                                                                        (ignore-errors (relay-updates-of-type node id :quorum-begin)))
+                                                         #'> :key #'up:update-seq))))
+                           (multiple-value-bind (l chain) (ignore-errors (verified-ledger (ledger-updates-from-relays node id) id))
+                             (at-stake (and l (equalp (lg:ledger-operator-key l) operator)
+                                            (find :quorum-begin chain :key #'%op-type :from-end t))))
+                           0))
+                 (when vault (setf (gethash vault vaults) (min msats (gethash vault vaults msats)))))))
+    (loop for msats being the hash-values of vaults sum msats)))
 
 (defun outsider-collateral-floor (claim-sats)
   "DEP-05 min_member_collateral for a seat in the quorum that will hold CLAIM-SATS: the operator's own
@@ -1263,8 +1276,8 @@
     (unless rec (return-from handle-acquisition-sign nil))
     (when (record-owned-p rec) (return-from handle-acquisition-sign nil))
     (handler-case
-        (let* ((want (w:jget params "ledger_sequence")) (ledger (record-ledger rec)))
-          (when (and (integerp want) (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
+        (let* ((want (asked-sequence params)) (ledger (record-ledger rec)))
+          (when (and want (> want (lg:ledger-sequence ledger))) (cosign-catch-up node rec (1+ want)))
           (unless (custody-acquired-p rec) (fail "its custody did not change, or its custodian has begun a quorum"))
           (let* ((operator (lg:ledger-operator-key ledger)) (acq (record-latest rec :dispute-acquire)) (h (height node))
                  (tx (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))
