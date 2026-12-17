@@ -742,7 +742,8 @@
    the confirmed chain only and without -txindex.  S is :unspent (in the confirmed UTXO set;
    a mempool-only spend is unspent), (:at h) for a spend confirmed in blocks SCAN-FROM..tip
    (getblock verbosity 3 gives the input's prevout height and value), or :before when the
-   output is neither: spent earlier, unconfirmed, or unknown.  All three exclude the pledge."
+   output is neither: spent earlier, unconfirmed, or unknown.  The last excludes the pledge.
+   Signals NODE:CHAIN-UNREAD when bitcoind does not answer, or cannot give a block (pruned)."
   ;; A confirmed spend never changes, so once found (a walk to the tip, a process pair per
   ;; block) it is remembered.  Without this every dispute pass re-walked the chain for every
   ;; obligation and pledge of every fork, and drive-disputes stopped reaching new disputes.
@@ -761,20 +762,24 @@
               (if (>= (second (getf hit :spend)) scan-from)
                   hit
                   (list :created 0 :value-sats most-positive-fixnum :spend :before))))
-          (let* ((json (lambda (out) (and (plusp (length out)) (char= (char out 0) #\{) (js:parse out))))
-                 (tip (parse-integer (string-trim '(#\Newline #\Space) (run-cli cli "getblockcount")) :junk-allowed t))
-                 (utxo (funcall json (run-cli cli "gettxout" hex (princ-to-string vout) "false")))
+          (let* ((ask (lambda (&rest args)
+                        ;; "" with no error is an answer too: gettxout's, of an output not unspent
+                        (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+                          (if err (nd::chain-unread "~a: ~a" (first args) err) (string-trim '(#\Newline #\Space) (or out ""))))))
+                 (json (lambda (out) (and (plusp (length out)) (char= (char out 0) #\{) (js:parse out))))
+                 (block-at (lambda (h) (or (funcall json (funcall ask "getblock" (funcall ask "getblockhash" (princ-to-string h)) "3"))
+                                           (nd::chain-unread "no block at ~a" h))))
+                 (tip (or (parse-integer (funcall ask "getblockcount") :junk-allowed t) (nd::chain-unread "no block count")))
+                 (utxo (funcall json (funcall ask "gettxout" hex (princ-to-string vout) "false")))
                  (result
                    (cond
-                     (utxo (list :created (let ((best (funcall json (run-cli cli "getblockheader" (gethash "bestblock" utxo)))))
+                     (utxo (list :created (let ((best (funcall json (funcall ask "getblockheader" (gethash "bestblock" utxo)))))
                                             ;; heights from gettxout's own bestblock: a block between two calls cannot skew it
                                             (and best (- (gethash "height" best) (1- (gethash "confirmations" utxo)))))
                                  :value-sats (round (* (gethash "value" utxo) 100000000)) :spend :unspent))
-                     ((null tip) nil)
                      (t (or (loop for h from scan-from to tip
-                                  for bhash = (string-trim '(#\Newline #\Space) (run-cli cli "getblockhash" (princ-to-string h)))
-                                  for blk = (funcall json (run-cli cli "getblock" bhash "3"))
-                                  thereis (and blk
+                                  for blk = (funcall block-at h)
+                                  thereis (progn
                                                (loop for tx across (gethash "tx" blk)
                                                      thereis (loop for i across (gethash "vin" tx)
                                                                    for pv = (gethash "prevout" i)

@@ -55,6 +55,10 @@
   ((detail :initarg :detail :reader detail))
   (:report (lambda (c s) (format s "node: ~a" (detail c)))))
 (defun fail (fmt &rest args) (error 'node-error :detail (apply #'format nil fmt args)))
+(define-condition chain-unread (node-error) ()
+  (:documentation "The chain did not answer: nothing is known of the output asked for.  Never that it is
+   absent or spent, and whoever judges by it has no verdict."))
+(defun chain-unread (fmt &rest args) (error 'chain-unread :detail (apply #'format nil (concatenate 'string "not yet: " fmt) args)))
 (define-condition consent-refused (node-error) ()
   (:documentation "A member answered a consent request, and the answer was no.  Not signalled for a
    member that said nothing, or that it does not operate the ledger it was asked at: those are asked
@@ -5969,7 +5973,8 @@
                                                  (outpoint-key (first (fourth ours)) (second (fourth ours))) (subseq id 0 8))
                                            t))
                                (and (node-pledge-fn node)
-                                    (dstep :pledge-check (pledge-failure (node-pledge-fn node) (fourth ours) (height node) 0 nil)))))))
+                                    (dstep :pledge-check (handler-case (pledge-failure (node-pledge-fn node) (fourth ours) (height node) 0 nil)
+                                                            (chain-unread () nil))))))))
                (unless (drive-replaced-p node)
                  (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
                                         (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp))))
@@ -8355,7 +8360,9 @@
 
 (defun pledge-failure (pledge-fn coll snapshot floor-sats tip)
   "Why the pledge COLL = (txid vout sats) fails the cut at SNAPSHOT, or NIL.  PLEDGE-FN
-   is a node's pledge-fn; without one only the declaration is checked."
+   is a node's pledge-fn; without one only the declaration is checked.  Signals CHAIN-UNREAD where
+   PLEDGE-FN does: an honest armer was dropped, and for good (the verdict is kept), by one call
+   that bitcoind did not answer (found 2026-12-16)."
   (destructuring-bind (txid vout sats) coll
     (when (< sats floor-sats) (return-from pledge-failure (format nil "declared ~a sats, below the floor ~a" sats floor-sats)))
     (unless pledge-fn (return-from pledge-failure nil))
@@ -8821,13 +8828,13 @@
   "The script of output TXID:VOUT in whichever block of our chain holds it, or NIL with none.  Signals
    while our chain cannot say: a confiscation built without it would differ from the others'."
   (multiple-value-bind (answer a spk) (funcall (chain-outputs node) txid vout nil)
-    (ecase answer (:paid spk) ((:absent :no-block) nil) (:unread (fail "not yet: ~a:~a was not read: ~a" (txid-hex txid) vout a)))))
+    (ecase answer (:paid spk) ((:absent :no-block) nil) (:unread (chain-unread "~a:~a was not read: ~a" (txid-hex txid) vout a)))))
 
 (defun recorded-migration-fault (node accept notice qu qb)
   "FR:MIGRATION-FAULT on our own view of the chain; signals while it cannot say.  Never a reason to leave
    the record out: the others' confiscation would differ."
   (handler-case (values (fr:migration-fault accept (up:update-ledger-id qu) notice qu qb (chain-outputs node)))
-    (fr:no-verdict (c) (fail "not yet: ~a" c))))
+    (fr:no-verdict (c) (chain-unread "~a" c))))
 
 (defvar *obligations-memo* (make-hash-table :test #'equalp))
 (defvar *obligations-memo-lock* (bt:make-lock "obligations-memo"))
@@ -9511,8 +9518,10 @@
                         (when (and in (not (member key tried :test #'equalp))
                                    (lg:lottery-admissible-p ruleset (mapcar (lambda (a) (up:x-only (first a))) in) accused))
                           (push key tried)
-                          (let ((rungs (ignore-errors (nth-value 5 (build-confiscation view id-hex :tier-index ti :respectful respectful
-                                                                                                   :armers in :snapshot snapshot)))))
+                          (let ((rungs (handler-case (nth-value 5 (build-confiscation view id-hex :tier-index ti :respectful respectful
+                                                                                                  :armers in :snapshot snapshot))
+                                         (chain-unread (c) (error c))
+                                         (error () nil))))
                             ;; DEP-06: byte-identical to any rung of the ladder (DEP-03 §Confiscation ladder)
                             (find want rungs :key #'unsigned-bytes :test #'equalp)))))))))
 
@@ -9561,23 +9570,47 @@
           collect (loop for (key) in entries for e = (find key open :key #'first :test #'equalp)
                         collect (cons key (if (and e (<= (second e) shape) (zerop (logandc2 (third e) accused))) :grounded :ungrounded))))))
 
+(defun read-rebuild (view id-hex tx manifest)
+  "REBUILD-MATCHES-P: T, NIL, or :UNKNOWN where the chain did not answer."
+  (handler-case (and (rebuild-matches-p view id-hex tx :manifest manifest) t)
+    (chain-unread () :unknown)
+    (error () nil)))
+
+(defvar *judged-outcomes* (make-hash-table :test #'equalp :synchronized t)
+  "(spend manifest height forks unjudged-grounds) -> what trying every outcome of those grounds came to.
+   Up to 256 rebuilds, which every asker did again.  Past six deep a spend's height changes nothing.")
+
+(defun try-outcomes (view id-hex tx manifest entries strangers)
+  "Whether some outcome of ENTRIES, with every ground of STRANGERS good, rebuilds TX: :UNKNOWN or NIL, and
+   whether the chain did not answer in one."
+  (let* ((strict (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :strict-lottery))
+         (members (and strict (mapcar #'up:x-only (disputed-members view id-hex))))
+         (armers (and strict (mapcar (lambda (a) (up:x-only (first a))) (or manifest (armers-of view id-hex))))))
+    (loop for barred in (remove-duplicates (if manifest (list armers) (list '() (set-difference armers members :test #'equalp))) :test #'equal)
+          do (dolist (outcome (supposed-outcomes entries members barred))
+               (let ((read (let ((*supposed-grounds* (append strangers outcome))) (read-rebuild view id-hex tx manifest))))
+                 (when read (return-from try-outcomes (values :unknown (eq read :unknown)))))))))
+
 (defun rebuild-verdict (view id-hex tx &key manifest)
-  "REBUILD-MATCHES-P, or :UNKNOWN when it turns on grounds we cannot judge yet: TX is the confiscation
+  "READ-REBUILD, and :UNKNOWN too when it turns on grounds we cannot judge yet: TX is the confiscation
    if they turn out one way and not the other (DEP-03 §Grounded arms: a judge of a confiscation then
    reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
    number of entries keeps a theft from being proven."
-  (or (and (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)) t)   ; it returns the rung
+  (or (read-rebuild view id-hex tx manifest)
       (let ((entries (ignore-errors (unjudged-entries view id-hex)))
             (strangers (mapcar (lambda (k) (cons k :grounded)) (ignore-errors (unjudged-strangers view id-hex)))))
         (when (or entries strangers)
-          (let* ((strict (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :strict-lottery))
-                 (members (and strict (mapcar #'up:x-only (disputed-members view id-hex))))
-                 (armers (and strict (mapcar (lambda (a) (up:x-only (first a))) (or manifest (armers-of view id-hex))))))
-            (when (loop for barred in (remove-duplicates (if manifest (list armers) (list '() (set-difference armers members :test #'equalp))) :test #'equal)
-                        thereis (loop for outcome in (supposed-outcomes entries members barred)
-                                      thereis (let ((*supposed-grounds* (append strangers outcome)))
-                                                (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)))))
-              :unknown))))))
+          (let* ((c (confiscation-height view id-hex)) (h (height view))
+                 (evidence (list (btx:tx-txid tx) manifest (if c (min h (+ c 6)) h)
+                                 (sort (mapcar (lambda (f) (up:chain-hash (tip f))) (forks-of view id-hex)) #'bytes<)
+                                 (mapcar #'first entries) (mapcar #'first strangers))))
+            (multiple-value-bind (known found) (gethash evidence *judged-outcomes*)
+              (when found (return-from rebuild-verdict known)))
+            (multiple-value-bind (verdict unread) (try-outcomes view id-hex tx manifest entries strangers)
+              (unless unread   ; what the chain did not say is asked again
+                (when (> (hash-table-count *judged-outcomes*) 4096) (clrhash *judged-outcomes*))
+                (setf (gethash evidence *judged-outcomes*) verdict))
+              verdict))))))
 
 (define-condition ground-not-judged (error) ()
   (:report "no verdict: whether the spend is the confiscation turns on a ground not judged yet"))

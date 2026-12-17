@@ -78,16 +78,22 @@
         (clrhash nd::*rebuilt-confiscations*)
         (sb-int:encapsulate 'nd::arm-manifests-of 'none (lambda (f &rest r) (declare (ignore f r)) nil))
         (unwind-protect (check-equal "without a manifest it is still the confiscation"
-                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 53 55)) id (first e) :spend-height (second e))) '(t nil))
+                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 53) id (first e) :spend-height (second e))) '(t nil))
           (sb-int:unencapsulate 'nd::arm-manifests-of 'none))
         (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past 1)
         (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
         (clrhash nd::*rebuilt-misses*)
         (check-equal "no verdict on the spend" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 51) id (first e) :spend-height (second e))) '(nil :unknown))
+        (let ((tried 0))
+          (clrhash nd::*rebuilt-misses*)
+          (sb-int:encapsulate 'nd::try-outcomes 'count (lambda (f &rest r) (incf tried) (apply f r)))
+          (unwind-protect (check-equal "asked again on the same evidence: the same, and nothing is rebuilt for it"
+                                       (list (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 56) id (first e) :spend-height (second e))) tried) '((nil :unknown) 0))
+            (sb-int:unencapsulate 'nd::try-outcomes 'count)))
         (let* ((tx (first e)) (outs (coerce (btx:tx-outputs tx) 'list))
                (bad (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
                                                           :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
-          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 52 54)) id bad :spend-height (second e))) '(nil nil))
+          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil))
           ;; nor do nine entries of one member hide it: one of them counts, and few outcomes differ
           (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past past))
           (clrhash nd::*rebuilt-misses*)
@@ -150,6 +156,36 @@
                  (clrhash nd::*rebuilt-misses*)
                  (check-equal "a verdict on a theft" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 53 55)) id (one-less (first e)) :spend-height (second e))) '(nil nil)))
             (unless manifest (sb-int:unencapsulate 'nd::arm-manifests-of 'none))))))))
+
+;; A bitcoind that does not answer for a pledge says nothing of it.  It read as "not found", kept for good
+;; once the snapshot was six deep: the arm did not count, and the honest confiscation was none.
+(defun a-bitcoind (answers)
+  "A bitcoin-cli whose answers are ANSWERS, shell case arms by method; anything else fails."
+  (let ((f (format nil "/tmp/cl-deposits-fake-cli-~a-~a" (sb-posix:getpid) (random 1000000))))
+    (with-open-file (o f :direction :output :if-exists :supersede)
+      (format o "#!/bin/sh~%case $1 in~%~{~a~%~}*) echo 'no answer' >&2; exit 1;; esac~%" answers))
+    (sb-posix:chmod f #o755) f))
+(with-gate ("a pledge bitcoind did not answer for is no verdict, and is asked again")
+  (let* ((txid (u:sha256 (hx "91ed"))) (coll (list txid 0 1000)) (cut (lambda (cli) (nd::pledge-failure (cl-deposits.daemon:bitcoin-cli-pledge-fn cli) coll 100 0 200)))
+         (said (lambda (cli) (handler-case (or (funcall cut cli) :counts) (nd::chain-unread () :unread))))
+         (held "gettxout) echo '{\"bestblock\":\"bb\",\"confirmations\":151,\"value\":0.00001}';;")
+         (tip "getblockcount) echo 200;;") (none "gettxout) ;;") (hash "getblockhash) echo aa;;") (empty "getblock) echo '{\"tx\":[]}';;") (best "getblockheader) echo '{\"height\":200}';;"))
+    (check-equal "no answer at all" (funcall said (a-bitcoind '())) :unread)
+    (check-equal "none to gettxout" (funcall said (a-bitcoind (list tip))) :unread)
+    (check-equal "not unspent, and a block it cannot give" (funcall said (a-bitcoind (list tip none hash))) :unread)
+    (check-equal "asked again, it counts" (funcall said (a-bitcoind (list tip held best))) :counts)
+    (setf coll (list (u:sha256 (hx "91ee")) 0 1000))
+    (check "one its blocks show nowhere does not" (stringp (funcall said (a-bitcoind (list tip none hash empty)))))))
+(with-gate ("a judge whose bitcoind does not answer reaches no verdict on a confiscation")
+  (let ((w nil))
+    (ignore-errors (acquired-world "unread" :before-confiscation (lambda (world ms) (declare (ignore ms)) (setf w world))))
+    (let* ((e (spent-vault-of w)) (judge (add-outsider w 61)))
+      (flet ((judged () (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+               (multiple-value-list (nd::rebuilt-confiscation-p judge (w-id w) (first e) :spend-height (second e)))))
+        (setf (nd:node-pledge-fn judge) (cl-deposits.daemon:bitcoin-cli-pledge-fn (a-bitcoind '())))
+        (check-equal "no answer" (judged) '(nil :unknown))
+        (setf (nd:node-pledge-fn judge) nil)
+        (check-equal "an answer" (judged) '(t nil))))))
 
 ;; The whole path, from the judge through the challenge watch to the accusation: a node that follows the
 ;; ledger and keeps the watch, with a member's entry it cannot judge beside an honest confiscation.
