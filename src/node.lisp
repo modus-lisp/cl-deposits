@@ -2344,11 +2344,16 @@
       (when new
         (or (loop for (l . rest) on new when (some (lambda (m) (same l m)) rest)
                     return "refused: one payment credited twice in one update")
-            (loop for u in (record-hot rec)
-                  when (and (member (ignore-errors (op:update-type u)) '(:onchain-credit :batch))
-                            (let ((p (ignore-errors (op:update-op u))))
+            (loop for u in (credit-updates rec)
+                  when (and (let ((p (ignore-errors (op:update-op u))))
                               (and p (some (lambda (old) (some (lambda (l) (same l old)) new)) (op:leaves p)))))
                     return (format nil "refused: the payment this credits was credited at sequence ~a" (up:update-seq u))))))))
+
+(defun credit-updates (rec)
+  "Every update of REC's history that may credit an on-chain payment, newest first: what is credited once
+   is so for good, where RECORD-HOT forgets it with the updates that leave memory (2026-12-16: a payment
+   claimed again then was credited again, and its members cosigned it)."
+  (append (record-updates-of rec :onchain-credit) (record-updates-of rec :batch)))
 
 (defvar *require-chain-view* t
   "A member with no chain view, or one that cannot give an output's script, refuses to cosign a
@@ -4211,10 +4216,10 @@
 
 (defun offer-credit (rec offer txid vout)
   "What we credited output VOUT of TXID for under OFFER (msat), or NIL: by the offer's own record,
-   or by an OnchainCredit naming it in the history we hold in memory."
+   or by an OnchainCredit naming it in REC's history, however old."
   (let ((c (find-if (lambda (c) (and (equalp (first c) txid) (eql (second c) vout))) (getf offer :credits))))
     (cond (c (third c))
-          ((fr::onchain-credited-p (record-hot rec) most-positive-fixnum txid vout) (or (getf offer :credited) 0)))))
+          ((fr::onchain-credited-p (credit-updates rec) most-positive-fixnum txid vout) (or (getf offer :credited) 0)))))
 
 (define-condition offer-refused (simple-error) ()
   (:documentation "A payment an offer does not owe a credit: below its minimum, or confirmed after its deadline.

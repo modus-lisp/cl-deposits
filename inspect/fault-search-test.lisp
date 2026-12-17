@@ -22,5 +22,5 @@
                             (let ((l (lg:replay (list (first chain)))))
                               (loop for x in (append (rest chain) (list u)) when (verdict l x) return (up:update-seq x)))
                             (if conforms nil (up:update-seq u))))
-      (check-equal "every case read" n 11))))
+      (check-equal "every case read" n 13))))
 (report)

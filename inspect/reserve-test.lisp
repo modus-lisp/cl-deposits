@@ -29,7 +29,7 @@
                  (check-equal (format nil "~a: a cosigner's verdict" name) (null (refused ledger u)) conforms)
                  (check-equal (format nil "~a: a NonConformingUpdate proof of it" name)
                               (and (fr:verify-non-conforming-update proof before) t) (not conforms))))
-      (check-equal "reserve_rules: every case read" n 13)
+      (check-equal "reserve_rules: every case read" n 15)
       (let ((m 0))
         (loop for p across (gethash "promises" v)
               do (incf m)

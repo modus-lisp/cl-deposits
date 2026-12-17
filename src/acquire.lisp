@@ -758,7 +758,7 @@
                              (catch 'there (append-operation node rec nil :op-fn (lambda (tip) (declare (ignore tip)) (if (funcall done-p) (throw 'there nil) op))))))
                       (once (lambda () (gethash dep (lg:ledger-deposits (record-ledger rec))))
                             (list :type :deposit-open :deposit-id dep :descriptor (getf e :descriptor)))
-                      (once (lambda () (fr::onchain-credited-p (record-hot rec) most-positive-fixnum (getf i :txid) (getf i :vout)))
+                      (once (lambda () (fr::onchain-credited-p (credit-updates rec) most-positive-fixnum (getf i :txid) (getf i :vout)))
                             (list :type :onchain-credit :txid (getf i :txid) :vout (getf i :vout) :deposit-id dep
                                   :amount (getf e :amount) :funding-address (getf i :funding-address))))))
               (incf n)
