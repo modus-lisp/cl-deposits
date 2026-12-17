@@ -28,7 +28,33 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 73)))
+    (check-equal "every case" n 83)))
+
+(with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
+  (let ((n 0))
+    (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "signed_offer.json"))) "cases")
+          for terms = (flet ((f (k) (w:jget c k))) (lg:offer-digest (f "ledger_id") (hx (f "offer_id")) (hx (f "deposit_id")) (f "funding_address") (f "deadline_block") (f "min_sats") (f "max_sats")))
+          do (incf n)
+             (check-equal (format nil "~a: the operator's digest" (w:jget c "name")) (u:bytes->hex terms) (w:jget c "offer_digest"))
+             (check "the operator's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "operator_id"))) terms (hx (w:jget c "operator_signature"))))
+             (let ((digest (lg:signed-offer-cosign-digest terms (hx (w:jget c "operator_id")) (hx (w:jget c "operator_signature")) (hx (w:jget c "member_ledger_hash")))))
+               (check-equal "the member's digest" (u:bytes->hex digest) (w:jget c "cosign_digest"))
+               (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature")))))
+             (check "the JSON a wallet is sent says the same" (equalp terms (nd::offer-terms-digest (w:jget c "ledger_id") c (hx (w:jget c "operator_id"))))))
+    (check-equal "every case" n 3)))
+
+;; History: the offers that convicted before operators signed are evidence still, and no other is.
+(with-gate ("DEP-06 §Recorded offers: the shared vector")
+  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "recorded_offers.json")))) (offers (coerce (w:jget v "offers") 'list)))
+    (check-equal "the list is the vector's" fr::*recorded-unsigned-offers* (mapcar (lambda (o) (w:jget o "digest")) offers))
+    (dolist (o offers)
+      (let* ((proof (fr:json->proof (w:jget o "proof"))) (address (fr::e proof :funding-address))
+             (history (map 'list (lambda (u) (up:decode-update (hx u))) (w:jget v "histories" (getf proof :ledger-id))))
+             (chain (lambda (&rest ask) (declare (ignore ask)) (values :paid (w:jget o "height") (lg:segwit-address-spk address) (w:jget o "sats"))))
+             (judge (lambda () (multiple-value-list (fr:verify-proof proof :history history :output-in-block chain)))))
+        (check-equal (format nil "~a still convicts" (subseq (w:jget o "digest") 0 8)) (first (funcall judge)) (w:jget o "sats"))
+        (check "and would not, were it not recorded" (let ((fr::*recorded-unsigned-offers* '())) (search "did not sign" (second (funcall judge)))))))))
+
 ;;; offer_confiscation.json (gen-offer-confiscation.lisp): the bytes that pay those debts, rebuilt by a
 ;;; stranger to the ledger from what the relays and its own chain hold.
 (defvar *oc* (w:parse-json (uiop:read-file-string (vector-path "offer_confiscation.json"))))

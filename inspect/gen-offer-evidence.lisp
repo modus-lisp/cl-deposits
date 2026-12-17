@@ -60,14 +60,27 @@
           (list "changed hands at 200" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 190) (o-acquire 200) (o-any *b* 281) (o-quorum *b* 290 *m3*) (o-any *b* 480))))))))
 
 (defun offer-case (&key (operator *a*) (accused operator) (signer *m1*) (says signer) (address *address*) (deadline 500) (sats 9000) (seq 4) (desc *desc*) (signed-desc desc)
-                     (block (oblock 110)) (txid *txid*) (lid (oh *lid*)))
-  (let* ((oid (u:sha256 (hx "0f"))) (mlh (u:sha256 (hx "3e")))
-         (sig (secp:schnorr-sign (okeyof signer) (lg:offer-cosign-digest lid oid (op:deposit-id signed-desc) (opub operator) address deadline mlh) *zero*)))
+                     (block (oblock 110)) (txid *txid*) (lid (oh *lid*)) (min 1000) (max 20000)
+                     ;; BY signs the offer, the operator by default, NIL nobody; SIGNED, the terms it signs where they are
+                     ;; not the ones shown.  COSIGNED: the signature the member covered instead, or :OLD, the statement
+                     ;; a member signed before operators signed.  EDIT: what becomes of the evidence at last.
+                     (by operator) signed cosigned (edit #'identity))
+  (let* ((oid (u:sha256 (hx "0f"))) (mlh (u:sha256 (hx "3e"))) (dep (op:deposit-id signed-desc))
+         (terms (lg:offer-digest lid oid dep address deadline min max))
+         (sign (lambda (key digest) (secp:schnorr-sign (okeyof key) digest *zero*)))
+         (op-sig (and by (funcall sign by (destructuring-bind (&key (lid lid) (oid oid) (dep dep) (address address) (deadline deadline) (min min) (max max)) signed
+                                            (lg:offer-digest lid oid dep address deadline min max)))))
+         (sig (funcall sign signer (if (and by (not (eq cosigned :old)))
+                                       (lg:signed-offer-cosign-digest terms (opub operator) (or cosigned op-sig) mlh)
+                                       (lg:offer-cosign-digest lid oid dep (opub operator) address deadline mlh)))))
     (list :type :uncredited-onchain-payment :accused (oh (opub accused)) :ledger-id lid
-          :evidence (list :offer-id (oh oid) :deposit-id (oh (op:deposit-id signed-desc)) :descriptor desc :funding-address address
-                          :accused-operator-pubkey (oh (opub operator)) :deadline-block deadline :cosigner-pubkey (oh (opub says)) :cosigner-ledger-hash (oh mlh)
-                          :cosign-signature (oh sig) :txid (oh txid) :vout 0 :amount-sats sats :confirmed-at-block-hash block
-                          :required-confirmations 6 :proof-sequence seq))))
+          :evidence (funcall edit
+                             (append (list :offer-id (oh oid) :deposit-id (oh dep) :descriptor desc :funding-address address
+                                           :accused-operator-pubkey (oh (opub operator)) :deadline-block deadline :cosigner-pubkey (oh (opub says)) :cosigner-ledger-hash (oh mlh)
+                                           :cosign-signature (oh sig) :txid (oh txid) :vout 0 :amount-sats sats :confirmed-at-block-hash block
+                                           :required-confirmations 6 :proof-sequence seq)
+                                     (and by (list :min-sats min :max-sats max :operator-signature (oh op-sig))))))))
+(defun without (key) (lambda (ev) (loop for (k v) on ev by #'cddr unless (eq k key) append (list k v))))
 
 (defun invoice-case (&key (accused *a*) (signer *m1*) (seq 4) (preimage (u:sha256 (hx "9e"))) (hash (u:sha256 preimage)))
   (let* ((mlh (u:sha256 (hx "3e"))) (dep (op:deposit-id *desc*))
@@ -110,6 +123,29 @@
    (list "an address that is not one" "plain" (offer-case :address "tb1qnobody") (paid) :invalid)
    (list "a legacy address" "plain" (offer-case :address "mipcBbFg9gMiCh81Kj8tqqdgoZub1ZJRfn") (paid) :invalid)
    (list "no update at proof_sequence" "plain" (offer-case :seq 9) (paid) :invalid)
+   ;; the operator's signature
+   (list "the operator signed nothing" "plain" (offer-case :by nil) (paid) :invalid)
+   (list "the operator signed nothing, and the chain does not answer" "plain" (offer-case :by nil) (w:json-object "answer" "unread") :invalid)
+   (list "signed by the member that cosigned it" "plain" (offer-case :by *m1*) (paid) :invalid)
+   (list "signed by a stranger" "plain" (offer-case :by *stranger*) (paid) :invalid)
+   (list "signed by the next operator" "changed hands at 200" (offer-case :signer *m2* :by *b*) (paid) :invalid)
+   (list "the operator signed another address" "plain" (offer-case :signed (list :address (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (opub 122))))) (paid) :invalid)
+   (list "it signed another offer" "plain" (offer-case :signed (list :oid (oblock 1))) (paid) :invalid)
+   (list "it signed for another deposit" "plain" (offer-case :signed (list :dep (op:deposit-id "pk(x)"))) (paid) :invalid)
+   (list "it signed an offer of another ledger of its own" "plain" (offer-case :signed (list :lid (oh (oblock 9)))) (paid) :invalid)
+   (list "it signed an earlier deadline" "plain" (offer-case :signed (list :deadline 109)) (paid) :invalid)
+   (list "it signed a higher minimum" "plain" (offer-case :signed (list :min 9001)) (paid) :invalid)
+   (list "it signed a lower maximum" "plain" (offer-case :signed (list :max 8999)) (paid) :invalid)
+   (list "the member cosigned another signature than the one shown" "plain" (offer-case :cosigned (make-array 64 :element-type '(unsigned-byte 8) :initial-element 7)) (paid) :invalid)
+   (list "the member signed the old statement beside the operator's signature" "plain" (offer-case :cosigned :old) (paid) :invalid)
+   (list "the operator's signature left out" "plain" (offer-case :edit (without :operator-signature)) (paid) :invalid)
+   (list "the minimum left out" "plain" (offer-case :edit (without :min-sats)) (paid) :invalid)
+   (list "the maximum left out" "plain" (offer-case :edit (without :max-sats)) (paid) :invalid)
+   (list "an empty signature" "plain" (offer-case :by nil :edit (lambda (ev) (append ev (list :min-sats 1000 :max-sats 20000 :operator-signature "")))) (paid) :invalid)
+   ;; the range
+   (list "the payment is the offer's minimum" "plain" (offer-case :min 9000) (paid) 9000)
+   (list "and a sat less" "plain" (offer-case :min 9001) (paid) :invalid)
+   (list "the payment is above the maximum: owed whole, until a later ruleset caps it" "plain" (offer-case :max 8999) (paid) 9000)
    ;; the payment
    (list "the block holds no such output" "plain" (offer-case) (w:json-object "answer" "absent") :invalid)
    (list "the output pays another script" "plain" (offer-case) (paid :spk (lg:segwit-address-spk (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (opub 122))))) :invalid)

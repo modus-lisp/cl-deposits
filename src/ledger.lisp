@@ -23,7 +23,7 @@
            #:exit-dust-msats #:completion-satisfied-p #:fees-due #:spk-type #:dust-floor-sats #:standard-output-p #:*update-seq* #:ledger-reference-feerate #:rotation-feerate #:exit-cost
            #:ledger-dormancy-notice #:dormancy-spin-outs #:dormancy-amount-msats #:deposit-last-signed-activity
            #:pk-key-path-spk #:dormancy-cost #:dormancy-migration #:ledger-dormancy-accept #:accept-taken-over #:dormancy-offer-entries #:segwit-address-spk
-           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:ledger-expiry-ground-p #:offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
+           #:migration-evidence #:ledger-confiscation-txid #:ledger-quorum-at-fork #:ledger-disputing-quorum #:ledger-expiry-ground-p #:offer-cosign-digest #:offer-digest #:signed-offer-cosign-digest #:*uncredited-proof-checker* #:unpaid-entries #:owed-spk-sats
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
            #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
@@ -511,9 +511,22 @@
    UncreditedOnchainPayment with offer evidence against LEDGER whose descriptor hashes to its
    deposit_id and whose offer cosignature is by a member of LEDGER's quorum (DEP-06).")
 
+(defun offer-digest (ledger-id-hex offer-id deposit-id address deadline min-sats max-sats)
+  "DEP-10 offer digest, what the operator signs: ledger_id the hex text, the offer's id (32 bytes) and
+   deposit_id (16 bytes), len(address) one byte, deadline LE32, the range it credits LE64 each."
+  (let ((tag (sha256 (ascii->bytes "deposits/offer/v2"))))
+    (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (octets (length address)) (ascii->bytes address)
+                 (int->le deadline 4) (int->le min-sats 8) (int->le max-sats 8)))))
+
+(defun signed-offer-cosign-digest (offer-digest operator33 operator-signature member-ledger-hash)
+  "DEP-10, what a member signs: the operator's statement (OFFER-DIGEST), its x-only key and its
+   signature, so both signatures name one set of terms."
+  (let ((tag (sha256 (ascii->bytes "deposits/offer_cosign/v2"))))
+    (sha256 (cat tag tag offer-digest (up:x-only operator33) operator-signature member-ledger-hash))))
+
 (defun offer-cosign-digest (ledger-id-hex offer-id deposit-id operator33 address deadline member-ledger-hash)
-  "DEP-10 offer cosign digest: ledger_id the hex text, the offer's deposit_id (16 bytes),
-   len(address) one byte, deadline LE32."
+  "What a member signed before operators signed their offers (2026-12): ledger_id the hex text, the
+   offer's deposit_id (16 bytes), len(address) one byte, deadline LE32.  Read in recorded evidence only."
   (let ((tag (sha256 (ascii->bytes "deposits/offer_cosign"))))
     (sha256 (cat tag tag (ascii->bytes ledger-id-hex) offer-id deposit-id (up:x-only operator33)
                  (octets (length address)) (ascii->bytes address) (int->le deadline 4) member-ledger-hash))))
