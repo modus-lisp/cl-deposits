@@ -474,7 +474,7 @@
 (defun parse-prevouts (strings)
   (coerce (loop for str in (coerce strings 'list)
                 collect (let ((c (position #\: str)))
-                          (cons (parse-integer str :end c) (hex->bytes (subseq str (1+ c))))))
+                          (cons (digits->int str :end c) (hex->bytes (subseq str (1+ c))))))
           'vector))
 
 (defun rotation-rungs (o)

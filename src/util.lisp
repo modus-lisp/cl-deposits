@@ -2,7 +2,7 @@
 
 (defpackage #:cl-deposits.util
   (:use #:cl)
-  (:export #:octets #:cat #:hex->bytes #:bytes->hex #:sha256 #:tagged-hash
+  (:export #:octets #:cat #:hex->bytes #:digits->int #:bytes->hex #:sha256 #:tagged-hash
            #:be->int #:le->int #:int->be #:int->le #:bytes< #:zero-bytes-p
            #:ascii->bytes #:bytes->ascii #:base64-decode #:base64-encode #:txid-bytes #:txid-hex))
 (in-package #:cl-deposits.util)
@@ -18,6 +18,14 @@
     (dolist (v vecs out)
       (replace out v :start1 pos)
       (incf pos (length v)))))
+
+(defun digits->int (text &key (start 0) (end (length text)) (most 20))
+  "The integer of TEXT's decimal digits, START to END: from 1 to MOST of them (a u64 has 20) and nothing else.
+   Anyone writes the text, and reading digits is quadratic in how many there are: 100,000 in an invoice's
+   amount held a worker for 5 s."
+  (unless (and (<= 1 (- end start) most) (loop for i from start below end always (char<= #\0 (char text i) #\9)))
+    (error "not a whole number of at most ~a digits" most))
+  (parse-integer text :start start :end end))
 
 (defun hex->bytes (hex)
   (let ((out (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))

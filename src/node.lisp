@@ -1584,7 +1584,7 @@
    its consent.)"
   (let* ((err (and (hash-table-p response) (w:jget response "error")))
          (at (and (stringp err) (search "expected seq " err)))
-         (n (and at (parse-integer err :start (+ at 13) :junk-allowed t)))
+         (n (and at (parse-integer err :start (+ at 13) :end (min (length err) (+ at 33)) :junk-allowed t)))
          (tip (lg:ledger-sequence (record-ledger rec))))
     (when (and n (<= n tip))
       (let ((sent 0))
@@ -6646,7 +6646,7 @@
    longer than that after the operator's node stops reissuing it."
   (let* ((e (and (hash-table-p delegation) (ignore-errors (ev:json->event delegation))))
          (from (and e (ev:event-created-at e)))
-         (until (and e (ignore-errors (parse-integer (ev:first-tag-value e "expiration"))))))
+         (until (and e (ignore-errors (digits->int (ev:first-tag-value e "expiration"))))))
     (and e (eql (ev:event-kind e) +kind-responder-delegation+)
          (stringp (ev:event-pubkey e)) (string-equal (ev:event-pubkey e) operator-x)
          (ev:valid-event-p e)
@@ -9265,7 +9265,7 @@
 (defun parse-splice-param (node param)
   "\"txidhex:vout\" (rotation_sign) -> (txid vout sats spk), looked up on our chain (DEP-20 §4)."
   (when param
-    (let* ((colon (position #\: param)) (txid (hex->bytes (subseq param 0 colon))) (vout (parse-integer param :start (1+ colon))))
+    (let* ((colon (position #\: param)) (txid (hex->bytes (subseq param 0 colon))) (vout (digits->int param :start (1+ colon))))
       (multiple-value-bind (sats spk) (splice-prevout node txid vout) (list txid vout sats spk)))))
 
 (defun pre-update-view (rec seq)
