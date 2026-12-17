@@ -648,10 +648,14 @@
     (when (and a (not (getf a :resolved)))
       (flet ((recorded (updates)
                (dolist (u updates)
-                 (let* ((o (ignore-errors (op:update-op u))) (n (and o (op:field o :source-notice-update)))
-                        (notice (and n (ignore-errors (op:update-op (up:decode-update n))))))
-                   (when (and notice (< (up:update-seq u) (up:update-seq acquire)) (equalp (op:field notice :manifest-hash) (getf a :hash)))
-                     (return (cons n (op:field o :source-qb-update))))))))
+                 (let* ((o (ignore-errors (op:update-op u))) (n (and o (op:field o :source-notice-update))))
+                   (when (and n (< (up:update-seq u) (up:update-seq acquire)))
+                     ;; a record counts here as it did for the confiscation, and one that does not must
+                     ;; not stand in the way of one that does
+                     (multiple-value-bind (notice qb qu to-us) (ignore-errors (lg:migration-evidence l n (op:field o :source-qb-update)))
+                       (when (and to-us (not (handler-case (fr:migration-fault a (up:update-ledger-id qu) notice qu qb (chain-outputs node))
+                                               (fr:no-verdict (c) (return-from residue-migration (values nil (princ-to-string c)))))))
+                         (return (cons n (op:field o :source-qb-update))))))))))
         (let ((source (or (recorded (record-updates-of rec :obligation-record))
                           (and (not own-only)
                                (or (loop for f in (forks-of node id) thereis (recorded (fork-own-updates f :obligation-record)))
@@ -1165,9 +1169,16 @@
               nil)
         (let ((at (early-op-refused ops owed (lambda (o)
                                                (let ((conf (residue-confiscation node rec acquire)))
-                                                 (and conf (multiple-value-bind (paid unread) (migration-paid-p node (op:update-op (up:decode-update (op:field o :source-qb-update))) conf)
-                                                             (when unread (push unread undecided))
-                                                             paid)))))))
+                                                 (and conf
+                                                      ;; No member was asked for it: it stands as the migration the accept, as the
+                                                      ;; ledger had it at the acquire, and our chain bear out.  One that only ended the
+                                                      ;; accept was anyone's word.
+                                                      (let* ((l (ledger-at rec aseq)) (a (lg:ledger-dormancy-accept l)))
+                                                        (multiple-value-bind (notice qb qu to-us)
+                                                            (ignore-errors (lg:migration-evidence l (op:field o :source-notice-update) (op:field o :source-qb-update)))
+                                                          (and a to-us
+                                                               (handler-case (null (fr:migration-fault a (up:update-ledger-id qu) notice qu qb (chain-outputs node)))
+                                                                 (fr:no-verdict (c) (push (princ-to-string c) undecided) nil)))))))))))
           (when at
             (fail "~:[~;not yet: ~]seq ~a, a ~a, was recorded before the custodian's QuorumBegin, with no quorum to cosign it~@[ (~a)~]"
                   undecided (+ aseq 1 at) (op:operation-type (nth at ops)) (first undecided))))))))

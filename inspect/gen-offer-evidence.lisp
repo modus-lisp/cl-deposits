@@ -89,7 +89,8 @@
           :evidence (list :invoice "lntb1x" :payment-hash (oh hash) :deposit-id dep :amount-msat 9000000 :cosigner-pubkey (oh (opub signer))
                           :cosigner-ledger-hash (oh mlh) :cosign-signature (oh sig) :preimage (oh preimage) :proof-sequence seq))))
 
-(defun paid (&key (height 110) (spk *spk*) (sats 9000)) (w:json-object "answer" "paid" "height" height "script" (oh spk) "sats" sats))
+(defun paid (&key (height 110) (spk *spk*) (sats 9000) vault)   ; VAULT: what its transaction pays at output 0
+  (let ((o (w:json-object "answer" "paid" "height" height "script" (oh spk) "sats" sats))) (when vault (setf (gethash "vault" o) (oh vault))) o))
 (defun no-block (tip) (w:json-object "answer" "no_block" "tip" tip))
 
 (defun cases ()
@@ -199,8 +200,10 @@
          (get (lambda (pre) (subseq (find-if (lambda (l) (eql 0 (search pre l))) ls) (length pre))))
          (history (loop for l in ls when (eql 0 (search "update " l)) collect (up:decode-update (hx (subseq l 7)))))
          (proof (fr:json->proof (w:jget (w:parse-json (funcall get "json ")) "proof")))
-         (out (uiop:split-string (funcall get "output ") :separator " ")) (spk (hx (fourth out))) (sats (parse-integer (fifth out))))
-    (flet ((c (name chain verdict) (list name "migration" proof chain verdict)))
+         (out (uiop:split-string (funcall get "output ") :separator " ")) (spk (hx (fourth out))) (sats (parse-integer (fifth out)))
+         (qu (up:decode-update (hx (fr::e proof :source-qb-update)))) (vault (fr::migration-vault-spk qu (op:update-op qu))))
+    (flet ((paid (&rest args) (apply #'paid :vault vault args))
+           (c (name chain verdict) (list name "migration" proof chain verdict)))
       (values (list (c "a migration never credited" (paid :height 150 :spk spk :sats sats) t)
                     (c "a migration the block does not hold" (w:json-object "answer" "absent") :invalid)
                     (c "a migration paid to another script" (paid :height 150 :sats sats) :invalid)

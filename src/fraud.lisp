@@ -16,7 +16,7 @@
   (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:latest-migration #:verify-censorship
+           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
@@ -353,10 +353,10 @@
 
 (defparameter +default-dispute-response-blocks+ 144 "DEP-11's default when a member declared none.")
 
-(defun derelict-original-verifies-p (original chain height-of-block output-in-block)
+(defun derelict-original-verifies-p (original chain height-of-block output-in-block source-chains)
   (if (member (getf original :type) '(:quorum-expired :dispute-dereliction))
       (values nil "the original proof is not a punitive fraud proof")
-      (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block)))
+      (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains)))
 
 (defun acquired-ledger-p (updates operator33)
   "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it."
@@ -399,7 +399,7 @@
                     (and (eq (op:operation-type o) :dispute-enter)
                          (not (equal (substitute #\_ #\- (or (op:field o :reason) "")) "quorum_expired"))))))))
 
-(defun verify-dispute-dereliction (proof member-history height-of-block &key defrauded-updates (output-in-block #'no-chain-view))
+(defun verify-dispute-dereliction (proof member-history height-of-block &key defrauded-updates (output-in-block #'no-chain-view) (source-chains #'no-source-chain))
   "MEMBER-HISTORY is the accused member's own ledger (the one being slashed); DEFRAUDED-UPDATES
    every update the verifier holds of the defrauded ledger (its own chain and any forks).  Fails
    closed without them.  (values ok reason), third value :UNKNOWN when the original proof cannot be
@@ -430,7 +430,7 @@
             ((not (string-equal (e proof :original-fraud-hash) (bytes->hex h)))
              (values nil "original_fraud_hash is not the carried proof's hash"))
             ((null chain) (values nil "we hold none of the defrauded ledger's updates"))
-            ((multiple-value-bind (ok why unknown) (derelict-original-verifies-p original chain height-of-block output-in-block)
+            ((multiple-value-bind (ok why unknown) (derelict-original-verifies-p original chain height-of-block output-in-block source-chains)
                (unless ok (return-from verify-dispute-dereliction
                             (values nil (format nil "the original proof does not verify: ~a" why) unknown)))
                nil))
@@ -760,7 +760,9 @@
      (values :paid height scriptPubKey sats)  that output, in that block of its best chain;
      :absent                                  the block has no such transaction or output;
      (values :no-block tip)                   the block is not on its best chain, tip height TIP;
-     (values :unread why)                     its chain did not answer."
+     (values :unread why)                     its chain did not answer.
+   With BLOCK-HASH NIL: that output in whichever block of its best chain holds it, or :absent when
+   none does (unknown, or still unconfirmed)."
   (declare (ignore txid vout block-hash))
   (values :unread "this verifier reads no transactions"))
 
@@ -844,6 +846,60 @@
                                 :proof-update (bytes->hex (up:encode-update pu))
                                 :confirmed-at-block-hash confirmed-block-hash)))))))
 
+(defun migration-vault-spk (qu qb)
+  "The script of the vault QB declares with the signer of its update QU as operator, or NIL."
+  (ignore-errors
+   (rs:reserves-spk (rs:build-reserves :operator (up:update-operator-id qu) :members (op:field qb :quorum-members)
+                                       :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
+                                       :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")))))
+
+(defun migration-fault (accept source notice qu qb output-in-block &key block-hash (latest most-positive-fixnum))
+  "DEP-06 §Migration evidence, the one rule of who builds, cosigns or judges what rests on a source's
+   NOTICE and QuorumBegin (update QU, operation QB), already bound to one another (LG:MIGRATION-EVIDENCE):
+   why they are no migration that paid ACCEPT (a plist :hash :spk :total :expires :source), or NIL and the
+   height it confirmed at.  SOURCE is the id of the ledger they are on.  Anyone can sign such a pair on a
+   ledger of its own, so nothing in it counts but what the accept and the chain bear out:
+     - the source is the one the accept names, the notice's manifest the one it hashes, the migrated
+       entries are of that manifest, each deposit once, within the accepted total, before it expired;
+     - the output pays the accept's address exactly the entries and the premium;
+     - the same transaction pays the vault QB declares under its signer's own key: without it a real
+       migration's output could be signed for again, by anyone, with other amounts.
+   Signals NO-VERDICT while our chain cannot say."
+  (let ((offered (op:field notice :migration-manifest)) (entries (op:field qb :migration-manifest))
+        (premium (or (op:field notice :premium) 0)) (spk (migration-vault-spk qu qb)))
+    (cond
+      ((not (and entries (op:field qb :migration-vout))) "the source's QuorumBegin migrates nothing")
+      ((and (getf accept :source) (not (equalp (getf accept :source) source))) "the updates are not of the source ledger the accept names")
+      ((not (and offered (equalp (op:field notice :manifest-hash) (getf accept :hash))
+                 (equalp (sha256 (op:encode-manifest offered)) (getf accept :hash))))
+       "the notice does not carry the manifest the accept is for")
+      ((notevery (lambda (m) (find-if (lambda (o) (and (equalp (getf o :deposit-id) (getf m :deposit-id)) (equal (getf o :descriptor) (getf m :descriptor)))) offered))
+                 entries)
+       "the QuorumBegin migrates deposits the accepted manifest does not list")
+      ((loop for (a b) on entries thereis (and b (not (bytes< (getf a :deposit-id) (getf b :deposit-id))))) "the migrated deposits are not in ascending order")
+      ((> (+ (reduce #'+ entries :key (lambda (m) (getf m :amount))) premium) (getf accept :total)) "the migration exceeds the accepted total")
+      ((>= (up:update-block-height qu) (getf accept :expires)) "the accept had expired when the source rotated")
+      ((null spk) "the QuorumBegin declares no vault")
+      (t
+       (flet ((paid (vout)
+                (if block-hash
+                    (chain-payment output-in-block (op:field qb :new-outpoint-txid) vout block-hash latest)
+                    (multiple-value-bind (answer a spk sats) (funcall output-in-block (op:field qb :new-outpoint-txid) vout nil)
+                      (ecase answer
+                        (:paid (values a spk sats))
+                        ((:absent :no-block) nil)
+                        (:unread (error 'no-verdict :format-control "the migration output ~a:~a was not read: ~a"
+                                                    :format-arguments (list (bytes->hex (op:field qb :new-outpoint-txid)) vout a))))))))
+         (multiple-value-bind (height to sats) (paid (op:field qb :migration-vout))
+           (let ((due (floor (+ (reduce #'+ entries :key (lambda (m) (getf m :amount))) premium) 1000)))
+             (cond
+               ((null height) "the migration output is not confirmed")
+               ((not (equalp to (getf accept :spk))) "the rotation's migration output does not pay the accept's exit_address")
+               ((/= sats due) (format nil "the rotation's migration output is ~a sats, not the ~a of its entries and premium" sats due))
+               ((not (equalp (nth-value 1 (paid (op:field qb :new-outpoint-vout))) spk))
+                "the transaction does not pay the vault the source's QuorumBegin declares")
+               (t (values nil height))))))))))
+
 (defun migration-credited-p (qb history upto-seq txid vout)
   "HISTORY resolves the migration QB records with a MigrationCredit (DEP-20 §8.3) naming a source
    QuorumBegin of the same rotation (TXID) and migration_vout (VOUT) at or before UPTO-SEQ; the
@@ -857,71 +913,84 @@
                         (and sq (equalp (op:field sq :new-outpoint-txid) txid) (eql (op:field sq :migration-vout) vout)))))))
         history))
 
-(defun verify-uncredited-migration (proof history output-in-block)
-  "DEP-20 §8.3: the accused (receiver) signed a DormancyAccept the source's notice carries, over
-   the notice's manifest; the source's QuorumBegin migrated entries of it to the accused before
-   the accept expired; the rotation is in the named block of our own chain, its output migration_vout
-   paying the accept's exit_address the migrated total and the premium (the source's signature alone
-   would let it record a rotation it never made); the accused signed PROOF-UPDATE (carried, in its
-   history) at least its own service_response_blocks later (its governing terms at the accept,
-   never a carried value) without crediting every migrated entry (deposit, exact amount, rotation
-   txid, migration_vout) by then.  HISTORY is the accused's; (values ok reason), third value :UNKNOWN
-   when our chain cannot say yet."
+(defparameter *max-source-chain* 10000 "The most updates of a source ledger's chain a proof may carry.")
+
+(defun carried-source-chain (proof)
+  "The source ledger's updates PROOF carries beside its evidence (DEP-06 §Migration evidence), or NIL."
+  (let ((c (e proof :source-chain)))
+    (and (typep c 'sequence) (not (stringp c)) (<= (length c) *max-source-chain*)
+         (map 'list (lambda (h) (up:decode-update (hex->bytes h))) c))))
+
+;; A relay takes events up to 70 kB; a proof it refuses convicts nobody.
+(defparameter *carried-chain-hex* 40000 "The most hex of a source ledger's chain a proof we make carries.")
+(defun with-source-chain (proof chain)
+  "Migration PROOF with CHAIN, its source ledger's updates, beside it, for judges whose relays withhold
+   that ledger; PROOF itself when they are too long."
+  (let ((hexes (map 'vector (lambda (u) (bytes->hex (up:encode-update u))) chain)))
+    (if (> (reduce #'+ hexes :key #'length) *carried-chain-hex*) proof
+        (list* :evidence (append (getf proof :evidence) (list :source-chain hexes)) (loop for (k v) on proof by #'cddr unless (eq k :evidence) append (list k v))))))
+
+(defun on-source-chain (chains updates)
+  ":ON when one of CHAINS (each a ledger's verified chain, ascending) holds every one of UPDATES, :OFF when
+   one reaches past them and holds another in the place of one, :UNKNOWN while none reaches that far."
+  (flet ((at (chain u) (find (up:update-seq u) chain :key #'up:update-seq)))
+    (cond ((some (lambda (c) (every (lambda (u) (let ((o (at c u))) (and o (equalp (up:chain-hash o) (up:chain-hash u))))) updates)) chains) :on)
+          ((some (lambda (c) (every (lambda (u) (at c u)) updates)) chains) :off)
+          (t :unknown))))
+
+(defun no-source-chain (id carried)
+  "The SOURCE-CHAINS of a verifier that reads no other ledger.  One that does takes the source ledger's id
+   (32 bytes) and the updates the proof carried of it, and returns the chains those and its own reading
+   prove (DEP-02 §A reader without a replica)."
+  (declare (ignore id carried))
+  '())
+
+(defun accept-plist (o)
+  "What a ledger keeps of the DormancyAccept O."
+  (list :hash (op:field o :manifest-hash) :spk (op:field o :exit-address) :total (op:field o :accepted-total)
+        :expires (op:field o :expires-at-height) :source (op:field o :source-ledger-id)))
+
+(defun verify-uncredited-migration (proof history output-in-block &optional (source-chains #'no-source-chain))
+  "DEP-20 §8.3: the accused (receiver) has a DormancyAccept on its ledger, which the source's notice
+   carries; the source's QuorumBegin consumed that notice and migrated entries of the accepted manifest to
+   the accused, as our own chain bears out (MIGRATION-FAULT); both are on the source ledger's verified
+   chain (SOURCE-CHAINS, the proof carrying what it likes of it), which is the one the accept names; and the
+   accused signed PROOF-UPDATE (carried, in its history) at least its own service_response_blocks after the
+   payment (its governing terms at the accept, never a carried value) with no MigrationCredit of it by then.
+   HISTORY is the accused's; (values ok reason), third value :UNKNOWN when it cannot be judged yet."
   (handler-case
-      (flet ((dec (hex what)
-               (let ((u (up:decode-update (hex->bytes hex))))
-                 (unless (up:verify-operator-signature u) (error "~a: bad operator signature" what))
-                 (values u (op:decode-operation (up:update-message u))))))
-        (multiple-value-bind (nu notice) (dec (e proof :source-notice-update) "source notice")
-          (multiple-value-bind (qu qb) (dec (e proof :source-qb-update) "source QuorumBegin")
-            (let* ((au (and (eq (op:operation-type notice) :dormancy-notice) (op:field notice :dormancy-accept)
-                            (up:decode-update (op:field notice :dormancy-accept))))
-                   (accept (and au (op:decode-operation (up:update-message au))))
-                   (offered (and au (op:field notice :migration-manifest)))
-                   (migrated (and (eq (op:operation-type qb) :quorum-begin) (op:field qb :migration-manifest)))
-                   (vout (and migrated (op:field qb :migration-vout)))
-                   (txid (and migrated (op:field qb :new-outpoint-txid)))
-                   (pu (up:decode-update (hex->bytes (e proof :proof-update))))
-                   (ours (find (up:update-seq pu) history :key #'up:update-seq))
-                   (ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
-                   (srb (and au (governing-service-response-blocks history (up:update-seq au)))))
-              (cond
-                ((not (and (equalp (up:update-operator-id nu) (up:update-operator-id qu))
-                           (equalp (up:update-ledger-id nu) (up:update-ledger-id qu))
-                           (< (up:update-seq nu) (up:update-seq qu))))
-                 (values nil "the notice and QuorumBegin are not one source ledger's, in order"))
-                ((not (and accept (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au)))
-                 (values nil "the notice carries no signed DormancyAccept"))
-                ((not (and (equalp (up:update-operator-id au) (op:field notice :migration-receiver))
-                           (string-equal (bytes->hex (up:update-operator-id au)) (getf proof :accused))
-                           (string-equal (bytes->hex (up:update-ledger-id au)) (getf proof :ledger-id))))
-                 (values nil "the accept is not the accused's, on the proof's ledger"))
-                ((not (equalp (op:field accept :manifest-hash) (op:field notice :manifest-hash)))
-                 (values nil "the accept is for another manifest"))
-                ((not (and migrated vout (equalp (op:field qb :migration-receiver) (up:update-operator-id au))))
-                 (values nil "the source QuorumBegin migrates nothing to the accused"))
-                ((notevery (lambda (m) (find (getf m :deposit-id) offered :key (lambda (o) (getf o :deposit-id)) :test #'equalp)) migrated)
-                 (values nil "the QuorumBegin migrates deposits the accepted manifest does not list"))
-                ((>= (up:update-block-height qu) (op:field accept :expires-at-height))
-                 (values nil "the accept had expired when the source rotated"))
-                ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) (up:update-operator-id au))
-                           (equalp (up:update-ledger-id pu) (up:update-ledger-id au))))
-                 (values nil "the proof update is not the accused's signed update on its ledger"))
-                ((not (and ours (equalp (up:chain-hash ours) (up:chain-hash pu))))
-                 (values nil "the proof update is not in the accused's history"))
-                ((migration-credited-p qb history (up:update-seq pu) txid vout)
-                 (values nil "every migrated deposit was credited: not fraud"))
-                (t
-                 (multiple-value-bind (confirmed spk sats)
-                     (chain-payment output-in-block txid vout (e proof :confirmed-at-block-hash) (max 0 (- ph srb)))
-                   (cond
-                     ((not (equalp spk (op:field accept :exit-address)))
-                      (values nil "the rotation's migration output does not pay the accept's exit_address"))
-                     ((/= sats (floor (+ (reduce #'+ migrated :key (lambda (m) (getf m :amount))) (or (op:field notice :premium) 0)) 1000))
-                      (values nil (format nil "the rotation's migration output is ~a sats, not the migrated total" sats)))
-                     ((< (- ph confirmed) srb)
-                      (values nil (format nil "the proof update is fewer than ~a blocks (the accused's terms) after the migration confirmed" srb)))
-                     (t (values t nil))))))))))
+      (let* ((nu (up:decode-update (hex->bytes (e proof :source-notice-update))))
+             (pu (up:decode-update (hex->bytes (e proof :proof-update))))
+             (id (hex->bytes (getf proof :ledger-id))) (accused (hex->bytes (getf proof :accused)))
+             (ours (lambda (u) (let ((o (find (up:update-seq u) history :key #'up:update-seq))) (and o (equalp (up:chain-hash o) (up:chain-hash u)))))))
+        (multiple-value-bind (notice qb qu to-us) (lg:migration-evidence id (up:encode-update nu) (hex->bytes (e proof :source-qb-update)))
+          (let* ((au (up:decode-update (op:field notice :dormancy-accept)))
+                 (accept (op:decode-operation (up:update-message au)))
+                 (ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
+                 (srb (governing-service-response-blocks history (up:update-seq au))))
+            (cond
+              ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (equalp (up:update-operator-id au) accused)))
+               (values nil "the notice carries no DormancyAccept of the accused's"))
+              ((not (funcall ours au)) (values nil "the accept is not in the accused's history"))
+              ((not to-us) (values nil "the source QuorumBegin migrates nothing to the accused"))
+              ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
+               (values nil "the proof update is not the accused's signed update on its ledger"))
+              ((not (funcall ours pu)) (values nil "the proof update is not in the accused's history"))
+              ((migration-credited-p qb history (up:update-seq pu) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
+               (values nil "every migrated deposit was credited: not fraud"))
+              (t
+               (multiple-value-bind (fault confirmed)
+                   (migration-fault (accept-plist accept) (up:update-ledger-id nu) notice qu qb output-in-block
+                                    :block-hash (e proof :confirmed-at-block-hash) :latest (max 0 (- ph srb)))
+                 (cond
+                   (fault (values nil fault))
+                   ((< (- ph confirmed) srb)
+                    (values nil (format nil "the proof update is fewer than ~a blocks (the accused's terms) after the migration confirmed" srb)))
+                   (t (ecase (on-source-chain (funcall source-chains (up:update-ledger-id nu) (carried-source-chain proof)) (list nu qu))
+                        (:on (values t nil))
+                        (:off (values nil "the notice and QuorumBegin are not on the source ledger's chain"))
+                        (:unknown (error 'no-verdict :format-control "the source ledger ~a's chain is not read as far as seq ~a"
+                                                     :format-arguments (list (bytes->hex (up:update-ledger-id nu)) (up:update-seq qu))))))))))))) 
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
@@ -1164,11 +1233,14 @@
                   ;; operator paid more than it offered has (DEP-10 §Completion)
                   (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq (* 1000 sats)))
                   prefix))
-        (multiple-value-bind (notice qb) (obligation-context history acquire-update (getf evidence :source-notice-update)
-                                                             (getf evidence :source-qb-update))
-          (declare (ignore notice))
+        (multiple-value-bind (notice qb qu l) (obligation-context history acquire-update (getf evidence :source-notice-update)
+                                                                  (getf evidence :source-qb-update))
           (unless (migration-dangled-p qb confiscation-tx)
             (error "the confiscation did not sweep the migration output: it was not owed"))
+          ;; the producer's own pass (no OUTPUT-IN-BLOCK) reads no chain: what it makes is verified before it goes out
+          (when output-in-block
+            (let ((fault (migration-fault (lg:ledger-dormancy-accept l) (up:update-ledger-id qu) notice qu qb output-in-block)))
+              (when fault (error "the confiscation did not sweep it as a migration: ~a" fault))))
           (values (op:field qb :migration-manifest)
                   (lambda (pu-seq) (residue-credited-p history aseq pu-seq (op:field qb :new-outpoint-txid) (op:field qb :migration-vout)))
                   prefix)))))
@@ -1315,7 +1387,7 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun verify-proof (proof &key history height-of-block (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) records)
+(defun verify-proof (proof &key history height-of-block (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) records (source-chains #'no-source-chain))
   "(values ok reason) from PROOF's own evidence and the accused's HISTORY; third value :UNKNOWN when it
    cannot be judged yet (NO-VERDICT), which is no reason to reject it."
   (case (getf proof :type)
@@ -1326,7 +1398,7 @@
     (:unhonoured-obligation (verify-unhonoured-obligation proof history output-in-block records))
     (:uncredited-onchain-payment
      (if (e proof :source-qb-update)
-         (verify-uncredited-migration proof history output-in-block)
+         (verify-uncredited-migration proof history output-in-block source-chains)
          (verify-uncredited-onchain proof history output-in-block)))
     (:uncredited-lightning-payment (verify-uncredited-lightning proof history))
     (t (values nil (format nil "cannot verify ~a here" (getf proof :type))))))

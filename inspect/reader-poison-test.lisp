@@ -103,6 +103,36 @@
                          (nd::custody-operator (nd::custody-of (remove (up:encode-update z) ups :key #'up:encode-update :test #'equalp))))))
         (check "alone it is nobody's ledger" (null (nd::custody-of (list z))))))))
 
+;;; 1b. The accused's own QuorumBegin beside its chain, while its members dispute it.
+;;;     A guard, not a regression test: our builder reads its own replica, so this passed before
+;;;     UPDATES-OF-SPENT-VAULT too.  The judge, which reads the relay, is what failed (gates above).
+
+(defun strange-quorum (w seq)
+  "A QuorumBegin W's operator signs at SEQ beside (or past) its chain, cosigned by nobody and seating keys
+   of its own, and the entry of one of them on it.  Both are published."
+  (let* ((op (first (w-nodes w))) (rec (nd:find-record op (w-id w))) (k (w:even-y-privkey (tk 424242424242424301))) (me (up:compressed-pubkey k)))
+    (flet ((mk (who key seq prev o)
+             (let ((u (up:make-signed-update :operator-id who :ledger-id (u:hex->bytes (w-id w)) :seq seq :prev-hash prev :block-height *height*
+                                             :block-hash (w-block *height*) :message (op:encode-operation o))))
+               (up:sign-operator u key) (assert (up:authentic-p u)) u)))
+      (let* ((qb (mk (nd:node-pubkey op) (nd::node-priv op) seq (up:chain-hash (nd::record-update-at rec (1- seq)))
+                     (lg::op-with (op:update-op (nd::record-latest rec :quorum-begin)) :quorum-members (list me))))
+             (enter (mk me k (1+ seq) (up:chain-hash qb) (list :type :dispute-enter :last-valid-sequence seq :reason "quorum_expired"
+                                                               :anchor-block-hash (w-block *height*) :anchor-block-height *height*))))
+        (publish-as-stranger w qb) (publish-as-stranger w enter)
+        (list qb enter)))))
+
+(with-gate ("a QuorumBegin the accused signs during its dispute stops no confiscation")
+  (dolist (beside '(0 1))
+    (let* ((at nil) (w (acquired-world (format nil "rp-strange~a" beside)
+                                       :before-confiscation
+                                       (lambda (w ms) (declare (ignore ms))
+                                         (let ((tip (up:update-seq (first (nd:record-history (nd:find-record (first (w-nodes w)) (w-id w)))))))
+                                           (setf at (strange-quorum w (+ tip beside))))))))
+      (check (format nil "it is authentic and on the relay (~a past the tip)" beside)
+             (let ((got (nd::ledger-updates-from-relays (second (w-nodes w)) (w-id w)))) (every (lambda (u) (find (up:chain-hash u) got :key #'up:chain-hash :test #'equalp)) at)))
+      (check (format nil "the vault is confiscated and a member wins it (~a past the tip)" beside) (winner w)))))
+
 ;;; 2. Parity copies.
 
 (with-gate ("a copy with a parity byte flipped hides no update: a reader's chain, a wallet, a replica")
@@ -284,6 +314,33 @@
                (funcall mk (nd:node-pubkey op) (nd::node-priv op) 2 (up:update-prev-hash (nd::record-update-at rec 2)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)"))))
           (try "nor one at the fork point"
                (funcall mk (nd:node-pubkey op) (nd::node-priv op) lvs (up:update-prev-hash (nd::record-update-at rec lvs)) (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)"))))
+          ;; a QuorumBegin of the accused's that is no part of that chain governs nothing: it would name
+          ;; another vault, other members, and another Q for who may dispute
+          (let* ((qb (op:update-op (nd::record-latest rec :quorum-begin :below (1+ lvs)))) (strange (u:sha256 (hx "5a")))
+                 (other (lg::op-with (lg::op-with qb :new-outpoint-txid strange) :quorum-members (list me))))
+            (try "nor does its QuorumBegin of another vault, chained at the fork point"
+                 (funcall mk (nd:node-pubkey op) (nd::node-priv op) lvs (up:update-prev-hash (nd::record-update-at rec lvs)) other))
+            (try "nor one chained to nothing there"
+                 (funcall mk (nd:node-pubkey op) (nd::node-priv op) lvs strange other))
+            (try "nor one for the vault that was there, with a member of its own"
+                 (funcall mk (nd:node-pubkey op) (nd::node-priv op) lvs strange (lg::op-with qb :quorum-members (list me))))
+            ;; and one that seats keys of its own, one of which then enters on it; or a seated member does
+            (let* ((socks (cons me (loop for i from 1 to 2 collect (up:compressed-pubkey (w:even-y-privkey (tk (+ 424242424242424300 i)))))))
+                   (prev-at (up:update-prev-hash (nd::record-update-at rec lvs))) (past (up:chain-hash (nd::record-update-at rec lvs)))
+                   (member (find-if (lambda (m) (and (nd:find-fork m id (nd:node-pubkey m)) (not (eq m honest)))) (rest (w-nodes w))))
+                   (close (list :type :deposit-close :deposit-id (op:deposit-id "pk(y)")))
+                   (hs (list 1 (up:update-block-height enter))))
+              (flet ((sib (seq prev o h) (funcall mk (nd:node-pubkey op) (nd::node-priv op) seq prev o :height h))
+                     (enters (who key u h) (funcall mk who key (1+ (up:update-seq u)) (up:chain-hash u) (list :type :dispute-enter :last-valid-sequence (up:update-seq u) :reason "quorum_expired") :height h)))
+                (dolist (h hs)
+                  (loop for (what o) in (list (list "another vault" (lg::op-with other :quorum-members socks)) (list "the same vault" (lg::op-with qb :quorum-members socks)))
+                        do (loop for (where seq prev) in (list (list "at the fork point" lvs prev-at) (list "past it" (1+ lvs) past))
+                                 for fake = (sib seq prev o h)
+                                 do (try (format nil "nor does a key it seats in a QuorumBegin of its own ~a (~a, at ~a)" where what h) fake (enters me k fake h))))
+                  (loop for (where seq prev) in (list (list "at the fork point" lvs prev-at) (list "past it" (1+ lvs) past))
+                        do (loop for (what o) in (list (list "an update" close) (list "a QuorumBegin" (lg::op-with other :quorum-members socks)))
+                                 for fake = (sib seq prev o h)
+                                 do (try (format nil "nor does a member's entry on ~a it signed ~a (at ~a)" what where h) fake (enters (nd:node-pubkey member) (nd::node-priv member) fake h))))))))
           ;; a node that holds no replica reads another ledger's chain, never the set under its tag
           (setf (bus:mock-bus-events bus) (copy-list saved))
           (let ((fresh (nd:make-node :priv (tk 424242424242424251) :bus bus))

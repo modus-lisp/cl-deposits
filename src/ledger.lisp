@@ -585,7 +585,7 @@
                                    what (total-obligations ledger) (ledger-reserves-amount ledger)))))
 
 (defun migration-evidence (ledger notice-bytes qb-bytes)
-  "DEP-20 §8.3 / DEP-06: a source's signed DormancyNotice carrying an accept of LEDGER and the
+  "DEP-20 §8.3 / DEP-06: a source's signed DormancyNotice carrying an accept of LEDGER (or its id) and the
    source QuorumBegin that consumed it (same operator and ledger, later, naming the notice).
    (values notice qb qb-update to-us), TO-US when QB migrates to the accept's signer; or a
    ledger error."
@@ -595,7 +595,7 @@
         (error () (fail :migration-evidence "the source updates do not decode")))
     (let ((acc (and (eq (op:operation-type notice) :dormancy-notice) (op:field notice :dormancy-accept)
                     (ignore-errors (up:decode-update (op:field notice :dormancy-accept))))))
-      (unless (and acc (up:verify-operator-signature nu) (equalp (up:update-ledger-id acc) (ledger-id ledger)))
+      (unless (and acc (up:verify-operator-signature nu) (equalp (up:update-ledger-id acc) (if (ledger-p ledger) (ledger-id ledger) ledger)))
         (fail :migration-evidence "the notice does not carry this ledger's accept"))
       (unless (and (eq (op:operation-type qb) :quorum-begin) (up:verify-operator-signature qu)
                    (equalp (up:update-operator-id qu) (up:update-operator-id nu))
