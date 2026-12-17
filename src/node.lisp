@@ -242,6 +242,7 @@
   (vault-spend-verdicts (make-hash-table :test (quote equal) :synchronized t))
   (view-read-passes (make-hash-table :test (quote equalp) :synchronized t))   ; entry -> its unfinished passes (CALL-WITH-VIEW-READS)
   (derelict-watch (make-hash-table :test (quote equal) :synchronized t))
+  (answered-challenges (make-hash-table :test (quote equal) :synchronized t))   ; what we answered, and when: ANSWER-CHALLENGE
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))
   ;; drive-migration-watch / drive-obligation-watch: watch key -> the tips (EQ) of the histories a
   ;; pass judged and found nothing to prove on.  The verdict is a function of those histories
@@ -5391,18 +5392,18 @@
    when they hold the operator's update at our tip's sequence, the same update as ours, and
    nothing of the operator's past it (by number, *CURRENCY-PROBE-WINDOW* past the tip, nor among
    the newest RELAY-TIP-SEQ reads); :BEHIND when they hold the operator's update past our tip;
-   :UNKNOWN otherwise -- the lookup failed, or the relays do not hold even our tip.  Unknown is
-   not current (signet 2026-12-11, cld3 on L: a lookup that found none of the operator's updates
+   :UNKNOWN otherwise -- the lookup failed or was cut short (large updates of a stranger's run out the
+   time before the operator's next one), or the relays do not hold even our tip.  Unknown is not current (signet 2026-12-11, cld3 on L: a lookup that found none of the operator's updates
    read as current, and it disputed from seq 730422, ~86k behind, quoting an expiry the operator
    had long since moved; ref3 rejected the proof)."
   (handler-case
-      (let* ((id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger))
+      (let* ((*cut-read* nil) (id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger))
              (operator (lg:ledger-operator-key ledger)) (mine-tip (tip rec))
              (near (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
                                   (ledger-updates-from-relays node id :from ours :to (+ ours *currency-probe-window*))))
              (newest (relay-tip-seq node id operator)))
         (cond ((or (some (lambda (u) (> (up:update-seq u) ours)) near) (and newest (> newest ours))) :behind)
-              ((and mine-tip (find-if (lambda (u) (and (= (up:update-seq u) ours)
+              ((and (not *cut-read*) mine-tip (find-if (lambda (u) (and (= (up:update-seq u) ours)
                                                        (equalp (up:content-hash u) (up:content-hash mine-tip))))
                                       near))
                :current)
@@ -9921,7 +9922,7 @@
    UPDATES, every signer's (NAMED-DISPUTE).  Never the latest arm or the latest entry of each
    armer: one signed into the window after the spend (fork updates are not cosigned) cannot unmake
    it.  Under every ruleset: this reading only ever excuses more (DEP-18)."
-  (loop for m in (arm-manifests-of node id-hex 1 :refresh t :updates updates)
+  (loop for m in (arm-manifests-of node id-hex 1 :refresh t :updates updates :spend (bytes->hex (btx:tx-txid tx)))
         thereis (and (ignore-errors (rebuild-matches-p (named-view node id-hex updates m :closes spend-height) id-hex tx :manifest m))
                      (progn (log! node "~a's spend ~a rebuilds from its arm manifest (~a arms)" (subseq id-hex 0 8)
                                   (subseq (bytes->hex (reverse (btx:tx-txid tx))) 0 16) (length m))
@@ -10387,11 +10388,12 @@
                                      voters threshold :network (intern (string-upcase (node-network node)) :keyword))
                   wo wc))))))
 
-(defun manifest-round-lottery (node id-hex round opens closes spend-height spk)
+(defun manifest-round-lottery (node id-hex round opens closes spend-height spk spend)
   "DEP-03 §Arm manifests (DEP-06 Phase 4 step 5): ROUND's lottery from a published arm manifest
    valid in one of the round's windows (scheduled (OPENS, CLOSES], then its reopening and the
-   recurring ones) that closed by SPEND-HEIGHT, whose lottery pays SPK; NIL if none does."
-  (let ((manifests (arm-manifests-of node id-hex round :refresh t)))
+   recurring ones) that closed by SPEND-HEIGHT, whose lottery pays SPK, the output of SPEND (a txid);
+   NIL if none does."
+  (let ((manifests (arm-manifests-of node id-hex round :refresh t :spend (bytes->hex spend))))
    (when manifests
     (let ((w (- closes opens)))
     (multiple-value-bind (voters threshold) (ignore-errors (lottery-voters node id-hex))
@@ -10425,7 +10427,7 @@
           (let ((l (or (getf r :lottery)
                        (and (getf r :height) (getf r :opens)
                             (manifest-round-lottery node id-hex round (getf r :opens) (getf r :closes) (getf r :height)
-                                                    (btx:txout-script (first (btx:tx-outputs tx)))))
+                                                    (btx:txout-script (first (btx:tx-outputs tx))) (btx:tx-txid tx)))
                        (rearm-lottery node id-hex round (getf r :opens) (getf r :closes))))
                 (h (or (getf r :height) (lottery-output-height node tx))))
             (when (and l (equalp (lot:lottery-spk l) (btx:txout-script (first (btx:tx-outputs tx)))))
@@ -10702,7 +10704,7 @@
                 ;; manifest; re-deriving the window's cut is the fallback.
                 (let ((next (or (and (getf spend :height)
                                      (manifest-round-lottery node id-hex (1+ round) opens closes (getf spend :height)
-                                                             (btx:txout-script (first (btx:tx-outputs stx)))))
+                                                             (btx:txout-script (first (btx:tx-outputs stx))) (btx:tx-txid stx)))
                                 (rearm-lottery node id-hex (1+ round) opens closes (or (getf spend :height) (height node))))))
                   (when (and next (equalp (lot:lottery-spk next) (btx:txout-script (first (btx:tx-outputs stx)))))
                     (note-rearm-round node id-hex (1+ round) stx (getf spend :height) :lottery next :opens opens :closes closes)
@@ -11559,13 +11561,23 @@
   "REC's latest QuorumBegin at or before SEQ."
   (record-latest rec :quorum-begin :below (1+ seq)))
 
+(defun dispute-acts-on-relays (node id-hex)
+  "Every DisputeEnter and DisputeArmed the relays hold of ID-HEX, whoever signed it; second value T
+   when that is all of them: who is missing from a read cut short may have acted."
+  (let* ((limit 400) (*cut-read* nil)     ; relays give 500 at most
+         (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list w:+kind-update+) :limit limit
+                                                                     :tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "t" (list "54" "57"))))))))
+    (values (loop for e in es for u = (ignore-errors (w:event->update e))
+                  when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) collect u)
+            (and (not *cut-read*) (< (length es) limit)))))
+
 (defun report-derelict-members (node rec watch)
   "DEP-19 §6 / DEP-11.  We disputed REC on (getf WATCH :proof) with the DisputeEnter (getf WATCH
    :disclosure).  A co-member that cosigned REC at or after that disclosure and then kept operating
    a ledger it runs past its own dispute_response_blocks, without disputing REC, is derelict.  It is
    slashed on the ledgers it OPERATES (which have a quorum), found as contagion finds them
    (advertisements + our replicas), not on the quorumless member-ledger it cited when joining."
-  (let* ((id (record-id-hex rec)) (proof (getf watch :proof)) (disc (getf watch :disclosure))
+  (let* ((id (record-id-hex rec)) (proof (getf watch :proof)) (disc (getf watch :disclosure)) (asked nil)
          (anchor (up:update-block-height disc))
          (lvs (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence))
          (qb (governing-quorum-begin rec lvs))
@@ -11597,7 +11609,14 @@
                 (when (and newest
                            (not (gethash key (node-reported-derelict node)))
                            (equalp (lg:ledger-operator-key (record-ledger mrec)) mk)   ; it operates target, we hold it
-                           (>= (up:update-block-height newest) (+ (up:update-block-height vis) required)))
+                           (>= (up:update-block-height newest) (+ (up:update-block-height vis) required))
+                           ;; we may not have heard it act: the relays are asked, once, before anyone is accused
+                           (let ((on-relays (or asked (setf asked (multiple-value-list (dispute-acts-on-relays node id))))))
+                             (cond ((not (second on-relays))
+                                    (log! node "not reporting ~a on ~a: the relays did not finish saying who acted"
+                                          (subseq (bytes->hex mk) 0 8) (subseq target 0 8)))
+                                   (t (notany (lambda (u) (and (> (up:update-seq u) since) (fr::acted-on-p u mk (hex->bytes id))))
+                                              (first on-relays))))))
                   (let ((d (fr:make-dispute-dereliction-proof mk (hex->bytes target) proof disc qb vis newest)))
                     (multiple-value-bind (ok why)
                         (fr:verify-dispute-dereliction d (reverse (record-history mrec))
@@ -11747,7 +11766,7 @@
                          (relay-updates-past node id-hex (1+ (max gseq (if base (lg:ledger-sequence (record-ledger base)) gseq))))))))
     (unless (or blind relay (ledger-updates-from-relays node id-hex :from gseq :to gseq))
       (error "the relay holds nothing of ~a at ~a" (subseq id-hex 0 8) gseq))
-    (append history relay (gethash id-hex (node-spend-answers node)))))
+    (append history relay (mapcar #'cdr (gethash id-hex (node-spend-answers node))))))
 
 (defun spend-answered-p (node id-hex tx gseq reserves tier-index &key spend-height prevouts)
   "DEP-06 §Spend challenge: TX's spend of ID-HEX's vault (under the QuorumBegin at GSEQ, its
@@ -11829,7 +11848,10 @@
 
 (defparameter *large-answer* 250000 "An answer longer than this (characters) is no honest one: the longest on record has 98 kB.")
 
-(defun refresh-spend-answers (node id-hex &optional (parties (ledger-parties node id-hex)))
+(defparameter *updates-per-publisher* 512
+  "Answering updates of one ledger we keep of what one key published: several disputes' worth.")
+
+(defun refresh-spend-answers (node id-hex &key (parties (ledger-parties node id-hex)) spend)
   "Read the answers (Kind 9112) the relays hold to challenges of ID-HEX's spends into our store, so
    a judgement sees every answer published, not only those our subscription delivered.  A relay
    returns its newest few hundred, so each of PARTIES is asked for by name: a stranger's flood hid
@@ -11837,26 +11859,36 @@
    judge that takes a cut read for \"nobody answered\" accuses a signer that did.
    Large answers take long, and a relay goes on sending what we gave up on: a party is asked for a
    few, then for more, and one whose answers are too large to be read is at its own loss: a thief's
-   flood holds off no verdict.  Everyone else's come last, as far as they do."
-  (labels ((read-answers (limit &rest author)     ; (values whole count large-p)
+   flood holds off no verdict.  Everyone else's come as far as they do.
+   A party's answers to SPEND (a txid in hex, as answers write it) are read by themselves as well, and
+   last, so that they are the last heard: challenged over 70 other spends an honest signer answers, and
+   its own answers hid the one that matters.  (An older node's have no tag for their spend.)"
+  (labels ((read-answers (limit spend &rest author)     ; (values whole count large-p)
              (let* ((*cut-read* nil)
                     (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list w:+kind-challenge-answer+) :authors author :limit limit
-                                                                                :tags (list (cons "d" (list (subseq id-hex 0 16)))))))))
-               ;; a fetch, unlike a subscription, hands over what the relay said unchecked
-               (dolist (e es) (when (ev:valid-event-p e) (handle-challenge-answer node e parties)))
+                                                                                :tags (list* (cons "d" (list (subseq id-hex 0 16)))
+                                                                                             (and spend (list (cons "x" (list spend))))))))))
+               ;; a fetch, oldest first: what is heard last is kept; a fetch, unlike a subscription, hands over what the relay said unchecked
+               (dolist (e (sort (copy-list es) #'< :key #'ev:event-created-at))
+                 (when (ev:valid-event-p e) (handle-challenge-answer node e parties)))
                (values (not *cut-read*) (length es)
                        (and (some (lambda (e) (and (> (length (ev:event-content e)) *large-answer*) (ev:valid-event-p e))) es) t))))
-           (party (p) (let ((bus:*fetch-timeout* (* 2 bus:*fetch-timeout*)) (flooding nil))
+           (party (p spend) (let ((bus:*fetch-timeout* (* 2 bus:*fetch-timeout*)) (flooding nil))
                         (loop for limit = 4 then (min *answers-per-member* (* limit 4))
-                              do (multiple-value-bind (whole n large) (read-answers limit p)
+                              do (multiple-value-bind (whole n large) (read-answers limit spend p)
                                    (setf flooding (or flooding large))
                                    (cond ((not whole) (return flooding))
                                          ((or (< n limit) (>= limit *answers-per-member*)) (return t))))))))
     (let ((whole t))
-      (dolist (p parties) (unless (party p) (setf whole nil *cut-read* t)))
-      (multiple-value-bind (all n) (read-answers *answers-of-others*)
-        ;; nobody to ask for by name: an honest signer's may be among them, so all or we cannot tell
-        (when (and (null parties) (not (and all (< n *answers-of-others*)))) (setf whole nil *cut-read* t)))
+      (flet ((unread () (setf whole nil *cut-read* t))
+             (others (spend)
+               (multiple-value-bind (all n) (read-answers *answers-of-others* spend)
+                 ;; nobody to ask for by name: an honest signer's may be among them, so all or we cannot tell
+                 (or parties (and all (< n *answers-of-others*))))))
+        (dolist (s (if spend (list nil spend) '(nil)))
+          (dolist (p parties) (unless (party p s) (unread))))
+        (dolist (s (if spend (list nil spend) '(nil)))
+          (unless (others s) (unread))))
       whole)))
 
 (defun answers-readable-p (node id-hex gseq)
@@ -11896,6 +11928,21 @@
                                                                   (bytes->hex (rot:anchor-of tx)) (base64-encode (up:encode-update u))))
         u))))
 
+(defparameter *answer-again-seconds* 3600
+  "A challenge repeated within this of our answer is not answered again with the same.")
+
+(defun answer-challenge (node id-hex txid anchor updates-b64)
+  "Publish UPDATES-B64 as our answer (Kind 9112) to a challenge of ID-HEX's spend TXID; NIL when we just
+   have.  Anyone may repeat a challenge as often as it likes, and an answer to each buried the others of
+   ours: a judge reads the newest of each signer's."
+  (let ((key (cons (bytes->hex txid) (sort (copy-list updates-b64) #'string<))) (now (get-universal-time))
+        (seen (node-answered-challenges node)))
+    (when (> (hash-table-count seen) 4096) (clrhash seen))
+    (unless (< (- now (gethash key seen 0)) *answer-again-seconds*)
+      (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) updates-b64))
+      (setf (gethash key seen) now)
+      t)))
+
 (defun handle-spend-challenge (node event)
   "Kind 9111: a challenge of a spend of a vault we follow.  If we hold its answer (the rotation's
    QuorumBegin, or the confiscation's dispute on our fork), publish it (Kind 9112): anyone may
@@ -11921,22 +11968,21 @@
          ;; from public state, whoever sent it.
          (relay-arm-manifests node id txid anchor)
          (cond (answer
-                (log! node "answering the challenge of ~a's spend ~a: its rotation's QuorumBegin (seq ~a)"
-                      (subseq id 0 8) (subseq (bytes->hex txid) 0 16) (up:update-seq answer))
-                (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) id (bytes->hex txid) (bytes->hex anchor)
-                                                                           (list (base64-encode (up:encode-update answer))))))
+                (when (answer-challenge node id txid anchor (list (base64-encode (up:encode-update answer))))
+                  (log! node "answered the challenge of ~a's spend ~a: its rotation's QuorumBegin (seq ~a)"
+                        (subseq id 0 8) (subseq (bytes->hex txid) 0 16) (up:update-seq answer))))
                (fork
-                (log! node "answering the challenge of ~a's spend ~a: its confiscation's dispute" (subseq id 0 8) (subseq (bytes->hex txid) 0 16))
                 ;; Every disputant's updates we hold, not only our own fork's: a judge that missed
                 ;; some arms rebuilds the same lottery from them.
-                (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) id (bytes->hex txid) (bytes->hex anchor)
-                                                                           (remove-duplicates
-                                                                            (loop for f in (forks-of node id)
-                                                                                  append (mapcar (lambda (u) (base64-encode (up:encode-update u)))
-                                                                                                 (remove-if (lambda (u) (equalp (up:update-operator-id u)
-                                                                                                                                (lg:ledger-operator-key (record-ledger rec))))
-                                                                                                            (fork-own-segment f))))
-                                                                            :test #'string=))))))))))
+                (when (answer-challenge node id txid anchor
+                                        (remove-duplicates
+                                         (loop for f in (forks-of node id)
+                                               append (mapcar (lambda (u) (base64-encode (up:encode-update u)))
+                                                              (remove-if (lambda (u) (equalp (up:update-operator-id u)
+                                                                                             (lg:ledger-operator-key (record-ledger rec))))
+                                                                         (fork-own-segment f))))
+                                         :test #'string=))
+                  (log! node "answered the challenge of ~a's spend ~a: its confiscation's dispute" (subseq id 0 8) (subseq (bytes->hex txid) 0 16))))))))))
 
 (defun relay-arm-manifests (node id-hex txid anchor)
   "Publish, as Challenge Answers to the challenge of TXID, the round-1 arm manifests of ID-HEX we
@@ -11951,7 +11997,7 @@
                      when (and (equal by (node-author node)) (equal x (bytes->hex txid))) collect arms))
          (n 0))
     (when tx
-      (dolist (m (arm-manifests-of node id-hex 1 :refresh t) n)   ; after a restart we hold none
+      (dolist (m (arm-manifests-of node id-hex 1 :refresh t :spend (bytes->hex txid)) n)   ; after a restart we hold none
         (let ((named (loop for a in m for u = (named-arm updates a) when u collect (list (first a) (second a) (up:operator-digest u)))))
           (when (and (= (length named) (length m)) (not (member named mine :test #'equalp))
                      (ignore-errors (rebuild-matches-p (named-view node id-hex updates named :closes (confiscation-height node id-hex))
@@ -11975,8 +12021,9 @@
 
 (defun handle-challenge-answer (node event &optional parties)
   "Kind 9112: keep the updates answering a challenge, for every later judgement of that ledger's
-   spends, and the arm manifest it carries (DEP-03 §Arm manifests), within the bounds of KEEP-NEWEST:
-   a manifest by who published it, an update by who signed it.  PARTIES (LEDGER-PARTIES) adds to
+   spends, and the arm manifest it carries (DEP-03 §Arm manifests), within the bounds of KEEP-NEWEST,
+   by who published it.  (Updates were kept by who signed them: a stranger publishing an honest
+   signer's own old ones pushed its answer out.)  PARTIES (LEDGER-PARTIES) adds to
    those our replica names."
   (ignore-errors
    (let* ((c (w:parse-json (ev:event-content event)))
@@ -11990,24 +12037,25 @@
                          for u = (ignore-errors (up:decode-update (base64-decode b)))
                          when (and u (equalp (up:update-ledger-id u) (hex->bytes id)) (authentic-memo-p u)) collect u)))
      (when updates
-       (let ((have (gethash id (node-spend-answers node))))
-         (dolist (u updates)
-           (unless (member (up:chain-hash u) have :key #'up:chain-hash :test #'equalp) (push u have)))
+       (let* ((by (string-downcase (ev:event-pubkey event))) (hs (mapcar #'up:chain-hash updates))
+              ;; what is heard again is the last heard
+              (have (remove-if (lambda (e) (and (equal (car e) by) (member (up:chain-hash (cdr e)) hs :test #'equalp)))
+                               (gethash id (node-spend-answers node)))))
+         (dolist (u updates) (push (cons by u) have))
          (setf (gethash id (node-spend-answers node))
-               (keep-newest have (lambda (u) (bytes->hex (up:x-only (up:update-operator-id u)))) 64 64 parties))))))))
+               (keep-newest have #'car *updates-per-publisher* *updates-per-publisher* parties))))))))
 
 (defun note-arm-manifest (node id-hex round txid-hex arms by parties)
   "Keep an arm manifest BY (x-only hex) published, newest first, within its bound (KEEP-NEWEST)."
   (let* ((e (list round txid-hex (sort (copy-list arms) #'bytes< :key #'first) by))
-         (have (gethash id-hex (node-arm-manifests node))))
-    (unless (member e have :test #'equalp)
-      (setf (gethash id-hex (node-arm-manifests node))
-            (keep-newest (cons e have) #'fourth *answers-per-member* *answers-of-others* parties)))))
+         (have (remove e (gethash id-hex (node-arm-manifests node)) :test #'equalp)))
+    (setf (gethash id-hex (node-arm-manifests node))
+          (keep-newest (cons e have) #'fourth *answers-per-member* *answers-of-others* parties))))
 
-(defun arm-manifests-of (node id-hex round &key refresh updates)
-  "The distinct arm sets published for ID-HEX's ROUND (REFRESH: read the relays' answers first, by
-   the parties UPDATES, or our replica, name)."
-  (when refresh (ignore-errors (refresh-spend-answers node id-hex (ledger-parties node id-hex updates))))
+(defun arm-manifests-of (node id-hex round &key refresh updates spend)
+  "The distinct arm sets published for ID-HEX's ROUND (REFRESH: read the relays' answers first, those
+   to SPEND, a txid in hex, apart, by the parties UPDATES, or our replica, name)."
+  (when refresh (ignore-errors (refresh-spend-answers node id-hex :parties (ledger-parties node id-hex updates) :spend spend)))
   (remove-duplicates (loop for (r nil arms) in (gethash id-hex (node-arm-manifests node)) when (eql r round) collect arms)
                      :test #'equalp))
 
@@ -12318,7 +12366,7 @@
                        (let ((*cut-read* nil))
                        (when lapse
                          (remhash (btx:tx-txid tx) *rebuilt-misses*)
-                         (refresh-spend-answers node (getf e :id)))
+                         (refresh-spend-answers node (getf e :id) :spend (bytes->hex (btx:tx-txid tx))))
                        (multiple-value-bind (reserves) (fr:spent-vault (let ((r (find-record node (getf e :id)))) (if r (spent-vault-updates r) '())) (getf e :qb))
                          (when (and reserves (ignore-errors (spend-answered-p node (getf e :id) tx (getf e :qb) reserves (getf e :tier)
                                                                               :spend-height (getf e :height)
@@ -12398,7 +12446,7 @@
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
                        (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
-                  (when lapsed (refresh-spend-answers node spent-id))
+                  (when lapsed (refresh-spend-answers node spent-id :spend (and tx (bytes->hex (btx:tx-txid tx)))))
                   (when (and (null history) *view-reads*)
                     (return-from %vault-spend-proof-verdict (values nil "not judged yet: the spent ledger is not on our relays" :unknown)))
                   (multiple-value-bind (ok why unknown)
