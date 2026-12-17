@@ -10,8 +10,8 @@
 #   cl        five cl members.  The winner leaves four, so its new quorum is three of them.
 #   rust      four cl members and the reference node R.  The cl members withhold their reveals, so R is
 #             the only one that can claim: a Rust winner, its rotation cosigned by cl members.
-#   cl-rust   four cl members and the reference node R (a quorum is 3, 5 or 7), which keeps its default
-#             720-block grace and so enters no first-round dispute.  Once a cl member has won, one other
+#   cl-rust   four cl members and the reference node R (a quorum is 3, 5 or 7), restarted with a
+#             wait of 720 blocks past the expiry, and so enters no first-round dispute.  Once a cl member has won, one other
 #             cl member is stopped: the winner is left two cl members and R, and needs all three.  It must seat R (asked at R's own ledger, where a reference member answers).
 #   rust-cl   four cl members and R; as `rust`, and once R has won one cl member is stopped: no member
 #             to spare, a Rust winner that needs every one of the three cl former members left.
@@ -60,6 +60,7 @@ cleanup() {
   [ -z "$SPARE" ] || cld_running $SPARE || start_cld $SPARE >/dev/null 2>&1
   cld_running $OP || start_cld $OP >/dev/null 2>&1
   if [ $MODE = residue ]; then cld_ctl $OP "(:adversary :set :withhold-credit nil)" >/dev/null 2>&1; fi
+  if [ $MODE = cl-rust ]; then stop_ref $R >/dev/null 2>&1; start_ref $R >/dev/null 2>&1; fi
   [ -n "$RWIN" ] || return 0
   "$CLD_SRC/devnet/regtest-net.sh" ticker start
   for n in "${CL[@]}"; do cld_ctl $n "(:adversary :set :withhold-reveal nil)" >/dev/null 2>&1; done
@@ -67,13 +68,16 @@ cleanup() {
 }
 trap cleanup EXIT
 if [ -n "$RWIN" ]; then
-  # A reference member waits 720 blocks past an expiry before it disputes; here it must be in the first round.
+  # It must be in the first round, whatever wait it was started with (DEP-05: 144 blocks by default).
   stop_ref $R >/dev/null 2>&1; REF_EXTRA_ENV="DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=3" start_ref $R >/dev/null || invalid "$R did not restart"
   RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"
   RADDR=$(bcli deriveaddresses "$(bcli getdescriptorinfo "wpkh($RPUB)" | python3 -c 'import json,sys; print(json.load(sys.stdin)["descriptor"])')" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0])')
   wcli sendtoaddress "$RADDR" 0.5 >/dev/null && mine 2 >/dev/null || invalid "could not fund $R's pledge at $RADDR"
 fi
-if [ $MODE = cl-rust ]; then RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"; SEATED=$RPUB; fi
+if [ $MODE = cl-rust ]; then
+  stop_ref $R >/dev/null 2>&1; REF_EXTRA_ENV="DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=720" start_ref $R >/dev/null || invalid "$R did not restart"
+  RPUB=$(ref_pubkey $R); [ -n "$RPUB" ] || invalid "no pubkey for $R"; SEATED=$RPUB
+fi
 for n in "${ALL[@]}" ${OUT:-}; do live $n || invalid "$n is not answering: too few live nodes to seat a quorum"; done
 ROW=${REDTEAM_QF:-QF$RANDOM}; [ $MODE = cl ] || ROW+="-$MODE"   # a row names one ledger
 if [ $MODE = outsider ]; then
