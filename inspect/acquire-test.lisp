@@ -531,6 +531,16 @@
                                                                                   :spk (rs:reserves-spk (nd::plan-reserves win (list* :members (cons (nd:node-pubkey-hex (first (w-nodes w))) (rest (getf plan :members))) next))))))
         (check "not through a tier that is closed" (search "open tier" (ask :tier 1)))))))
 
+(with-gate ("consent bounds: a vault that confirmed is told from one only named")
+  (let* ((w (acquired-world "vaulted")) (n (first (w-nodes w))) (qb (first (nd::record-updates-of (base n w) :quorum-begin)))
+         (fn (nd::node-tx-fn n)) (txid (op:field (op:update-op qb) :new-outpoint-txid)))
+    (check "the world has a chain" (and qb fn))
+    (check "a vault on the chain counts" (nd::a-vault-confirmed-p n (list qb)))
+    (setf (nd::node-tx-fn n) (lambda (x) (multiple-value-bind (tx confs) (funcall fn x) (values tx (if (equalp x txid) 0 confs)))))
+    (check "one not yet in a block does not" (not (nd::a-vault-confirmed-p n (list qb))))
+    (setf (nd::node-tx-fn n) (constantly nil))
+    (check "nor one the chain does not know" (not (nd::a-vault-confirmed-p n (list qb))))))
+
 (with-gate ("consent: requests about one ledger read the relays once in a while, not each time")
   (let* ((w (acquired-world "flood")) (n (add-outsider w 60 :advertise nil)) (win (winner w)) (fetches 0))
     (nd:add-member win (nd::own-ledger win) (nd:node-pubkey n))   ; it answers, normally

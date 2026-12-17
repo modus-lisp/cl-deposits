@@ -3518,6 +3518,75 @@
                                (setf (gethash key table) (cons t now) mine t)))))))
       (when mine (sb-ext:with-locked-hash-table (table) (setf (car (gethash key table)) nil))))))
 
+;;; DEP-05 §Joining "What a member writes for an asker": a granted consent puts a QuorumJoin on our own
+;;; ledger, and anyone can open a ledger and ask.  What one is asked to write in a day is bounded,
+;;; counted on the ledger itself, so a restart forgets nothing.  Shared with deposits-rust's
+;;; consent_verdict; vector consent_bounds.json.
+
+(defparameter +consent-window+ 144 "The blocks the counts run over, and the least a renewal adds.")
+(defparameter +consents-per-asker+ 8 "QuorumJoins in a window for one operator's ledgers that do not seat us.")
+(defparameter +consents-no-vault+ 32 "In a window for all such ledgers: the last the owner of a ledger with no vault gets.")
+(defparameter +consents-total+ 128 "And the last anybody gets.")
+
+(defun consent-verdict (&key tip expires held seated vault (by-asker 0) (joins 0))
+  "What we do with a consent request whose membership would run to EXPIRES: :WRITE a QuorumJoin, grant
+   it :ON-RECORD (on the one we have, which runs to HELD), or :REFUSE.  SEATED: the ledger's quorum
+   seats us.  VAULT: a vault of it confirmed.  BY-ASKER, JOINS: the window's QuorumJoins for ledgers
+   that do not seat us, this operator's and everyone's."
+  (cond ((and held (or (<= expires held)
+                       (and (< expires (+ held +consent-window+)) (>= held (+ tip +consent-window+)))))
+         :on-record)
+        ((or seated (and (< by-asker +consents-per-asker+)
+                         (< joins (if vault +consents-total+ +consents-no-vault+))))
+         :write)
+        (t :refuse)))
+
+(defun a-vault-confirmed-p (node updates)
+  "Whether a vault that one of the newest two QuorumBegins of UPDATES (oldest first) names confirmed,
+   paying the reserves_id it names: that cost its operator a transaction, and a script is one ledger's."
+  (flet ((confirmed-p (o)
+           (let ((spk (ignore-errors (address-spk node (op:field o :reserves-id)))) (vout (op:field o :new-outpoint-vout)))
+             (and spk
+                  (loop for txid in (or (fr:rotation-rungs o) (list (op:field o :new-outpoint-txid))) repeat 8
+                          thereis (multiple-value-bind (tx confs) (ignore-errors (funcall (node-tx-fn node) txid))
+                                    (and tx (plusp (or confs 0)) (< vout (length (btx:tx-outputs tx)))
+                                         (equalp spk (btx:txout-script (elt (btx:tx-outputs tx) vout))))))))))
+    (and (node-tx-fn node)
+         (let ((begins (loop for u in updates when (eq (op:message-type (up:update-message u)) :quorum-begin) collect u)))
+           (some (lambda (u) (confirmed-p (op:update-op u))) (last begins 2))))))
+
+(defun consent-asked (node operator their-id expires sent)
+  "CONSENT-VERDICT on OPERATOR's request that we sit in its ledger THEIR-ID until EXPIRES, and the
+   expiry our QuorumJoin on record has.  SENT: the ledger's updates as asked with, while we hold none."
+  (let* ((own (joining-ledger node)) (tip (known-height node))
+         (seats-us-p (lambda (id)
+                       (let ((r (find-record node id)))
+                         (and r (or (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger r)) :key #'lg:member-pubkey :test #'equalp)
+                                    (let ((f (acquired-fork node id)))
+                                      (and f (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger f))
+                                                     :key #'lg:member-pubkey :test #'equalp))))
+                              t))))
+         (held (let ((j (find-if (lambda (j) (and (equalp (getf j :operator-id) operator) (string= (getf j :ledger-id) their-id)))
+                                 (lg:ledger-joined-quorums (record-ledger own)))))
+                 (and j (getf j :membership-expires))))
+         (window (loop for u in (record-updates-of own :quorum-join)
+                       while (> (+ (up:update-block-height u) +consent-window+) tip)
+                       for o = (op:update-op u)
+                       unless (funcall seats-us-p (op:field o :ledger-id)) collect (op:field o :operator-id))))
+    (flet ((verdict (vault)
+             (consent-verdict :tip tip :expires expires :held held :seated (funcall seats-us-p their-id) :vault vault
+                              :by-asker (count operator window :test #'equalp) :joins (length window))))
+      ;; The chain is asked only where its answer decides.
+      (let ((with (verdict t)) (without (verdict nil)))
+        (values (cond ((eq with without) with)
+                      ((a-vault-confirmed-p node (let ((r (or (acquired-fork node their-id) (find-record node their-id))))
+                                                   (if r (reverse (record-updates-of r :quorum-begin)) sent)))
+                       with)
+                      (t without))
+                held)))))
+
+(defun too-many-joins () (fail "not now: we joined as many new quorums as we do in a day; ask again in ~a blocks" +consent-window+))
+
 (defun handle-consent (node event params)
   ;; For us if the l tag names a ledger we operate (the reference's addressing),
   ;; or the p tag names our key.
@@ -3532,6 +3601,15 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
+    ;; write for askers is bounded.  Anyone's word would use that up in others' names.
+    (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
+      (return-from handle-consent (respond node event nil :error "consent_request is for the operator it names")))
+    ;; Before we hold and store a ledger for an asker we would refuse.
+    (unless (find-record node their-id)
+      (when (eq (consent-asked node operator their-id (+ (known-height node) 4320) history) :refuse)
+        (return-from handle-consent
+          (respond node event nil :error (handler-case (too-many-joins) (error (e) (princ-to-string e)))))))
     (promote-acquired node their-id)
     (handler-case
        (call-with-consent-fetch node their-id (lambda (may-fetch)
@@ -3591,7 +3669,11 @@
           (let ((e (lg:ledger-quorum-expiry (record-ledger rec))))
             (unless (member-cosigns-post-expiry-p (known-height node) e t *cosign-post-expiry-establishment*)
               (fail "member policy: we do not join a rotation past quorum_expiry ~a" e)))
-          (let* ((until (let ((u (w:jget params "membership_until"))) (if (integerp u) u (+ (known-height node) 4320))))
+          (let* ((until (let ((u (w:jget params "membership_until")) (most (+ (known-height node) 4320)))
+                          (if (integerp u) (min u most) most)))
+                 (verdict (multiple-value-bind (v held) (consent-asked node operator their-id until nil)
+                            (case v (:refuse (too-many-joins)) (:on-record (setf until held)))
+                            v))
                  (consent (schnorr:schnorr-sign (node-priv node)
                                                 (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") operator (ascii->bytes their-id)))
                                                 (random-aux)))
@@ -3600,8 +3682,9 @@
                                              (record-id-hex own)))
                  (blob-sig (schnorr:schnorr-sign (node-priv node) (tagged-hash "deposits/quorum-member-response/v1" blob) (random-aux))))
             ;; Record the membership on OUR ledger.
-            (append-operation node own
-                              (list :type :quorum-join :operator-id operator :ledger-id their-id :membership-expires until))
+            (when (eq verdict :write)
+              (append-operation node own
+                                (list :type :quorum-join :operator-id operator :ledger-id their-id :membership-expires until)))
             (respond node event t
                      :result (w:json-object "status" "CONSENT_GRANTED" "consent_signature" (bytes->hex consent)
                                             "membership_expires" until "member_ledger_id" (record-id-hex own)
