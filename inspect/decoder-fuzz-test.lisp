@@ -81,3 +81,12 @@
       (check "in well under a second each hundred" (< (/ (- (get-internal-run-time) start) internal-time-units-per-second) 2)))
     (setf (up:cosig-member-ledger-hash (first (last (up:update-cosignatures u)))) (u:sha256 (hx "06")))
     (check "and one altered is found out" (not (up:verify-cosignatures u)))))
+
+(with-gate ("which bytes are an operation, and which an update: the shared record_forms vector")
+  (let ((cases (gethash "cases" (json-simple:parse (uiop:read-file-string (vector-path "record_forms.json"))))))
+    (check "every case is here" (>= (length cases) 59))
+    (loop for c across cases for b = (hx (gethash "hex" c))
+          do (check-equal (format nil "~a: ~a" (gethash "what" c) (gethash "name" c))
+                          (handler-case (progn (if (string= (gethash "what" c) "operation") (op:decode-operation b) (up:decode-update b)) t)
+                            (error () nil))
+                          (and (gethash "reads" c) t)))))

@@ -47,11 +47,11 @@
      (:ledger-hash 42 :bytes32) (:quorum-members 6 :pubkeys) (:collateral-amount 88 :u64)
      (:quorum-member-ledger-ids 276 :ledger-ids :optional) (:protocol-version 286 :string :optional)
      (:exit-cutoff-height 278 :u32 :optional) (:exit-outputs 280 :exit-outputs :optional)
-     (:splice-in-outpoint 282 :bytes :optional) (:splice-in-amount 284 :u64 :optional)
+     (:splice-in-outpoint 282 :outpoint :optional) (:splice-in-amount 284 :u64 :optional)
      (:reference-feerate 292 :u32 :optional) (:dormancy-outputs 336 :exit-outputs :optional)
      (:migration-manifest 316 :manifest :optional) (:migration-receiver 288 :pubkey :optional)
      (:migration-vout 290 :u32 :optional) (:consumed-notice 344 :bytes32 :optional)
-     (:rotation-rungs 358 :bytes :optional)
+     (:rotation-rungs 358 :txids :optional)
      ;; DEP-05 §Operation expiry window: odd, so a node that does not know it skips it
      (:max-op-expiry-blocks 375 :u32 :optional))
     (20 :deposit-open
@@ -205,8 +205,10 @@
 (defun decode-witness (bytes)
   (multiple-value-bind (n pos) (tlv:read-bigsize bytes 0)
     (let ((stack '()))
+      (when (> n 1000) (error 'op-error :detail "a witness of more than 1,000 elements"))
       (dotimes (i n)
         (multiple-value-bind (len p) (tlv:read-bigsize bytes pos)
+          (when (> len 520) (error 'op-error :detail "a witness element of more than 520 bytes"))
           (when (> (+ p len) (length bytes)) (error 'op-error :detail "truncated witness"))
           (push (subseq bytes p (+ p len)) stack)
           (setf pos (+ p len))))
@@ -219,9 +221,9 @@
 
 (defun decode-fees (bytes)
   (let ((a (tlv:decode bytes)))
-    (make-fees :annualized-msats (be->int (tlv:field a 0))
-               :annualized-bps (be->int (tlv:field a 2))
-               :frequency-blocks (be->int (tlv:field a 4)))))
+    (make-fees :annualized-msats (%int (tlv:field a 0) 8 "fees")
+               :annualized-bps (%int (tlv:field a 2) 2 "fees")
+               :frequency-blocks (%int (tlv:field a 4) 4 "fees"))))
 
 (defun encode-fees (f)
   (tlv:encode `((0 . ,(int->be (fees-annualized-msats f) 8))
@@ -230,23 +232,16 @@
 
 (defun decode-transfer-fees (bytes)
   (let ((a (tlv:decode bytes)))
-    (make-transfer-fees :fixed-msats (be->int (tlv:field a 0)) :rate-bps (be->int (tlv:field a 2)))))
+    (make-transfer-fees :fixed-msats (%int (tlv:field a 0) 8 "transfer fees") :rate-bps (%int (tlv:field a 2) 2 "transfer fees"))))
 
 (defun encode-transfer-fees (f)
   (tlv:encode `((0 . ,(int->be (transfer-fees-fixed-msats f) 8))
                 (2 . ,(int->be (transfer-fees-rate-bps f) 2)))))
 
-(defvar *points* (make-hash-table :test #'equalp :synchronized t) "Keys found to be points, remembered.")
-
 (defun %point (bytes name)
-  "BYTES, a compressed key: 02 or 03 and the x of a point.  deposits-rust reads no other, so an
-   operation that names one does not decode (it stood in a quorum here that the other never saw)."
-  (%fixed bytes 33 name)
-  (unless (gethash bytes *points*)
-    (unless (and (<= 2 (aref bytes 0) 3) (ignore-errors (secp256k1-fast.schnorr:lift-x (be->int bytes :start 1))))
-      (error 'op-error :detail (format nil "~a: not a public key" name)))
-    (when (> (hash-table-count *points*) 100000) (clrhash *points*))
-    (setf (gethash bytes *points*) t))
+  "BYTES, a compressed key.  deposits-rust reads no other, so an operation that names one does not
+   decode (it stood in a quorum here that the other never saw)."
+  (unless (up:compressed-point-p (%fixed bytes 33 name)) (error 'op-error :detail (format nil "~a: not a public key" name)))
   bytes)
 
 (defun decode-pubkeys (bytes)
@@ -265,6 +260,12 @@
 
 (defun encode-ledger-ids (ids)
   (apply #'cat (loop for id in ids collect (cat (octets (length id)) (ascii->bytes id)))))
+
+(defun decode-txids (bytes name)
+  "BYTES, txids back to back, at least one."
+  (unless (and (plusp (length bytes)) (zerop (mod (length bytes) 32)))
+    (error 'op-error :detail (format nil "~a: not a list of 32-byte txids" name)))
+  bytes)
 
 (defun decode-exit-outputs (bytes)
   "DEP-02 type 280: repeated deposit_id(16) || amount_msats(8) || vout(4), as ((id amount vout) ...)."
@@ -360,6 +361,7 @@
     (:string (bytes->ascii bytes))
     (:witness (decode-witness bytes)) (:fees (decode-fees bytes)) (:transfer-fees (decode-transfer-fees bytes))
     (:pubkeys (decode-pubkeys bytes)) (:ledger-ids (decode-ledger-ids bytes))
+    (:outpoint (%fixed bytes 36 name)) (:txids (decode-txids bytes name))
     (:exit-outputs (decode-exit-outputs bytes)) (:manifest (decode-manifest bytes))))
 
 (defun encode-kind (kind value)
@@ -367,7 +369,7 @@
     (:batch-ops (encode-batch-ops value))
     (:u8 (int->be value 1)) (:u16 (int->be value 2)) (:u32 (int->be value 4)) (:u64 (int->be value 8))
     (:bool (octets (if value 1 0)))
-    ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id) value)
+    ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id :outpoint :txids) value)
     (:string (ascii->bytes value))
     (:witness (encode-witness value)) (:fees (encode-fees value)) (:transfer-fees (encode-transfer-fees value))
     (:pubkeys (apply #'cat value)) (:ledger-ids (encode-ledger-ids value))
@@ -397,6 +399,10 @@
           (loop for (b l) in '((223 225) (227 229))
                 when (and (member b known) (not (eq (null (tlv:field a b)) (null (tlv:field a l)))))
                   do (error 'op-error :detail (format nil "~a: half-present balance commitment (tags ~a/~a)" (second entry) b l)))
+          ;; A DisputeArmed's replacement collateral (txid, vout, amount) is whole or absent.
+          (when (eq (second entry) :dispute-armed)
+            (let ((n (count-if (lambda (tag) (tlv:field a tag)) '(280 282 284))))
+              (unless (member n '(0 3)) (error 'op-error :detail "DISPUTE-ARMED: part of a replacement collateral"))))
           ;; Unknown odd tags are permitted (forward compatibility); unknown even tags are not.
           (dolist (rec a)
             (unless (member (car rec) known)

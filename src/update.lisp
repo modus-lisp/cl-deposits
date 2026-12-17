@@ -39,7 +39,7 @@
            #:decode-update #:encode-update #:sorted-cosignatures
            #:content-hash #:chain-hash #:header-violation
            #:cosign-digest #:operator-digest
-           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:+max-cosignatures+ #:verify-cosignatures #:authentic-p
+           #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:+max-cosignatures+ #:compressed-point-p #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
            #:+cosign-tag+ #:+operator-tag+ #:encode-cosignatures-for-test))
 (in-package #:cl-deposits.update)
@@ -104,9 +104,17 @@ when checking a disclosed PTLC secret against its point)."
     (error 'tlv:tlv-error :detail (format nil "~a must be ~a bytes" what len)))
   bytes)
 
+(defvar *points* (make-hash-table :test #'equalp :synchronized t) "Keys found to be points, remembered.")
+
+(defun compressed-point-p (bytes33)
+  "BYTES33 is a compressed public key: 02 or 03 and the x of a point of the curve."
+  (or (gethash bytes33 *points*)
+      (when (and (<= 2 (aref bytes33 0) 3) (ignore-errors (secp:lift-x (be->int bytes33 :start 1))))
+        (when (> (hash-table-count *points*) 100000) (clrhash *points*))
+        (setf (gethash bytes33 *points*) t))))
+
 (defun %key (bytes33)
-  "A compressed key starts with 02 or 03 (that its x is on the curve, its signature shows)."
-  (unless (<= 2 (aref bytes33 0) 3) (error 'tlv:tlv-error :detail "not a compressed public key"))
+  (unless (compressed-point-p bytes33) (error 'tlv:tlv-error :detail "not a public key"))
   bytes33)
 
 (defun decode-cosignatures (bytes)
@@ -144,6 +152,9 @@ when checking a disclosed PTLC secret against its point)."
          (hash (funcall f +t-block-hash+)))
     (dolist (tag +t-retired+)
       (when (funcall f tag) (error 'tlv:tlv-error :detail (format nil "retired single-cosignature tag ~a" tag))))
+    ;; Nobody signs an unknown record: an odd one is skipped, an even one refused (DEP-02).
+    (loop for (tag) in a when (and (evenp tag) (> tag +t-cosignatures+))
+          do (error 'tlv:tlv-error :detail (format nil "unknown even tag ~a" tag)))
     (when (and height (zerop (be->int (%expect height 4 "block_height"))))
       (error 'tlv:tlv-error :detail "explicit zero block_height"))
     (when (and hash (zero-bytes-p (%expect hash 32 "block_hash")))
