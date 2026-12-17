@@ -2877,6 +2877,21 @@
             (let ((l (cons update side))) (if (> (length l) *side-fork-limit*) (subseq l 0 *side-fork-limit*) l)))
       (save-side-forks node))))
 
+(defun refused-key (id signer) (format nil "~a:refused" (side-key id signer)))
+
+(defun note-refused (node fork update)
+  "A member's own FORK does not take UPDATE (dated below what it follows, say), but a judge reads whatever its
+   member signed, and so do deposits-rust's builders and voters: kept apart, for DISPUTE-UPDATES-HELD."
+  (when (and (record-fork-p fork) (equalp (up:update-operator-id update) (record-fork-operator fork)) (authentic-memo-p update)
+             (member (ignore-errors (op:update-type update)) '(:dispute-enter :dispute-armed :dispute-yield :dispute-acquire)))
+    (hold-aside node (refused-key (record-fork-of fork) (record-fork-operator fork)) update)))
+
+(defun held-aside (node id-hex)
+  "All that members signed of ID-HEX's dispute which is on no fork we hold: on another of theirs, or refused."
+  (let ((prefix (format nil "~a:fork:" id-hex)) (table (node-side-forks node)))
+    (sb-ext:with-locked-hash-table (table)
+      (loop for k being the hash-keys of table using (hash-value us) when (eql 0 (search prefix k)) append us))))
+
 (defun fork-own-pool (fork signer)
   "FORK's own updates by SIGNER past its fork point: the history is newest first, and past the
    fork point every update is the disputant's."
@@ -2958,7 +2973,7 @@
 (defun accept-update (node rec update)
   "Validate an operator's update against our replica and apply it, one writer at a time."
   (sb-thread:with-recursive-lock ((record-apply-lock rec))
-    (let ((r (%accept-update node rec update)))
+    (let ((r (handler-bind ((error (lambda (e) (declare (ignore e)) (note-refused node rec update)))) (%accept-update node rec update))))
       (when (eq r :applied) (apply-early node rec))
       r)))
 
@@ -8311,6 +8326,9 @@
    point, so it cannot win (also by an entry appended to it that names that fork point).  Once we hold the chain up to there, enter again from it on the grounds
    we entered on, and arm.  The new fork, or NIL."
   (let ((r (entry-outrun node (record-id-hex rec))))
+    ;; the time we are given to do it counts from now, and not from the first proposal: none is made before
+    ;; the arm window has closed, and the others would wait for us through a second one
+    (when r (outrun-hold node (record-id-hex rec) r))
     (when (and r (> (reading-seq r) (fork-starts-at fork)))
       (let ((*entering-again* t) (held (and (<= (reading-seq r) (lg:ledger-sequence (record-ledger rec))) (record-update-at rec (reading-seq r)))))
         (if (not (and held (equalp (up:chain-hash held) (reading-hash r))))
@@ -11111,12 +11129,14 @@
   "Every update we hold of ID-HEX, its chain and each fork's own, its custody settled on our chain view as
    a judge's is (SETTLED-UPDATES): a member that signs an acquisition whose claim never landed, and a
    QuorumBegin past it, took the ledger in every other member's reading, and none of them could confiscate.
-   With what a member signed on its other forks (NODE-SIDE-FORKS), as a judge reads them all: without, a
+   With what a member signed beside the fork we hold (HELD-ASIDE), as a judge reads it all: without, a
    later entry dated ahead of the chain hid the one that counts, and its arm."
   (settled-updates (append (record-history (find-record node id-hex))
-                           (loop for f in (forks-of node id-hex)
-                                 append (fork-own-segment f)
-                                 append (gethash (side-key id-hex (record-fork-operator f)) (node-side-forks node))))
+                           (let* ((own (loop for f in (forks-of node id-hex) append (fork-own-segment f))) (aside (held-aside node id-hex)))
+                             ;; What was refused once (a gap, since filled) may be on the fork by now.  Two members' entries may
+                             ;; have one content hash: it is not of who signed.
+                             (flet ((id (u) (cons (up:update-operator-id u) (up:content-hash u))))
+                               (append own (and aside (set-difference (remove-duplicates aside :key #'id :test #'equalp) own :key #'id :test #'equalp))))))
                    (acquire-judge node)))
 
 (defvar *named-views* (make-hash-table :test #'equalp :synchronized t)

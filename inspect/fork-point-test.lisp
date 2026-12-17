@@ -69,6 +69,8 @@
           (check "the others are not left behind" (notany (lambda (m) (nd::entry-outrun m id)) (list b c)))
           (check "d is" (nd::entry-outrun d id))
           (check "d enters again" (nd::enter-again d (fp-base d id) old))
+          (check-equal "and the others wait for it from now on, not from the first proposal, after the arm window"
+                       (loop for v being the hash-values of (nd::node-outrun d) collect (cdr (first v))) (list *height*))
           (fp-arm d id))
         (check-equal "at the tip, owing all that was cosigned" (fp-would-win d id) (list tip 8000))
         (dolist (m ms)
@@ -87,7 +89,10 @@
           (check-equal "its entry names the tip, its fork starts low" (list (nd::dispute-fork-point-of old) (nd::fork-starts-at old)) (list tip low))
           (nd::enter-again d (fp-base d id) old)
           (check "a fork of its own from there" (not (eq (fp-fork d id) old)))
-          (check-equal "which starts at the tip" (nd::fork-starts-at (fp-fork d id)) tip))
+          (check-equal "which starts at the tip" (nd::fork-starts-at (fp-fork d id)) tip)
+          (check-equal "it noted once that it was left behind, when it saw it"
+                       (loop for v being the hash-values of (nd::node-outrun d) collect (mapcar #'cdr v)) (list (list *height*)))
+          (check "and, entered again, it waits for nothing" (null (nd::outrun-hold d id (nth-value 1 (nd::dispute-in-force d id))))))
         (fp-arm d id)
         (dolist (m ms)
           (check-equal "and all three may win" (length (nd::armers-of (nd::dispute-in-force m id) id)) 3))))))

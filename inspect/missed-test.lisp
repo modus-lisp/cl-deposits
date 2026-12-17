@@ -261,12 +261,25 @@
         (dolist (n (list m o c)) (check "the dispute is read whole" (nd:read-dispute n id)))
         (flet ((fork (closes) (nd::reading-seq (first (nd::dispute-readings (nd::judged-updates (nd::ledger-updates-from-relays o id)) :closes closes)))))
           (check-equal "the judge's own reading moves with the height" (list (fork (1- last)) (fork last)) (list (up:update-seq tip) (up:update-seq change))))
+        ;; what is sent once one signature is enough was built before, over arms that lay below the tip then
+        (loop repeat 3 do (dolist (n (list o m)) (nd:drive-disputes n)))
+        (let* ((ready (gethash (cons (nd:node-pubkey o) id) nd::*prepared-confiscations*))
+               (arms (and ready (loop for u in (nd::judged-updates (nd::ledger-updates-from-relays o id)) when (eq (op:update-type u) :dispute-armed) collect (up:update-block-height u)))))
+          (check "a spend is ready one block ahead" ready)
+          (check-equal "over the three" (and ready (length (lot:lottery-participants (third ready)))) 3)
+          (check "each arm below the tip it was built at" (every (lambda (h) (< h last)) arms)))
+        (mine w 1)
+        ;; The chain is there.  An entry dated below the change it follows is refused by our replica; a judge and
+        ;; deposits-rust's builders and voters count it, so ours do: else they start from different fork points.
+        (dolist (n (list m o))
+          (check-equal (format nil "entry dated ~:[as signed~;as the change~]: we start where a judge does" as-the-change)
+                       (nd::reading-seq (nth-value 1 (nd::dispute-in-force n id))) (up:update-seq change)))
         (loop repeat 3 do (dolist (n (list o m)) (nd:drive-disputes n)))
         (mine w 1)
         (let ((tx (loop for n in (list o m) thereis (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations n)))))))
-          (check "built at + 719 it confirms at + 720" (and tx (= *height* last)))
+          (check "it is sent at + 720" (and tx (= *height* (1+ last))))
           (when tx
-            (check-equal "by its majority" (btx:tx-locktime tx) 0)
+            (check-equal "by one signature" (btx:tx-locktime tx) last)
             (check "and a judge excuses it" (eq t (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) id tx :spend-height *height*))))))))))
 
 ;;; The limit on one member's events counts what that key published, not who signed the update inside.
