@@ -3,7 +3,9 @@
 ;;;; gate: it runs only with RELAY (a directory with a file of events per ledger, and needs.txt: each disputed
 ;;;; ledger and those its proofs rest on) and TXS ("block height hash" and "height txid hex" lines), as
 ;;;; gates-next/drivers/recorded-verdicts.sh prepares them; ONLY=prefix,prefix of ledger ids; PART=i/n, every
-;;;; n-th ledger from the i-th.  Prints what deposits-rust's recorded_spends.rs does: a spend that was
+;;;; n-th ledger from the i-th.  The judge holds no replica, and gets the newest 500 events a filter matches,
+;;;; as real relays give them: with all at once, two implementations that accused honest signers of six of ten
+;;;; confiscations passed (2026-12-17, docs/ADVERSARIAL.md "A judge that stopped reading").  Prints what deposits-rust's recorded_spends.rs does: a spend that was
 ;;;; excused and is not any more is an honest signer convicted.  Run after harness.lisp.
 (in-package #:cl-deposits.test)
 
@@ -11,6 +13,11 @@
 (defvar *spent* (make-hash-table :test #'equalp) "(txid vout) -> (tx . height)")
 (defvar *block-at* (make-hash-table) "height -> hash, internal order")
 (defvar *at-block* (make-hash-table :test #'equalp))
+
+(defclass page-bus (bus:mock-bus) () (:documentation "Gives a filter its newest 500 events at most, whatever it asks for."))
+(defmethod bus:bus-fetch ((b page-bus) filter)
+  (let ((all (stable-sort (copy-list (call-next-method)) #'< :key #'cl-nostr.event:event-created-at)))
+    (last all (min 500 (or (cl-nostr.filter::filter-limit filter) 500)))))
 
 (defun recorded-chain (path)
   "Read PATH; the tip's height."
@@ -74,14 +81,16 @@
                       (spends (sort (remove-duplicates (loop for v in vaults for s = (gethash v *spent*) when s collect s) :test #'eq)
                                     (lambda (a b) (or (< (cdr a) (cdr b)) (and (= (cdr a) (cdr b)) (string< (u:bytes->hex (reverse (btx:tx-txid (car a)))) (u:bytes->hex (reverse (btx:tx-txid (car b)))))))))))
                  (incf n)
+                 (change-class (nd::node-bus node) 'page-bus)
                  (loop for (tx . h) in spends
                        do (flet ((verdict ()
                                    (handler-case (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p node id tx :spend-height h)
                                                    (cond (ok "excused") (unknown "no verdict") (t "no confiscation")))
                                      (error (e) (format t "~&ERROR ~a ~a~%" (subseq id 0 16) (substitute #\Space #\Newline (princ-to-string e))) "no confiscation"))))
                             (let ((said (verdict)))
-                              ;; no verdict while the outcomes of unjudged grounds are being tried: ask again after
-                              (loop repeat 3 while (string= said "no verdict")
+                              ;; no verdict while the outcomes of unjudged grounds are being tried, or a long ledger is not
+                              ;; read to its fork point: ask again after
+                              (loop repeat 40 while (string= said "no verdict")
                                     do (loop while nd::*outcome-jobs* do (sleep 0.1))
                                        (clrhash nd::*rebuilt-misses*)
                                        (setf said (verdict)))

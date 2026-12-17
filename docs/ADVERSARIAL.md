@@ -962,6 +962,7 @@ failed for the same reason as merge9's.
 | Deeper invalid sibling branches for a live ledger | have (2026-12) | `check-invalid-branch.sh` (`invalid-branch`), `redteam/invalid-branch.lisp`: 20 stranger-signed branches, 12 deep, each opening with a DepositOpen of an open deposit, plus one forged under the operator's key; ref7 restarted so it reimports past them. cl takes none (operator signature + cosign threshold per update). Rust's reimport walk (`best_chain_from_genesis`) linked by previous_hash alone and excluded at most 16 failing updates (`REIMPORT_MAX_EXCLUSIONS`), so 17+ branches exhausted it every cycle. Fixed in Rust: signature-failing updates are dropped before the walk, and a child must share its parent's operator unless it is a DisputeEnter. **Residual**: a stranger's own DisputeEnter + DisputeAcquire branch is still linked (the walk prefers acquire branches); whether its author is a member is not checked there |
 | **Large events hide an honest signer's challenge answer, and it is accused of theft** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | 32 answers of a stranger's, or the thief's own flood, outlast the time a read has. deposits-rust asked for everyone's answers in one request and took what came in 10 s for all there is. Here the strangers' were read first and a cut read of a member's was passed over: the watch pass then accused; a judge of someone else's proof reached no verdict, so a stranger could hold off every one. Now each party's are read by themselves and to the end, or there is no verdict; a party's own flood is its own loss |
 | **32 answers by anybody leave a judge without a replica with no verdict on a theft, for good** | **fixed, both; found 2026-12-17 on regtest's recorded spend 3f0e3cf8 (its ground rests on b19e890e, 412 answers); vector `answer_parties.json`, gate `confiscation-vote`** | Our own fix of the row above made it: whom a judge asks for by name was read from its replica of the spent ledger only. A judge with none (a member of the thief's other ledgers, or one that judges a proof another entry rests on) knew nobody, and then more answers than the 32 it reads of everyone are "cannot tell". The thief, or anyone, can publish 32. Who sat on the ledger is read from the chain the relays give as well. deposits-rust had the same read in its proof path; it mostly fetches the spent ledger first, so its recorded run did not show it (read, not run) |
+| **A judge takes the part of a ledger it has read for all of it, and honest signers are accused** | **fixed, both (`short-reads-node`); a condition for the release; found 2026-12-17 by reading regtest's record 500 events at a time; DEP-06 "A judge reads the ledger below the dispute to the end", vector `judge_lacks.json`, gate `short-read-node`, deposits-rust `judge_read_tests`** | See "A judge that stopped reading", below |
 | An update of ours hidden the same way, and we sign another at its sequence | **fixed, both (gate, tests)** | Before a yield both nodes ask the relays what we signed there, and took a cut read for "nothing there"; so did deposits-rust's ten recovery commands that sign, which ask the first configured relay alone |
 | **An honest signer's own answers bury the one that matters** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | A judge read the newest 64 answers of each signer, about whatever spend. A stranger challenges it over 70 old spends (deposits-rust answers each once), or over one 65 times (here every repeat was answered): an event each. An answer now carries its spend in a tag `x`, a judge reads those to its spend apart, and a repeat with nothing new to say is answered once an hour here |
 | A stranger publishes a signer's own old updates as "answers" | **fixed, both (gate, test)** | What was kept was counted by who signed the updates, so these pushed the signer's real answer out of the bound. Counted by who published them now. On the old cl code the order a judge read in saved it, but not one that heard them live. Vector `challenge_answer_tags.json`: a tag missing, wrong, and on an answer in parts |
@@ -974,6 +975,45 @@ failed for the same reason as merge9's.
 | Relay spam / DoS (flood of valid-looking events) | idea | |
 | Eclipsing one node's bitcoind (feed it a stale or forked chain) | idea | |
 | Differential fuzzing of encodings between cl and Rust (TLVs, descriptors, commitments) | idea | Every cross-impl divergence so far was found by hand or by a soak |
+
+### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
+
+A confiscation is judged by rebuilding it from the ledger's whole chain up to the fork point. A real relay gives its
+newest few hundred events and no more; both judges asked again for older ones, and stopped after some pages that held
+only copies (a node that heals publishes updates again), or at a limit on pages. What was missing then did not
+rebuild, and that was "no confiscation". Only a judge without a replica of the ledger is wrong: a member of another
+ledger its signer operates, which then disputes that one.
+
+**On regtest's record,** the 14 ledgers longest to read, 55 spends of their vaults, a relay that gives 500 at a time,
+a judge without a replica (run: deposits-rust `recorded_spends`, here `inspect/recorded-spends.lisp` with such a bus):
+
+| What each spend is | Batch 2 (cl a94e847, Rust 878bc67), the same in both | `short-reads-node`, the same in both |
+|---|---|---|
+| an honest confiscation (10) | 6 "no confiscation", 4 no verdict, **0 excused** | 10 excused |
+| none (45) | 25 "no confiscation", 20 no verdict | 45 "no confiscation" |
+
+**On a live node** (deposits-rust, in process; `a_member_disputes_no_honest_signers_ledger`): a member of a ledger that
+one of the signers operates, the confiscated ledger 300 updates longer than it need be and its last updates published
+3,000 times again, a proof that the challenge of the confiscation lapsed. Batch 2's node found the proof good and
+entered a dispute on the honest signer's ledger. Now it refuses the proof; of a theft it still enters.
+
+**What the judge reads now:** the dispute's operations first, then the ledger's chain by sequence, 200 at a time, its
+custodians by name before anybody else, then what lies between a disputant's entry and its arm. 30 seconds a call,
+and the next call goes on from there. It says which sequence it lacks. Run in both, one test for each end: pages of
+copies, a read cut or never answered, refused or failed, no relay, the limit on a call, an update the relay lost,
+strangers' updates at every sequence, thousands at one, and entries that name a sequence that is not there. Two
+faults of this reader itself the record showed: a disputant seats members on its fork before it arms, which a read by
+operation misses (3 honest spends refused), and a member may have entered on a fork the ledger did not follow.
+
+**Open, for a ruling:** a member of the thief's quorum can name a sequence that does not exist, or the operator can
+sign an update far past the end. A judge *without* a replica then never has a verdict on the theft, as it cannot tell
+that from an update the relay lost. One *with* a replica still has where a member names a number, not where the
+operator leaves a hole past the judge's own tip. We have it so because the other way an honest signer is accused where a relay lost one update.
+
+**Also short, and fixed with it (both, tests):** a lottery reveal, the proof of an uncredited payment and the ledgers an
+operator advertises were read once and could be hidden by a flood; a reveal goes out under the operator's key now, the
+name it is asked for by. **Known and left:** a member that floods under its own name loses its own arm, and nobody
+else's; `relay-tip-seq` does not notice a cut read of the newest (read, not run).
 
 ## Trust-model attacks (DEP-21 and beyond)
 

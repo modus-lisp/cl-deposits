@@ -42,6 +42,7 @@
    again, after one that did not finish.  A page of 500 events of a megabyte each never does, and whoever published them kept a quorum from
    confiscating.  Small first, since a relay goes on sending a page we gave up on.")
 (defparameter *largest-page* 500)
+(defvar *page-to-start* nil "Asked for first instead of *FIRST-PAGE*, by who has just had pages of that relay quickly.")
 (defparameter *least-cap* 100 "No relay gives fewer than this of what it has.")
 
 (defun worse-read (a b) "The worse of two ends of READ-PAGES."
@@ -61,7 +62,7 @@
       (unless end (return nil)))))
 
 (defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes unchecked)
-  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0))
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page (or *page-to-start* *first-page*)) (ceiling *largest-page*) (growing nil) (bytes 0))
     (loop repeat pages
           do (let ((asked page) (start (get-internal-real-time)))
                (multiple-value-bind (events cut)
@@ -217,7 +218,7 @@
 (defun updates-for-judge (node id-hex &key (budget *judge-budget*))
   "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no
    verdict (a match still excuses), and the next call reads on."
-  (let* ((whole t) (start (get-internal-real-time)) (read (make-hash-table)) (based (make-hash-table)) (nothing-from nil) (key (cons (node-pubkey-hex node) id-hex))
+  (let* ((whole t) (start (get-internal-real-time)) (read (make-hash-table)) (based (make-hash-table)) (nothing-from nil) (quick nil) (key (cons (node-pubkey-hex node) id-hex))
          (kept (gethash key *judge-chains*)) (gaps (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
          (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
     (when kept (maphash (lambda (k at) (when (< (- start at) (* *gap-read* internal-time-units-per-second)) (setf (gethash k gaps) at))) (third kept)))
@@ -254,7 +255,11 @@
              (chain (wanted last custodians)
                (loop while wanted
                      for some = (loop repeat *judge-window* while wanted collect (pop wanted))
-                     do (multiple-value-bind (got ok) (window some custodians)
+                     do (multiple-value-bind (got ok)
+                            ;; a relay whose windows come fast is asked for whole pages from the start
+                            (let ((*page-to-start* (and quick (< quick 2) *largest-page*)) (from (get-internal-real-time)))
+                              (multiple-value-prog1 (window some custodians)
+                                (setf quick (/ (- (get-internal-real-time) from) internal-time-units-per-second))))
                           (take got)
                           ;; after one window at the least, or a slow relay would have us start over for good
                           (when (or (not ok) (late)) (return nil))
