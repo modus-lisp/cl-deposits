@@ -81,6 +81,10 @@
         (let* ((tx (first e)) (outs (coerce (btx:tx-outputs tx) 'list))
                (bad (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
                                                           :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
-          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil)))))))
+          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil))
+          ;; nor do nine entries of one member hide it: one of them counts, and few outcomes differ
+          (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (car (last (w-nodes w)))) :past past))
+          (clrhash nd::*rebuilt-misses*)
+          (check-equal "nor do nine entries hide it" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 54) id bad :spend-height (second e))) '(nil nil)))))))
 
 (report)

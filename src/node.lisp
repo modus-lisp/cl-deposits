@@ -9525,30 +9525,50 @@
 (defparameter *rebuilt-miss-seconds* 60
   "A rebuild that missed is not tried again (nor the ledger fetched from the relay again) for this long.")
 
-(defparameter *max-supposed-entries* 8 "At most this many entries nobody here can judge are tried both ways (REBUILD-VERDICT).")
-
 (defun unjudged-entries (view id-hex)
-  "The chain hashes of the members' DisputeEnters VIEW counts whose grounds cannot be judged yet."
+  "The members' DisputeEnters VIEW counts whose grounds cannot be judged yet, ((chain-hash punitive-p
+   accused-keys) ...)."
   (when (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :grounded-arms)
     (remove-duplicates (loop for v in (remove nil (list view (counted-view view)))
                              append (loop for f in (member-forks v id-hex)
-                                          for u = (dispute-enter-of v id-hex f)
-                                          when (and u (eq (arm-grounds v id-hex f) :unknown)) collect (up:chain-hash u)))
-                       :test #'equalp)))
+                                          for (u o) = (multiple-value-list (dispute-enter-of v id-hex f))
+                                          when (and u (eq (arm-grounds v id-hex f) :unknown))
+                                            collect (list (up:chain-hash u) (not (expiry-reason-p (op:field o :reason)))
+                                                          (fr:proof-accused-keys (fr:json->broadcast (w:parse-json (op:field o :fraud-proof)))))))
+                       :key #'first :test #'equalp)))
+
+(defun supposed-outcomes (entries members barred)
+  "What ENTRIES (UNJUDGED-ENTRIES) can come to, as lists of (chain-hash . verdict), one for each outcome
+   that differs: the shape, and which of MEMBERS (x-only) they accuse.  Never one per way of judging
+   them, which grows with the entries signed: at most 2 x 2^members, 256 for the largest quorum.  In
+   each, every entry that adds nothing to the outcome is good, so every arm that can count does.  One
+   that accuses a key of BARRED (whom the lottery draws among) is bad in all.  Pure."
+  (let* ((mask (lambda (e) (loop for m in members for i from 0 when (member m (third e) :test #'equalp) sum (ash 1 i))))
+         (open (loop for e in entries unless (intersection barred (third e) :test #'equalp) collect (list (first e) (if (second e) 1 0) (funcall mask e))))
+         (outcomes (list (cons 0 0))))
+    (loop for (nil p a) in open
+          do (dolist (o outcomes) (pushnew (cons (logior p (car o)) (logior a (cdr o))) outcomes :test #'equal)))
+    (setf outcomes (sort outcomes (lambda (x y) (or (< (car x) (car y)) (and (= (car x) (car y)) (< (cdr x) (cdr y)))))))
+    (loop for (shape . accused) in outcomes
+          collect (loop for (key) in entries for e = (find key open :key #'first :test #'equalp)
+                        collect (cons key (if (and e (<= (second e) shape) (zerop (logandc2 (third e) accused))) :grounded :ungrounded))))))
 
 (defun rebuild-verdict (view id-hex tx &key manifest)
   "REBUILD-MATCHES-P, or :UNKNOWN when it turns on grounds we cannot judge yet: TX is the confiscation
    if they turn out one way and not the other (DEP-03 §Grounded arms: a judge of a confiscation then
    reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
-   entry keeps a theft from being proven."
+   number of entries keeps a theft from being proven."
   (or (and (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)) t)   ; it returns the rung
-      (let* ((entries (ignore-errors (unjudged-entries view id-hex))) (n (length entries)))
-        (cond ((zerop n) nil)
-              ((> n *max-supposed-entries*) :unknown)
-              ((loop for mask from 0 below (ash 1 n)
-                     thereis (let ((*supposed-grounds* (loop for e in entries for i from 0 collect (cons e (if (logbitp i mask) :grounded :ungrounded)))))
-                               (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest))))
-               :unknown)))))
+      (let ((entries (ignore-errors (unjudged-entries view id-hex))))
+        (when entries
+          (let* ((strict (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :strict-lottery))
+                 (members (and strict (mapcar #'up:x-only (disputed-members view id-hex))))
+                 (armers (and strict (mapcar (lambda (a) (up:x-only (first a))) (or manifest (armers-of view id-hex))))))
+            (when (loop for barred in (remove-duplicates (if manifest (list armers) (list '() (set-difference armers members :test #'equalp))) :test #'equal)
+                        thereis (loop for outcome in (supposed-outcomes entries members barred)
+                                      thereis (let ((*supposed-grounds* outcome))
+                                                (ignore-errors (rebuild-matches-p view id-hex tx :manifest manifest)))))
+              :unknown))))))
 
 (define-condition ground-not-judged (error) ()
   (:report "no verdict: whether the spend is the confiscation turns on a ground not judged yet"))
