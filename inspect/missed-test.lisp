@@ -177,6 +177,46 @@
           (check-equal "it confiscates over the two" (lottery-size m w) 2)
           (check "and a judge that reads past the flood excuses it" (and tx (let ((*page* nil)) (nd::rebuilt-confiscation-p (w-node w 88888888888888888887) (w-id w) tx :spend-height *height*)))))))))
 
+;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
+;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
+;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
+;;; answers this judge convicts them: docs/ADVERSARIAL.md.
+(with-gate ("missed: a flood that hides the dispute from a judge convicts nobody who answered")
+  (deaf-world "flood-judge"
+    (lambda (w m o)
+      (let* ((id (w-id w)) (ms (rest (w-nodes w))) (flooder (find-if-not (lambda (n) (or (eq n m) (eq n o))) ms)) (now (nd::unix-now)) (nd::*most-of-one* 1200)
+             (stranger (cl-nostr.keys:generate-keypair)))
+        (flet ((junk (key kind i at &rest tags)
+                 (bus:bus-publish (w-bus w) (cl-nostr.event:build-event key kind (format nil "{\"junk\":~a}" i)
+                                                                        :tags (cons (list "d" (subseq id 0 16)) tags) :created-at (+ now at (floor i 600))))))
+          ;; of every type and sequence of the dispute, so that a read by either is full of it
+          (dotimes (i 3000)
+            (apply #'junk (nd::node-keypair flooder) w:+kind-update+ i 10
+                   (append (loop for op in '("54" "55" "56" "57") collect (list "t" op)) (loop for q from 7 to 40 collect (list "n" (princ-to-string q))))))
+          (let ((*page* 500)) (nd:read-dispute m id) (nd:read-dispute o id))
+          (alone-tier w)
+          (let ((*page* 500)) (nd:drive-disputes m) (nd:drive-disputes m))
+          (mine w 1)
+          (let* ((conf (car (find-if (lambda (e) (plusp (or (confs w (btx:tx-txid (car e))) 0))) (gethash id (nd::node-signed-confiscations m)))))
+                 (h *height*) (real (w-block h)) (late (u:sha256 (hx "1a7e")))
+                 (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u)))) (btx:tx-inputs conf)))
+                 (signer (find-if (lambda (n) (member (up:x-only (nd:node-pubkey n)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
+                 (accuser (w:even-y-privkey (tk 77777777777777777771))))
+            (bus:bus-publish (w-bus w) (w:spend-challenge-event (cl-nostr.keys:generate-keypair) id (u:bytes->hex (btx:tx-txid conf)) (u:bytes->hex (rot:anchor-of conf)) ""))
+            (dotimes (i 3000) (junk (if (evenp i) (nd::node-keypair flooder) stranger) w:+kind-challenge-answer+ i 100))
+            (let* ((judge (nd:make-node :priv (tk 88888888888888888886) :bus (w-bus w) :height-fn (lambda () *height*)
+                                        :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
+                                        :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                                        :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout)) :output-in-block (w-output w)))
+                   (u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5")) :seq 7 :prev-hash (u:sha256 (hx "7e")) :block-height 1 :block-hash (u:sha256 (hx "02"))
+                                             :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id) :challenged-txid (btx:tx-txid conf) :challenged-anchor (rot:anchor-of conf)))))
+                   (proof (progn (up:sign-operator u accuser)
+                                 (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) (up:update-seq (nd::record-latest (nd:find-record m id) :quorum-begin)) conf prevouts real :challenge-update u :lapse-block-hash late))))
+              (setf (gethash id (nd::node-ledgers judge)) (nd:find-record (first (w-nodes w)) id))
+              (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+              (check-equal "a judge on a capped relay, the dispute and the answers flooded"
+                           (let ((*page* 500)) (multiple-value-list (nd::vault-spend-proof-verdict judge proof))) (list nil "the spend is answered")))))))))
+
 (with-gate ("missed: a challenge of a confiscation it signed, sent while it was deaf, is answered")
   (deaf-world "challenge"
     (lambda (w m o)
