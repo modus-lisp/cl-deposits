@@ -1,0 +1,183 @@
+;;;; inspect/relay-gaps-test.lisp — an update a relay did not take, or lost, gets there (outbox.lisp,
+;;;; relay-gaps.lisp).  deposits-rust: the tests of outbox.rs and node/heal.rs, case by case.
+(in-package #:cl-deposits.test)
+
+(defun gap-chain (n &key (tag 0) onto)
+  "ONTO (updates, oldest first) and what follows up to N updates.  Nobody's signature is asked for here."
+  (let* ((from (length onto)) (last (car (last onto))) (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (append onto
+            (loop for seq from from below n
+                  do (setf last (up:make-signed-update
+                                 :message (hx (format nil "0001~2,'0x~4,'0x" tag seq)) :seq seq :block-height 100
+                                 :operator-id (up:compressed-pubkey (tk 5)) :ledger-id (u:sha256 (hx "05"))
+                                 :operator-sig (make-array 64 :element-type '(unsigned-byte 8) :initial-element 1)
+                                 :prev-hash (if last (up:chain-hash last) zero) :block-hash (u:sha256 (hx "06"))))
+                  collect last))))
+
+;;; A relay in memory: at most 500 events an answer, the newest first.  An event is (seq content ours).
+(defclass gap-relay (bus:bus)
+  ((events :initform '() :accessor gr-events) (reads :initform 0 :accessor gr-reads)
+   (cut-after :initform nil :accessor gr-cut-after)    ; of its reads, those after this many are cut short
+   (refuses :initform nil :accessor gr-refuses)
+   (loses :initform nil :accessor gr-loses)))          ; says it took an update, and did not keep it
+
+(defun gap-content (u) (u:base64-encode (up:encode-update u)))
+(defun gap-store (relay updates &optional ours)
+  (dolist (u updates) (push (list (up:update-seq u) (gap-content u) ours) (gr-events relay))))
+(defun gap-relay-with (updates &key without)
+  (let ((r (make-instance 'gap-relay)))
+    (gap-store r (remove-if (lambda (u) (member (up:update-seq u) without)) updates))
+    r))
+
+(defmethod bus:bus-held ((bus gap-relay) relay filter)
+  (incf (gr-reads relay))
+  (if (and (gr-cut-after relay) (> (gr-reads relay) (gr-cut-after relay)))
+      (values '() :cut)
+      (let ((seqs (make-hash-table)) (ours (cl-nostr.filter::filter-authors filter)))
+        (dolist (n (cdr (assoc "n" (cl-nostr.filter::filter-tags filter) :test #'equal))) (setf (gethash (parse-integer n) seqs) t))
+        (assert (<= (hash-table-count seqs) nd::*gap-window*))
+        (values (loop for (seq content by-us) in (gr-events relay)
+                      when (and (gethash seq seqs) (or by-us (not ours)))
+                        collect (cl-nostr.event:make-event :content content) into l and count t into n
+                      when (eql n 500) do (return l)
+                      finally (return l))
+                nil))))
+
+(defun gap-copies (relay)
+  "Events more than updates."
+  (let ((seen (make-hash-table :test #'equal)))
+    (dolist (e (gr-events relay)) (setf (gethash (second e) seen) t))
+    (- (length (gr-events relay)) (hash-table-count seen))))
+
+(defun gap-pass (relay updates now known)
+  (let ((v (coerce updates 'vector)))
+    (nd::check-relay relay relay "0011223344556677" (lambda (a b) (and (< b (length v)) (coerce (subseq v a (1+ b)) 'list)))
+                     (1- (length v)) now known "us"
+                     (lambda (u) (cond ((gr-refuses relay) (values nil "blocked"))
+                                       (t (unless (gr-loses relay) (gap-store relay (list u) t)) t))))))
+
+(defparameter *day* 86400)
+(defun seqs (from below) (loop for i from from below below collect i))
+
+(with-gate ("gaps: the two lost updates of ledger D go out once, nothing else does, and nothing is read twice")
+  (let* ((us (gap-chain 1234)) (r (gap-relay-with us :without '(553 558))) (known (nd::make-checked)))
+    (check-equal "sent" (gap-pass r us *day* known) '(:sent (553 558)))
+    (check-equal "checked through" (nd::checked-next known) 1234)
+    (let ((reads (gr-reads r)))
+      (check-equal "nothing new, nothing due" (gap-pass r us (+ *day* 300) known) '())
+      (check-equal "and nothing read" (gr-reads r) reads)
+      (check-equal "they are there" (gap-pass r us (+ *day* 600) known) '())
+      (check-equal "no longer owed" (nd::checked-owed known) '())
+      (check-equal "with one read" (gr-reads r) (1+ reads))
+      (let ((longer (gap-chain 1240 :onto us)))
+        (gap-store r (nthcdr 1235 longer) t)
+        (check-equal "of what is new, the one missing" (gap-pass r longer (+ *day* 900) known) '(:sent (1234)))
+        (check-equal "only the new are asked for" (gr-reads r) (+ reads 3))
+        (check-equal "no copy" (gap-copies r) 0)))))
+
+(with-gate ("gaps: a read that was cut short is no answer")
+  (let ((us (gap-chain 1000)))
+    (dotimes (cut 12)
+      (let ((r (gap-relay-with us :without '(250 999))) (known (nd::make-checked)))
+        (setf (gr-cut-after r) cut)
+        (check-equal (format nil "cut after ~a reads" cut) (gap-pass r us *day* known)
+                     (if (>= cut 4) '(:sent (250) :cut t) '(:cut t)))
+        (setf (gr-cut-after r) nil)
+        (let ((pass (gap-pass r us (1+ *day*) known)))
+          (check "then the rest" (and (member 999 (getf pass :sent)) (not (getf pass :cut)))))
+        (check-equal "all there, once" (list (length (gr-events r)) (gap-copies r)) '(1000 0))))))
+
+(with-gate ("gaps: a full answer is not the whole")
+  (let* ((us (gap-chain 300)) (r (gap-relay-with us :without '(7 120))) (known (nd::make-checked)))
+    ;; what signet's relay holds of ledger D: the oldest updates hundreds of times
+    (dotimes (i 30) (gap-store r (remove 7 (subseq us 0 100) :key #'up:update-seq) t))
+    ;; and a stranger heaps up its own at 120 and 130
+    (dotimes (n 5000) (push (list (+ 120 (* 10 (mod n 2))) (format nil "junk ~a" n) nil) (gr-events r)))
+    (let ((copies (gap-copies r)))
+      ;; 130 is there, under the heap: who published it is not us, so one copy goes out
+      (check-equal "what is not seen goes out" (gap-pass r us *day* known) '(:sent (7 120 130)))
+      (check-equal "one copy" (gap-copies r) (1+ copies))
+      (check "and never again" (loop for n from 1 below 50 always (null (gap-pass r us (+ *day* (* n *day*)) known))))
+      (check-equal "nothing owed" (nd::checked-owed known) '()))))
+
+(with-gate ("gaps: a relay that does not take it is asked less and less often")
+  (let* ((us (gap-chain 3000)) (r (gap-relay-with '())) (known (nd::make-checked)) (most (+ nd::*gap-owed-most* nd::*gap-window*)))
+    (setf (gr-refuses r) t)
+    (check-equal "three refusals are enough" (gap-pass r us *day* known) '(:refused 3 :why "blocked"))
+    (check "so many are noted, no more" (< (1- nd::*gap-owed-most*) (length (nd::checked-owed known)) most))
+    (setf (gr-refuses r) nil (gr-loses r) t known (nd::make-checked))
+    (let ((sent (loop for minute from 0 below (* 3 1440) by 5
+                      for pass = (gap-pass r us (+ *day* (* 60 minute)) known)
+                      do (assert (<= (length (getf pass :sent)) nd::*gap-send-most*))
+                      sum (length (getf pass :sent)))))
+      (check "each: now, after 10 m, 20, 40 ... 6 h" (<= 500 sent (* 17 most)) sent))
+    (setf (gr-loses r) nil)
+    (loop for at from (* 5 *day*) below (* 12 *day*) by 300
+          while (< (length (gr-events r)) 3000) do (gap-pass r us at known))
+    (check-equal "once it keeps them it is whole, with no copy" (list (length (gr-events r)) (gap-copies r)) '(3000 0))))
+
+(with-gate ("gaps: what a relay lets go of it gets back, and another chain is checked from the start")
+  (let* ((us (gap-chain 700)) (r (gap-relay-with us)) (known (nd::make-checked)))
+    (check-equal "whole" (gap-pass r us *day* known) '())
+    (setf (gr-events r) (remove-if (lambda (e) (< (first e) 150)) (gr-events r)))
+    (check-equal "the oldest come back" (loop for n from 1 below 20 append (getf (gap-pass r us (+ *day* (* n 600)) known) :sent)) (seqs 0 150))
+    (check-equal "once" (gap-copies r) 0))
+  ;; a dispute gave us the ledger, from 390 on
+  (let* ((theirs (gap-chain 400)) (ours (gap-chain 500 :tag 9 :onto (subseq theirs 0 390))) (r (gap-relay-with theirs)) (known (nd::make-checked)))
+    (gap-pass r theirs *day* known)
+    (check-equal "ours goes out" (loop for n from 1 to 2 append (getf (gap-pass r ours (+ *day* (* n 300)) known) :sent)) (seqs 390 500))))
+
+(with-gate ("outbox: what is not confirmed is sent again after growing waits, the same event, in order")
+  (let* ((said '()) (b (box:make-outbox :log (lambda (f &rest a) (push (format nil "~?" f a) said))))
+         (e (loop for c in '("a" "b" "c") collect (cl-nostr.event:make-event :id c :content c))))
+    (loop for x in e for seq from 0 do (box:sent b "r" x (cons "l" seq) 0))
+    (box:answered b "r" "a" t "" 0)
+    (box:answered b "r" "b" nil "blocked: for now" 0)
+    (box:answered b "another" "c" t "" 0)
+    (check-equal "when, and what"
+                 (loop for s from 0 below 4000 for due = (box:due b "r" s)
+                       when due collect s and do (assert (equal (mapcar #'cl-nostr.event:event-id due) '("b" "c"))))
+                 '(5 15 35 75 155 315 635 1275 2555))
+    (box:answered b "r" "c" t "duplicate: have it" 4000)
+    (box:forget b "r" (cons "l" 1))
+    (check-equal "what is said of it" (list (length said) (car (last said)))
+                 '(7 "r refused (blocked: for now), it is sent again later: seq 1 of ledger l; 2 updates wait for it"))
+    (check-equal "nothing waits" (list (box:waiting-count b "r") (box:waiting-bytes b "r") (box:due b "r" 1000000)) '(0 0 nil)))
+  (let ((b (box:make-outbox :log (constantly nil))) (big (make-string (* 1024 1024) :initial-element #\x)))
+    (dotimes (i 40) (box:sent b "r" (cl-nostr.event:make-event :id (princ-to-string i) :content big) (cons "l" i) 0))
+    (check "no more than its bytes" (<= (box:waiting-bytes b "r") box:*most-bytes*))
+    (check-equal "the oldest fall out" (mapcar #'cl-nostr.event:event-id (box:due b "r" 10)) (mapcar #'princ-to-string (seqs 24 40)))
+    (dotimes (i (+ 9 box:*most*)) (box:sent b "s" (cl-nostr.event:make-event :id (princ-to-string i) :content "x") (cons "l" i) 0))
+    (check-equal "no more than so many" (box:waiting-count b "s") box:*most*)))
+
+(with-gate ("gaps: a node whose relay lost and refused events for a while makes it whole")
+  (let* ((bus (bus:make-mock-bus)) (hf (constantly 1000)) (dir (format nil "/tmp/cl-deposits-gaps-~a/" (scratch-id)))
+         (boot (lambda () (let ((n (nd:make-node :priv (tk 424242) :bus bus :height-fn hf :data-dir dir))) (nd:load-data-dir n) n)))
+         (n (funcall boot)) (rec (nd:open-ledger n :reserves-id "genesis:gaps")) (id (nd:record-id-hex rec))
+         (others (loop for i from 1 to 12 collect (nd:make-node :priv (tk (+ 700000 i)) :bus bus :height-fn hf)))
+         (count 0)
+         (there (lambda (of) (let ((cs (loop for e in (bus:mock-bus-events bus)
+                                             for u = (and (= (cl-nostr.event:event-kind e) w:+kind-update+) (w:event->update e))
+                                             when (and u (equalp (up:update-ledger-id u) (hx of))) collect (cl-nostr.event:event-content e))))
+                               (list (length cs) (length (remove-duplicates cs :test #'string=)))))))
+    (dolist (m others) (nd:open-ledger m :reserves-id (format nil "genesis:gaps-~a" (nd:node-pubkey-hex m))))
+    (setf (bus:mock-bus-rule bus) (lambda (e) (when (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                                                (case (mod (incf count) 3) (0 :lose) (1 "blocked: for now")))))
+    (dolist (m others) (nd:add-member n rec (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (setf (bus:mock-bus-rule bus) nil)
+    (let* ((all (1+ (lg:ledger-sequence (nd:record-ledger rec)))) (lost (- all (second (funcall there id)))))
+      (check "updates were lost" (> lost 5) lost)
+      (nd:stop-node n)
+      (let* ((n2 (funcall boot)) (did (nd::fill-relay-gaps n2 :now 10000)))
+        (check-equal "a pass after the start sends those" (length (getf (cddr (first did)) :sent)) lost)
+        (check-equal "each update is there once" (funcall there id) (list all all))
+        (check-equal "the next has nothing to do" (nd::fill-relay-gaps n2 :now 10300) '())
+        (nd:stop-node n2)
+        ;; a member's own copy of that ledger is none of its business
+        (check "a member sends nothing of it, only of its own" (not (find id (nd::fill-relay-gaps (first others)) :key #'first :test #'equal)))
+        (check-equal "still once" (funcall there id) (list all all))
+        (clrhash nd::*relay-checks*)
+        (let ((known (nd::read-relay-checks n2)))
+          (check-equal "what was found is on disk" (nd::checked-next (cdr (find id known :key #'caar :test #'equal))) all))))
+    (mapc #'nd:stop-node others)
+    (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore)))

@@ -6725,7 +6725,8 @@
                                :name "cld-vault-watch")))
     (values (bt:make-thread (lambda () (loop (sleep interval) (watch-pass node)))
                             :name "cld-expiry")
-            vault)))
+            vault
+            (start-relay-gap-watch node))))
 
 (defun start-invoice-poller (node &key (interval 3))
   (bt:make-thread (lambda () (loop (sleep interval)

@@ -27,12 +27,14 @@
      (:file "lottery")  ; DEP-03/06: the custody lottery scripts, claims, armer shares
      (:file "wire")     ; DEP-04: ledger updates, requests, responses, ads as Nostr events
      (:file "bus")      ; where events go: in-process bus (gates), Nostr relays (devnet)
+     (:file "outbox")   ; updates a relay has not confirmed, sent again until it does
      (:file "bolt11")   ; enough BOLT #11 to read a payment hash
      (:file "lightning") ; DEP-10: the Lightning rail — cl-payments backend, invoice attestations
      (:file "fraud")    ; DEP-06: fraud proofs — canonical hashing, verification, JSON
      (:file "node")     ; the node: operator, quorum member, and the wallet side
      (:file "custody")  ; DEP-06 Phase 4: the ledger's operator and chain in a mixed list of updates
      (:file "acquire")  ; DEP-06 Phase 4: the acquisition rotation, and the winner's fork as its ledger's base
+     (:file "relay-gaps") ; what a relay lacks of our ledgers: found by sequence, and published again
      (:file "courier")  ; DEP-13: couriers — two-leg HTLC transfers across ledgers
      (:file "nostr-bus") ; the bus over cl-nostr relays
      (:file "daemon")   ; control socket, bitcoin-cli chain view
