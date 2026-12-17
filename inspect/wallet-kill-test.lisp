@@ -90,3 +90,15 @@
                                           (progn (nd::call-with-sent wal (lambda () (nd::keep-sent wal (funcall row 7))))
                                                  (subsetp '(0 1 7) (funcall kept)))))))))))
       (uiop:delete-directory-tree (pathname dir) :validate (lambda (p) (search "wallet-kill-" (namestring p))))))
+
+(with-gate ("a new key file is its owner's alone, and one that is there is left alone")
+  (let ((file (format nil "/tmp/cld-key-~a" (scratch-id))) (mask (sb-posix:umask 0)))
+    (unwind-protect
+         (progn (w:write-new-key-file file)
+                (check-equal "nobody else may read it" (logand #o777 (sb-posix:stat-mode (sb-posix:stat file))) #o600)
+                (let ((was (uiop:read-file-string file)))
+                  (check "it holds a key" (= (length (string-trim '(#\Newline) was)) 64))
+                  (check "and is not written over" (handler-case (progn (w:write-new-key-file file) nil) (error () t)))
+                  (check-equal "so it is the same" (uiop:read-file-string file) was)))
+      (sb-posix:umask mask)
+      (ignore-errors (delete-file file)))))

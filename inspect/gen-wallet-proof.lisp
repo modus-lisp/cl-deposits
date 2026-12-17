@@ -6,7 +6,7 @@
 (multiple-value-bind (w a ms la) (offer-world "wallet-proof")
   (declare (ignore ms))
   (setf (getf (nd::node-adversary a) :withhold-credit) t)
-  (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (offer (nd:wallet-make-offer wallet (w-id w) 3000)))
+  (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet (w-id w))) (offer (nd:wallet-make-offer wallet (w-id w) 3000)))
     (multiple-value-bind (txid block) (pay-offer w offer 3000)
       (let ((height *height*) (address (w:jget offer "funding_address")))
         (mine w 80)

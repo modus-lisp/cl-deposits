@@ -25,7 +25,7 @@
 (with-gate ("a depositor proves with its wallet that it was never credited, and is owed it")
   (multiple-value-bind (w a ms la) (offer-world "proves")
     (setf (getf (nd::node-adversary a) :withhold-credit) t)
-    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (offer (nd:wallet-make-offer wallet (w-id w) 3000)) (other (nd:wallet-make-offer wallet (w-id w) 3000)))
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet (w-id w))) (offer (nd:wallet-make-offer wallet (w-id w) 3000)) (other (nd:wallet-make-offer wallet (w-id w) 3000)))
       (multiple-value-bind (txid block) (pay-offer w offer 3000)
         (let* ((paid *height*)
                (tx (w:json-object "vout" (list (w:json-object "scriptpubkey" "6a") (w:json-object "scriptpubkey_address" (w:jget offer "funding_address") "value" 3000))

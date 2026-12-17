@@ -68,6 +68,12 @@
 (defun leg1 (w hash &key (amount 1000000) (blocks 144))
   (nd:wallet-lock-to (cw-w1 w) (cw-ida w) (cw-d1 w) (cw-ka w) amount hash :height *courier-height* :timeout-blocks blocks))
 
+(defun past-the-wallet (w hash amount blocks)
+  "LEG1 without the wallet's own rule, which locks nothing twice behind a hash."
+  (nd::wallet-send-lock (cw-w1 w) (cw-ida w)
+                        (nd::sign-lock (cw-w1 w) (cw-ida w) (cw-d1 w) (cw-ka w) amount hash :timeout-height (+ *courier-height* blocks)
+                                                                                            :nonce amount :expiry (+ *courier-height* 100))))
+
 (defun route-state (w hash) (getf (gethash hash (cr:courier-routes (cw-k w))) :state))
 (defun courier-has (w) (nd:wallet-balance (nd:make-wallet :priv (tk 1) :bus (cw-bus w)) (cw-ida w) (cw-ka w)))
 
@@ -134,9 +140,10 @@
       (courier-asked w (h 1)) (leg1 w (h 1) :amount 999999)
       (courier-asked w (h 2)) (leg1 w (h 2) :blocks (+ 36 11))
       (leg1 w (h 3))                       ; no one asked for this route
-      (courier-asked w (h 4) :amount 1000000) (leg1 w (h 4) :amount 1 :blocks 144)
+      (courier-asked w (h 4) :amount 1000000)
+      (past-the-wallet w (h 4) 1 144)
       (check-equal "too little, too short, unasked: no leg 2" (leg2s w) '())
-      (leg1 w (h 4) :blocks (+ 36 12))
+      (past-the-wallet w (h 4) 1000000 (+ 36 12))
       (check-equal "a stranger's 1 msat behind the same hash does not stand in its way" (length (leg2s w)) 1)
       ;; Its leg 1 in time, but seen when the route is long over: the receiver has gone.
       (courier-asked w (h 5))

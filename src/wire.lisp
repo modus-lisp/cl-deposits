@@ -57,10 +57,12 @@ it or hands it to an owner).  The decoded heap copy is wiped at once."
 
 (defun write-new-key-file (path)
   "Create PATH holding a fresh random private key as hex (an explicit export: the hex
-string is the key file's content)."
+string is the key file's content), that only its owner can read."
   (gossamer:with-fixed-scratch ((k :octets 32))
     (loop (natrium:random-bytes-into k) (when (secp256k1-fast:seckey-valid-p k) (return)))
-    (with-open-file (s path :direction :output :if-exists :error)
+    ;; its owner's from the start: a mode set afterwards leaves a moment in which anybody reads it
+    (with-open-stream (s (sb-sys:make-fd-stream (sb-posix:open (namestring path) (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o600)
+                                                :output t :auto-close t))
       (format s "~a~%" (bytes->hex k)))))
 
 (defun nostr-keypair (priv) (k:keypair-from-secret priv))

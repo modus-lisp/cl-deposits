@@ -7296,12 +7296,14 @@
          (<= from (+ now *delegation-clock-tolerance*)) (<= now (+ until *delegation-clock-tolerance*))
          t)))
 
-(defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags)
+(defun wallet-request (wal ledger-id-hex action params &key (timeout *cosign-timeout*) extra-tags signer)
   "Send a request; return (values success result error request-hash unverified-p heard-p).  The answer
    that counts is the ledger's operator's (WALLET-LEDGER), or, for a request addressed to an
    agent (a p tag), that agent's.  A request that moves value is not sent about a ledger whose
    chain could not be verified; a question (+WALLET-QUESTIONS+) is, and UNVERIFIED-P says that
-   whoever answered is not known to be its operator.  HEARD-P: it was not sent, or its answer came."
+   whoever answered is not known to be its operator.  HEARD-P: it was not sent, or its answer came.
+   SIGNER: a deposit's private key to ask with, in place of WAL's: an operator promises a deposit more where its own
+   key asks."
   (let* ((addressee (second (find "p" extra-tags :key #'first :test #'equal)))
          (from (if addressee
                    (list addressee)
@@ -7314,7 +7316,7 @@
                                 (values nil nil (format nil "ledger ~a is UNVERIFIED (~a): ~a not sent"
                                                         (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why action)
                                         nil t t)))))))
-         (event (w:request-event (wallet-keypair wal) ledger-id-hex action params :extra-tags extra-tags))
+         (event (w:request-event (if signer (w:nostr-keypair signer) (wallet-keypair wal)) ledger-id-hex action params :extra-tags extra-tags))
          (wt (make-waiter :want 1 :from from :about (and (not addressee) ledger-id-hex))))
     (setf (gethash (ev:event-id event) (wallet-pending wal)) wt)
     (bus:bus-publish (wallet-bus wal) event)
@@ -7638,6 +7640,7 @@
                       (w:json-object "descriptor" (if deposit-id (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) (wallet-descriptor wal ledger-id-hex))
                                      "max_sats" max-sats
                                      "min_sats" min-sats "blocks_valid" blocks-valid)
+                      :signer (if deposit-id (values (wallet-signer wal ledger-id-hex deposit-id)) (car (wallet-ledger-key wal ledger-id-hex)))
                       :timeout (* 4 *cosign-timeout*))
     (unless ok (fail "make_offer: ~a" err))
     (let ((offer (if (stringp res) (w:parse-json res) res)))
@@ -7761,6 +7764,7 @@
 
 (defun wallet-exit-cancel (wal ledger-id-hex deposit-id request-id &key (height 0))
   (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (declare (ignore height))
     (let ((o (list :type :exit-cancel :deposit-id deposit-id :exit-request-id request-id
                    :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
       (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex deposit-id)))
@@ -7785,6 +7789,7 @@
 (defun wallet-pay-invoice (wal ledger-id-hex deposit-id bolt11 amount-msat &key (fee 0) (height 0))
   "InvoiceLock signed by us, once for each invoice (LOCK-ONCE); the operator pays and settles.  Returns (values ok preimage error)."
   (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
+    (declare (ignore height))
     (let ((hash (ln:invoice-payment-hash bolt11)))
       (multiple-value-bind (o why)
           (handler-case
@@ -7904,7 +7909,9 @@
    (values bolt11 payment-hash attestation)."
   (multiple-value-bind (ok res err)
       (wallet-request wal ledger-id-hex "make_invoice"
-                      (w:json-object "amount_msats" amount-msat "deposit_id" (bytes->hex deposit-id) "description" description))
+                      (w:json-object "amount_msats" amount-msat "deposit_id" (bytes->hex deposit-id) "description" description)
+                      ;; another's deposit, whose key is not ours: asked for with the wallet's own
+                      :signer (handler-case (values (wallet-signer wal ledger-id-hex deposit-id)) (node-error () nil)))
     (unless ok (fail "make_invoice: ~a" err))
     (let* ((hash (hex->bytes (w:jget res "payment_hash")))
            (op-pk (hex->bytes (w:jget res "operator_pubkey"))))
