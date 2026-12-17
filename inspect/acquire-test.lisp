@@ -565,6 +565,34 @@
              (check "the rest are told to retry" (every (lambda (x) (search "not yet" (second x))) (rest r)))))
       (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'count))))
 
+;;; The `ledger_sequence` of a request is anybody's word.  On a fork the read asked the relays for every
+;;; sequence up to it by name: one request with a huge one took the node's memory (found 2026-12-17).
+(with-gate ("consent, acquisition_sign: a huge ledger_sequence asks the relays for no more than a window, and one no ledger has is refused")
+  (let* ((w (acquired-world "hugeseq")) (win (winner w)) (widest 0)
+         (m (find-if (lambda (n) (and (not (eq n win)) (nd:find-fork n (w-id w) (nd:node-pubkey win)))) (w-nodes w))))
+    (check "a member holds the winner's fork" m)
+    (flet ((ask (action seq)
+             (let ((params (w:json-object "operator_ledger_id" (w-id w) "operator_pubkey" (nd:node-pubkey-hex win) "ledger_sequence" seq)))
+               (second (%capture-acq m (lambda ()
+                                         (if (string= action "consent_request")
+                                             (nd::handle-consent m (w:request-event (nd::node-keypair win) (nd:record-id-hex (nd::own-ledger m)) action (w:json-object)) params)
+                                             (nd::handle-acquisition-sign m (w:request-event (nd::node-keypair win) (w-id w) action (w:json-object)) params))))))))
+      (unwind-protect
+           (progn
+             (sb-int:encapsulate 'nd::ledger-updates-from-relays 'widest
+                                 (lambda (f node id &key from to)
+                                   (when (and from to) (setf widest (max widest (1+ (- to from)))) (when (> (- to from) 100000) (error "asked for ~a sequences" (- to from))))
+                                   (funcall f node id :from from :to to)))
+             (dolist (action '("consent_request" "acquisition_sign"))
+               (dolist (seq (list #xfffffffffffffffe 1000000000))
+                 (setf widest 0) (clrhash (nd::node-cosign-catchups m))
+                 (let ((says (ask action seq)))
+                   (check (format nil "~a naming ~a: at most 200 sequences in one read" action seq) (<= widest 200) (format nil "~a; ~a" widest says))))
+               (dolist (seq (list #xffffffffffffffff (expt 10 30) -1 "7"))
+                 (setf widest 0)
+                 (check-equal (format nil "~a naming ~a is refused unread" action seq) (list (ask action seq) widest) '("node: ledger_sequence is no sequence" 0)))))
+        (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'widest)))))
+
 (with-gate ("acquisition: the exits the deposed operator left due are paid by the rotation that follows at once (DEP-20)")
   (let* ((w (acquired-world "exits" :exit t)) (out (add-outsider w 50)) (win (winner w)) (id (w-id w))
          (spk (nd:address->spk (w-exit-addr w))))

@@ -70,6 +70,7 @@
     ;; ran first silently did nothing (cld2 sat at seq 11605 of 84k).
     (unless (cl-deposits.nostr-bus:wait-for-bus bus :seconds 20) (format t "~&relay not connected after 20 s; catching up later on demand~%"))
     (cl-deposits.node:catch-up-all node)   ; replicas may have missed updates while we were down
+    (cl-deposits.node:read-missed node)   ; and who entered, armed, proved or challenged anything on them
     (cl-deposits.node:start-transfer-timeout-poller node)   ; DEP-11: TransferFail past timeout_height
     (setf cl-deposits.node:*drive-dispute-async* t)   ; a dispute entered drives on its own thread, not the worker
     (setf cl-deposits.node::*acquisition-async* t)   ; consents take minutes; the watch pass does not wait for them
