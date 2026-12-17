@@ -5482,6 +5482,18 @@
               (t :unknown)))
     (error () :unknown)))
 
+(defparameter *behind-grace-blocks* 144
+  "Blocks past the height we would dispute an expired quorum at that a replica the relays do not show current is
+   left to catch up.  Past that the chain decides: QUORUM-NOT-RENEWED-P.")
+
+(defun quorum-not-renewed-p (node rec)
+  "Whether our chain shows that the quorum our replica REC holds was never renewed: a rotation spends the
+   vault, and the one its newest QuorumBegin names is unspent.  It is what judges an expired quorum whose
+   operator signs an update at a huge sequence that follows nothing: every member read as behind for good,
+   and nobody disputed it (found 2026-12-17)."
+  (and (node-chain-fn node)
+       (handler-case (eq :named (nth-value 1 (live-vault-quorum-begin node rec))) (error () nil))))
+
 (defun dispute-expired-quorums (node &key (grace *expiry-grace-blocks*))
   "Dispute every quorum we sit on that is past expiry — judged only on a replica
    that is current.  One that missed its QuorumBegin shows the old expiry and
@@ -5489,7 +5501,8 @@
    ledger D at 127572 of 138728, a rotation at 128928 never reached, and
    disputed it.  A replica behind the relay is left alone (the replica lane
    catches it up; catching up here raced that lane), and so is one the relays cannot show current
-   either way (REPLICA-CURRENCY: unknown is not current).  Returns the ids disputed."
+   either way (REPLICA-CURRENCY: unknown is not current), until *BEHIND-GRACE-BLOCKS* have passed and
+   our chain shows the quorum was not renewed.  Returns the ids disputed."
   ;; ADVERSARY :ignore-fraud — a derelict member also lets an expired quorum lie.
   (when (getf (node-adversary node) :ignore-fraud) (return-from dispute-expired-quorums nil))
   (when (chain-fault node) (return-from dispute-expired-quorums nil))
@@ -5499,7 +5512,8 @@
                           ;; judged only on a replica the relays show current: one behind, or one
                           ;; we cannot show either way, is not
                           for currency = (and (expired-quorum-p node rec h grace) (replica-currency node rec))
-                          when (and currency (not (eq currency :current)))
+                          when (and currency (not (eq currency :current))
+                                    (not (and (expired-quorum-p node rec h (+ grace *behind-grace-blocks*)) (quorum-not-renewed-p node rec))))
                             collect (cons (record-id-hex rec) currency)))
              (disputed (check-expired-quorums node :grace grace :skip (mapcar #'car stale)
                                                    :anchor-block-hash (and (node-block-hash-fn node) (funcall (node-block-hash-fn node) h)))))
