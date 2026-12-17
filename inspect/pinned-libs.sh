@@ -16,10 +16,8 @@ for d in $(awk '{print $2}' <<<"$status"); do
   [ -z "$(git -C "$d" status --porcelain --untracked-files=no)" ] || refuse "$d has changes that are not committed"
 done
 libs=$(awk '{sub("deps/", "", $2); printf "\"%s\" ", $2}' <<<"$status")
-PINNED_ROOT="$ROOT" PINNED_QL="$QLDIR" "$SBCL" --non-interactive --eval '(require :asdf)' \
-  --eval '(handler-bind ((warning (function muffle-warning))) (let* ((quiet (make-broadcast-stream)) (e *error-output*) (*standard-output* quiet) (*error-output* quiet))
-            (handler-case (asdf:load-system "cl-deposits")
-              (error (c) (format e "~&cl-deposits does not load: ~a~%" c) (uiop:quit 2)))))' \
+PINNED_ROOT="$ROOT" PINNED_QL="$QLDIR" "$SBCL" --noinform --non-interactive \
+  --load bin/load.lisp \
   --eval "(defparameter *libs* '($libs))" --eval '
 (let* ((bad 0) (root (namestring (truename (concatenate (quote string) (uiop:getenv "PINNED_ROOT") "/"))))
        (ql (let ((d (probe-file (concatenate (quote string) (uiop:getenv "PINNED_QL") "/")))) (and d (namestring d))))

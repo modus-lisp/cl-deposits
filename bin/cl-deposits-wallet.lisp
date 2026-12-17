@@ -4,8 +4,7 @@
 ;;;;            offer MAX-SATS [BLOCKS-VALID] | prove-payment TXID[:VOUT] (EXPLORER-URL | BLOCK HEIGHT SATS)
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;   env: CLD_RELAYS
-(require :asdf)
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 ;;; Every offer this wallet was given, one to a line of KEYFILE.offers: what a payment to it that is never
 ;;; credited is proven with (DEP-06).
 (defun offers-file (keyfile) (concatenate 'string (namestring keyfile) ".offers"))
