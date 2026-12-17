@@ -199,7 +199,6 @@
   (side-forks (make-hash-table :test #'equal :synchronized t))
   (dispute-notes (make-hash-table :test #'equal :synchronized t))   ; ledger id -> the last dispute-driver state we logged
   (parent nil)                                 ; a DISPUTE-VIEW's node: whose records judge an arm's grounds
-  (answered-grounds (make-hash-table :test #'equalp :synchronized t))   ; our DisputeEnter's chain hash -> T: its lapsed challenge has an answer (JUDGE-OWN-GROUNDS)
   (grounds-verdicts (make-hash-table :test #'equalp :synchronized t)) ; DisputeEnter chain hash -> (verdict why . until), UNTIL NIL for good
   (refused (make-hash-table :test #'equal :synchronized t))   ; ledger id -> seq whose update the rules rejected
   ;; DEP-05 §Cosign Rounds, catching up to answer: replica key -> (inflight-p . start-ms) of the
@@ -6467,7 +6466,7 @@
          (t0 (get-internal-real-time)))
     (bt:with-lock-held (lock)
       (setf (getf (gethash pk *vault-watch-stats*) :current-since) (get-universal-time))
-      (unwind-protect (progn (drive-vault-watch node) (judge-own-grounds node))
+      (unwind-protect (drive-vault-watch node)
         (let ((st (alexandria:remove-from-plist (gethash pk *vault-watch-stats*) :current-since))
               (ms (ms-since t0)))
           (setf (getf st :passes) (1+ (or (getf st :passes) 0)) (getf st :last-ms) ms
@@ -7583,20 +7582,6 @@
              (let ((parent (record-update-at rec seq)))
                (and parent (not (equalp (up:chain-hash parent) (up:update-prev-hash enter)))))))))
 
-(defun judge-own-grounds (node)
-  "Judge again the lapsed challenges our own disputes rest on: an answer, however late, rebuts one
-   (NODE-ANSWERED-GROUNDS).  The co-sign path reads what this finds and waits for nothing."
-  (loop for f in (loop for r being the hash-values of (node-ledgers node) when (and (record-fork-p r) (record-owned-p r)) collect r)
-        do (multiple-value-bind (u o) (fork-op f :dispute-enter)
-             (when (and o (lapsed-ground-p o))
-               (multiple-value-bind (ok why unknown) (verify-received-proof node (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))
-                 (cond (ok (remhash (up:chain-hash u) (node-answered-grounds node)))
-                       (unknown)
-                       ((gethash (up:chain-hash u) (node-answered-grounds node)))
-                       (t (setf (gethash (up:chain-hash u) (node-answered-grounds node)) t)
-                          (log! node "our dispute of ~a rests on a challenge that is answered after all (~a): we cosign for it again"
-                                (subseq (record-id-hex f) 0 8) why))))))))
-
 (defun check-not-deposed (node rec)
   "A member refuses to extend REC's base chain once its operator is deposed (DEP-05):
    custody moved by a DisputeAcquire, or we, or a majority of the quorum, disputed it
@@ -7614,12 +7599,7 @@
                                          :last-valid (or (op:field o :last-valid-sequence) -1)
                                          ;; by its ground: a legacy generic label on an expiry
                                          ;; dispute stops freezing co-signing (DEP-05)
-                                         ;; and ours, entered on a challenge that has an answer after all,
-                                         ;; stops us from nothing: no yield can say so yet (DEP-06, open),
-                                         ;; and the operator is honest
-                                         :reason (if (or (dispute-enter-expiry-p u o expiry)
-                                                         (and (record-owned-p f) (gethash (up:chain-hash u) (node-answered-grounds node))))
-                                                     "quorum_expired" (op:field o :reason))
+                                         :reason (if (dispute-enter-expiry-p u o expiry) "quorum_expired" (op:field o :reason))
                                          :acquired (and (fork-op f :dispute-acquire) t)
                                          :acquire-confirmed (acquire-confirmed-p node f))))
          (why (cosign-refusal (node-pubkey node)

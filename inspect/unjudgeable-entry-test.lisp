@@ -223,37 +223,6 @@
             (sb-int:unencapsulate 'nd::verify-received-proof 'late)
             (sb-int:unencapsulate 'nd::call-with-view-reads 'late)))))))
 
-;; A member that disputed on a challenge which is answered after all cosigns for the honest operator again, though
-;; no yield can say so: its own fork froze the ledger for good (found 2026-12-16).
-(with-gate ("our dispute on an answered challenge stops no cosigning")
-  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
-         (ms (loop for k in '(11111111111111111198 22222222222222222298 33333333333333333398 44444444444444444498) collect (nd:make-node :priv (tk k) :bus bus :height-fn hf)))
-         (a (first ms)) (b (second ms)) (la (nd:open-ledger a :reserves-id "genesis:ans" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
-    (dolist (m (rest ms))
-      (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
-      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
-    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d98")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100)
-    (let* ((tip (first (nd:record-history la)))
-           (mk (lambda (tag) (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id) :seq (1+ (up:update-seq tip)) :prev-hash (up:chain-hash tip) :block-height *height*
-                                                             :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
-                               (up:sign-operator u (nd::node-priv a)) u)))
-           (refusal (lambda () (handler-case (progn (nd::check-not-deposed b (nd:find-record b id)) nil) (error (e) (and (search "we disputed it" (princ-to-string e)) t)))))
-           (lapsed t) (answer '(nil "answered")))
-      (check-equal "it cosigns" (funcall refusal) nil)
-      (nd::handle-operator-fraud b (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) (funcall mk "01") (funcall mk "02")))
-      (check-equal "it disputes, and refuses" (funcall refusal) t)
-      (sb-int:encapsulate 'nd::lapsed-ground-p 'ans (lambda (f o) (declare (ignore f o)) lapsed))
-      (sb-int:encapsulate 'nd::verify-received-proof 'ans (lambda (f &rest r) (declare (ignore f r)) (values-list answer)))
-      (unwind-protect
-           (loop for (what l says want) in '(("on a proof of another kind it goes on refusing" nil (nil "answered") t)
-                                             ("while it cannot tell, too" t (nil "not yet" :unknown) t)
-                                             ("the challenge answered, it cosigns" t (nil "answered") nil)
-                                             ("not answered after all, it refuses" t (t) t))
-                 do (setf lapsed l answer says) (nd::judge-own-grounds b)
-                    (check-equal what (funcall refusal) want))
-        (sb-int:unencapsulate 'nd::lapsed-ground-p 'ans)
-        (sb-int:unencapsulate 'nd::verify-received-proof 'ans)))))
-
 ;; A bitcoind that does not answer for a pledge says nothing of it.  It read as "not found", kept for good
 ;; once the snapshot was six deep: the arm did not count, and the honest confiscation was none.
 (defun a-bitcoind (answers)
