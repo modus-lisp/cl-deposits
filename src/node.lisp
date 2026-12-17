@@ -12021,24 +12021,29 @@
 
 (defparameter *chain-rejudge-seconds* 60 "How often a proof that waits for our chain is judged again.")
 
+(defun parked-proof-key (proof)
+  "What tells two parked proofs apart: every term.  A proof's hash does not cover the signatures, the block or
+   the proof update, so anyone can make a copy that is refused and has the hash of one that waits."
+  (sha256 (sb-ext:string-to-octets (w:json (fr:proof->json proof)) :external-format :utf-8)))
+
 (defun settle-parked-proof (node proof)
   "PROOF reached a verdict: it waits for nothing."
   (let* ((id (getf proof :ledger-id)) (set (gethash id (node-parked-proofs node))))
     (when set
-      (let* ((hash (fr:proof-hash proof)) (keep (remove hash set :key (lambda (p) (getf p :hash)) :test #'equalp)))
+      (let* ((key (parked-proof-key proof)) (keep (remove key set :key (lambda (p) (getf p :key)) :test #'equalp)))
         (if keep (setf (gethash id (node-parked-proofs node)) keep) (remhash id (node-parked-proofs node)))))))
 
 (defun park-proof (node proof needs &key (now (get-universal-time)) on-chain)
   "Park PROOF under its accused ledger, ON-CHAIN when it waits for our chain view and not for an
    update.  Returns :parked, :already-parked, :parked-displacing
    (the set was full and PROOF reaches less far than the one it displaced) or :full."
-  (let* ((id (getf proof :ledger-id)) (hash (fr:proof-hash proof))
+  (let* ((id (getf proof :ledger-id)) (key (parked-proof-key proof))
          (set (remove-if (lambda (p) (>= (- now (getf p :at)) *parked-proof-ttl*))
                          (gethash id (node-parked-proofs node))))
-         (entry (list :hash hash :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
+         (entry (list :key key :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
                       :tips (proof-need-tips node needs))))
     (flet ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome))
-      (cond ((find hash set :key (lambda (p) (getf p :hash)) :test #'equalp) (done set :already-parked))
+      (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) (done set :already-parked))
             ((< (length set) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
             (t (let ((worst (reduce (lambda (a b) (if (>= (proof-shortfall node (getf a :needs))
                                                           (proof-shortfall node (getf b :needs)))

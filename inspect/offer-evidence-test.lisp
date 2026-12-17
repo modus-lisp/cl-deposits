@@ -207,6 +207,12 @@
           (nd::dispatch-fraud m p)
           (check "not disputed" (null (fork-of-ours w m)))
           (check-equal "but parked" (length (gethash (w-id w) (nd::node-parked-proofs m))) 1)
+          ;; anyone can copy it with a term its hash does not cover spoiled
+          (let ((copy (copy-tree p)))
+            (setf (getf (getf copy :evidence) :cosign-signature) (make-string 128 :initial-element #\1))
+            (check "a spoiled copy has its hash" (equalp (fr:proof-hash copy) (fr:proof-hash p)))
+            (nd::dispatch-fraud m copy)
+            (check-equal "and is refused without it" (length (gethash (w-id w) (nd::node-parked-proofs m))) 1))
           (check-equal "asked again only after a minute" (nd::rejudge-parked-proofs m (+ now 30)) 0)
           (check-equal "then asked" (nd::rejudge-parked-proofs m (+ now 90)) 1)
           (check-equal "and still parked" (length (gethash (w-id w) (nd::node-parked-proofs m))) 1))
