@@ -10366,11 +10366,16 @@
       (handler-case (return (confiscate-once node id-hex :respectful respectful :fee fee :asked asked))
         (voter-holds-other-arms (c)
           (setf asked (lacked-arms c))
-          (let* ((now (unix-now)) (recent (remove-if (lambda (at) (> (- now at) 120)) (exchange-note node id-hex :again))))
-            (when (>= (length recent) *proposals-at-once*) (fail "its voters hold other arms"))
-            (let ((held (gethash id-hex (node-arms-exchange node))))
-              (setf (gethash id-hex (node-arms-exchange node)) (acons :again (cons now recent) (remove :again held :key #'car)))))
+          (note-again node id-hex asked)
           (log! node "confiscation of ~a: a voter holds other arms, proposing again" (subseq id-hex 0 8)))))))
+
+(defun note-again (node id-hex asked)
+  "We propose again at once, with what its voters ASKED for; signals when we have done that too often."
+  (let* ((now (unix-now)) (recent (remove-if (lambda (at) (> (- now at) 120)) (exchange-note node id-hex :again))))
+    (when (>= (length recent) *proposals-at-once*) (fail "its voters hold other arms"))
+    (setf (gethash id-hex (node-arms-exchange node))
+          (list* (cons :asked asked) (cons :again (cons now recent))
+                 (remove-if (lambda (x) (member (car x) '(:asked :again))) (gethash id-hex (node-arms-exchange node)))))))
 
 (define-condition voter-holds-other-arms (error) ((lacked :initarg :lacked :initform nil :reader lacked-arms)))
 
@@ -11208,6 +11213,13 @@
 (defparameter *most-attached* 40000 "The most one message attaches: bytes of updates, before base64.")
 (defparameter *tips-differ* 2 "By so many blocks two honest tips may differ when a voter asks whether the window is over.")
 
+(defvar *rearm-spend-memo* (make-hash-table :test #'equalp :synchronized t)
+  "(node-pubkey id txid round tier tip) -> (spend next tier prevouts): REARM-SPEND-FOR's result for one
+   block.  A voter's lottery_rearm_sign handler rebuilt the spend from scratch for every request
+   (grounds, pledges, the cut), behind slow dispute work on the same worker, and answered after the
+   proposer had stopped waiting (signet soak, 2026-11-11).  The voter has usually just built the same
+   spend as a proposer, at the same tip.")
+
 (define-condition proposal-refused (error)
   ((why :initarg :why :reader refused-why) (says :initarg :says :initform nil :reader refused-says))
   (:report (lambda (c s) (write-string (refused-why c) s)))
@@ -11283,6 +11295,7 @@
           (ignore-errors (ingest-member-update node rec id-hex signer u))
           (unless (find (up:chain-hash u) (dispute-updates-held node id-hex) :key #'up:chain-hash :test #'equalp)
             (hold-aside node (side-key id-hex signer) u)))))
+    (clrhash *rearm-spend-memo*)   ; built without it
     (push (cons :chains (remove-duplicates (mapcar #'up:update-operator-id updates) :test #'equalp)) (gethash id-hex (node-arms-exchange node)))))
 
 (defun take-request-attachments (node id-hex params)
@@ -11811,8 +11824,11 @@
 (defun rearm-armers (node id-hex round opens closes)
   "Round ROUND's participants: the arms for that round signed inside (OPENS, CLOSES], through the
    same grounds, accused exclusion and eligibility cut as round 1.  (values participants excluded)."
-  (let* ((arms (round-arms node (%all-arms node id-hex) round opens closes))
-         (floor-sats (eligibility-floor-sats node id-hex)))
+  (cut-round-arms node id-hex (round-arms node (%all-arms node id-hex) round opens closes) closes))
+
+(defun cut-round-arms (node id-hex arms closes)
+  "REARM-ARMERS' cut over ARMS, of a round whose window closed at CLOSES."
+  (let ((floor-sats (eligibility-floor-sats node id-hex)))
     (multiple-value-bind (grounded ungrounded) (grounded-armers node id-hex arms)
       (multiple-value-bind (grounded accused) (accused-cut grounded (dispute-accused-keys node id-hex))
         (multiple-value-bind (in out) (split-armers grounded floor-sats (node-pledge-fn node) :tip (height node) :confiscated-at closes)
@@ -11843,6 +11859,23 @@
                                            collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target))
                                      voters threshold :network (intern (string-upcase (node-network node)) :keyword))
                   wo wc))))))
+
+(defun rearm-named-lottery (node id-hex round opens closes manifest)
+  "Round ROUND's lottery over the arms MANIFEST names, as REARM-LOTTERY builds it over our own cut, or a
+   refusal (WEIGH-PROPOSED-ARMS): each is of the round and of the window we take, our cut takes it, and no
+   armer is left out whose arm stands."
+  (let ((updates (dispute-updates-held node id-hex)))
+    (weigh-proposed-arms node id-hex updates manifest)
+    (multiple-value-bind (j wo wc) (rearm-round-window-of node id-hex round opens closes)
+      (unless j (fail "no re-arm spend is due for round ~a" (1- round)))
+      (let* ((named (or (manifest-armers node id-hex manifest round wo wc) (fail "the proposal's arms are not of round ~a's window (~a, ~a]" round wo wc)))
+             (taken (cut-round-arms node id-hex named wc)))
+        (weigh-proposed-arms node id-hex updates manifest
+                             (cons (mapcar (lambda (a) (list (first a) (sixth a) (eighth a))) taken) (rearm-armers node id-hex round wo wc)))
+        (multiple-value-bind (voters threshold) (lottery-voters node id-hex)
+          (lot:build-lottery (loop for (pk c target) in (sort (copy-list taken) #'bytes< :key #'first)
+                                   collect (lot:make-participant :pubkey (up:x-only pk) :commitment c :target target))
+                             voters threshold :network (intern (string-upcase (node-network node)) :keyword)))))))
 
 (defun manifest-round-lottery (node id-hex round opens closes spend-height spk spend)
   "DEP-03 §Arm manifests (DEP-06 Phase 4 step 5): ROUND's lottery from a published arm manifest
@@ -11901,13 +11934,6 @@
     (loop for (csv . nil) in (lot::recovery-specs (lot:lottery-recovery-threshold lottery)) for i from 0
           when (>= age csv) collect i)))
 
-(defvar *rearm-spend-memo* (make-hash-table :test #'equalp :synchronized t)
-  "(node-pubkey id txid round tier tip) -> (spend next tier prevouts): REARM-SPEND-FOR's result for one
-   block.  A voter's lottery_rearm_sign handler rebuilt the spend from scratch for every request
-   (grounds, pledges, the cut), behind slow dispute work on the same worker, and answered after the
-   proposer had stopped waiting (signet soak, 2026-11-11).  The voter has usually just built the same
-   spend as a proposer, at the same tip.")
-
 (defun rearm-spend-for (node id-hex tx lottery round height &key tier)
   "REARM-SPEND-FOR*, remembered for the current block."
   (let* ((key (list (node-pubkey node) id-hex (btx:tx-txid tx) round tier (height node)))
@@ -11919,16 +11945,17 @@
           (setf (gethash key *rearm-spend-memo*) r)
           (values-list r)))))
 
-(defun rearm-spend-for* (node id-hex tx lottery round height &key tier)
+(defun rearm-spend-for* (node id-hex tx lottery round height &key tier named)
   "The recovery spend of the lottery output of TX (LOTTERY, round ROUND, confirmed at HEIGHT) into
    round ROUND+1's lottery, through TIER (default the first open: tier 0) when it is open now:
    (values spend next-lottery tier prevouts), or NIL while the next round cannot be built (window
-   open, empty cut, TIER not open)."
+   open, empty cut, TIER not open).  NAMED: the arms a proposer built it over, instead of our own cut."
   (multiple-value-bind (idx) (revealed-indices node id-hex lottery)
     (multiple-value-bind (opens closes) (rearm-window node id-hex height (and idx t))
       ;; No window has closed with a non-empty cut yet (the scheduled one, its reopening, or a
       ;; recurring one): nothing is due.
-      (let* ((next (or (rearm-lottery node id-hex (1+ round) opens closes) (return-from rearm-spend-for* nil)))
+      (let* ((next (or (if named (rearm-named-lottery node id-hex (1+ round) opens closes named) (rearm-lottery node id-hex (1+ round) opens closes))
+                       (return-from rearm-spend-for* nil)))
              (open (rearm-open-tiers lottery height (height node)))
              (tier (if tier (and (member tier open) tier) (first open)))
              (sats (btx:txout-value (first (btx:tx-outputs tx))))
@@ -11955,10 +11982,11 @@
               (when late
                 (log! node "late re-arm signature kept (~a held)" (length (gethash sighash-hex table)))))))))))
 
-(defun rearm-signatures (node id-hex lottery spend tier prevouts)
+(defun rearm-signatures (node id-hex lottery spend tier prevouts &key arms)
   "The recovery voters' signatures on SPEND through TIER, parallel to the sorted voters (NIL where
    absent): ours if we are a voter, those kept from earlier passes (late answers included), then
-   lottery_rearm_sign until the tier's threshold is met."
+   lottery_rearm_sign until the tier's threshold is met.  ARMS: the set the next round is built over; a voter
+   that holds other arms says so, and VOTER-HOLDS-OTHER-ARMS has us propose again (as CONFISCATE)."
   (let* ((voters (lot::sorted-keys (lot:lottery-recovery-voters lottery)))
          (th (cdr (nth tier (lot::recovery-specs (lot:lottery-recovery-threshold lottery)))))
          (leaf (nth (lot::recovery-leaf-index lottery tier) (lot:lottery-leaves lottery)))
@@ -11977,11 +12005,22 @@
           (push (cons me (schnorr:schnorr-sign (node-priv node) sighash (random-aux))) (gethash sh (node-rearm-sigs node)))))
       (let ((have (length (held))))
         (when (< have th)
-          (dolist (r (send-request node id-hex "lottery_rearm_sign"
-                                   (w:json-object "unsigned_tx" (unsigned-tx-hex spend) "tier" tier "sighash" sh)
-                                   :want (- th have) :timeout *rearm-sign-timeout* :successes-only t
-                                   :on-publish (lambda (eid) (setf (gethash eid (node-rearm-late-requests node)) sh))))
-            (keep-rearm-signature node sh r))))
+          (let* ((updates (dispute-updates-held node id-hex)) (asked (exchange-note node id-hex :asked)) (heeded '()) (lacked '()) (news nil))
+            (multiple-value-bind (attached sent) (attach-asked node id-hex updates arms '() asked)
+              (publish-named-chains node id-hex updates arms sent)
+              (flet ((heed (responses)
+                       (dolist (r responses news)
+                         (let ((by (w:jget r "responder")))
+                           (unless (or (w:jget r "success") (member by heeded :test #'equal))
+                             (multiple-value-bind (again lacks) (heed-refusal node id-hex r arms sent voters)
+                               (when again (push by heeded) (setf news t lacked (union lacks lacked :test #'equalp)))))))))
+                (let ((rs (send-request node id-hex "lottery_rearm_sign"
+                                        (w:json-object "unsigned_tx" (unsigned-tx-hex spend) "tier" tier "sighash" sh
+                                                       "arms" (and arms (w:manifest-json arms)) "attached" attached)
+                                        :want (- th have) :timeout *rearm-sign-timeout* :successes-only t :settled #'heed
+                                        :on-publish (lambda (eid) (setf (gethash eid (node-rearm-late-requests node)) sh)))))
+                  (dolist (r rs) (keep-rearm-signature node sh r))
+                  (when (and (< (length (held)) th) (heed rs)) (error 'voter-holds-other-arms :lacked lacked))))))))
       (let ((sigs (held)))
         (when (< (length sigs) th) (fail "only ~a of ~a re-arm signatures" (length sigs) th))
         ;; A threshold-1 leaf names only the lowest sorted voter: keep that voter's signature only.
@@ -12007,11 +12046,15 @@
           (unless (and tx lottery height) (fail "no unclaimed lottery output on chain"))
           (unless (member (up:x-only (node-pubkey node)) (lot:lottery-recovery-voters lottery) :test #'equalp)
             (fail "not a recovery voter"))
+          (take-request-attachments node id params)
           (need-dispute-read node id :age *dispute-read-age*)   ; the arms we hold are its next lottery
           ;; The tier the proposer asks for, when it is open: it falls through the tiers until its
           ;; signers reach one's threshold (DEP-06 Phase 4, "or a later tier if fewer sign").
           (multiple-value-bind (ours next tier prevouts)
-              (rearm-spend-for node id tx lottery round height :tier (let ((tr (w:jget params "tier"))) (and (integerp tr) tr)))
+              (let ((tr (w:jget params "tier")))
+                (if (w:jget params "arms")
+                    (rearm-spend-for* node id tx lottery round height :tier (and (integerp tr) tr) :named (or (w:manifest-arms-of (w:jget params "arms")) (fail "malformed arms")))
+                    (rearm-spend-for node id tx lottery round height :tier (and (integerp tr) tr))))
             (unless ours (fail "no re-arm spend is due for ~a's round ~a at tier ~a" (subseq id 0 8) round (w:jget params "tier")))
             (let ((asked (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx"))))))
               (unless (and (eql tier (w:jget params "tier"))
@@ -12020,7 +12063,7 @@
               (let* ((leaf (nth (lot::recovery-leaf-index lottery tier) (lot:lottery-leaves lottery)))
                      (sighash (rot:tier-sighash ours 0 prevouts leaf)))
                 (log! node "signed the re-arm spend of ~a's round-~a lottery (tier ~a)" (subseq id 0 8) round tier)
-                (handler-case (publish-arm-manifest node id ours next :round (1+ round)
+                (handler-case (publish-arm-manifest node id ours next :round (1+ round) :arms (w:manifest-arms-of (w:jget params "arms"))
                                                     :window (rearm-manifest-window node id round height (and (revealed-indices node id lottery) t)))
                   (error (e) (log! node "arm manifest of ~a: ~a" (subseq id 0 8) e)))
                 (respond node event t :result (w:json-object "signer" (node-pubkey-hex node)
@@ -12336,7 +12379,8 @@
                  (multiple-value-bind (spend next tier prevouts) (rearm-spend-for node id-hex tx lottery round height :tier tier-try)
                    (when spend
                      (handler-case
-                         (let* ((sigs (rearm-signatures node id-hex lottery spend tier prevouts))
+                         (let* ((sigs (rearm-signatures node id-hex lottery spend tier prevouts
+                                                        :arms (lottery-manifest node id-hex next :round (1+ round) :window (rearm-manifest-window node id-hex round height (and idx t)))))
                                 (w0 (lot:recovery-witness lottery tier sigs))
                                 (signed (btx:parse-tx (bw:make-reader
                                                        (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :segwit-p t
@@ -12351,6 +12395,10 @@
                            (note-dispute node id-hex "lottery round ~a unclaimed; spent into round ~a's lottery (tier ~a)" round (1+ round) tier)
                            (remhash id-hex *rearm-backoff*)
                            (return))
+                       ;; the next pass proposes with what we learned, and at once
+                       (voter-holds-other-arms (c)
+                         (note-again node id-hex (lacked-arms c))
+                         (return-from %drive-rearm (%drive-rearm node id-hex fork)))
                        (error (e) (setf last-error (format nil "tier ~a: ~a" tier e))))))))
              )
             ((and (> h closes) (not due))
