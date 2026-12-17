@@ -191,7 +191,11 @@ ref_port()  { for e in "${REF_NODES[@]}"; do [ "${e%%:*}" = "$1" ] && echo "${e#
 ref_dir()   { echo "$CLD_ROOT/$1"; }
 ref_pid()   { pgrep -nf "deposits-node run .*--data-dir $(ref_dir "$1") " 2>/dev/null || cat "$(ref_dir "$1")/ref.pid" 2>/dev/null; }   # the daemon itself, not a wrapper
 ref_running(){ local p; p=$(ref_pid "$1") && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
-ref_env()   { echo "LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind BITCOIND_RPC_URL=http://127.0.0.1:${BITCOIN_RPC_PORT:-38332} BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/$CLD_CHAIN/.cookie DEPOSITS_STACK_DUMP=1"; }   # SIGUSR2 dumps a stack (a stalled node)
+# dispute_grace — blocks past a quorum's expiry before a member disputes it (DEP-05 "The wait before an
+# expiry dispute").  Regtest scenarios mine a lapse and expect the dispute, in either implementation, at
+# once; everywhere else the default both implementations share.  DISPUTE_GRACE overrides it.
+dispute_grace() { if [ "$CLD_CHAIN" = regtest ]; then echo "${DISPUTE_GRACE:-3}"; else echo "${DISPUTE_GRACE:-144}"; fi; }
+ref_env()   { echo "LIGHTNING_BACKEND=none CHAIN_BACKEND=bitcoind BITCOIND_RPC_URL=http://127.0.0.1:${BITCOIN_RPC_PORT:-38332} BITCOIND_COOKIE_FILE=$BITCOIN_DATADIR/$CLD_CHAIN/.cookie DEPOSITS_STACK_DUMP=1 DEPOSITS_AUTO_DISPUTE_GRACE_BLOCKS=$(dispute_grace)"; }   # SIGUSR2 dumps a stack (a stalled node)
 # ref_cli NAME CMD ARGS...  — the reference CLI against NAME's data dir (the daemon may be running; the CLI reaches it over the relay)
 ref_cli()   { local n=$1; shift; env $(ref_env) RUST_LOG=error "$(ref_bin_of "$n")" "$@" --network "$CLD_CHAIN" --esplora "$ESPLORA_URL" --relay "$RELAY_URL" --data-dir "$(ref_dir "$n")" 2>&1 | grep -vE '^\S*\[[0-9]m|^\[2m' ; }
 # The protocol identity (operator/cosigner key) is NOT the Nostr key: it is what `quorum show-identity` prints.
@@ -336,7 +340,7 @@ start_cld() {
   # next start to keep (regtest 1119-185830: cld364's last words were overwritten twice).
   echo "=== $(date -u +%FT%TZ) start_cld $n from $src" >>"$dir/cld.log"
   ( cd "$src" && exec setsid -f nohup env CLD_DIR="$dir" CLD_RELAYS="$RELAY_URL" CLD_CONTROL_PORT="$(cld_port "$n")" CLD_NETWORK=$CLD_CHAIN \
-      CLD_BITCOIN_CLI="$BCLI" CLD_MIN_CONFS=1 "${lnenv[@]}" \
+      CLD_BITCOIN_CLI="$BCLI" CLD_MIN_CONFS=1 CLD_AUTO_DISPUTE_GRACE_BLOCKS="$(dispute_grace)" "${lnenv[@]}" \
       CL_SOURCE_REGISTRY="$(cld_registry "$src")" \
       "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --dynamic-space-size "${CLD_HEAP_MB:-32768}" --non-interactive --load bin/cl-deposits.lisp >>"$dir/cld.log" 2>&1 ) </dev/null >/dev/null 2>&1
       # setsid -f: the node is its own session leader, reparented to init, and no wrapper

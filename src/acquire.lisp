@@ -661,7 +661,10 @@
                           (and (not own-only)
                                (or (loop for f in (forks-of node id) thereis (recorded (fork-own-updates f :obligation-record)))
                                    (and (getf a :source)
-                                        (multiple-value-bind (nu qu) (ignore-errors (migration-source-updates node a (bytes->hex (getf a :source))))
+                                        (multiple-value-bind (nu qu)
+                                            (handler-case (migration-source-updates node a (bytes->hex (getf a :source)))
+                                              (chain-unread (c) (return-from residue-migration (values nil (princ-to-string c))))
+                                              (error () nil))
                                           (and qu (cons (up:encode-update nu) (up:encode-update qu))))))))))
           (if (null source)
               (values nil (and (not own-only) (cdr (coerce (btx:tx-inputs conf) 'list))   ; it swept more than the vault

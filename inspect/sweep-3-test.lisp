@@ -333,24 +333,98 @@
             (setf nd::*reading-wait* wait)
             (sb-int:unencapsulate 'nd::source-chains 'test)))))))
 
+(defun reading-takes (ids fn)
+  "To read one of the ledgers IDS whole on the relays calls FN first."
+  (sb-int:encapsulate 'nd::ledger-updates-from-relays 'test
+                      (lambda (f node id &rest args) (when (and (null args) (member id ids :test #'string=)) (funcall fn)) (apply f node id args))))
+
+;; Ledgers of 10,000 updates and more take half a minute and longer to read, and others pick them: the receiver of
+;; our migration, an operator about to be disputed, or anybody, in a proof that names one.
+(with-gate ("no thread waits for a long ledger that others picked")
+  (multiple-value-bind (w a ms la) (offer-world "s3-picked")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (migrate w s sl ms a la)
+      (let* ((m (first ms)) (slow 3) (wait nd::*reading-wait*) (began nil))
+        (setf (nd::node-block-hash-fn s) (lambda (h) (w-block h)))
+        (reading-takes (list (w-id w) (nd:record-id-hex sl)) (lambda () (setf began t) (sleep slow)))
+        (unwind-protect
+             (flet ((timed (fn) (let* ((from (get-internal-real-time)) (said (handler-case (multiple-value-list (funcall fn)) (error (e) (princ-to-string e)))))
+                                  (values said (/ (- (get-internal-real-time) from) internal-time-units-per-second)))))
+               (setf nd::*reading-wait* 0.3)
+               (multiple-value-bind (said took) (timed (lambda () (nd::drive-migration-watch s)))
+                 (declare (ignore said))
+                 (check "the migration watch reads the receiver's ledger" began)
+                 (check "and does not wait for it" (< took 2) (float took)))
+               ;; anybody's: it is judged on the worker
+               (let ((proof (list :type :unauthorized-vault-spend :accused (nd:node-pubkey-hex a) :ledger-id (nd:record-id-hex la)
+                                  :evidence (list :spent-ledger-id (nd:record-id-hex sl) :governing-quorumbegin-seq 1 :spend-block-hash (w-block 5) :prevouts '()
+                                                  :spend-tx-hex (u:bytes->hex (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :outputs (list (btx:make-txout :value 0 :script (hx "6a")))
+                                                                                                  :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx "77")) :prev-index 0 :script (hx "") :sequence 0)))))))))
+                 (multiple-value-bind (said took) (timed (lambda () (nd::vault-spend-proof-verdict m proof)))
+                   (check-equal "a proof that names a long ledger is undecided" (third said) :unknown)
+                   (check "at once" (< took 2) (float took)))
+                 (sleep 3.5)
+                 (check "and judged once that is read" (not (third (timed (lambda () (nd::vault-spend-proof-verdict m proof))))))))
+          (setf nd::*reading-wait* wait)
+          (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))
+
+(with-gate ("an arm waits for a long source, and not past its window")
+  ;; The operator about to be disputed picked the ledger its accept names.
+  (dolist (late '(nil t))
+    (multiple-value-bind (w a ms la) (offer-world (format nil "s3-arm~a" late))
+     (let ((others (loop for i from 71 to 73 collect (w-node w (gen-priv w i)))))     ; our members hold no replica of the source
+      (dolist (o others) (nd:open-ledger o :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex o))))
+      (multiple-value-bind (s sl) (add-source w others)
+        (migrate w s sl others a la)
+        (let* ((m (first ms)) (base (base m w)) (wait nd::*reading-wait*))
+          (reading-takes (list (nd:record-id-hex sl)) (lambda () (sleep (if late 30 3))))
+          (sb-int:encapsulate 'nd::drive-dispute-now 'test (constantly nil))   ; it would arm before we look
+          (unwind-protect
+               (flet ((timed (fn) (let* ((from (get-internal-real-time)) (said (handler-case (progn (funcall fn) t) (error (e) (princ-to-string e)))))
+                                    (values said (/ (- (get-internal-real-time) from) internal-time-units-per-second)))))
+                 (setf nd::*reading-wait* 0.3)
+                 (nd::enter-dispute m base (lg:ledger-sequence (nd:record-ledger base)) :reason "equivocation")
+                 (when late (setf *height* (1- (nd:dispute-arm-closes m base))))
+                 (let ((fork (nd:find-fork m (w-id w) (nd:node-pubkey m))))
+                   (flet ((recorded () (length (nd::fork-own-updates fork :obligation-record))))
+                     (multiple-value-bind (said took) (timed (lambda () (nd::arm-dispute m fork)))
+                       (check "the thread is not held" (< took 3) (float took))
+                       (if late
+                           (check-equal "its window about to close, it arms without the migration" said t)
+                           (check "it does not arm yet" (and (stringp said) (search "not arming yet" said)) said))
+                       (check-equal "no migration on the fork" (recorded) 0))
+                     (unless late
+                       (sleep 3.5)
+                       (check-equal "once the source is read it arms" (timed (lambda () (nd::arm-dispute m fork))) t)
+                       (check-equal "with the migration on its fork" (recorded) 1)))))
+            (setf nd::*reading-wait* wait)
+            (sb-int:unencapsulate 'nd::drive-dispute-now 'test)
+            (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))))
+
+(defun flip-cosigners (u)
+  "A copy of U with some of its cosigners' parity bytes flipped that still verifies; or NIL."
+  (loop for mask from 1 below (ash 1 (length (up:update-cosignatures u)))
+        do (let ((c (up:decode-update (up:encode-update u))))
+             (loop for x in (up:update-cosignatures c) for i from 0
+                   when (logbitp i mask) do (let ((k (copy-seq (up:cosig-pubkey x)))) (setf (aref k 0) (logxor 1 (aref k 0)) (up:cosig-pubkey x) k)))
+             (when (and (up:authentic-p c) (equalp (up:chain-hash c) (up:chain-hash u))) (return c)))))
+
 (with-gate ("a chain of which anybody copied every update is walked once")
-  ;; One with a cosigner's parity byte flipped has its update's hash and verifies, so each is a fork, and at each
-  ;; fork both branches were walked to their ends: 300 copies in a ledger of 1,000 updates made 1.5 s of reading 21.
-  (let* ((id (hx (format nil "~64,'0x" 5))) (us '()) (prev (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (n 1000))
-    (dotimes (i n)
-      (let ((u (by-key *liar* id i prev (list :type :quorum-join :operator-id (hx "02") :ledger-id "x" :membership-expires i))))
-        (push (up:sign-cosignature u *liar* (liar-pub) (u:sha256 (hx "11"))) (up:update-cosignatures u))
-        (push u us) (setf prev (up:chain-hash u))))
-    (setf us (nreverse us))
-    (let* ((copies (mapcar (lambda (u) (let* ((c (up:decode-update (up:encode-update u))) (x (first (up:update-cosignatures c))) (k (copy-seq (up:cosig-pubkey x))))
-                                         (setf (aref k 0) (logxor 1 (aref k 0)) (up:cosig-pubkey x) k)
-                                         c))
-                           (rest us)))
-           (from (get-internal-real-time))
-           (chain (nd::best-chain (append copies us) (make-hash-table :test #'equalp) (up:update-operator-id (first us))))
-           (took (/ (- (get-internal-real-time) from) internal-time-units-per-second)))
-      (check "the chain is all of it" (equalp (mapcar #'up:chain-hash chain) (mapcar #'up:chain-hash us)) (length chain))
-      (check "in the time one walk takes" (< took 10) (float took)))))
+  ;; Such a copy has its update's hash, so each is a fork, and at each fork both branches were walked to their
+  ;; ends: 300 copies in a ledger of 1,000 updates made 1.5 s of reading 21.
+  (multiple-value-bind (w a ms) (offer-world "s3-copies")
+    (multiple-value-bind (s sl) (add-source w ms)
+      (dotimes (i 400) (nd:append-operation s sl (list :type :quorum-join :operator-id (nd:node-pubkey a) :ledger-id "x" :membership-expires 5000)))
+      (let* ((id (nd:record-id-hex sl)) (reader (first ms)) (us (nd::ledger-updates-from-relays reader id)) (copies (remove nil (mapcar #'flip-cosigners us))))
+        (flet ((timed (us) (clrhash nd::*proved-chains*)
+                 (let* ((from (get-internal-real-time)) (chain (nd::chain-proved-by reader id us)))
+                   (values (mapcar #'up:chain-hash chain) (/ (- (get-internal-real-time) from) internal-time-units-per-second)))))
+          (check "most updates can be copied" (> (length copies) 390) (length copies))
+          (timed us)                    ; each signature is judged once
+          (multiple-value-bind (chain took) (timed us)
+            (multiple-value-bind (again with) (timed (append copies us))
+              (check "the same chain" (equalp chain again) (length again))
+              (check "in about the time" (< with (+ 1 (* 4 took))) (list (float took) (float with))))))))))
 
 (with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)
