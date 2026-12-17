@@ -2446,6 +2446,7 @@
 (defparameter +request-rules+
   ;; caller:
   ;;   :ledger-operator  the operator of the ledger named: its key, or one its key attests (v/va)
+  ;;   :updates-operator the same, of the replica (or fork) the handler picks (HANDLE-COSIGN checks it)
   ;;   :depositor        anyone; the operation inside carries the deposit's authorisation
   ;;   :evidence         anyone; we sign only what we rebuild, or act only on what proves itself
   ;;   :anyone           anyone, by design
@@ -2453,7 +2454,7 @@
   ;; about:
   ;;   :operated  a ledger we operate      :any  the handler judges from what it holds
   ;;   :addressed only when the p tag is ours
-  '(("cosign_update"         :evidence        :any)
+  '(("cosign_update"         :updates-operator :any)
     ("cosign_offer"          :ledger-operator :any)
     ("cosign_invoice"        :ledger-operator :any)
     ("consent_request"       :evidence        :any)
@@ -2498,6 +2499,12 @@
                                                     (hex->bytes sig)))
              t))))
 
+(defun not-the-operators (rec event action)
+  "Why EVENT, asking for ACTION, is not the word of REC's operator; NIL when it is."
+  (unless (speaks-for-p (lg:ledger-operator-key (record-ledger rec)) (ev:event-pubkey event)
+                        (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
+    (format nil "~a is for this ledger's operator, not ~a" action (subseq (ev:event-pubkey event) 0 8))))
+
 (defun request-refusal (node event action params)
   "Why EVENT may not ask for ACTION, or NIL.  Second value: T when we do not answer at all."
   (destructuring-bind (&optional caller about) (request-rule action)
@@ -2513,13 +2520,11 @@
         ;; to anyone, it lets them make the operator owe, or a wallet pay, an address of their own.
         (:ledger-operator
          (cond ((or (null rec) (record-owned-p rec)) (values "not a ledger we cosign" t))
-               ((not (speaks-for-p (lg:ledger-operator-key (record-ledger rec)) (ev:event-pubkey event)
-                                   (ev:first-tag-value event "v") (ev:first-tag-value event "va")))
-                (format nil "~a is for this ledger's operator, not ~a" action (subseq (ev:event-pubkey event) 0 8)))
+               ((not-the-operators rec event action))
                ((let ((named (w:jget params "operator_id")))
                   (and named (not (equalp named (bytes->hex (lg:ledger-operator-key (record-ledger rec)))))))
                 "not this ledger's operator")))
-        ((:depositor :evidence :anyone) nil)))))
+        ((:updates-operator :depositor :evidence :anyone) nil)))))
 
 (defun handle-request (node event)
   ;; Addressed requests (a "p" tag) for someone else are not ours: the reference
@@ -3400,6 +3405,11 @@
               (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'equalp)
                   (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'equalp))))
        nil)
+      ;; DEP-04 §Who may ask: its operator's word.  The request carries no signature of the operator's,
+      ;; and a member that signs a stranger's draft at the next sequence spends its one signature there
+      ;; (a deposits-signer remembers it on disk, and refused the operator's own for good, 2026-12-17).
+      ((not-the-operators rec event "cosign_update")
+       (respond node event nil :error (not-the-operators rec event "cosign_update")))
       ((not (and (>= (length data) 112) (= (length data) (+ 112 (le->int (subseq data 108 112))))))
        (respond node event nil :error "malformed cosign_data"))
       (t
