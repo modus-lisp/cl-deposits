@@ -8900,7 +8900,8 @@
       (multiple-value-bind (ok why unknown) (verdict held)
         (if (not ok)
             (values ok why unknown)
-            (multiple-value-bind (acts all) (dispute-acts-on-relays node id)
+            (multiple-value-bind (acts all)
+                (dispute-acts-on-relays node id (list (bytes->hex (up:x-only (hex->bytes (getf proof :accused))))))
               (if all (verdict (append held acts)) (values nil "not judged yet: the relays did not finish saying who acted" :unknown))))))))
 
 (defun grounds-class (enter-op enter-height governing-expiry fork-point-operator)
@@ -11883,23 +11884,13 @@
   "REC's latest QuorumBegin at or before SEQ."
   (record-latest rec :quorum-begin :below (1+ seq)))
 
-(defun dispute-acts-on-relays (node id-hex)
-  "Every DisputeEnter and DisputeArmed the relays hold of ID-HEX, whoever signed it; second value T
-   when that is all of them: who is missing from a read cut short may have acted."
-  (let* ((limit 400) (*cut-read* nil)     ; relays give 500 at most
-         (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list w:+kind-update+) :limit limit
-                                                                     :tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "t" (list "54" "57"))))))))
-    (values (loop for e in es for u = (ignore-errors (w:event->update e))
-                  when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) collect u)
-            (and (not *cut-read*) (< (length es) limit)))))
-
 (defun report-derelict-members (node rec watch)
   "DEP-19 §6 / DEP-11.  We disputed REC on (getf WATCH :proof) with the DisputeEnter (getf WATCH
    :disclosure).  A co-member that cosigned REC at or after that disclosure and then kept operating
    a ledger it runs past its own dispute_response_blocks, without disputing REC, is derelict.  It is
    slashed on the ledgers it OPERATES (which have a quorum), found as contagion finds them
    (advertisements + our replicas), not on the quorumless member-ledger it cited when joining."
-  (let* ((id (record-id-hex rec)) (proof (getf watch :proof)) (disc (getf watch :disclosure)) (asked nil)
+  (let* ((id (record-id-hex rec)) (proof (getf watch :proof)) (disc (getf watch :disclosure))
          (anchor (up:update-block-height disc))
          (lvs (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence))
          (qb (governing-quorum-begin rec lvs))
@@ -11932,8 +11923,8 @@
                            (not (gethash key (node-reported-derelict node)))
                            (equalp (lg:ledger-operator-key (record-ledger mrec)) mk)   ; it operates target, we hold it
                            (>= (up:update-block-height newest) (+ (up:update-block-height vis) required))
-                           ;; we may not have heard it act: the relays are asked, once, before anyone is accused
-                           (let ((on-relays (or asked (setf asked (multiple-value-list (dispute-acts-on-relays node id))))))
+                           ;; we may not have heard it act: the relays are asked before anyone is accused
+                           (let ((on-relays (multiple-value-list (dispute-acts-on-relays node id (list (bytes->hex (up:x-only mk)))))))
                              (cond ((not (second on-relays))
                                     (log! node "not reporting ~a on ~a: the relays did not finish saying who acted"
                                           (subseq (bytes->hex mk) 0 8) (subseq target 0 8)))
@@ -12177,6 +12168,39 @@
 (defparameter *updates-per-publisher* 512
   "Answering updates of one ledger we keep of what one key published: several disputes' worth.")
 
+(defun read-by-name (node id-hex key kind tags take)
+  "Hand TAKE the events of KIND with TAGS that the relays hold of KEY (x-only hex), oldest first: the
+   newest *ANSWERS-PER-MEMBER*.  T when they finished, or when KEY's own are too large for it: its flood
+   hides only its own, and holds off no verdict.  Large ones take long, and a relay goes on sending what
+   we gave up on, so a few are asked for first, then more."
+  (let ((bus:*fetch-timeout* (* 2 bus:*fetch-timeout*)) (flooding nil))
+    (loop for limit = 4 then (min *answers-per-member* (* limit 4))
+          do (multiple-value-bind (whole n large) (read-some node id-hex limit kind tags take key)
+               (setf flooding (or flooding large))
+               (cond ((not whole) (return flooding))
+                     ((or (< n limit) (>= limit *answers-per-member*)) (return t)))))))
+
+(defun read-some (node id-hex limit kind tags take &rest author)
+  "One read of at most LIMIT: (values finished-p count whether one is larger than any honest one)."
+  (let* ((*cut-read* nil)
+         (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list kind) :authors author :limit limit :tags tags)))))
+    ;; a fetch, unlike a subscription, hands over what the relay said unchecked
+    (setf es (remove-if-not #'ev:valid-event-p es))
+    (mapc take (sort (copy-list es) #'< :key #'ev:event-created-at))   ; what is heard last is kept
+    (values (not *cut-read*) (length es) (and (some (lambda (e) (> (length (ev:event-content e)) *large-answer*)) es) t))))
+
+(defun dispute-acts-on-relays (node id-hex members)
+  "The DisputeEnters and DisputeArmeds the relays hold of ID-HEX; second value T when they finished giving
+   those published under the keys of MEMBERS (x-only hex), whose absence is held against them: an honest
+   member's are under its own.  Everyone else's are read as far as they come, or any friend of the
+   accused's could hold the verdict off."
+  (let* ((out '()) (whole t) (tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "t" (list "54" "57"))))
+         (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                             (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) (push u out))))))
+    (dolist (m members) (unless (read-by-name node id-hex m w:+kind-update+ tags take) (setf whole nil)))
+    (read-some node id-hex 400 w:+kind-update+ tags take)
+    (values out whole)))
+
 (defun refresh-spend-answers (node id-hex &key (parties (ledger-parties node id-hex)) spend)
   "Read the answers (Kind 9112) the relays hold to challenges of ID-HEX's spends into our store, so
    a judgement sees every answer published, not only those our subscription delivered.  A relay
@@ -12189,33 +12213,20 @@
    A party's answers to SPEND (a txid in hex, as answers write it) are read by themselves as well, and
    last, so that they are the last heard: challenged over 70 other spends an honest signer answers, and
    its own answers hid the one that matters.  (An older node's have no tag for their spend.)"
-  (labels ((read-answers (limit spend &rest author)     ; (values whole count large-p)
-             (let* ((*cut-read* nil)
-                    (es (ignore-errors (relay-read node id-hex (flt:make-filter :kinds (list w:+kind-challenge-answer+) :authors author :limit limit
-                                                                                :tags (list* (cons "d" (list (subseq id-hex 0 16)))
-                                                                                             (and spend (list (cons "x" (list spend))))))))))
-               ;; a fetch, oldest first: what is heard last is kept; a fetch, unlike a subscription, hands over what the relay said unchecked
-               (dolist (e (sort (copy-list es) #'< :key #'ev:event-created-at))
-                 (when (ev:valid-event-p e) (handle-challenge-answer node e parties)))
-               (values (not *cut-read*) (length es)
-                       (and (some (lambda (e) (and (> (length (ev:event-content e)) *large-answer*) (ev:valid-event-p e))) es) t))))
-           (party (p spend) (let ((bus:*fetch-timeout* (* 2 bus:*fetch-timeout*)) (flooding nil))
-                        (loop for limit = 4 then (min *answers-per-member* (* limit 4))
-                              do (multiple-value-bind (whole n large) (read-answers limit spend p)
-                                   (setf flooding (or flooding large))
-                                   (cond ((not whole) (return flooding))
-                                         ((or (< n limit) (>= limit *answers-per-member*)) (return t))))))))
+  (let ((take (lambda (e) (handle-challenge-answer node e parties))))
+   (labels ((tags (spend) (list* (cons "d" (list (subseq id-hex 0 16))) (and spend (list (cons "x" (list spend))))))
+            (party (p spend) (read-by-name node id-hex p w:+kind-challenge-answer+ (tags spend) take)))
     (let ((whole t))
       (flet ((unread () (setf whole nil *cut-read* t))
              (others (spend)
-               (multiple-value-bind (all n) (read-answers *answers-of-others* spend)
+               (multiple-value-bind (all n) (read-some node id-hex *answers-of-others* w:+kind-challenge-answer+ (tags spend) take)
                  ;; nobody to ask for by name: an honest signer's may be among them, so all or we cannot tell
                  (or parties (and all (< n *answers-of-others*))))))
         (dolist (s (if spend (list nil spend) '(nil)))
           (dolist (p parties) (unless (party p s) (unread))))
         (dolist (s (if spend (list nil spend) '(nil)))
           (unless (others s) (unread))))
-      whole)))
+      whole))))
 
 (defun answers-readable-p (node id-hex gseq)
   "DEP-06 §Spend challenge: whether we can read the places answers to a challenge of ID-HEX's spend
@@ -12311,30 +12322,35 @@
                   (log! node "answered the challenge of ~a's spend ~a: its confiscation's dispute" (subseq id 0 8) (subseq (bytes->hex txid) 0 16))))))))))
 
 (defun relay-arm-manifests (node id-hex txid anchor)
-  "Publish, as Challenge Answers to the challenge of TXID, the round-1 arm manifests of ID-HEX we
-   hold that rebuild it, each arm named by its digest (DEP-03 §Arm manifests: permissionless).
-   Only those: whatever a stranger published went out under our key, and pushed our own out of our
-   bound.  The number published."
+  "Publish, as a Challenge Answer to the challenge of TXID, one round-1 arm manifest of ID-HEX we hold
+   that rebuilds it, each arm named by its digest (DEP-03 §Arm manifests: permissionless), unless one of
+   ours already does.  Only one that does: whatever a stranger published went out under our key, and
+   pushed our own out of our bound.  And only one: a set that also names arms the cut drops rebuilds the
+   same spend, so a disputant with a few such arms had us publish as many as it liked, and they pushed our
+   updates out.  One is enough for a judge.  The number published."
   (let* ((tx (or (car (find txid (gethash id-hex (node-signed-confiscations node)) :key (lambda (e) (btx:tx-txid (car e))) :test #'equalp))
                  (find txid (gethash id-hex (node-seen-confiscations node)) :key #'btx:tx-txid :test #'equalp)
                  (and (node-tx-fn node) (ignore-errors (values (funcall (node-tx-fn node) txid))))))
          (updates (and tx (append (dispute-updates-held node id-hex) (ignore-errors (ledger-updates-from-relays node id-hex)))))
+         (all (and tx (arm-manifests-of node id-hex 1 :refresh t :spend (bytes->hex txid))))   ; after a restart we hold none
          (mine (loop for (nil x arms by) in (gethash id-hex (node-arm-manifests node))
-                     when (and (equal by (node-author node)) (equal x (bytes->hex txid))) collect arms))
-         (n 0))
-    (when tx
-      (dolist (m (arm-manifests-of node id-hex 1 :refresh t :spend (bytes->hex txid)) n)   ; after a restart we hold none
-        (let ((named (loop for a in m for u = (named-arm updates a) when u collect (list (first a) (second a) (up:operator-digest u)))))
-          (when (and (= (length named) (length m)) (not (member named mine :test #'equalp))
-                     (ignore-errors (rebuild-matches-p (named-view node id-hex updates named :closes (confiscation-height node id-hex))
-                                                       id-hex tx :manifest named)))
-            (push named mine) (incf n)
-            (note-arm-manifest node id-hex 1 (bytes->hex txid) named (node-author node) (list* (node-author node) (ledger-parties node id-hex updates)))
-            (bus:bus-publish (node-bus node)
-                             (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) '()
-                                                       :round 1 :arms named))
-            (log! node "answering the challenge of ~a's spend ~a: an arm manifest (~a arms)" (subseq id-hex 0 8)
-                  (subseq (bytes->hex txid) 0 16) (length named))))))))
+                     when (and (equal by (node-author node)) (equal x (bytes->hex txid))) collect arms)))
+    (flet ((named (m) (loop for a in m for u = (named-arm updates a) when u collect (list (first a) (second a) (up:operator-digest u))))
+           (rebuilds (m named) (and (= (length named) (length m))
+                                    (ignore-errors (rebuild-matches-p (named-view node id-hex updates named :closes (confiscation-height node id-hex))
+                                                                      id-hex tx :manifest named)))))
+      (loop for m in (append mine (set-difference all mine :test #'equalp))
+            for named = (named m)
+            when (rebuilds m named)
+              do (when (member named mine :test #'equalp) (return 0))
+                 (note-arm-manifest node id-hex 1 (bytes->hex txid) named (node-author node) (list* (node-author node) (ledger-parties node id-hex updates)))
+                 (bus:bus-publish (node-bus node)
+                                  (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) '()
+                                                            :round 1 :arms named))
+                 (log! node "answering the challenge of ~a's spend ~a: an arm manifest (~a arms)" (subseq id-hex 0 8)
+                       (subseq (bytes->hex txid) 0 16) (length named))
+                 (return 1)
+            finally (return 0)))))
 
 (defun rebuilt-rung-p (node id-hex txid)
   "TXID is a rung of the confiscation of ID-HEX we rebuild from what we hold, at any confiscation tier."

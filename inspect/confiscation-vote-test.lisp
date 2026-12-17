@@ -164,7 +164,36 @@
         (loop repeat 70 do (nd::answer-challenge signer id tx tx (list "x")))
         (check-equal "a challenge repeated is answered once" (- (length (bus:mock-bus-events bus)) n) 1)
         (nd::answer-challenge signer id tx tx (list "x" "y"))
-        (check-equal "and again when we have more to say" (- (length (bus:mock-bus-events bus)) n) 2)))))
+        (check-equal "and again when we have more to say" (- (length (bus:mock-bus-events bus)) n) 2))
+      ;; one spend challenged over and over, each time with another anchor, while a hostile disputant adds
+      ;; an update in between: each answer holds all that those before it held
+      (let ((n (length (bus:mock-bus-events bus))) (tx (u:hex->bytes spend)) (b64 (mapcar (lambda (u) (u:base64-encode (up:encode-update u))) us)))
+        (dotimes (i 100) (nd::answer-challenge signer id tx (u:sha256 (vector i)) (list (first b64))))
+        (check-equal "another anchor each time is nothing new to say" (- (length (bus:mock-bus-events bus)) n) 1)
+        (dotimes (i 100) (nd::answer-challenge signer id tx (u:sha256 (vector i)) (subseq b64 0 (+ 2 i))))
+        (check-equal "a longer dispute each time is" (- (length (bus:mock-bus-events bus)) n) 101)
+        (check "and the one that matters is in the newest" (found))))))
+
+(with-gate ("challenge answers: one arm manifest for a spend, however many rebuild it")
+  ;; REBUILD-MATCHES-P stands in for a disputant whose arms the cut drops: every set that names them rebuilds.
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_proposal.json")))) (id (gethash "ledger" v)) (req (gethash "request" v))
+         (bus (bus:make-mock-bus)) (honest (w:manifest-arms-of (gethash "arms" req))) (signer (cv-node v 1 bus)) (hostile (cv-node v 0 bus))
+         (tx (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (aref (gethash "unsigned_rungs" req) 0))))) (txid (btx:tx-txid tx)))
+    (flet ((ours () (count-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-challenge-answer+)
+                                               (string-equal (cl-nostr.event:event-pubkey e) (nd::node-author signer))))
+                              (bus:mock-bus-events bus))))
+      (push tx (gethash id (nd::node-seen-confiscations signer)))
+      (loop for mask from 1 to 7
+            do (bus:bus-publish bus (w:challenge-answer-event (nd::node-keypair hostile) id (u:bytes->hex txid) "" '()
+                                                              :arms (loop for a in honest for i from 0 when (logbitp i mask) collect a))))
+      (sb-int:encapsulate 'nd::rebuild-matches-p 'all (lambda (f &rest r) (declare (ignore f r)) t))
+      (unwind-protect
+           (progn (dotimes (i 70) (nd::relay-arm-manifests signer id txid (u:sha256 (vector i))))
+                  (check-equal "one" (ours) 1)
+                  (clrhash (nd::node-arm-manifests signer))
+                  (nd::relay-arm-manifests signer id txid (u:sha256 #(1)))
+                  (check-equal "and none after a restart" (ours) 1))
+        (sb-int:unencapsulate 'nd::rebuild-matches-p 'all)))))
 
 (with-gate ("challenge answers: a tag that is missing or wrong, and an answer in parts (challenge_answer_tags.json)")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "challenge_answer_tags.json")))) (id (gethash "ledger" v)) (spend (gethash "spend" v))
