@@ -17,6 +17,17 @@
     (up:sign-operator u priv)
     (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair priv) u))))
 
+(defun outcomes-judged ()
+  "Wait for the thread that tries what unjudged grounds can come to."
+  (loop repeat 600 while nd::*outcome-jobs* do (sleep 0.1))
+  (check-equal "the outcomes are tried" nd::*outcome-jobs* '()))
+(defun spend-verdict (w index tx height)
+  "What a node of W's new to its ledger makes of the spend, once it has tried what it cannot judge."
+  (let ((node (add-outsider w index)))
+    (clrhash nd::*rebuilt-misses*)
+    (nd::rebuilt-confiscation-p node (w-id w) tx :spend-height height)
+    (outcomes-judged) (clrhash nd::*rebuilt-misses*)
+    (multiple-value-bind (yes unknown) (nd::rebuilt-confiscation-p node (w-id w) tx :spend-height height) (list yes unknown))))
 (defun spent-vault-of (w)
   (let ((qb (op:update-op (nd::record-latest (w-la w) :quorum-begin))))
     (gethash (gethash (okey (op:field qb :new-outpoint-txid) (op:field qb :new-outpoint-vout)) (w-spent w)) (w-txs w))))
@@ -38,7 +49,7 @@
            (qseq (up:update-seq (nd::record-latest (w-la w) :quorum-begin))))
       (up:sign-operator challenge accuser)
       (list (and (nd::rebuilt-confiscation-p judge id conf :spend-height h) t)
-            (progn (clrhash nd::*rebuilt-misses*)
+            (progn (outcomes-judged) (clrhash nd::*rebuilt-misses*)
                    (and (nd::vault-spend-proof-verdict judge (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (hx id) qseq conf prevouts real
                                                                                                       :challenge-update challenge :lapse-block-hash late))
                         t))))))
@@ -78,26 +89,26 @@
         (clrhash nd::*rebuilt-confiscations*)
         (sb-int:encapsulate 'nd::arm-manifests-of 'none (lambda (f &rest r) (declare (ignore f r)) nil))
         (unwind-protect (check-equal "without a manifest it is still the confiscation"
-                                     (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 53) id (first e) :spend-height (second e))) '(t nil))
+                                     (spend-verdict w 53 (first e) (second e)) '(t nil))
           (sb-int:unencapsulate 'nd::arm-manifests-of 'none))
         (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past 1)
         (check-equal "(a fresh judge excuses it, a signer is convicted)" (judged-afresh w e) '(nil nil))
         (clrhash nd::*rebuilt-misses*)
-        (check-equal "no verdict on the spend" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 51) id (first e) :spend-height (second e))) '(nil :unknown))
+        (check-equal "no verdict on the spend" (spend-verdict w 51 (first e) (second e)) '(nil :unknown))
         (let ((tried 0))
           (clrhash nd::*rebuilt-misses*)
           (sb-int:encapsulate 'nd::try-outcomes 'count (lambda (f &rest r) (incf tried) (apply f r)))
           (unwind-protect (check-equal "asked again on the same evidence: the same, and nothing is rebuilt for it"
-                                       (list (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 56) id (first e) :spend-height (second e))) tried) '((nil :unknown) 0))
+                                       (list (spend-verdict w 56 (first e) (second e)) tried) '((nil :unknown) 0))
             (sb-int:unencapsulate 'nd::try-outcomes 'count)))
         (let* ((tx (first e)) (outs (coerce (btx:tx-outputs tx) 'list))
                (bad (tx-of (btx:serialize-tx (btx:make-tx :version (btx:tx-version tx) :locktime (btx:tx-locktime tx) :segwit-p t :inputs (btx:tx-inputs tx) :witnesses (btx:tx-witnesses tx)
                                                           :outputs (cons (btx:make-txout :value (1- (btx:txout-value (first outs))) :script (btx:txout-script (first outs))) (rest outs)))))))
-          (check-equal "a verdict on one no reading of the entry builds" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 52) id bad :spend-height (second e))) '(nil nil))
+          (check-equal "a verdict on one no reading of the entry builds" (spend-verdict w 52 bad (second e)) '(nil nil))
           ;; nor do nine entries of one member hide it: one of them counts, and few outcomes differ
           (loop for past from 2 to 9 do (unjudgeable-entry w (second (w-nodes w)) (nd::node-priv (a-loser w)) :past past))
           (clrhash nd::*rebuilt-misses*)
-          (check-equal "nor do nine entries hide it" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w 54) id bad :spend-height (second e))) '(nil nil)))))))
+          (check-equal "nor do nine entries hide it" (spend-verdict w 54 bad (second e)) '(nil nil)))))))
 
 (defun one-less (tx)
   "TX with a satoshi less in its first output."
@@ -152,9 +163,9 @@
                (progn
                  (check-equal (format nil "(excused, a signer convicted)~:[, no manifest~;~]" manifest) (judged-afresh w e) '(nil nil))
                  (clrhash nd::*rebuilt-misses*)
-                 (check-equal "no verdict" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 52 54)) id (first e) :spend-height (second e))) '(nil :unknown))
+                 (check-equal "no verdict" (spend-verdict w (if manifest 52 54) (first e) (second e)) '(nil :unknown))
                  (clrhash nd::*rebuilt-misses*)
-                 (check-equal "a verdict on a theft" (multiple-value-list (nd::rebuilt-confiscation-p (add-outsider w (if manifest 53 55)) id (one-less (first e)) :spend-height (second e))) '(nil nil)))
+                 (check-equal "a verdict on a theft" (spend-verdict w (if manifest 53 55) (one-less (first e)) (second e)) '(nil nil)))
             (unless manifest (sb-int:unencapsulate 'nd::arm-manifests-of 'none))))))))
 
 ;; A bitcoind that does not answer for a pledge says nothing of it.  It read as "not found", kept for good
@@ -224,7 +235,7 @@
         (sb-int:encapsulate 'nd::rebuild-matches-p 'theft unexcused)
         (unwind-protect
              (progn (mine w 10) (nd::drive-vault-watch node)
-                    (loop repeat 4 do (mine w 100) (clrhash nd::*rebuilt-misses*) (nd::drive-vault-watch node)))
+                    (loop repeat 4 do (mine w 100) (outcomes-judged) (clrhash nd::*rebuilt-misses*) (nd::drive-vault-watch node)))
           (sb-int:unencapsulate 'nd::rebuild-matches-p 'theft)))
       (values (proofs-by w node)
               (and (loop for v being the hash-values of (nd::node-reported-vault-spend node) thereis (getf v :challenge)) t)

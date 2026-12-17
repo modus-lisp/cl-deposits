@@ -9591,11 +9591,37 @@
                (let ((read (let ((*supposed-grounds* (append strangers outcome))) (read-rebuild view id-hex tx manifest))))
                  (when read (return-from try-outcomes (values :unknown (eq read :unknown)))))))))
 
+(defvar *outcome-jobs* '() "((evidence . thunk) ...), the one being judged first.  Under *OUTCOME-JOBS-LOCK*, as *OUTCOME-JUDGE*.")
+(defvar *outcome-jobs-lock* (bt:make-lock "outcome-jobs"))
+(defvar *outcome-judge* nil "The thread at work on *OUTCOME-JOBS*, or NIL: it ends when none is left.")
+
+(defun judge-outcomes (evidence thunk)
+  "Have THUNK (TRY-OUTCOMES' values) answer for EVIDENCE in *JUDGED-OUTCOMES*, on a thread of its own:
+   up to 256 rebuilds belong neither in the vault watch nor on the worker, and until they are done no
+   verdict is a true answer.  Past 64 waiting, or after a failure, the next who asks starts it again."
+  (bt:with-lock-held (*outcome-jobs-lock*)
+    (unless (or (assoc evidence *outcome-jobs* :test #'equalp) (>= (length *outcome-jobs*) 64))
+      (setf *outcome-jobs* (append *outcome-jobs* (list (cons evidence thunk))))
+      (unless *outcome-judge*
+        (setf *outcome-judge* (bt:make-thread #'outcome-judge :name "cld-outcomes"))))))
+
+(defun outcome-judge ()
+  (loop for job = (bt:with-lock-held (*outcome-jobs-lock*)
+                    (or (first *outcome-jobs*) (setf *outcome-judge* nil)))
+        while job
+        do (unwind-protect
+                (ignore-errors
+                 (multiple-value-bind (verdict unread) (funcall (cdr job))
+                   (unless unread   ; what the chain did not say is asked again
+                     (when (> (hash-table-count *judged-outcomes*) 4096) (clrhash *judged-outcomes*))
+                     (setf (gethash (car job) *judged-outcomes*) verdict))))
+             (bt:with-lock-held (*outcome-jobs-lock*) (setf *outcome-jobs* (remove job *outcome-jobs*))))))
+
 (defun rebuild-verdict (view id-hex tx &key manifest)
   "READ-REBUILD, and :UNKNOWN too when it turns on grounds we cannot judge yet: TX is the confiscation
    if they turn out one way and not the other (DEP-03 §Grounded arms: a judge of a confiscation then
-   reaches no verdict).  A spend no way of judging them rebuilds is NIL, whatever was entered: no
-   number of entries keeps a theft from being proven."
+   reaches no verdict).  A spend no way of judging them rebuilds is NIL, once JUDGE-OUTCOMES has tried
+   them, whatever was entered: no number of entries keeps a theft from being proven."
   (or (read-rebuild view id-hex tx manifest)
       (let ((entries (ignore-errors (unjudged-entries view id-hex)))
             (strangers (mapcar (lambda (k) (cons k :grounded)) (ignore-errors (unjudged-strangers view id-hex)))))
@@ -9606,11 +9632,9 @@
                                  (mapcar #'first entries) (mapcar #'first strangers))))
             (multiple-value-bind (known found) (gethash evidence *judged-outcomes*)
               (when found (return-from rebuild-verdict known)))
-            (multiple-value-bind (verdict unread) (try-outcomes view id-hex tx manifest entries strangers)
-              (unless unread   ; what the chain did not say is asked again
-                (when (> (hash-table-count *judged-outcomes*) 4096) (clrhash *judged-outcomes*))
-                (setf (gethash evidence *judged-outcomes*) verdict))
-              verdict))))))
+            (judge-outcomes evidence (let ((spend *judged-spend*))
+                                       (lambda () (let ((*judged-spend* spend)) (try-outcomes view id-hex tx manifest entries strangers)))))
+            :unknown)))))
 
 (define-condition ground-not-judged (error) ()
   (:report "no verdict: whether the spend is the confiscation turns on a ground not judged yet"))
