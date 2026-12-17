@@ -297,6 +297,16 @@ could not seat a quorum across implementations.
 | Both `verify_quorum_expired` still call a proof on the inherited expiry valid against a winner | **open (read); harmless now** | Nothing acts on it: neither implementation enters that dispute (first row). A reader that shows proofs to people would show a wrong one |
 | A dropped expiry dispute, then a dispute on a proof at the same base: two `DisputeEnter`s of one member at one sequence | **have; by the rule** | What §"What a yield must say" `superseded_by` provides for: a punitive entry at a sequence not below the un-armed one's. cl has done so since 2026-11-24. The dropped fork's file is kept (`.jsonl.void`) |
 
+### Before signet restarts (2026-12-16; branch `restart-ready`)
+
+| Finding | Status | Notes |
+|---|---|---|
+| **A member leaves a lottery it is still in, on a confiscation that never confirmed** (cl) | **fixed, cl (node gate); Rust sound by reading** | `confiscations.txt` listed whatever confiscation a retired fork held, confirmed or not: 17 of 111 entries on signet name transactions in no block. `lottery-output-spent-p` read "bitcoind has no such output" as "claimed", so cld2 yielded a lottery one block after its confiscation. A fork's confiscation is now listed once confirmed, and an entry counts while the chain holds its transaction, asked whenever the list is read; a bitcoind that does not answer empties nothing. The output counts as spent only where its transaction is confirmed. deposits-rust's `known_confiscation_txids` is only ever inserted into; how its durable `lottery_completed` marker is set was not examined beyond the claim and yield pass |
+| **The same false entry hid a vault theft** (cl) | **fixed, cl (node gate)** | `reserves-confiscated-p` took the spent vault as the listed confiscation's doing, so no member disputed a spend that nothing authorised. The gate runs the theft beside a false entry: on the old source no member disputes it |
+| A dispute entered over a vault already spent (cl) | **fixed, cl (node gate); Rust had it** | Over before it starts (DEP-03 "When the set is final"). Refused once a block holds the spend, unless that spend is what is disputed, or the custodian has begun no quorum and so has no vault |
+| An answer taken off the wire by one wait was lost to another (deposits-rust, 000758b) | **fixed, Rust (four tests that fail on 000758b)** | The fix for the missed answer (above) kept one queue for all waits: two waits at once took each other's answers; a wait dropped midway lost what it had read; a busy relay's other answers pushed ours out; and a second receiver beside the node's loop held every message in memory. Answers to our own requests are now filed by request id, by one reader, bounded in number and age |
+| 32 forged answers sent before a wait begins crowd out the real one (deposits-rust) | **open; a timeout only** | A request id is public, and the first 32 answers to it are kept until somebody waits. A wait under way takes each as it comes. Nothing forged is believed: every caller judges what it takes |
+
 ## Depositor and wallet attacks
 
 
