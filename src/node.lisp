@@ -97,6 +97,8 @@
   (by-seq (make-hash-table :synchronized t))   ; sequence -> this record's own update (read by the checkpoint worker)
   fork-base fork-seq                           ; a fork or view: the record it inherits from, through which sequence
   (checkpoints '())                            ; ((seq . ledger snapshot) ...) newest first, for LEDGER-AT; each made by replay
+  (paid (make-hash-table :test #'equalp :synchronized t))   ; payment hash -> sequence of the InvoiceFulfill, through PAID-TO
+  (paid-to -1)                                 ; (INVOICE-PAYER)
   (file-base 0)                                ; history entries not in this record's file (a fork's inherited prefix)
   (ckpt-mismatches 0)                          ; checkpoints whose replay disagreed with the live state (a bug of ours)
   (ckpt-events '())                            ; messages for the node's log, drained by SAVE-RECORD
@@ -1863,7 +1865,8 @@
                      (cf:violation (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*)
-                     (cf:lock-timeout-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))))))
+                     (cf:lock-timeout-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
+                     (taken-refusal rec op))))
         (when why (fail "~a" why)))
       (lg:speculate (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                     (1+ (lg:ledger-sequence (record-ledger rec)))))
@@ -3746,6 +3749,7 @@
                                 (cf:descriptor-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
                                 (cf:lock-timeout-refusal (record-ledger rec) o block-height)
+                                (taken-refusal rec o)
                                 (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
@@ -5328,11 +5332,85 @@
       (:accept nil))))
 
 (defun invoice-fulfill-preimage (rec payment-id)
+  "(values preimage deposit-id) of the payment PAYMENT-ID in the history we hold of REC."
   (loop for u in (append (record-updates-of rec :invoice-fulfill) (record-updates-of rec :batch))
         for a = (ignore-errors (op:update-op u))
         do (dolist (leaf (and a (op:leaves a)))
              (when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
-               (return-from invoice-fulfill-preimage (op:field leaf :preimage))))))
+               (return-from invoice-fulfill-preimage (values (op:field leaf :preimage) (op:field leaf :deposit-id)))))))
+
+(defun paid-in (u payment-id)
+  "The deposit from which the update U paid the invoice PAYMENT-ID, or NIL."
+  (loop for leaf in (let ((o (ignore-errors (op:update-op u)))) (and o (op:leaves o)))
+        when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
+          return (op:field leaf :deposit-id)))
+
+(defun invoice-payer (rec payment-id)
+  "The deposit that paid the invoice PAYMENT-ID on REC, however long ago, or NIL.  A base record keeps the paid
+   hashes (about 100 bytes each) and reads only what is new: the first question after a start reads the
+   InvoiceFulfills and Batches of the cold store from its file, no other update."
+  (if (record-fork-base rec)
+      (nth-value 1 (invoice-fulfill-preimage rec payment-id))
+      (let* ((from (record-paid-to (ensure-indexed rec))) (tip (if (tip rec) (up:update-seq (tip rec)) -1)) (cold (record-cold rec)))
+        (flet ((note (u)
+                 (dolist (leaf (let ((o (ignore-errors (op:update-op u)))) (and o (op:leaves o))))
+                   (when (eq (op:operation-type leaf) :invoice-fulfill)
+                     (setf (gethash (op:field leaf :payment-id) (record-paid rec)) (up:update-seq u))))))
+          (dolist (type '(:invoice-fulfill :batch))
+            (when (and cold (< from (cold-top cold)))
+              (with-cold-cursor ()
+                (dolist (s (reverse (loop for s in (gethash type (cold-by-type cold)) while (> s from) collect s)))
+                  (note (cold-read rec s :cache nil)))))
+            (dolist (u (reverse (loop for u in (gethash type (record-index rec)) while (> (up:update-seq u) from) collect u)))
+              (note u)))
+          (setf (record-paid-to rec) (max from tip)))
+        ;; (an update that another took the place of has paid nothing)
+        (let* ((seq (gethash payment-id (record-paid rec))) (u (and seq (ignore-errors (record-update-at rec seq)))))
+          (and u (paid-in u payment-id))))))
+
+(defconstant +bought-blocks+ 1008
+  "For how many blocks a deposit's completed transfer keeps it from locking to the same hash again: the default cap
+   on a lock's timeout (deposits-rust BOUGHT_BLOCKS).")
+
+(defun holds-octets (message what)
+  "Whether the octets WHAT are in MESSAGE."
+  (declare (type (simple-array (unsigned-byte 8) (*)) message what) (optimize speed))
+  (let ((n (length what)) (first (aref what 0)))
+    (loop for i of-type fixnum from 0 to (- (length message) n)
+          thereis (and (= (aref message i) first)
+                       (loop for j of-type fixnum from 1 below n always (= (aref message (+ i j)) (aref what j)))))))
+
+(defun bought-p (rec deposit hash)
+  "Whether DEPOSIT completed a transfer locked to sha256(HASH) on REC in the last +BOUGHT-BLOCKS+, as far back as REC
+   has its updates in memory.  Read afresh for each lock: to remember every transfer would take an entry for each of
+   millions."
+  (let ((top (if (tip rec) (up:update-block-height (tip rec)) 0)) (ids '())
+        (script (coerce (ascii->bytes (format nil "sha256(~a)" (bytes->hex hash))) '(simple-array (unsigned-byte 8) (*)))))
+    (flet ((walk (type blocks fn)         ; newest first, a fork's own and then its base's through the fork point
+             (loop for r = rec then (record-fork-base r) while r
+                   for through = nil then (min (or through most-positive-fixnum) seq)
+                   for seq = (or (record-fork-seq r) 0)
+                   do (dolist (u (gethash type (record-index (ensure-indexed r))))
+                        (when (< (+ (up:update-block-height u) blocks) top) (return))
+                        (when (or (null through) (<= (up:update-seq u) through)) (funcall fn u))))))
+      ;; the lock may be as old again as the longest timeout
+      (walk :transfer-lock (* 2 +bought-blocks+)
+            (lambda (u)
+              (when (holds-octets (coerce (up:update-message u) '(simple-array (unsigned-byte 8) (*))) script)
+                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
+                  (when (and o (equalp (op:field o :source-deposit-id) deposit)) (push (op:field o :transfer-id) ids))))))
+      (when ids
+        (walk :transfer-complete +bought-blocks+
+              (lambda (u)
+                (when (member (op:field (ignore-errors (op:decode-operation (up:update-message u))) :transfer-id) ids :test #'equalp)
+                  (return-from bought-p t))))))))
+
+(defun taken-refusal (rec o)
+  "NIL, or why an operator does not build O on REC and a member does not cosign it: a lock under an id that is
+   taken, or a second one of its deposit to one hash (DEP-09)."
+  (flet ((paid (hash) (invoice-payer rec hash)))
+    (or (cf:pending-id-refusal (record-ledger rec) o #'paid)
+        (cf:repeated-hash-refusal (record-ledger rec) o #'paid (lambda (deposit hash) (bought-p rec deposit hash))))))
 
 (defun handle-pay-invoice (node rec event params)
   (unless (node-ln node) (fail "no lightning node"))
@@ -5373,10 +5451,11 @@
     ;; hash with a lock open on any of our ledgers, or one the Lightning node already holds as
     ;; in flight or paid; and nothing is locked while it cannot be asked.
     (let ((pid (op:field o :payment-id)))
-      (when (or (gethash pid (node-ln-polling node))
-                (loop for r being the hash-values of (node-ledgers node)
-                        thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r)))))
-        (fail "this invoice is already being paid; its lock stays until it settles or fails"))
+      (let ((lock (loop for r being the hash-values of (node-ledgers node)
+                          thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r))))))
+        (when (or lock (gethash pid (node-ln-polling node)))
+          (fail (format nil "this invoice is already being paid; its lock stays until it settles or fails~@[ (PendingIdTaken: payment_id ~a~]~@[ is pending already, locked from deposit ~a)~]"
+                        (and lock (bytes->hex pid)) (and lock (bytes->hex (getf lock :deposit-id)))))))
       (case (handler-case (ln:ln-payment-record (node-ln node) pid)
               (error (e) (fail (format nil "Lightning node unavailable: ~a" e))))
         (:pending (fail "the operator's Lightning node is already paying this invoice"))

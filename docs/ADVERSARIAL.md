@@ -429,6 +429,48 @@ confiscated the vaults of two that did complete, one and two blocks after they c
 | A courier locks 1 msat on leg 2 and claims leg 1 | fixed | The sender takes only a leg 2 of at least what the courier's answer offered, behind the agreed script, with blocks left, and no longer than its own lock (`AgreedLock::forwarded`); the offer is judged before leg 1 is locked |
 | A leaked delegate key redirects a deposit | fixed (2026-12-16) | The wallets take a funding address only under the operator's own signature and a seated member's cosignature (DEP-10 §Offers). A delegate can make neither |
 
+### A lock under an id that is taken (2026-12-17; found by review; fixed as policy, the rule waits for decision 41)
+
+A pending transfer, invoice lock, withdrawal or exit is kept by one id. The first three are what the depositor
+signed, and everybody can read them. Vector `pending_ids.json`; gate `pending-ids`; in deposits-rust `pending_ids_tests`.
+
+| What goes wrong | Now | How it was found, how it is held |
+|---|---|---|
+| **A second lock of the same id takes the first one's place.** Mallory locks 1 msat under Alice's pending `transfer_id`: Bob's preimage is refused, and after the timeout what Alice locked stays locked for good. The same with `withdrawal_id`. Operator and members of both implementations took it, and no judge objects | **fixed as policy.** The operator does not build such an operation and no member cosigns it, each operation of a `Batch` judged after those before it. The refusal names the deposit that holds the id. An honest majority is enough. Up to v9 it is no fault | RUN by the reviewer on whole nodes in both; RUN here with the check in: a stranger's, the depositor's own, two at once, in a batch, over the relays, and a hostile operator against each member |
+| **A payment hash is paid twice.** Lock 1, fulfil 1, lock 2, fulfil 2 of one hash, put past the request handler by the operator: every member cosigned it and the deposit was charged twice (its wallet signs a second lock when told "temporary failure") | **fixed as policy**: no member cosigns a lock for a hash that an `InvoiceFulfill` on that ledger has paid. One whose lock failed stays payable. A ledger that has such a pair goes on and nobody is accused. Both operators' request handlers refused it already | RUN in the reviewer's order, operator hostile and members honest, in both: with the payment in memory, out of memory, and after a restart |
+| **The preimage of somebody's invoice for 1 msat** (deposits-rust only). An invoice the operator issued is paid from another deposit of the same ledger without Lightning. It was found by its payment hash alone, so a payer with an invoice of its own making, with that hash, for 1 msat, was given the real preimage; the payee got 1 msat and its invoice was gone | **fixed**: the locked amount must be the invoice's. 1 msat, one less and one more are refused, and nothing is locked. This is the only path that credits inside the ledger; the node issues no invoice without an amount, and the fee comes on top of the amount | The theft was READ, not run; the refusal is RUN against a fake Lightning node (`ln_settle_tests`, 9a') |
+| **One payment locked and paid twice with a transfer.** `bridge-pay` locks a `TransferLock` to the invoice's hash. Asked again with a new id because the first answer was lost, the operator and members took a second lock of the same deposit, and one preimage completed both | **fixed as policy** (DEP-09 "One lock for a hash", vector `hash_locks.json`): one deposit has one lock to a hash, transfer or invoice, and none to a hash it has paid for within 1008 blocks. Another deposit's lock never counts, so nobody can be kept from paying. **Limit:** a completed transfer is remembered only as far back as a node has its updates in memory; to keep all would take an entry for each of signet's millions | RUN on merge9 as it was, whole operator and three members, in both: both locks committed and completed, the payer out 2,000,000 msat for a payment of 1,000,000. RUN with the rule: refused by the operator and, with that hostile, by each member; a stranger first, a failed lock, a timed-out one, two at once, a ledger read from its file |
+| **A stranger asks a courier for a route to the same hash** | **sound** since the courier keeps its routes (batch 3), in both. Behind the sender it is refused; before the sender, the sender is refused with nothing locked and asks with a new secret. A finished route was kept 7 days from its request, less than the 1008 blocks after its completion for which members now refuse a second leg: **now 28 days** | RUN in Rust on a whole courier and two ledgers, both orders (`a_strangers_route_for_the_same_hash_takes_nobodys_place`) and in cl (gate `courier`) |
+| **A `pointlock` nobody could claim** (deposits-rust only). Every node advertised it while its `transfer_complete` took only a preimage: a courier was given its secret and not paid | **fixed** in batch 3: it takes the scalar. **Not advertised** until a route over a cl and a Rust ledger has been run, so wallets refuse `--ptlc` until then | RUN in Rust: cosigned by three members, completed with the scalar, and with nothing else |
+
+**What a member remembers.** The hashes paid, not the ledger. cl keeps them beside the record and reads only what is
+new; the first question after a start reads the `InvoiceFulfill`s and `Batch`es of the file, nothing else. Rust keeps
+those of the updates it drops from memory, filled when the ledger is loaded, and looks through the ones in memory.
+About 100 bytes a payment (estimated). Transfers are not kept: signet's 3.7 million locks cost nothing, and its relay
+holds no invoice payment.
+
+**Does a depositor gain by it?** RUN on whole Rust nodes with the check switched off and the second lock put past the
+request handler, which refuses a `withdrawal_id` it has seen: after the operator paid 40,000 sats on chain, a second
+lock of 1,000 msat took the id. The fulfilment is never recorded. The depositor has the coins, and its balance is as
+before, 90,000 sats, of which 40,000.5 can never be spent again. The operator is out 40,000 sats, and the ledger owes
+them still. On cl a fulfilment after it charged 2,000 msat of a withdrawal of 1,000,000.
+
+**What frees the money?** Nothing we found in either implementation: the amount leaves `locked_balance` only with its
+own entry, and that is gone. READ: a deposit with something locked cannot be closed, spun out or migrated.
+
+**Recorded ledgers** (both relays' event logs of 2026-12-17, read-only): no collision. Regtest 586 locks on 407
+ledgers; signet 3,666,385 transfer locks and 380 exit requests.
+
+**An operator with a majority of its members** can still do it under v9, and nobody can prove a fault. READ: it gains
+nothing by it. The amount stays an obligation that its reserves must cover. To cheat a courier together with the
+sender it does better to refuse the completion until the timeout, which gives the sender the money back.
+
+**Open.** *Taking an id first.* Requests can be read on the relays, so a stranger who sees one can lock its id before
+it, and the depositor must pick another. It costs the stranger 1 msat and the fee each time. Branch `pending-id-v10`
+ends it: the id is the hash of the lock's terms. *Holding a payment hash.* Whoever knows one can make an invoice of
+its own with it and hold that payment at its own node; until it ends this operator cannot pay the real invoice. That
+is so without our rule, because a Lightning node pays a hash once (DEP-10, "Who gets the hash").
+
 ## Proofs from replayed state (DEP-22 draft)
 
 | Attack | Status | Notes |

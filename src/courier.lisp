@@ -30,7 +30,10 @@
   "Leg 2 goes on its ledger within this many blocks of being signed or not at all: the sender waits
    a minute or two, and one that lands later is a lock nobody opens.")
 (defconstant +route-valid-secs+ 600 "How long a route waits for its leg 1 (DEP-13).")
-(defconstant +route-kept-secs+ (* 7 86400) "How long a finished route is kept to be looked at.")
+(defconstant +route-kept-secs+ (* 28 86400)
+  "How long a finished route is kept to be looked at, and its hash not taken again: a sender must hear it before it
+   locks leg 1.  Members refuse our leg 2 to a hash we have paid for 1008 blocks (DEP-09), and leg 2 may be claimed
+   1008 after the request; this is twice as long as those take.")
 (defconstant +max-requested+ 1000 "Routes waiting for a leg 1, at most: anyone may ask.")
 
 (defstruct (courier (:constructor %make-courier))
