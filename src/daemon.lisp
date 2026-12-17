@@ -556,12 +556,14 @@
   "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
    its error contains a string of ABSENT, with which it says that there is no such thing.  Any other
    failure signals NODE:CHAIN-UNREAD: one read as \"no such thing\" dropped honest armers, made vaults
-   spent, and let a block with a theft in it pass unread (found 2026-12-16)."
-  (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
-    (cond ((plusp (length out)) (if (char= (char out 0) #\{) (js:parse out) out))
-          ((null err) nil)
-          ((some (lambda (a) (search a err)) absent) nil)
-          (t (nd::chain-unread "~a: ~a" (first args) err)))))
+   spent, and let a block with a theft in it pass unread (found 2026-12-16).  Such a failure within two
+   seconds is asked again first, up to three times: a vote rests on some forty answers."
+  (loop for wait in '(0.05 0.2 0.5 nil) for asked = (get-internal-real-time)
+        do (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+             (cond ((plusp (length out)) (return (if (char= (char out 0) #\{) (js:parse out) out)))
+                   ((or (null err) (some (lambda (a) (search a err)) absent)) (return nil))
+                   ((and wait (< (- (get-internal-real-time) asked) (* 2 internal-time-units-per-second))) (sleep wait))
+                   (t (nd::chain-unread "~a: ~a" (first args) err))))))
 
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
 ;;; costs ~175 ms (docs/TRUST-MODEL.md, the Q = 7 soak).  The cosign path asks for
