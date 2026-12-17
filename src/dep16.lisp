@@ -93,7 +93,7 @@
     (nreverse out)))
 
 (defvar *toks*) (defvar *pos*) (defvar *bound*) (defvar *depth* 0) (defvar *duplicate-name* nil)
-(defun peek () (nth *pos* *toks*))
+(defun peek (&optional (ahead 0)) (let ((i (+ *pos* ahead))) (and (< i (length *toks*)) (svref *toks* i))))
 (defun next () (prog1 (or (peek) (fail "unexpected end")) (incf *pos*)))
 (defun expect (tok) (let ((got (next))) (unless (equal got tok) (fail "expected ~s, found ~s" tok got))))
 (defun word () (let ((w (next))) (unless (stringp w) (fail "expected a word, found ~s" w)) w))
@@ -151,9 +151,9 @@
     (cond ((integerp tok) (next) (list :lit (list :int tok)))
           ((eq tok :lb) (list :lit (parse-literal)))
           ((stringp tok)
-           (cond ((and (hashfn-p tok) (member (nth (1+ *pos*) *toks*) '(:lp :colon))) (list :lit (parse-literal-inner)))
+           (cond ((and (hashfn-p tok) (member (peek 1) '(:lp :colon))) (list :lit (parse-literal-inner)))
                  ((hex-prefixed-p tok) (next) (list :lit (bytes-literal tok)))
-                 ((eq (nth (1+ *pos*) *toks*) :lp)
+                 ((eq (peek 1) :lp)
                   (next) (next)
                   (unless (member tok +value-fns+ :test #'string=) (fail "unknown value function ~a" tok))
                   (if (string= tok "operation_arg")
@@ -261,7 +261,7 @@
 
 (defun parse-descriptor (text)
   "Descriptor text -> (:scheme :wsh|:tr :internal-key k :constants alist :body term)."
-  (let ((*toks* (lex text)) (*pos* 0) (*bound* '()) (*depth* 0))
+  (let ((*toks* (coerce (lex text) 'simple-vector)) (*pos* 0) (*bound* '()) (*depth* 0))
     (prog1 (parse-descriptor-tokens)
       (when (< *pos* (length *toks*)) (fail "trailing tokens after descriptor at position ~a" *pos*)))))
 
