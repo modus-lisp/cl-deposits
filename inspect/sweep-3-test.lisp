@@ -364,8 +364,17 @@
                    (check-equal "a proof that names a long ledger is undecided" (third said) :unknown)
                    (check "at once" (< took 2) (float took)))
                  (sleep 3.5)
-                 (check "and judged once that is read" (not (third (timed (lambda () (nd::vault-spend-proof-verdict m proof))))))))
+                 (check "and judged once that is read" (not (third (timed (lambda () (nd::vault-spend-proof-verdict m proof))))))
+                 ;; the reading has a thread of its own, and what it knows goes with what it read
+                 (clrhash (nd::node-readings m)) (clrhash (nd::node-vault-spend-verdicts m)) (setf nd::*reading-wait* 5 slow 0)
+                 (sb-int:encapsulate 'nd::source-chains 'cut (lambda (f &rest args) (multiple-value-prog1 (apply f args) (setf nd::*cut-read* t))))
+                 (check-equal "not on a part of it, though: the relays did not finish" (third (multiple-value-list (nd::vault-spend-proof-verdict m proof))) :unknown)
+                 (clrhash (nd::node-readings a))
+                 (check "nor is a migration missing that is not in that part"
+                        (handler-case (progn (nd::migration-source-updates a (list :hash (hx "00")) (nd:record-id-hex sl)) nil) (nd::chain-unread () t)))
+                 (sb-int:unencapsulate 'nd::source-chains 'cut)))
           (setf nd::*reading-wait* wait)
+          (sb-int:unencapsulate 'nd::source-chains 'cut)
           (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))
 
 (defun answers-heard (w)
@@ -382,7 +391,7 @@
   (dolist (what '(:false-proofs :consent-requests))
     (multiple-value-bind (w a ms la) (offer-world (format nil "s3-stream-~(~a~)" what))
       (let* ((m (first ms)) (own (nd:record-id-hex (nd::own-ledger m))) (named 0) (reads 0) (stop nil) (worker nil) (sender nil) (slowest 0) (late 0) (consents 0) (answered (answers-heard w))
-             (stranger (tk 987654321987654321)) (key (w:nostr-keypair (w:even-y-privkey stranger)))
+             (stranger 987654321987654321)
              (tx (u:bytes->hex (btx:serialize-tx (btx:make-tx :version 2 :locktime 0 :outputs (list (btx:make-txout :value 0 :script (hx "6a")))
                                                               :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx "77")) :prev-index 0 :script (hx "") :sequence 0)))))))
         (sb-int:encapsulate 'nd::ledger-updates-from-relays 'test
@@ -400,7 +409,9 @@
                                                                  :evidence (list :spent-ledger-id id :governing-quorumbegin-seq 1
                                                                                  :spend-block-hash (w-block 5) :prevouts '() :spend-tx-hex tx))))
                                                 (nd::enqueue-proof m (lambda () (nd::dispatch-fraud m proof))))
-                                              (bus:bus-publish (w-bus w) (asks key id (u:bytes->hex (up:compressed-pubkey (w:even-y-privkey stranger)))))))
+                                              ;; each under a key of its own: they cost nothing
+                                              (let ((k (w:even-y-privkey (tk (+ stranger named)))))
+                                                (bus:bus-publish (w-bus w) (asks (w:nostr-keypair k) id (u:bytes->hex (up:compressed-pubkey k)))))))
                                         (sleep 0.1)))))
                (sleep 1)
                (dotimes (i 12)
@@ -422,6 +433,32 @@
           (setf (nd::node-worker m) nil)
           (when worker (ignore-errors (bt:destroy-thread worker)))
           (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test))))))
+
+;; The stream of one key has one place, so an operator we have not met gets its turn.
+(with-gate ("nobody's stream of consent requests shuts out an operator whose ledger we do not hold")
+  (multiple-value-bind (w a ms la) (offer-world "s3-consent-turn")
+    (declare (ignore ms))
+    (let* ((o (w-node w (gen-priv w 60))) (own (nd:record-id-hex (nd:open-ledger o :reserves-id "genesis:o"))) (worker nil) (sender nil) (stop nil) (named 0)
+           (answered (answers-heard w)) (stranger (tk 987654321987654321)) (key (w:nostr-keypair (w:even-y-privkey stranger)))
+           (asks (lambda (key ledger operator) (w:request-event key own "consent_request" (w:json-object "operator_ledger_id" ledger "operator_pubkey" operator "ledger_sequence" 0 "n" (random 1000000000))))))
+      (sb-int:encapsulate 'nd::ledger-updates-from-relays 'test (lambda (f node id &rest args) (when (search "fa15e" id) (sleep 4)) (apply f node id args)))
+      (unwind-protect
+           (progn (setf worker (bt:make-thread (lambda () (nd::worker-loop o))) (nd::node-worker o) worker
+                        sender (bt:make-thread (lambda () (loop until stop do (bus:bus-publish (w-bus w) (funcall asks key (format nil "fa15e~59,'0x" (incf named))
+                                                                                                                  (u:bytes->hex (up:compressed-pubkey (w:even-y-privkey stranger)))))
+                                                                              (sleep 0.02)))))
+                  (sleep 2)
+                  (check "more than have a place" (> named 40) named)
+                  (let ((event (funcall asks (nd::node-keypair a) (w-id w) (nd:node-pubkey-hex a))))
+                    (bus:bus-publish (w-bus w) event)
+                    (let ((answer (loop repeat 600 thereis (funcall answered (cl-nostr.event:event-id event)) do (sleep 0.01))))
+                      (check "asked once, it consents" (and answer (search "CONSENT_GRANTED" (cl-nostr.event:event-content answer))) (and answer (cl-nostr.event:event-content answer)))))
+                  (check "of a ledger the relays know nothing of, nothing is kept" (notany (lambda (id) (search "fa15e" id)) (alexandria:hash-table-keys (nd::node-ledgers o)))))
+        (setf stop t)
+        (when sender (ignore-errors (bt:join-thread sender)))
+        (setf (nd::node-worker o) nil)
+        (when worker (ignore-errors (bt:destroy-thread worker)))
+        (sb-int:unencapsulate 'nd::ledger-updates-from-relays 'test)))))
 
 ;; Such a request is taken up again once the ledger is read, and the operator gets its consent.
 (with-gate ("an operator whose long ledger we do not hold gets our consent")
@@ -500,6 +537,32 @@
             (multiple-value-bind (again with) (timed (append copies us))
               (check "the same chain" (equalp chain again) (length again))
               (check "in about the time" (< with (+ 1 (* 4 took))) (list (float took) (float with))))))))))
+
+(with-gate ("the window is the receiver's own terms, though memory holds its ledger's newest update alone")
+  (sb-int:encapsulate 'nd:append-operation 'terms
+                      (lambda (f node rec o &rest more) (apply f node rec (if (eq (op:operation-type o) :quorum-add-member) (append o (list :service-response-blocks 160)) o) more)))
+  (unwind-protect
+       (multiple-value-bind (w a ms la) (offer-world "s3-cold" :dirs t)
+         (multiple-value-bind (s sl) (add-source w ms)
+           (setf (w-nodes w) (append (w-nodes w) (list s)))
+           (multiple-value-bind (dep txid) (migrate w s sl ms a la)
+             (declare (ignore dep))
+             (mine w 170)
+             (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+             (let ((proof (migration-proof la a (pair-of w sl) (second (gethash txid (w-txs w))))) (from *height*) (m (first ms)))
+               (dolist (m ms)
+                 (let ((rec (base m w)) (nd::*history-retain* 1) (nd::*compact-threshold* 0))
+                   (nd::save-record m rec)
+                   (nd::compact-record rec (merge-pathnames (nd::record-file-name rec) (nd:node-data-dir m)) :force t)
+                   (check-equal "a member holds the newest update alone" (length (nd::record-hot rec)) 1)))
+               (check-equal "of itself that says nothing of the terms" (fr:answer-window proof (nd::record-hot (base m w))) 72)
+               (dolist (m ms) (nd::dispatch-fraud m proof))
+               (check-equal "the accused has its own 160 blocks" (loop for x being the hash-values of (nd::accusations m) collect (getf x :until)) (list (+ from 160)))
+               (setf *height* (+ from 159)) (s3-drive ms)
+               (check "nobody disputes it before" (notany (lambda (m) (disputing-p m w)) ms))
+               (setf *height* (+ from 160)) (s3-drive ms)
+               (check "and then all do" (every (lambda (m) (disputing-p m w)) ms))))))
+    (sb-int:unencapsulate 'nd:append-operation 'terms)))
 
 (with-gate ("a member's duty to enter on an uncredited migration runs from its accused's window later: the shared vector")
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "migration_dereliction.json")))) (us (lambda (l) (map 'list (lambda (h) (up:decode-update (hx h))) l))) (n 0)

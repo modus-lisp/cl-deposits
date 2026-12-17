@@ -70,17 +70,17 @@
      (:witness 204 :witness))
     (30 :invoice-credit
      (:payment-hash 14 :bytes32) (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:invoice-id 26 :string)
-     (:sequence-number 28 :u64) (:wallet-authorization 296 :bytes64 :optional)
+     (:sequence-number 28 :sequence) (:wallet-authorization 296 :bytes64 :optional)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (31 :invoice-lock
-     (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:payment-id 30 :bytes32) (:sequence-number 28 :u64)
+     (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:payment-id 30 :bytes32) (:sequence-number 28 :sequence)
      (:nonce 288 :u64) (:expiry 290 :u32) (:witness 204 :witness) (:timeout-height 219 :u32 :optional)
      (:fee 221 :u64 :optional) (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (32 :invoice-fail
-     (:deposit-id 200 :deposit-id) (:payment-id 30 :bytes32) (:sequence-number 28 :u64)
+     (:deposit-id 200 :deposit-id) (:payment-id 30 :bytes32) (:sequence-number 28 :sequence)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (33 :invoice-fulfill
-     (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:payment-id 30 :bytes32) (:sequence-number 28 :u64)
+     (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:payment-id 30 :bytes32) (:sequence-number 28 :sequence)
      (:witness 204 :witness) (:preimage 34 :bytes32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (35 :onchain-credit
@@ -116,7 +116,7 @@
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:block-height 36 :u32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (54 :dispute-enter
-     (:last-valid-sequence 102 :u64) (:reason 100 :string) (:anchor-block-hash 292 :bytes32 :optional)
+     (:last-valid-sequence 102 :sequence) (:reason 100 :string) (:anchor-block-hash 292 :bytes32 :optional)
      (:anchor-block-height 294 :u32 :optional) (:fraud-proof-hash 344 :bytes32 :optional)
      (:fraud-proof 345 :string :optional))
     (55 :dispute-acquire
@@ -341,6 +341,8 @@
   (ecase kind
     (:batch-ops (decode-batch-ops bytes))
     (:u8 (%int bytes 1 name)) (:u16 (%int bytes 2 name)) (:u32 (%int bytes 4 name)) (:u64 (%int bytes 8 name))
+    ;; names an update: at most 2^64 - 2, as an update's own (DEP-02, vector sequence_bounds.json)
+    (:sequence (let ((n (%int bytes 8 name))) (when (= n #xffffffffffffffff) (error 'op-error :detail "2^64 - 1 is no sequence")) n))
     (:bool (let ((b (%int bytes 1 name))) (unless (<= b 1) (error 'op-error :detail "bool not 0/1")) (= b 1)))
     (:bytes bytes) (:bytes20 (%fixed bytes 20 name)) (:bytes32 (%fixed bytes 32 name)) (:bytes64 (%fixed bytes 64 name))
     (:pubkey (%fixed bytes 33 name)) (:deposit-id (%fixed bytes 16 name))
@@ -352,7 +354,7 @@
 (defun encode-kind (kind value)
   (ecase kind
     (:batch-ops (encode-batch-ops value))
-    (:u8 (int->be value 1)) (:u16 (int->be value 2)) (:u32 (int->be value 4)) (:u64 (int->be value 8))
+    (:u8 (int->be value 1)) (:u16 (int->be value 2)) (:u32 (int->be value 4)) ((:u64 :sequence) (int->be value 8))
     (:bool (octets (if value 1 0)))
     ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id) value)
     (:string (ascii->bytes value))

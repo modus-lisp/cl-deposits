@@ -327,7 +327,64 @@ answer"; that stays true of every judge that is not v8-aware, and the floor is w
 records at anyway.  Proofs already published against C's signers stay published; the oracle rows for
 them stay resolved.
 
-## 15. The vault's spending tiers in ruleset v10 (open, 2026-12-17: nothing built; ruling 29)
+## 15. A lone armer's lottery (found 2026-12-16; open; a design for v10, nothing built)
+
+**The fault.** From `quorum_expiry + 720` one signature spends a vault whose quorum has two to four members,
+and from + 4032 any vault. DEP-03 §Arm manifests excuses a lottery over any valid set of arms, so the one
+member who signs may name only itself, and wins. Run in cl on 2026-12-16: three members armed, one
+confiscated over its own arm, and both a fellow armer and an outsider that read all three arms off the relay
+excused it. The rule is both implementations' (`case subset` of `authorised_confiscation.txt`).
+
+Nothing makes the thief wait, either. Of a dispute entered at + 760, the first honest builder proposed at
++ 769: the arm window (six blocks), then three more for the proposer whose turn it is. The thief confiscated
+at + 760, in the block it armed in, and was excused. A dispute that starts at + 4, as an expiry does while
+its members are up, leaves a majority some 700 blocks to confiscate with everyone in first.
+
+Making omission a fault again does not close it: an arm's height is its signer's own word, so one signed
+afterwards and dated before would convict an honest builder (entry 12).
+
+**Direction 2 (recommended): announce the set, and let who was left out add itself.** For a spend signed by
+less than a majority of the quorum:
+
+1. *Announcement.* A builder puts on chain, after the arm window has closed, a commitment to the arms its
+   lottery will name. Relay times prove nothing to a later judge; a block does.
+2. *Objection.* Within W blocks an armer left out puts its own arm on chain, whole. It does not undo the
+   announcement: **it adds the arm to it.** One per armer, for the round; a member already named has none.
+3. *The set* is then fixed: the announced arms and the added ones, through the same pledge cut as today. Any
+   armer may spend over it. A judge excuses such a spend only over that set, confirmed more than W blocks
+   after the announcement. No second wait.
+
+| Case | What happens |
+|---|---|
+| An objector who backdates its arm | It gets into the lottery, as anyone who armed in time would. It can't undo anything: past W no arm is added, whatever its date, and nobody is convicted over one |
+| One who objects to every set | It has one objection, and it adds an arm. There is no second announcement to object to, and a pledge that fails the cut is dropped as it is today |
+| A builder who announces and vanishes | The announcement is nobody's. Any armer spends over the set after W |
+| A thief who announces only itself | Each armer left out adds itself, at the price of a transaction. One that is down for all of W still loses its chance |
+| Two announcements | The first confirmed one that is valid counts. One that names an arm nobody holds is not valid |
+| Relays that hold an objection back | The objection is on chain, with the whole arm in it: were it only a digest, an honest builder could be refused over an arm it was never able to read |
+| A thief who skips the announcement | The vault is gone, as with any theft by a threshold of one, and the spend is now proof against it on every ledger it operates |
+
+*Costs:* W blocks more before a minority's confiscation, on chain fees for the announcement and for each
+objection, a new message and a new judge's rule. *Open:* W (it must outlast an ordinary outage, so nearer 144
+than 6); whether the arm fits cheaply in a witness; who pays when fees pass the lottery's worth; what a judge
+does when a reorganisation moves an announcement.
+
+**Direction 1: two signatures for longer.** The vault's leaves can read the height, not who armed. "Two
+signers while two have armed" can be a judge's rule, and then a second member's backdated arm convicts an
+honest lone builder; or the leaves can ask for two signatures until a later height. With two until, say,
++ 8064, a quorum with one member left waits 56 days where a quorum of three now waits five, and at + 8064
+the operator's own leaf opens. It holds only for vaults made after it, and two members that agree still take
+the lottery between them.
+
+| | 2: announce | 1: two signatures |
+|---|---|---|
+| Closes the theft by one | yes, for armers that are up during W | yes, until the later height |
+| By two that agree | yes | no |
+| One member left | W blocks later | weeks later |
+| Vaults already made | a judge's rule, under a new ruleset | no |
+| New on chain | an announcement, and objections | nothing |
+
+## 16. The vault's spending tiers in ruleset v10 (open, 2026-12-17: nothing built; ruling 29)
 
 **Why.** Two things the tiers of today allow (docs/ADVERSARIAL.md "After an expiry: who can take the vault,
 and when"), found by running them:

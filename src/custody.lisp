@@ -64,14 +64,29 @@
                   (remove-duplicates (mapcar (lambda (c) (up:x-only (up:cosig-pubkey c))) (up:update-cosignatures u)) :test #'equalp)))
       0))
 
+(defun %by-members-only-p (u qb)
+  "No one but a member of QB's quorum cosigned U: a replica refuses one that a stranger cosigned as well, so
+   a judge that took it would put every honest member on a chain it cannot enter on.  However many are asked
+   for, none too (DEP-05 §\"Only the quorum's\")."
+  (let ((members (%members qb)))
+    (every (lambda (c) (member (up:x-only (up:cosig-pubkey c)) members :test #'equalp)) (up:update-cosignatures u))))
+
 (defun %follows-p (u qb &optional tip)
-  "The quorum of the QuorumBegin QB cosigned U, an update past it: a majority; for a QuorumBegin what DEP-05
-   asks at its height, no later than TIP whatever it says of itself."
-  (let* ((o (op:update-op qb)) (n (length (%members qb))) (h (up:update-block-height u)))
-    (>= (%cosigned-by u qb)
-        (if (and (eq (%op-type u) :quorum-begin) (member (op:field o :protocol-version) lg:+rulesets+ :test #'equal))
-            (lg:establishment-requirement n (lg:lifecycle-tier-at (op:field o :quorum-expiry) (if tip (min tip h) h)))
-            (lg:majority-threshold n)))))
+  "The quorum of the QuorumBegin QB cosigned U, an update past it: as many of its members as DEP-05 asks for
+   that operation at its height (LG:COSIGNATURES-ASKED), which is no later than TIP whatever U says of
+   itself: the count falls as it rises, to none, and it is U's signer's own word."
+  (let* ((o (op:update-op qb)) (h (up:update-block-height u))
+         (does (ignore-errors (op:update-op u)))       ; one that does not decode no replica takes
+         (asked (and does (lg:cosignatures-asked does (length (%members qb)) (op:field o :protocol-version) (op:field o :quorum-expiry)
+                                       (if tip (min tip h) h)))))
+    (and asked (%by-members-only-p u qb) (or (zerop asked) (>= (%cosigned-by u qb) asked)))))
+
+(defun cosigned-on-p (u qb &optional tip)
+  "U is the chain's, cosigned: by the quorum of QB, the QuorumBegin in force before it; with none (NIL), a
+   QuorumBegin by a majority of the members it seats, and nothing else by anyone."
+  (cond (qb (%follows-p u qb tip))
+        ((eq (%op-type u) :quorum-begin) (and (%by-members-only-p u u) (>= (%cosigned-by u u) (lg:majority-threshold (length (%members u))))))
+        (t (null (up:update-cosignatures u)))))
 
 (defun %by-chain-hash (updates)
   (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u))))
@@ -149,7 +164,7 @@
                             (b (list b))
                             (t (remove-if-not (lambda (v) (and (gethash v onto) (< (up:update-seq v) (up:update-seq u)))) all)))))
           (cond ((null prior)
-                 (when (>= (%cosigned-by u u) (lg:majority-threshold (length (%members u)))) (setf (gethash u onto) u) (push u firsts)))
+                 (when (cosigned-on-p u nil) (setf (gethash u onto) u) (push u firsts)))
                 (t (let ((v (find-if (lambda (v) (and (gethash v onto) (%follows-p u v tip) (not (%beside-p u v paths tip)))) prior :from-end t)))
                      (when v (setf (gethash u onto) (gethash v onto)))))))))
     (cond ((null firsts) (values all nil))

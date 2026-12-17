@@ -446,19 +446,6 @@
                    (string-trim '(#\Newline #\Space) (uiop:read-file-string (rpc-endpoint-cookie e))))))
     (base64-encode (sb-ext:string-to-octets creds :external-format :utf-8))))
 
-(defun base64-encode (bytes)
-  (let ((abc "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"))
-    (with-output-to-string (o)
-      (loop for i from 0 below (length bytes) by 3
-            do (let* ((n (length bytes))
-                      (b (logior (ash (aref bytes i) 16)
-                                 (if (< (+ i 1) n) (ash (aref bytes (+ i 1)) 8) 0)
-                                 (if (< (+ i 2) n) (aref bytes (+ i 2)) 0))))
-                 (write-char (char abc (ldb (byte 6 18) b)) o)
-                 (write-char (char abc (ldb (byte 6 12) b)) o)
-                 (write-char (if (< (+ i 1) n) (char abc (ldb (byte 6 6) b)) #\=) o)
-                 (write-char (if (< (+ i 2) n) (char abc (ldb (byte 6 0) b)) #\=) o))))))
-
 (defun rpc-read-response (stream)
   "Status and body of one HTTP/1.1 response on the byte STREAM."
   (let ((head (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
@@ -556,12 +543,14 @@
   "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
    its error contains a string of ABSENT, with which it says that there is no such thing.  Any other
    failure signals NODE:CHAIN-UNREAD: one read as \"no such thing\" dropped honest armers, made vaults
-   spent, and let a block with a theft in it pass unread (found 2026-12-16)."
-  (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
-    (cond ((plusp (length out)) (if (char= (char out 0) #\{) (js:parse out) out))
-          ((null err) nil)
-          ((some (lambda (a) (search a err)) absent) nil)
-          (t (nd::chain-unread "~a: ~a" (first args) err)))))
+   spent, and let a block with a theft in it pass unread (found 2026-12-16).  Such a failure within two
+   seconds is asked again first, up to three times: a vote rests on some forty answers."
+  (loop for wait in '(0.05 0.2 0.5 nil) for asked = (get-internal-real-time)
+        do (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
+             (cond ((plusp (length out)) (return (if (char= (char out 0) #\{) (js:parse out) out)))
+                   ((or (null err) (some (lambda (a) (search a err)) absent)) (return nil))
+                   ((and wait (< (- (get-internal-real-time) asked) (* 2 internal-time-units-per-second))) (sleep wait))
+                   (t (nd::chain-unread "~a: ~a" (first args) err))))))
 
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
 ;;; costs ~175 ms (docs/TRUST-MODEL.md, the Q = 7 soak).  The cosign path asks for

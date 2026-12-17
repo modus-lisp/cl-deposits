@@ -5,8 +5,7 @@
 ;;;;   When the relays do not finish answering, what moves value is refused, and what claims before a deadline
 ;;;;   (complete, complete-offer, exit-cancel, escalate) or only shows something goes on with a WARNING on stderr.
 ;;;;   env: CLD_RELAYS
-(require :asdf)
-(handler-bind ((warning #'muffle-warning)) (asdf:load-system "cl-deposits"))
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 (defun env (name &optional default) (or (uiop:getenv name) default))
 (let* ((args (cdr (member "--" sb-ext:*posix-argv* :test #'string=)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
