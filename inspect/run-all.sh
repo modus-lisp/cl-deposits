@@ -20,6 +20,8 @@ lisp_gate () {  # name, then test files
               --eval "(let ((d (namestring (truename (asdf:system-source-directory \"cl-deposits\"))))) (unless (string= d \"$ROOT/\") (format t \"~&gate loaded cl-deposits from ~a, not $ROOT/~%\" d) (uiop:quit 3)))"
               --load inspect/harness.lisp)
   for f in "$@"; do args+=(--load "$f"); done
+  # A file that forgets its (report) exits 0 whatever failed in it: six gates could not fail (2026-12-16).
+  args+=(--eval '(cl-deposits.test::report)')
   run_gate "$name" "$SBCL" "${args[@]}"
 }
 # A fresh compile of our own systems must not warn of an undefined variable: one is a stray form
@@ -51,6 +53,7 @@ lisp_gate custodian-cycle inspect/custodian-cycle-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
+lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
