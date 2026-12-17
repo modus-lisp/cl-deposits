@@ -11536,20 +11536,50 @@
          (cond (answer
                 (log! node "answering the challenge of ~a's spend ~a: its rotation's QuorumBegin (seq ~a)"
                       (subseq id 0 8) (subseq (bytes->hex txid) 0 16) (up:update-seq answer))
-                (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) id (bytes->hex txid) (bytes->hex anchor)
-                                                                           (list (base64-encode (up:encode-update answer))))))
+                (publish-challenge-answer node id txid anchor (list (base64-encode (up:encode-update answer)))))
                (fork
                 (log! node "answering the challenge of ~a's spend ~a: its confiscation's dispute" (subseq id 0 8) (subseq (bytes->hex txid) 0 16))
                 ;; Every disputant's updates we hold, not only our own fork's: a judge that missed
                 ;; some arms rebuilds the same lottery from them.
-                (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) id (bytes->hex txid) (bytes->hex anchor)
-                                                                           (remove-duplicates
-                                                                            (loop for f in (forks-of node id)
-                                                                                  append (mapcar (lambda (u) (base64-encode (up:encode-update u)))
-                                                                                                 (remove-if (lambda (u) (equalp (up:update-operator-id u)
-                                                                                                                                (lg:ledger-operator-key (record-ledger rec))))
-                                                                                                            (fork-own-segment f))))
-                                                                            :test #'string=))))))))))
+                (publish-challenge-answer node id txid anchor
+                                          (remove-duplicates
+                                           (loop for f in (forks-of node id)
+                                                 append (mapcar (lambda (u) (base64-encode (up:encode-update u)))
+                                                                (remove-if (lambda (u) (equalp (up:update-operator-id u)
+                                                                                               (lg:ledger-operator-key (record-ledger rec))))
+                                                                           (fork-own-segment f))))
+                                           :test #'string=)))))))))
+
+(defparameter *answer-piece-chars* (* 48 1024)
+  "The most base64 of updates one challenge answer carries: its event stays within the 64 KB that
+   common relays take and the 70 KB that a reader on an older Rust build still sees.")
+
+(defun answer-pieces (updates-b64)
+  "UPDATES-B64 in runs of at most *ANSWER-PIECE-CHARS*, an update larger than that alone."
+  (let ((pieces '()) (run '()) (size 0))
+    (dolist (u updates-b64)
+      (when (and run (> (+ size (length u)) *answer-piece-chars*))
+        (push (nreverse run) pieces) (setf run '() size 0))
+      (push u run) (incf size (length u)))
+    (when run (push (nreverse run) pieces))
+    (nreverse pieces)))
+
+(defun publish-challenge-answer (node id-hex txid anchor updates-b64)
+  "Publish UPDATES-B64 (Kind 9112) as the answer to the challenge of ID-HEX's spend TXID, in as many
+   events as it takes: readers put the answers of one spend together.  A piece the relays refuse is
+   halved and sent again; an update none of them takes is said so."
+  (labels ((send (piece)
+             (bus:bus-publish-heard
+              (node-bus node)
+              (w:challenge-answer-event (node-keypair node) id-hex (bytes->hex txid) (bytes->hex anchor) piece)
+              (lambda (why)
+                (log! node "NO RELAY TOOK our answer to the challenge of ~a's spend ~a (~a updates, ~a characters): ~a"
+                      (subseq id-hex 0 8) (subseq (bytes->hex txid) 0 16) (length piece) (reduce #'+ piece :key #'length) why)
+                (when (rest piece)
+                  (let ((half (ceiling (length piece) 2)))
+                    (send (subseq piece 0 half))
+                    (send (subseq piece half))))))))
+    (mapc #'send (answer-pieces updates-b64))))
 
 (defun relay-arm-manifests (node id-hex txid anchor)
   "Publish, as Challenge Answers to the challenge of TXID, the round-1 arm manifests of ID-HEX we

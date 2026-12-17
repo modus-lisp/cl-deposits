@@ -65,7 +65,10 @@
 (defun hex-char-p (c) (or (ascii-digit-p c) (char<= #\a c #\f) (char<= #\A c #\F)))
 
 (defun lex-integer (text)
-  (let ((n (parse-integer text)))
+  ;; Too long to be in range, its leading zeros aside: refused before it is converted, which is
+  ;; quadratic (a "descriptor" of 70,000 digits, in a request anyone can send, took seconds).
+  (let* ((from (or (position-if-not (lambda (c) (find c "-0")) text) (length text)))
+         (n (if (> (- (length text) from) 40) (fail "bad integer of ~a digits" (- (length text) from)) (parse-integer text))))
     (unless (<= +int-min+ n +int-max+) (fail "bad integer `~a`" text))
     n))
 
@@ -93,7 +96,9 @@
     (nreverse out)))
 
 (defvar *toks*) (defvar *pos*) (defvar *bound*) (defvar *depth* 0) (defvar *duplicate-name* nil)
-(defun peek () (nth *pos* *toks*))
+;; a vector, and the bound names a table: each was a list searched from its head for every token
+(defun tok-at (i) (and (< i (length *toks*)) (aref *toks* i)))
+(defun peek () (tok-at *pos*))
 (defun next () (prog1 (or (peek) (fail "unexpected end")) (incf *pos*)))
 (defun expect (tok) (let ((got (next))) (unless (equal got tok) (fail "expected ~s, found ~s" tok got))))
 (defun word () (let ((w (next))) (unless (stringp w) (fail "expected a word, found ~s" w)) w))
@@ -151,16 +156,16 @@
     (cond ((integerp tok) (next) (list :lit (list :int tok)))
           ((eq tok :lb) (list :lit (parse-literal)))
           ((stringp tok)
-           (cond ((and (hashfn-p tok) (member (nth (1+ *pos*) *toks*) '(:lp :colon))) (list :lit (parse-literal-inner)))
+           (cond ((and (hashfn-p tok) (member (tok-at (1+ *pos*)) '(:lp :colon))) (list :lit (parse-literal-inner)))
                  ((hex-prefixed-p tok) (next) (list :lit (bytes-literal tok)))
-                 ((eq (nth (1+ *pos*) *toks*) :lp)
+                 ((eq (tok-at (1+ *pos*)) :lp)
                   (next) (next)
                   (unless (member tok +value-fns+ :test #'string=) (fail "unknown value function ~a" tok))
                   (if (string= tok "operation_arg")
                       (let ((sym (word))) (expect :rp) (list :op tok (list (list :lit (list :symbol sym)))))
                       (list :op tok (parse-vterm-list))))
                  (t (next)
-                    (cond ((member tok *bound* :test #'string=) (list :var tok))
+                    (cond ((gethash tok *bound*) (list :var tok))
                           ((try-key tok) (list :lit (list :key (try-key tok))))
                           (t (list :var tok))))))
           (t (fail "expected a value, found ~s" tok)))))
@@ -239,18 +244,19 @@
 (defun parse-with-or-bare ()
   (if (and (stringp (peek)) (string= (peek) "with"))
       (progn (next) (expect :lp)
-             (let ((constants '()))
+             (let ((constants '()) (seen (make-hash-table :test 'equal)))
                (loop (when (and (stringp (peek)) (string= (peek) "in")) (next) (return))
                      (let ((name (word)))
                        (unless (canonical-name-p name) (fail "invalid constant name `~a`" name))
                        (expect :eq)
                        (let ((v (parse-literal)))
                          ;; the reference keeps the last binding of a name (a BTreeMap); validity refuses it
-                         (when (assoc name constants :test #'string=)
-                           (setf *duplicate-name* name constants (remove name constants :key #'car :test #'string=)))
-                         (push (cons name v) constants))
+                         (let ((old (gethash name seen)))
+                           (when old (setf *duplicate-name* name (car old) nil)))
+                         (push (cons name v) constants)
+                         (setf (gethash name seen) (first constants)))
                        (expect :comma)))
-               (setf *bound* (mapcar #'car constants))
+               (setf constants (delete nil constants :key #'car) *bound* seen)
                (let ((body (parse-bterm))) (expect :rp) (values (nreverse constants) body))))
       (values '() (parse-bterm))))
 
@@ -261,7 +267,7 @@
 
 (defun parse-descriptor (text)
   "Descriptor text -> (:scheme :wsh|:tr :internal-key k :constants alist :body term)."
-  (let ((*toks* (lex text)) (*pos* 0) (*bound* '()) (*depth* 0))
+  (let ((*toks* (coerce (lex text) 'simple-vector)) (*pos* 0) (*bound* (make-hash-table :test 'equal)) (*depth* 0))
     (prog1 (parse-descriptor-tokens)
       (when (< *pos* (length *toks*)) (fail "trailing tokens after descriptor at position ~a" *pos*)))))
 

@@ -20,6 +20,16 @@
   (pool:pool-publish (nostr-bus-pool bus) event)
   event)
 
+(defmethod bus:bus-publish-heard ((bus nostr-bus) event on-refused)
+  (let ((relays (count-if #'cl-nostr.relay:relay-connected-p (cl-nostr.pool::%relays (nostr-bus-pool bus))))
+        (refused 0) (lock (bt:make-lock "refusals")))
+    (pool:pool-publish (nostr-bus-pool bus) event
+                       :on-ok (lambda (relay accepted message)
+                                (declare (ignore relay))
+                                (when (and (not accepted) (= (bt:with-lock-held (lock) (incf refused)) (max 1 relays)))
+                                  (funcall on-refused message))))
+    event))
+
 (defmethod bus:bus-subscribe ((bus nostr-bus) filter fn)
   (pool:pool-subscribe (nostr-bus-pool bus) filter
                        :on-event (lambda (event relay) (declare (ignore relay))

@@ -1,0 +1,65 @@
+;;;; inspect/decoder-fuzz-test.lisp — what a stranger's event claims (a number, a length) costs a
+;;;; node nothing like it; and answers too large for a relay go in pieces.  With
+;;;; inspect/acquire-world.lisp and inspect/stranger-events-test.lisp.
+(in-package #:cl-deposits.test)
+
+(defun within-p (seconds fn)
+  "FN finishes, or signals an ERROR, within SECONDS."
+  (handler-case (sb-ext:with-timeout seconds (funcall fn) t)
+    (sb-ext:timeout () nil)
+    (error () t)))
+
+(with-gate ("a long number or descriptor is refused, or read, at once")
+  (let ((digits (make-string 200000 :initial-element #\9)))
+    (check "a JSON number of 200,000 digits" (within-p 1 (lambda () (w:parse-json (format nil "{\"a\":~a}" digits)))))
+    (check "which is refused" (handler-case (progn (w:parse-json (format nil "{\"a\":~a}" digits)) nil) (error () t)))
+    (check-equal "the same digits in a string are read" (length (w:jget (w:parse-json (format nil "{\"a\":\"~a\"}" digits)) "a")) 200000)
+    (check-equal "a string that ends in a backslash, then a number" (w:jget (w:parse-json "{\"a\":\"x\\\\\",\"b\":7}") "b") 7)
+    (check-equal "a u64's largest is read" (w:jget (w:parse-json "{\"a\":18446744073709551615}") "a") 18446744073709551615)
+    (check "a descriptor that is one long number" (within-p 1 (lambda () (cl-deposits.dep16:parse-descriptor digits))))
+    (check "a number of that length inside one" (within-p 1 (lambda () (cl-deposits.dep16:parse-descriptor (format nil "after(~a)" digits)))))
+    (check "a wide one" (within-p 2 (lambda () (cl-deposits.dep16:parse-descriptor
+                                                (format nil "thresh(1~{,~a~})" (loop repeat 20000 collect "after(5)"))))))))
+
+(with-gate ("an update's number is a claim, not a length")
+  (multiple-value-bind (w a ms) (offer-world "far-ahead")
+    (declare (ignore a))
+    (let* ((m (first ms)) (id (w-id w)) (rec (nd:find-record m id))
+           (fork (nd::make-fork m rec (lg:ledger-sequence (nd:record-ledger rec)) (up:compressed-pubkey (tk 82)) :insert nil)))
+      (dolist (upto (list (expt 2 32) (1- (expt 2 63))))
+        (check (format nil "a fork told of an update numbered ~a" upto)
+               (within-p 10 (lambda () (nd::%catch-up-fork m fork upto))))))))
+
+(defclass fussy-bus (bus:mock-bus)
+  ((takes :initarg :takes :accessor takes) (refused :initform 0 :accessor refused))
+  (:documentation "A relay that refuses events over TAKES characters."))
+
+(defun too-large-p (bus event) (> (length (cl-nostr.event:event->json event)) (takes bus)))
+(defmethod bus:bus-publish ((bus fussy-bus) event) (if (too-large-p bus event) (progn (incf (refused bus)) event) (call-next-method)))
+(defmethod bus:bus-publish-heard ((bus fussy-bus) event on-refused)
+  (let ((large (too-large-p bus event)))
+    (bus:bus-publish bus event)
+    (when large (funcall on-refused "invalid: event too large"))
+    event))
+
+(with-gate ("an answer a relay refuses for its size is sent in pieces")
+  (multiple-value-bind (w a ms) (offer-world "answers")
+    (declare (ignore a))
+    (let ((m (first ms)) (id (w-id w)) (txid (u:sha256 (hx "20"))) (anchor (u:sha256 (hx "e7")))
+          (all (loop for i below 90 collect (w::base64-encode (concatenate '(vector (unsigned-byte 8)) (u:int->be i 4) (make-array 996 :initial-element 7))))))
+      (flet ((delivered (takes updates)
+               (let ((bus (make-instance 'fussy-bus :takes takes)) (was (nd::node-bus m)))
+                 (unwind-protect (progn (setf (slot-value m 'nd::bus) bus)
+                                        (nd::publish-challenge-answer m id txid anchor updates))
+                   (setf (slot-value m 'nd::bus) was))
+                 (values (sort (loop for e in (bus:mock-bus-events bus)
+                                     append (coerce (w:jget (w:parse-json (cl-nostr.event:event-content e)) "updates") 'list))
+                               #'string<)
+                         (refused bus)))))
+        (multiple-value-bind (got refused) (delivered 65536 all)
+          (check "a relay of 64 KB takes every update" (equal got (sort (copy-list all) #'string<)))
+          (check-equal "and refuses nothing" refused 0))
+        (check "a relay of 10 KB takes every update" (equal (delivered 10000 all) (sort (copy-list all) #'string<)))
+        (let ((large (w::base64-encode (make-array 12000 :initial-element 9))))
+          (check "one that cannot be delivered does not hold back the rest"
+                 (equal (delivered 10000 (cons large (subseq all 0 6))) (sort (subseq all 0 6) #'string<))))))))
