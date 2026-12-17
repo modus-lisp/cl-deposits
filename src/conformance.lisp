@@ -171,13 +171,19 @@
       (:exit-request (values "exit_request_id" (sha256 (op:encode-operation o)) (f :deposit-id) t))
       (:exit-cancel (values "exit_request_id" (f :exit-request-id) nil nil)))))
 
-(defun pending-id-refusal (ledger o)
+(defun pending-id-refusal (ledger o &optional (paid (constantly nil)))
   "NIL, or why we do not cosign (or, as operator, build) O on LEDGER: it, or an operation of the Batch it is, locks
    under an id that another lock holds by then.  It names the deposit that does: a wallet that finds its own
-   knows its earlier request went through."
-  (let ((seen (make-hash-table :test #'equal)))     ; what the leaves before this one left: a deposit, or NIL for ended
+   knows its earlier request went through.  Nor may an InvoiceLock name a payment that PAID (hash -> the deposit it
+   was paid from) knows: a hash is paid once, and a second lock would be debited for the first one's payment."
+  (let ((paid-here '()) (seen (make-hash-table :test #'equal)))     ; what the leaves before this one left: a deposit, or NIL for ended
     (dolist (leaf (op:leaves o))
       (multiple-value-bind (kind id deposit opens) (pending-id-of leaf)
+        (when (eq (op:operation-type leaf) :invoice-fulfill) (push (cons id (field leaf :deposit-id)) paid-here))
+        (when (eq (op:operation-type leaf) :invoice-lock)
+          (let ((by (or (cdr (assoc id paid-here :test #'equalp)) (and (null (pending-holder ledger kind id)) (funcall paid id)))))
+            (when (and by (not (gethash (cons kind (bytes->hex id)) seen)))
+              (return (format nil "PaymentIdPaid: payment_id ~a was paid already, from deposit ~a" (bytes->hex id) (bytes->hex by))))))
         (when kind
           (let ((key (cons kind (bytes->hex id))))
             (when opens

@@ -1861,7 +1861,7 @@
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*)
                      (cf:lock-timeout-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
-                     (cf:pending-id-refusal (record-ledger rec) op))))
+                     (cf:pending-id-refusal (record-ledger rec) op (lambda (id) (invoice-payer rec id))))))
         (when why (fail "~a" why)))
       (lg:speculate (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                     (1+ (lg:ledger-sequence (record-ledger rec)))))
@@ -3729,7 +3729,7 @@
                                 (cf:descriptor-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
                                 (cf:lock-timeout-refusal (record-ledger rec) o block-height)
-                                (cf:pending-id-refusal (record-ledger rec) o)
+                                (cf:pending-id-refusal (record-ledger rec) o (lambda (id) (invoice-payer rec id)))
                                 (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
@@ -5312,11 +5312,14 @@
       (:accept nil))))
 
 (defun invoice-fulfill-preimage (rec payment-id)
+  "(values preimage deposit-id) of the payment PAYMENT-ID in the history we hold of REC."
   (loop for u in (append (record-updates-of rec :invoice-fulfill) (record-updates-of rec :batch))
         for a = (ignore-errors (op:update-op u))
         do (dolist (leaf (and a (op:leaves a)))
              (when (and (eq (op:operation-type leaf) :invoice-fulfill) (equalp (op:field leaf :payment-id) payment-id))
-               (return-from invoice-fulfill-preimage (op:field leaf :preimage))))))
+               (return-from invoice-fulfill-preimage (values (op:field leaf :preimage) (op:field leaf :deposit-id)))))))
+
+(defun invoice-payer (rec payment-id) (nth-value 1 (invoice-fulfill-preimage rec payment-id)))
 
 (defun handle-pay-invoice (node rec event params)
   (unless (node-ln node) (fail "no lightning node"))
@@ -5357,10 +5360,11 @@
     ;; hash with a lock open on any of our ledgers, or one the Lightning node already holds as
     ;; in flight or paid; and nothing is locked while it cannot be asked.
     (let ((pid (op:field o :payment-id)))
-      (when (or (gethash pid (node-ln-polling node))
-                (loop for r being the hash-values of (node-ledgers node)
-                        thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r)))))
-        (fail "this invoice is already being paid; its lock stays until it settles or fails"))
+      (let ((lock (loop for r being the hash-values of (node-ledgers node)
+                          thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r))))))
+        (when (or lock (gethash pid (node-ln-polling node)))
+          (fail (format nil "this invoice is already being paid; its lock stays until it settles or fails~@[ (PendingIdTaken: payment_id ~a~]~@[ is pending already, locked from deposit ~a)~]"
+                        (and lock (bytes->hex pid)) (and lock (bytes->hex (getf lock :deposit-id)))))))
       (case (handler-case (ln:ln-payment-record (node-ln node) pid)
               (error (e) (fail (format nil "Lightning node unavailable: ~a" e))))
         (:pending (fail "the operator's Lightning node is already paying this invoice"))

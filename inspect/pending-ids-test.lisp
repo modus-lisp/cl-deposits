@@ -14,10 +14,13 @@
                   ((string= kind "payment_id") (setf (gethash id (lg:ledger-open-invoice-locks l)) (list :deposit-id d)))
                   ((string= kind "withdrawal_id") (setf (gethash id (lg:ledger-pending-withdrawals l)) (list :deposit-id d)))
                   (t (setf (gethash id (lg:ledger-pending-exits l)) (list :deposit-id d))))))
-        (check-equal (w:jget c "name") (cl-deposits.conformance:pending-id-refusal l (op:decode-operation (hx (w:jget c "operation"))))
+        (check-equal (w:jget c "name") (cl-deposits.conformance:pending-id-refusal
+                                            l (op:decode-operation (hx (w:jget c "operation")))
+                                            (lambda (id) (loop for p in (coerce (w:jget c "paid") 'list)
+                                                               when (equalp id (hx (w:jget p "id"))) return (hx (w:jget p "deposit")))))
                      (let ((r (w:jget c "refusal"))) (and (stringp r) r)))
         (incf n)))
-    (check-equal "every case read" n 16)))
+    (check-equal "every case read" n 21)))
 
 (defun signed (wallet o) (append o (list :witness (d17:sign-operation o (nd::wallet-priv wallet)))))
 (defun a-lock (wallet from to amount id &key (nonce 5) (script "sha256(00)"))
@@ -63,6 +66,14 @@
         (check "mallory's withdrawal of the same id is refused" (search "PendingIdTaken: withdrawal_id" (princ-to-string (add (a-withdrawal mallory dm 1000 wid :nonce 8)))))
         (check-equal "alice's is failed" (add (list :type :onchain-fail :withdrawal-id wid :deposit-id da :reason 1)) :ok)
         (check-equal "and unlocked" (held la da) 0)
+        ;; a payment hash is paid once
+        (let* ((paid (u:sha256 (hx "31"))) (hash (u:sha256 paid))
+               (o (lambda (wal d n) (signed wal (list :type :invoice-lock :deposit-id d :amount 1000 :payment-id hash :sequence-number 0 :nonce n :expiry 1144)))))
+          (check-equal "alice pays an invoice" (add (funcall o alice da 40)) :ok)
+          (check "mallory's lock for it is refused" (search "PendingIdTaken: payment_id" (princ-to-string (add (funcall o mallory dm 41)))))
+          (check-equal "it is paid" (add (list :type :invoice-fulfill :deposit-id da :amount 1000 :payment-id hash :sequence-number 0
+                                               :witness (op:field (funcall o alice da 40) :witness) :preimage paid)) :ok)
+          (check "a second payment of it is refused" (search "PaymentIdPaid: payment_id" (princ-to-string (add (funcall o alice da 42))))))
         (let ((x (u:sha256 (hx "42"))))
           (check "two of one id in a batch are refused"
                  (search "PendingIdTaken" (princ-to-string (add (list :type :batch :ops (list (a-lock alice da db 1000 x :nonce 20) (a-lock mallory dm dm 1 x :nonce 21)))))))
@@ -80,7 +91,7 @@
       (nd::append-operation a la (a-lock alice da db 1000000 id))
       (setf seq (lg:ledger-sequence (nd:record-ledger la)))
       ;; an operator that does not check
-      (sb-int:encapsulate 'cl-deposits.conformance:pending-id-refusal 'operator (lambda (f l o) (unless (eq l (nd:record-ledger la)) (funcall f l o))))
+      (sb-int:encapsulate 'cl-deposits.conformance:pending-id-refusal 'operator (lambda (f l o &rest more) (unless (eq l (nd:record-ledger la)) (apply f l o more))))
       (unwind-protect
            (let ((r (said (lambda () (nd::append-operation a la (a-lock mallory dm dm 1 id))))))
              (check "no majority" (stringp r) r)
