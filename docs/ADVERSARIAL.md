@@ -539,7 +539,7 @@ no member, verifier or wallet checked; cl's carried none.
   residue; none on signet. They are listed by digest and judged as they were (DEP-06 §The offer,
   `recorded_offers.json`). The 120 recorded copies and forks of those ledgers fold to the same states as before. The one
   proof 11 among them (56e4d915) is refused as before: its accused had begun no quorum.
-- *An eleventh (ruled 2026-12-16).* Regtest ledger ad3a565e was confiscated (3734d641, height 94844) on an unsigned offer of 400
+- *An eleventh (maintainers' call, told to the owner 2026-12-16).* Regtest ledger ad3a565e was confiscated (3734d641, height 94844) on an unsigned offer of 400
   sats whose proof is dated 2026-12-16 19:06 EST, after the list was made: our own nodes still ran a build that signs no offers.
   Without it both refused the spend ("the operator did not sign the offer") and whoever signed it stood accused; it is listed
   (8c74b251...) and both excuse the spend again. A second scan of both relay logs found no other in regtest's proofs and none in
@@ -598,7 +598,7 @@ second hole behind it.
 | The load-test bot (Rust `deposit-bot`) pays its own invoices unchecked | It pays from one of its own deposits to another |
 | **No wallet or tool makes a Lightning proof** (both) | The verifier is sound, and nothing feeds it: neither the command-line wallets nor the nodes assemble a type 2 proof, embed its hash or publish it, and the web wallet's is in no form a verifier reads. Somebody who was robbed has the evidence and must build the proof by hand. Read |
 
-**One reading (2026-12-16, both implementations).** The reference refused a proof that names a JSON key twice and cl took
+**One reading (2026-12-16, both implementations; the maintainers' call, open to objection, with the text in a ledger below).** The reference refused a proof that names a JSON key twice and cl took
 the last of the two, so one message was two proofs. The evidence of an `ObligationRecord` is read by the fold: there one
 message would have been two ledgers. Looking for the rest of it found more of the kind. cl read a missing or mistyped
 term as nothing; chose between an offer's evidence and a migration's by whether a key was there, so a key the reference
