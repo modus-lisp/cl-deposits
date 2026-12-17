@@ -20,7 +20,7 @@
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
   (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
-           #:descriptor-refusal #:pending-id-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
+           #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
@@ -192,6 +192,37 @@
                   (when holder
                     (return (format nil "PendingIdTaken: ~a ~a is pending already, locked from deposit ~a" kind (bytes->hex id) (bytes->hex holder)))))))
             (setf (gethash key seen) (and opens deposit))))))))
+
+;;; DEP-09 §"One lock for a hash": one preimage opens every lock to its hash, so a deposit that locks to one twice
+;;; pays twice.  The reference is LedgerState::repeated_hash_refusal; vector hash_locks.json.
+
+(defun script-hash (script)
+  "The hash of a completion SCRIPT that is sha256(H) and nothing else, or NIL."
+  (and (stringp script) (= (length script) 72) (string= "sha256(" script :end2 7) (char= (char script 71) #\))
+       (every (lambda (c) (and (< (char-code c) 128) (digit-char-p c 16))) (subseq script 7 71))
+       (hex->bytes (subseq script 7 71))))
+
+(defun repeated-hash-refusal (ledger o &optional (paid (constantly nil)) (bought (constantly nil)))
+  "NIL, or why we do not cosign (or, as operator, build) O on LEDGER: its deposit has a lock to the same hash
+   pending, or has paid for the preimage already: BOUGHT (deposit hash) with a transfer, PAID (hash -> the deposit
+   that paid that invoice).  Of one deposit only: were another's lock to count, a stranger could keep somebody
+   from paying by locking to the hash first."
+  (dolist (leaf (op:leaves o))
+    (multiple-value-bind (by hash)
+        (case (op:operation-type leaf)
+          (:transfer-lock (values (field leaf :source-deposit-id) (script-hash (field leaf :completion-script))))
+          (:invoice-lock (values (field leaf :deposit-id) (field leaf :payment-id))))
+      (when hash
+        (multiple-value-bind (kind id)
+            (loop for id being the hash-keys of (lg:ledger-pending-transfers ledger) using (hash-value p)
+                  when (and (equalp (getf p :source) by) (equalp (script-hash (getf p :completion-script)) hash))
+                    return (values "transfer_id" id)
+                  finally (return (when (equalp (pending-holder ledger "payment_id" hash) by) (values "payment_id" hash))))
+          (cond (kind (return (format nil "HashLockedAgain: deposit ~a has a lock to sha256 ~a pending already, ~a ~a"
+                                      (bytes->hex by) (bytes->hex hash) kind (bytes->hex id))))
+                ((or (equalp (funcall paid hash) by) (funcall bought by hash))
+                 (return (format nil "HashLockedAgain: deposit ~a has paid for the preimage of sha256 ~a already"
+                                 (bytes->hex by) (bytes->hex hash))))))))))
 
 (defun pending-holder (ledger kind id)
   "The deposit whose pending lock on LEDGER has ID."

@@ -1865,7 +1865,7 @@
                      (cf:expiry-window-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                                                *cosign-beyond-expiry-window*)
                      (cf:lock-timeout-refusal (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
-                     (cf:pending-id-refusal (record-ledger rec) op (lambda (id) (invoice-payer rec id))))))
+                     (taken-refusal rec op))))
         (when why (fail "~a" why)))
       (lg:speculate (record-ledger rec) op (max height (if (tip rec) (up:update-block-height (tip rec)) 0))
                     (1+ (lg:ledger-sequence (record-ledger rec)))))
@@ -3748,7 +3748,7 @@
                                 (cf:descriptor-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
                                 (cf:lock-timeout-refusal (record-ledger rec) o block-height)
-                                (cf:pending-id-refusal (record-ledger rec) o (lambda (id) (invoice-payer rec id)))
+                                (taken-refusal rec o)
                                 (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
                    (lg:speculate (record-ledger rec) o block-height seq))
@@ -5366,6 +5366,50 @@
         ;; (an update that another took the place of has paid nothing)
         (let* ((seq (gethash payment-id (record-paid rec))) (u (and seq (ignore-errors (record-update-at rec seq)))))
           (and u (paid-in u payment-id))))))
+
+(defconstant +bought-blocks+ 1008
+  "For how many blocks a deposit's completed transfer keeps it from locking to the same hash again: the default cap
+   on a lock's timeout (deposits-rust BOUGHT_BLOCKS).")
+
+(defun holds-octets (message what)
+  "Whether the octets WHAT are in MESSAGE."
+  (declare (type (simple-array (unsigned-byte 8) (*)) message what) (optimize speed))
+  (let ((n (length what)) (first (aref what 0)))
+    (loop for i of-type fixnum from 0 to (- (length message) n)
+          thereis (and (= (aref message i) first)
+                       (loop for j of-type fixnum from 1 below n always (= (aref message (+ i j)) (aref what j)))))))
+
+(defun bought-p (rec deposit hash)
+  "Whether DEPOSIT completed a transfer locked to sha256(HASH) on REC in the last +BOUGHT-BLOCKS+, as far back as REC
+   has its updates in memory.  Read afresh for each lock: to remember every transfer would take an entry for each of
+   millions."
+  (let ((top (if (tip rec) (up:update-block-height (tip rec)) 0)) (ids '())
+        (script (coerce (ascii->bytes (format nil "sha256(~a)" (bytes->hex hash))) '(simple-array (unsigned-byte 8) (*)))))
+    (flet ((walk (type blocks fn)         ; newest first, a fork's own and then its base's through the fork point
+             (loop for r = rec then (record-fork-base r) while r
+                   for through = nil then (min (or through most-positive-fixnum) seq)
+                   for seq = (or (record-fork-seq r) 0)
+                   do (dolist (u (gethash type (record-index (ensure-indexed r))))
+                        (when (< (+ (up:update-block-height u) blocks) top) (return))
+                        (when (or (null through) (<= (up:update-seq u) through)) (funcall fn u))))))
+      ;; the lock may be as old again as the longest timeout
+      (walk :transfer-lock (* 2 +bought-blocks+)
+            (lambda (u)
+              (when (holds-octets (coerce (up:update-message u) '(simple-array (unsigned-byte 8) (*))) script)
+                (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
+                  (when (and o (equalp (op:field o :source-deposit-id) deposit)) (push (op:field o :transfer-id) ids))))))
+      (when ids
+        (walk :transfer-complete +bought-blocks+
+              (lambda (u)
+                (when (member (op:field (ignore-errors (op:decode-operation (up:update-message u))) :transfer-id) ids :test #'equalp)
+                  (return-from bought-p t))))))))
+
+(defun taken-refusal (rec o)
+  "NIL, or why an operator does not build O on REC and a member does not cosign it: a lock under an id that is
+   taken, or a second one of its deposit to one hash (DEP-09)."
+  (flet ((paid (hash) (invoice-payer rec hash)))
+    (or (cf:pending-id-refusal (record-ledger rec) o #'paid)
+        (cf:repeated-hash-refusal (record-ledger rec) o #'paid (lambda (deposit hash) (bought-p rec deposit hash))))))
 
 (defun handle-pay-invoice (node rec event params)
   (unless (node-ln node) (fail "no lightning node"))
