@@ -1319,8 +1319,20 @@ cases of it (133 in all). Nine seeds, 49,500 cases, then gave the same answer fr
 `blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows for this
 release (DEP-16 rule 8), one word past the ruling, agreed and put to the user.
 
-Open: A `pk_h` whose hash is computed is not judged by rule 9. A modification
-(`insert`, `replace`) is subject to admission, not to validity, and neither program carries one out.
+**A `pk_h` whose hash is computed** (`pk_h(operation_arg(owner))`) is not judged by rule 9, and can do nothing:
+it is satisfied by nothing. `pk_h` wants a hash value, and no value function gives one (they give integers,
+symbols, paths, keys and subtrees), nor does any operation's argument (bytes, integers, symbols, in both
+programs). So it always ends the evaluation, and the descriptor authorizes nothing wherever it is reached, in
+both alike; an `or` beside it still can. A depositor can lock up only its own deposit this way, as with a
+keyless literal; an operator or anyone else can't use it. Rule 9 could refuse it too, lexically; not done.
+
+**Modifications** (`insert`, `replace`, `delete` at a path, DEP-16 §Modification) are carried by no ledger
+operation, in either program: the only change of a descriptor on a ledger is `DepositKeyRotate`, which both
+present to the descriptor as `update` with `sub_op` `replace` and the whole new text, and whose new descriptor is
+held to validity, rules 8 and 9 included. So nobody can do anything with them today. Two things only read:
+DEP-16 names the operation types `insert`, `replace`, `delete`, where both programs say `update`, so a
+descriptor written to the DEP-16 names never matches a rotation; and a future path-addressed modification must
+be held to validity as well as admission, or it would bring rule 8's readings back.
 
 ## One event from a stranger that ends a node (2026-12-17)
 
