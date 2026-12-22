@@ -1,6 +1,13 @@
 ;;;; inspect/gen-witness-binding.lisp — writes inspect/vectors/witness_binding.json (OUT=file, with
 ;;;; witness-cases.lisp).  What each case should give is stated here, not computed.
 (in-package #:cl-deposits.test)
+(defun uncompressed (hex)
+  "The 130-hex uncompressed form of the compressed key HEX."
+  (let* ((p (- (expt 2 256) (expt 2 32) 977)) (b (u:hex->bytes hex)) (x (u:be->int b :start 1))
+         (y (let ((r 1) (base (mod (+ (* x x x) 7) p)) (e (/ (+ p 1) 4)))
+              (loop while (> e 0) do (when (oddp e) (setf r (mod (* r base) p))) (setf base (mod (* base base) p) e (ash e -1))) r)))
+    (unless (= (logand y 1) (logand (aref b 0) 1)) (setf y (- p y)))
+    (string-downcase (format nil "04~64,'0x~64,'0x" x y))))
 (let* ((a (k 101)) (b (k 102)) (c (k 103)) (and2 (format nil "and(pk(~a),pk(~a))" a b)) (m23 (format nil "multi(2,[~a,~a,~a])" a b c))
        (p32 (bytes 32 7)) (p64 (bytes 64 9)) (p5 (bytes 5 3)) (s1 (u:int->be 424242 32)) (s2 (u:int->be 434343 32))
        (pt1 (u:bytes->hex (up:public-scalar-point 424242))) (pt2 (u:bytes->hex (up:public-scalar-point 434343)))
@@ -19,6 +26,16 @@
   (dep "thresh of count 0" "thresh(0,false)" '() t)
   (dep "multi of count 0" (format nil "multi(0,[~a])" a) '() t)
   (rel "a completion under thresh of count 0" "thresh(0,false)" '() t)
+  ;; DEP-16 v1 key literals are compressed: a word of 130 hex digits is no key in either program (the reference
+  ;; read it as one, cl as a name; the reviewer, 2026-12-22).
+  (let ((ua (uncompressed a)))
+    (dep "pk of an uncompressed key, its signature" (format nil "pk(~a)" ua) (list (sig 101)) nil)
+    (dep "multi(1) of an uncompressed key, its signature" (format nil "multi(1,[~a])" ua) (list (sig 101)) nil)
+    (dep "or of pk of an uncompressed key and false, its signature" (format nil "or(pk(~a),false)" ua) (list (sig 101)) nil)
+    (dep "or of pk of an uncompressed key and true" (format nil "or(pk(~a),true)" ua) '() nil)
+    (dep "an uncompressed key bound by with" (format nil "with(k=~a, in pk(k))" ua) (list (sig 101)) nil)
+    (dep "tr under an uncompressed internal key" (format nil "tr(~a,true)" ua) '() nil)
+    (rel "a completion under pk of an uncompressed key" (format nil "or(pk(~a),true)" ua) '() nil))
   ;; recorded on regtest and signet (410 locks, 2026-10 to 2026-12): a one-byte digest, which validity refuses
   ;; at the lock now; a completion of one is refused alike by both.
   (rel "a completion under sha256(00), as recorded, nothing" "sha256(00)" '() nil)
