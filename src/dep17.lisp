@@ -112,12 +112,10 @@
 ;;; the next layer; this is the case every real deposit in the fixture uses.
 
 (defun descriptor-key (descriptor)
-  "The compressed key of a plain pk(<hex>) descriptor, or NIL."
-  (let ((start (search "pk(" descriptor)))
-    (when (and start (= start 0))
-      (let ((end (position #\) descriptor)))
-        (when (and end (= (- end 3) 66))
-          (hex->bytes (subseq descriptor 3 end)))))))
+  "The compressed key of a descriptor that is pk(<hex>) and nothing else, or NIL."
+  (and (= (length descriptor) 70) (string= "pk(" descriptor :end2 3) (char= #\) (char descriptor 69))
+       (every (lambda (c) (digit-char-p c 16)) (subseq descriptor 3 69))
+       (hex->bytes (subseq descriptor 3 69))))
 
 (defun parse-pubkey (b)
   (unless (and (= (length b) 33) (member (aref b 0) '(2 3))) (error "bad compressed pubkey"))
@@ -127,7 +125,9 @@
     (if (= (aref b 0) 2) even (cons x (- secp:*secp256k1-p* (cdr even))))))
 
 (defun ecdsa-compact-verify (pubkey33 msg32 sig64)
+  "A compact signature with a low S: of the two forms of one, only this is valid (DEP-17)."
   (and (= (length sig64) 64)
+       (<= (be->int sig64 :start 32) (floor secp:*secp256k1-n* 2))
        (secp:ecdsa-verify (parse-pubkey pubkey33) msg32 (be->int sig64 :end 32) (be->int sig64 :start 32))))
 
 (defun verify-operation-witness (o descriptor witness)
