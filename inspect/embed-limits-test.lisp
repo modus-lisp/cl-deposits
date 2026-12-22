@@ -217,4 +217,10 @@
       (check "and opened once there is room" (nd:wallet-open-deposit (third opens) (w-id w))))
     (setf nd::*deposit-opens* 144)))
 
+(with-gate ("embed-limits: the shared budget vector (request_budgets.json)")
+  (loop for c across (gethash "cases" (json-simple:parse (uiop:read-file-string (vector-path "request_budgets.json")))) do
+    (check-equal (gethash "name" c)
+                 (nd::budget-room (coerce (gethash "heights" c) 'list) (gethash "limit" c) (gethash "window" c) (gethash "tip" c))
+                 (let ((r (gethash "room_from" c))) (and (integerp r) r)))))
+
 (report)

@@ -5444,24 +5444,9 @@
       (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
         (format out "~a ~a~%" h source)))))
 
-(defun request-operation (rec action params)
-  "The operation a depositor's request of ACTION asks REC's operator for, as its handler builds it."
-  (cond ((string= action "transfer_lock") (transfer-lock-from-request params))
-        ((member action '("exit_request" "exit_cancel") :test #'string=)
-         (op:decode-operation (base64-decode (or (w:jget params "operation") (fail "operation required")))))
-        ((string= action "transfer_complete")
-         (if (w:jget params "operation")
-             (op:decode-operation (base64-decode (w:jget params "operation")))
-             (list :type :transfer-complete :transfer-id (hex->bytes (w:jget params "transfer_id"))
-                   :script-witness (list (hex->bytes (or (w:jget params "preimage") (w:jget params "scalar") (fail "preimage required")))))))
-        ((string= action "pay_invoice")
-         (if (w:jget params "operation")
-             (op:decode-operation (base64-decode (w:jget params "operation")))
-             (list :type :invoice-lock :deposit-id (deposit-id-param params) :amount (w:jget params "amount_msats")
-                   :payment-id (hex->bytes (w:jget params "payment_hash"))
-                   :sequence-number (1+ (lg:ledger-sequence (record-ledger rec)))
-                   :nonce (w:jget params "nonce") :expiry (w:jget params "expiry") :fee (or (w:jget params "fee_msats") 0)
-                   :witness (witness-from-json (w:jget params "witness")))))))
+(defun request-operation (params)
+  "The signed operation a depositor's request carries (its params' operation, base64): what a censorship proof reads."
+  (op:decode-operation (base64-decode (or (w:jget params "operation") (fail "the request carries no signed operation")))))
 
 (defun embed-refusal (node rec params hash target operator)
   "Why we do not embed HASH on REC, our ledger, or NIL; second value: the deposit whose request it is.  We embed
@@ -5488,7 +5473,7 @@
               ((not (member action +embeddable-actions+ :test #'equal))
                (return-from embed-refusal (format nil "EmbedRequest: ~a is not a depositor's request" action))))
         (let* ((tl (record-ledger trec))
-               (o (handler-case (request-operation trec action (w:parse-json (ev:event-content e)))
+               (o (handler-case (request-operation (w:parse-json (ev:event-content e)))
                     (error (c) (return-from embed-refusal (format nil "EmbedRequest: ~a" c)))))
                (source (or (op:field o :source-deposit-id) (op:field o :deposit-id)
                            (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :source)))
