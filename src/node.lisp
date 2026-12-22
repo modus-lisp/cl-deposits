@@ -237,6 +237,8 @@
   (rung-requests (make-hash-table :test 'equal :synchronized t))
   (rung-answers (make-hash-table :test 'equal :synchronized t))
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
+  ;; while a ledger's quorum has expired: ledger id hex -> how far OPERATOR-NEXT has read; -> (our tip . the height we first saw it at)
+  (next-reads (make-hash-table :test 'equal :synchronized t)) (lapse-tips (make-hash-table :test 'equal :synchronized t))
   (dispute-reads (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> READ-DISPUTE's state
   (missed-mark nil) (missed-whole-p nil)       ; READ-MISSED: read through then; whether its last pass finished
   (ingest-lock (bt:make-recursive-lock "ingest"))   ; members' forks are taken in by the replica lane and by what reads what it missed
@@ -5726,13 +5728,27 @@
    time for an operator that is late, not gone, to rotate.  EXPIRY-DISPUTE-WAIT bounds it for each
    quorum.  3 until 2026-12, when deposits-rust waited 720.")
 
+(defun one-signature-after (ruleset members)
+  "Blocks from the expiry of the quorum MEMBERS to the first tier at which one of them or the operator
+   spends the vault alone."
+  (rs:tier-locktime (find-if (lambda (tier) (and (= (rs:tier-threshold tier) 1) (not (rs:tier-tie-breaker-p tier))))
+                             (rs:tiers-for (or ruleset "cltv-offset-v2") (1+ (length members)) 0))))
+
 (defun expiry-dispute-bound (ruleset members)
   "The longest a member of the quorum MEMBERS can wait past its expiry so that the arm window of a
    dispute entered at once after it closes before one signature opens the vault.  Vector:
    expiry_dispute_wait.json."
-  (let ((alone (find-if (lambda (tier) (and (= (rs:tier-threshold tier) 1) (not (rs:tier-tie-breaker-p tier))))
-                        (rs:tiers-for (or ruleset "cltv-offset-v2") (1+ (length members)) 0))))
-    (max 0 (- (rs:tier-locktime alone) (arm-window-of members) 2))))
+  (max 0 (- (one-signature-after ruleset members) (arm-window-of members) 2)))
+
+(defparameter *behind-grace-blocks* 144
+  "Blocks past our wait before an expiry dispute that a replica the relays do not show current is left to
+   catch up.  Past that the chain decides (JUDGE-LAPSE).")
+(defun late-after (wait ruleset members)
+  "Blocks past its expiry from which the chain alone decides about a quorum the relays do not show us
+   current on: *BEHIND-GRACE-BLOCKS* after WAIT, but as WAIT never past EXPIRY-DISPUTE-BOUND.  Vector:
+   expired_replica.json, waits."
+  (let ((late (+ wait *behind-grace-blocks*)) (bound (ignore-errors (expiry-dispute-bound ruleset members))))
+    (if bound (max wait (min late bound)) late)))
 
 (defvar *expiry-wait-warned* (make-hash-table :test #'equalp :synchronized t))
 (defun expiry-dispute-wait (node rec)
@@ -5795,6 +5811,94 @@
               (t :unknown)))
     (error () :unknown)))
 
+(defparameter *advancing-blocks* 6
+  "Blocks an update that follows our tip still puts an expiry dispute off while our tip does not move: past that
+   it is one we refuse, and an operator could sign it for that.")
+(defparameter *next-read-max* 2000 "Events OPERATOR-NEXT reads at one sequence before it judges on what it read.")
+(defparameter *next-read-seconds* 10 "Seconds OPERATOR-NEXT reads in one pass; the next pass goes on from there.")
+
+(defun judge-lapse (shown-current next late advancing vault)
+  "DEP-05 §\"A replica that is behind\": what a member does about an expired quorum on the replica it holds:
+   :DISPUTE, :CATCH-UP, :RELAYS-UNREAD or :CHAIN-UNREAD.  SHOWN-CURRENT: the relays hold our tip and nothing of
+   the operator's past it.  NEXT (OPERATOR-NEXT): whether an update of its FOLLOWS our tip.  LATE:
+   *BEHIND-GRACE-BLOCKS* have passed as well.  ADVANCING: our tip moved within *ADVANCING-BLOCKS*.  VAULT, a
+   function: VAULT-SAYS.  A sequence nothing leads up to proves nothing: the operator of a lapsed quorum signed
+   one far ahead, and no member disputed it, ever (found 2026-12-17).  And the chain is asked whatever the
+   relays show: they may not hold yet, or may hide, that we are behind.  Vector expired_replica.json."
+  (cond ((eq next :unread) :relays-unread)
+        ((and (not late) (or (eq next :follows) (not shown-current))) :catch-up)
+        ((and (eq next :follows) advancing) :catch-up)
+        (t (ecase (funcall vault) (:unspent :dispute) (:spent :catch-up) (:unread :chain-unread)))))
+
+(defun operator-next (node rec)
+  "Whether the relays hold an update of the operator's that follows REC's tip: :FOLLOWS, :NONE, or :UNREAD while
+   we cannot tell.  One at that sequence that follows something else is nothing.  All of those there are read,
+   newest first, over as many passes as it takes: a stranger's, or its own, may be many and large."
+  (let* ((id (record-id-hex rec)) (seq (1+ (lg:ledger-sequence (record-ledger rec)))) (tip (tip rec))
+         (operator (lg:ledger-operator-key (record-ledger rec)))
+         (at (gethash id (node-next-reads node)))        ; (seq until count seen)
+         (end (+ (get-internal-real-time) (* *next-read-seconds* internal-time-units-per-second))))
+    (destructuring-bind (until count seen) (if (and at (= (first at) seq)) (rest at) (list nil 0 (make-hash-table :test 'equal)))
+      (flet ((done (says) (remhash id (node-next-reads node)) (return-from operator-next says)))
+        (loop with limit = 64
+              do (when (> (get-internal-real-time) end)
+                   (setf (gethash id (node-next-reads node)) (list seq until count seen))
+                   (return :unread))
+                 (let* ((*cut-read* nil)
+                        (es (handler-case
+                                (relay-read node id (flt:make-filter :kinds (list w:+kind-update+) :limit limit :until until
+                                                                     :tags (list (cons "d" (list (subseq id 0 16)))
+                                                                                 (cons "n" (list (princ-to-string seq))))))
+                              (error () (return :unread))))
+                        (new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) es)))
+                   (dolist (e new)
+                     (let ((u (ignore-errors (w:event->update e))))
+                       (when (and u (= (up:update-seq u) seq) (string= (bytes->hex (up:update-ledger-id u)) id)
+                                  (equalp (up:update-operator-id u) operator) (equalp (up:update-prev-hash u) (up:chain-hash tip))
+                                  (authentic-memo-p u))
+                         (done :follows))))
+                   (cond (*cut-read* (when (= limit 1) (return :unread)) (setf limit (max 1 (floor limit 8))))
+                         ((< (length es) limit) (done :none))
+                         (t (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
+                            (when (>= (incf count (length new)) *next-read-max*)
+                              (log! node "~a: more at seq ~a than we read" (subseq id 0 8) seq)
+                              (done :none))
+                            (let ((oldest (reduce #'min es :key #'ev:event-created-at)))
+                              ;; the same second again, for the rest of it; a page of nothing new goes past it
+                              (cond (new (setf until oldest))
+                                    ((< limit 256) (setf limit (* limit 4)))
+                                    (t (setf until (1- oldest)))))))))))))
+
+(defparameter *vault-walk-max* 4
+  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
+
+(defun vault-says (node rec)
+  "What our chain says of the quorum our replica REC holds: :UNSPENT, no rotation of it confirmed (a rotation
+   spends the vault); :SPENT; or :UNREAD.  Not the newest QuorumBegin's vault alone: one that was recorded and
+   never broadcast has none at all."
+  (if (null (node-chain-fn node))
+      :unspent     ; no chain view to ask, as LIVE-VAULT-QUORUM-BEGIN takes it: a node in a test
+      (handler-case
+          (let ((*vault-walk-max* most-positive-fixnum))
+            (multiple-value-bind (qbu status) (live-vault-quorum-begin node rec)
+              (cond ((null qbu) :unread) ((eq status :spent) :spent) (t :unspent))))
+        (error () :unread))))
+
+(defun replica-advancing-p (node rec h)
+  "Whether REC's tip moved within the last *ADVANCING-BLOCKS* before H, as far as we have watched it."
+  (let ((seq (lg:ledger-sequence (record-ledger rec))) (at (gethash (record-id-hex rec) (node-lapse-tips node))))
+    (unless (and at (= (car at) seq))
+      (setf at (cons seq h) (gethash (record-id-hex rec) (node-lapse-tips node)) at))
+    (< h (+ (cdr at) *advancing-blocks*))))
+
+(defun lapse-call (node rec h grace)
+  "JUDGE-LAPSE for REC, a ledger whose quorum expired more than GRACE blocks (NIL: our wait) before H."
+  (let* ((current (eq :current (replica-currency node rec)))
+         (next (if current :none (operator-next node rec))) (ledger (record-ledger rec))
+         (late (late-after (or grace (expiry-dispute-wait node rec)) (lg:ledger-active-ruleset ledger) (lg:ledger-quorum-members ledger))))
+    (judge-lapse current next (> h (+ (lg:ledger-quorum-expiry ledger) late))
+                 (replica-advancing-p node rec h) (lambda () (vault-says node rec)))))
+
 (defun dispute-expired-quorums (node &key grace)
   "Dispute every quorum we sit on that is past expiry by GRACE blocks (EXPIRY-DISPUTE-WAIT, unless
    given) — judged only on a replica
@@ -5803,7 +5907,8 @@
    ledger D at 127572 of 138728, a rotation at 128928 never reached, and
    disputed it.  A replica behind the relay is left alone (the replica lane
    catches it up; catching up here raced that lane), and so is one the relays cannot show current
-   either way (REPLICA-CURRENCY: unknown is not current).  Returns the ids disputed."
+   either way (REPLICA-CURRENCY: unknown is not current), for *BEHIND-GRACE-BLOCKS*: then the chain
+   decides (JUDGE-LAPSE).  Returns the ids disputed."
   ;; ADVERSARY :ignore-fraud — a derelict member also lets an expired quorum lie.
   (when (getf (node-adversary node) :ignore-fraud) (return-from dispute-expired-quorums nil))
   (when (chain-fault node) (return-from dispute-expired-quorums nil))
@@ -5812,15 +5917,19 @@
       (let* ((stale (loop for rec being the hash-values of (node-ledgers node)
                           ;; judged only on a replica the relays show current: one behind, or one
                           ;; we cannot show either way, is not
-                          for currency = (and (expired-quorum-p node rec h grace) (replica-currency node rec))
-                          when (and currency (not (eq currency :current)))
-                            collect (cons (record-id-hex rec) currency)))
+                          for call = (and (expired-quorum-p node rec h grace) (lapse-call node rec h grace))
+                          when (and call (not (eq call :dispute)))
+                            collect (list (record-id-hex rec) call (ignore-errors (let ((l (record-ledger rec)))
+                                                                                 (+ (lg:ledger-quorum-expiry l) (one-signature-after (lg:ledger-active-ruleset l) (lg:ledger-quorum-members l))))))))
              (disputed (check-expired-quorums node :grace grace :skip (mapcar #'car stale)
                                                    :anchor-block-hash (and (node-block-hash-fn node) (funcall (node-block-hash-fn node) h)))))
-        (loop for (id . currency) in stale
-              do (note-dispute node id (if (eq currency :behind)
-                                           "quorum looks expired but our replica is behind the relay: not judging"
-                                           "quorum looks expired but the relays do not show our replica current: not judging")))
+        (loop for (id call alone) in stale
+              do (if (eq call :catch-up)
+                     (note-dispute node id "quorum looks expired but our replica is behind the relay, or the relays do not show it current: not judging yet")
+                     (note-dispute node id "WARNING: its quorum expired and we enter no dispute: ~a.  From block ~a one signature alone, its operator's too, takes the vault"
+                                   (if (eq call :chain-unread) "our chain view does not say whether its vault was spent"
+                                       "the relays have not finished saying what follows our copy")
+                                   alone)))
         (dolist (id disputed) (log! node "quorum expired on ~a at height ~a: disputed" (subseq id 0 8) h))
         disputed))))
 
@@ -9958,8 +10067,6 @@
    when a rotating QuorumBegin's rungs never confirm is open, P1 in docs/REPLICA-GAPS.md)."
   (%disputed-reserves node rec :resolve nil))
 
-(defparameter *vault-walk-max* 4
-  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
 
 (defun vault-unspent-p (node txid vout)
   "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it).  Signals
@@ -14300,10 +14407,9 @@
     (when (and rec (not (record-owned-p rec))
                (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired))))
-               ;; our own watch enters on the expiry once the wait is over: anyone can publish this
-               ;; proof, and the operator has that long whoever does (DEP-05)
-               (not (and (eq (getf proof :type) :quorum-expired)
-                         (or (not (expired-quorum-p node rec (height node) nil)) (expiry-wait node rec)))))
+               ;; an expiry our own watch enters on, once the wait is over and our copy is judged
+               ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
+               (not (eq (getf proof :type) :quorum-expired)))
       (multiple-value-bind (ok why unknown)
           (let ((hob (or (node-height-of-block node)
                          ;; no chain view: trust our own tip for the anchor
