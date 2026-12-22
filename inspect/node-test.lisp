@@ -1037,9 +1037,22 @@
           (check-equal "on the ledger once" (funcall locks) 1)
           (uiop:copy-file file (format nil "~a.kept" file))
           (delete-file file)
-          (check "without the list, the ledger shows it, and nothing is signed again"
-                 (handler-case (progn (funcall cli 80004) nil) (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
+          ;; Without the list the ledger's lock is gone on with: the same transfer, whose secret the key makes again
+          ;; (review, 2026-12-22: it was refused, and the money sat until the lock's timeout).
+          (check-equal "without the list, the ledger's lock is gone on with" (multiple-value-list (funcall cli 80004)) (list tid pre))
           (check-equal "still once" (funcall locks) 1)
+          ;; but not one that shares only the hash
+          (let* ((secret (nd:wallet-transfer-secret w1 id d1 d2 1700)) (h (u:bytes->hex (u:sha256 secret)))
+                 (tn (u:sha256 (hx "0f0f"))) (lone (nd:make-wallet :priv (tk 55555555555555555555) :bus bus))
+                 (o (list :type :transfer-lock :transfer-nonce tn :source-deposit-id d1 :destination-deposit-id d2 :amount 1699 :fee 0
+                          :completion-script (format nil "sha256(~a)" h) :timeout-height (+ *height* 144)
+                          :transfer-id (u:sha256 (u:cat tn d1 d2)) :nonce 909090 :expiry (+ *height* 144) :witness '())))
+            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 id d1)))
+            (nd::wallet-send-lock w1 id o)
+            (check "a lock that shares the hash and not the terms is not gone on with"
+                   (handler-case (progn (nd:wallet-transfer lone id d1 d2 1700 :height *height* :preimage secret) nil)
+                     (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
+            (check-equal "and nothing more is locked behind it" (funcall behind h) 1))
           (nd:wallet-complete-transfer w2 id tid pre)
           (check "paid: the same command pays nothing more, without the list"
                  (handler-case (progn (funcall cli 80005) nil) (nd:node-error (e) (search "paid already" (princ-to-string e)))))
@@ -1054,7 +1067,7 @@
               (check-equal "and asked for again it is the same" (multiple-value-list (funcall cli 80008 1)) (list tid2 pre2))
               (check-equal "one lock behind it" (funcall behind next) 1)
               (delete-file file)
-              (check "without the list too" (handler-case (progn (funcall cli 80009 1) nil) (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
+              (check-equal "without the list too" (multiple-value-list (funcall cli 80009 1)) (list tid2 pre2))
               (check-equal "still one" (funcall behind next) 1)))
           (check-signals "nor does a lock longer than the wallet allows go out" nd:node-error
             (nd:wallet-transfer w1 id d1 d2 1600 :height *height* :timeout-blocks 289))

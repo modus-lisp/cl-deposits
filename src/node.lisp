@@ -7609,13 +7609,14 @@
             (when (and (or (eq type paid) (eq type returned)) (equalp (op:field e id) (op:field (first after) id)))
               (return (if (eq type paid) :paid :returned)))))))))
 
-(defun lock-once (wal ledger-id-hex o &key again)
+(defun lock-once (wal ledger-id-hex o &key again go-on)
   "The signed operation to send for the lock or exit O, not signed yet: O itself, kept (KEEP-SENT); the one signed for
    the same before, as it was; or, where the terms differ and the ledger has not taken that one, O in its place, with
    its nonce and expiry.  Refused when that one was paid or is held for something else, or is another deposit's.  The
    ledger is read too: a wallet that was restored has no list.  NIL and why, when the ledger's chain could not be
    verified.  AGAIN: an exit like one that is open is wanted once more.  A new one has a nonce of its own
-   (PAYMENT-NONCE)."
+   (PAYMENT-NONCE).  GO-ON: the caller holds the secret, so our own lock of this very payment that the ledger holds
+   is gone on with where the list is lost (OWN-HELD-LOCK-P)."
   (call-with-sent wal
     (lambda ()
       (let ((key (lock-key o)) (checked '()) (replaces nil) (exit (eq (op:operation-type o) :exit-request)))
@@ -7658,6 +7659,10 @@
                 (case (became-of-lock leaves had)
                   (:paid (fail "nothing sent: the ledger shows that this was paid already"))
                   (:held (unless exit
+                           ;; without the list: our own lock of this very payment is gone on with, as it is on the
+                           ;; ledger, whose secret the caller can make again (WALLET-TRANSFER-SECRET)
+                           (when (and go-on (own-held-lock-p wal ledger-id-hex had o tip))
+                             (return-from lock-once had))
                            (fail "nothing sent: the ledger holds ~d msats of ours for this very payment~@[ until block ~d~]"
                                  (op:field had :amount) (op:field had :timeout-height)))))))
             (when (and exit (not again)
@@ -7686,6 +7691,19 @@
           (keep-sent wal (list :ledger ledger-id-hex :operation (base64-encode (op:encode-operation o))))
           o)))))
 
+(defun own-held-lock-p (wal ledger-id-hex had o tip)
+  "Whether the lock HAD the ledger holds is the payment O itself, as a wallet without its list makes it again: a
+   transfer from the same deposit to the same deposit, of the same amount and fee, behind the same hash, with one of
+   the payment's own nonces (PAYMENT-NONCE), and not about to lapse (6 blocks past TIP).  A lock that merely shares the
+   hash is not it."
+  (and (eq (op:operation-type had) :transfer-lock) (eq (op:operation-type o) :transfer-lock)
+       (every (lambda (k) (equalp (op:field had k) (op:field o k)))
+              '(:source-deposit-id :destination-deposit-id :amount :fee :completion-script))
+       (> (op:field had :timeout-height) (+ tip 6))
+       (let ((priv (wallet-signer wal ledger-id-hex (lock-source o))) (pays (lock-pays o)))
+         (loop for n below 64
+               thereis (eql (op:field had :nonce) (payment-nonce priv (wallet-network wal) (hex->bytes ledger-id-hex) pays n))))))
+
 (defparameter +again+ "Try again with the same: that sends this same request, not a second payment")
 
 (defun lock-unanswered (amount-msats timeout)
@@ -7711,7 +7729,7 @@
                     :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
                     :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                     :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
-      (multiple-value-bind (once why) (lock-once wal ledger-id-hex o)
+      (multiple-value-bind (once why) (lock-once wal ledger-id-hex o :go-on t)
         (unless once (fail "transfer_lock: ledger ~a is UNVERIFIED (~a): not sent" (subseq ledger-id-hex 0 16) why))
         (setf o once transfer-nonce (op:field o :transfer-nonce) transfer-id (op:field o :transfer-id) fee (op:field o :fee)))
       (wallet-send-lock wal ledger-id-hex o (lock-unanswered (+ amount-msats fee) (getf o :timeout-height)))
