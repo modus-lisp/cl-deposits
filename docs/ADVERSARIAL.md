@@ -1378,9 +1378,11 @@ A pending lock under a script nothing satisfies fails back at its timeout in bot
 which were never credited (no operation on the log names them but their opens): nothing is held. In general a
 descriptor is judged at its entry only, so a deposit opened before a rule keeps every path it had: it spends,
 exits and rotates (a rotation to a valid descriptor is authorized by the current one) as before; it migrates as
-recorded, the manifest unvalidated. What it cannot do is what it never could: a descriptor that authorizes
-nothing (`pk(v6-1234)`, a count out of bounds, a reading no ledger records where the evaluation reaches it)
-held nothing in either program before these rules either.
+recorded, the manifest unvalidated. Two kinds lose a path. A count out of bounds authorized something in one
+program before (cl `thresh(-1,…)`, Rust `multi(2^64,…)`) and now nothing in both; validity has refused such a
+deposit descriptor at its open in both since before any recorded deposit, and none is recorded. A reading no
+ledger records gives no verdict where the evaluation reaches it (state-descriptors); none is recorded either.
+`pk(v6-1234)` authorized nothing in either program before these rules too.
 
 **Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
 `receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
