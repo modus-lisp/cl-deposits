@@ -1133,8 +1133,11 @@ there, f060ad8).** With `loop-free`, a proof it could not judge yet (a relay ref
 the spent ledger, and released when our tip of it meets or passes them. Of a ledger it holds nothing of the tip
 is none and never moves: the member stayed out after the relay came back, until PARK_TTL. Such a proof is now
 judged again at most every PROGRESS_REJUDGE (`a_proof_on_a_ledger_we_hold_nothing_of_is_judged_again`, and
-`a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute`; both fail without it). Here: read, not
-run; a parked proof is judged again on its own clock.
+`a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute`; both fail without it). Here the same
+(`rejudge-parked-proofs` judged one again only when our tip met or passed its needs; a tip of -1 never does):
+fixed on `embed-limits` (c8b3f40), every *CHAIN-REJUDGE-SECONDS*, gate in "a proof we cannot judge YET" (fails
+without it). DEP-06 §"Judging a proof" says so (spec 4bd91e8). No byte-identical vector fits: it is a rule of
+when, not of what a judge decides, and the needs vector `proof_history_needs.json` is unchanged.
 
 **A ledger of more than 50,000 updates could not be confiscated (deposits-rust; run).** Memory keeps the newest 50,000,
 and where the relay did not give the whole ledger a builder found no arms and a voter refused: "DepositNotFound". Both
