@@ -1225,7 +1225,7 @@ needed, and it is the one that costs the honest:
 
 So the proposal is to claim regardless, keep room for what an unfollowed arm may hold, and change ruling 33's
 sentence to say that. What is left for the winner is the reserves it keeps aside until each counted arm can be
-followed. Those reserves are bounded by the confiscation, which is all a residue can be.
+followed. How large that room may grow is open: a record is a member's word until it verifies.
 
 **Recommended:** both parts, in this release. Part 1 only narrows what convicts. Part 2 narrows it too, and is
 otherwise the winner's own accounting.
