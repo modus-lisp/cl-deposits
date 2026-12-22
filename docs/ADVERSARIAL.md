@@ -1229,3 +1229,36 @@ followed. How large that room may grow is open: a record is a member's word unti
 
 **Recommended:** both parts, in this release. Part 1 only narrows what convicts. Part 2 narrows it too, and is
 otherwise the winner's own accounting.
+
+**How much room a gap needs: no number until the record is shown.** A record beneath an arm counts only if it
+verifies: a payment on the chain to an offer the operator signed, before the custody change. The operator can make
+such payments at no cost but fees, since it pays its own address and gets the coin back. They can be as many and as
+large as its coins allow. With v10's rule 7 (an offer owes at most its stated maximum in total), the sum is bounded
+by the maxima of the offers it signed, and only the operator knows how many those are.
+
+**A cap at what the winner acquired (not recommended yet; both sides).** The cap would apply to the duty, not only
+to the room: the residue a winner owes never exceeds the value of the vault it acquired, net of what the
+confiscation paid out.
+- *For the cap.*
+  - The residue is paid out of the confiscated vault: the winner credits it from reserves the vault funded.
+  - A payment to the operator's offer address is not swept, so the winner never received that coin; the operator
+    kept it.
+  - Without a cap, a payment larger than the vault leaves the winner either paying the excess out of its own coin
+    or convicted for not crediting it.
+  - So an operator and one armer can choose the amount and turn any lottery win into a loss for an honest winner,
+    with a real payment that costs them only fees.
+  - With the cap, the room a gap needs is a number: the vault.
+- *Against it: the honest depositor with a larger payment.*
+  - A real depositor paid `X` to an offer the operator signed, and the payment was not credited before the custody
+    change.
+  - Today the winner owes all of `X`. With the cap, a depositor whose `X` exceeds the vault, together with
+    everything else owed, gets only its share of the vault.
+  - The rest stays with the operator, which holds the coin and whose collateral is already gone.
+  - This happens only when the residue exceeds the whole confiscated vault. That is a ledger that took in more
+    on-chain payments than its reserves and collateral back. DEP-19 §10.1 and the reserve rules are meant to keep
+    that rare, but nothing makes it impossible.
+  - The depositor could also not have been repaid by anyone before this rule. A winner that cannot pay is
+    convicted, and a conviction pays the depositor nothing.
+
+For the user to weigh, with part 2: without the cap, part 2's room has no number, and the winner can only keep
+what it can and ask again.
