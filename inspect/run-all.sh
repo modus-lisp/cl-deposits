@@ -44,7 +44,9 @@ lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
-lisp_gate nostr-bus inspect/nostr-bus-test.lisp
+lisp_gate relay-gaps inspect/relay-gaps-test.lisp
+lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
+lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate last-words inspect/last-words-test.lisp
@@ -62,6 +64,7 @@ lisp_gate deposit-depth inspect/deposit-depth-test.lisp
 lisp_gate fault-search inspect/fault-search-test.lisp
 lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
+lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
@@ -70,6 +73,8 @@ lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
 lisp_gate courier inspect/courier-test.lisp
 lisp_gate confiscation-vote inspect/confiscation-vote-test.lisp
+lisp_gate rearm-mixed inspect/rearm-mixed-test.lisp
+lisp_gate sign-window inspect/acquire-world.lisp inspect/sign-window-test.lisp
 lisp_gate fork-point inspect/fork-point-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]
