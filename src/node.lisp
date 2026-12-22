@@ -44,7 +44,7 @@
            #:chain-fault #:awaited #:node-height-of-block #:fork-live-p #:live-fork #:fork-summaries #:equivocate #:node-spender-fn #:drive-vault-watch #:node-reported-vault-spend
            #:check-expired-quorums #:collateral-floor-sats #:follow-ledger #:wallet-escalate #:node-ignore-actions #:wallet-request-hash #:wallet-lock-to #:wallet-ledger #:wallet-verified-lock #:verified-ledger
            #:node-hooks #:add-hook #:wallet-pending-lock #:completion-satisfied-p #:node-busy
-           #:save-record #:load-record #:load-data-dir #:stop-node #:lottery-seed #:*cosign-timeout* #:*cosign-response-seconds* #:*drive-dispute-async* #:inbox-depths #:catch-up #:catch-up-all #:read-missed #:read-dispute #:fail-expired-transfers #:start-transfer-timeout-poller #:node-adversary
+           #:save-record #:load-record #:load-data-dir #:stop-node #:lottery-seed #:*cosign-timeout* #:*cosign-response-seconds* #:*drive-dispute-async* #:inbox-depths #:catch-up #:catch-up-all #:read-missed #:start-serving #:read-dispute #:fail-expired-transfers #:start-transfer-timeout-poller #:node-adversary
            #:dispute-expired-quorums #:start-expiry-watch #:*expiry-grace-blocks*
            #:required-replacement-sats #:pledge-collateral #:release-pledges #:our-utxos #:node-pledges
            #:drive-disputes #:dispute-arm-closes #:outpoint-key #:save-pledges
@@ -3141,7 +3141,17 @@
     (when cut (setf *cut-read* t))
     events))
 
-(defun ledger-updates-from-relays (node id-hex &key from to)
+(defun ledger-signers (node id-hex)
+  "The keys an update of ID-HEX we hold may be signed by: its operator, the operator it opened under, and its
+   seated members (a fork, an entry, an arm is a member's).  NIL for a ledger we do not hold."
+  (let ((r (find-record node id-hex)))
+    (when (and r (record-p r))
+      (let* ((l (record-ledger r)) (first (record-update-at r 0)))
+        (remove-duplicates (remove nil (list* (lg:ledger-operator-key l) (and first (up:update-operator-id first))
+                                              (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))))
+                           :test #'equalp)))))
+
+(defun ledger-updates-from-relays (node id-hex &key from to (signers nil signers-p))
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO (the `n` tag every update event carries).
    A gap is usually one or two updates; fetching a 6000-update history to fill
@@ -3162,6 +3172,7 @@
           ;; follow the base ledger), never a member's dispute fork.  This is the one funnel every
           ;; relay read of a ledger's updates goes through; the sites that must read nothing of it
           ;; ask RELAY-BLIND-P before calling.
+          (sigs (if signers-p signers (ledger-signers node id-hex)))
           (only (and (relay-blind-p node id-hex)
                      (let ((r (find-record node id-hex)))
                        (if (and r (not (record-fork-p r))) (lg:ledger-operator-key (record-ledger r)) :none)))))
@@ -3170,6 +3181,9 @@
         (let* ((u (ignore-errors (w:event->update e))) (k (and u (ignore-errors (up:encode-update u)))))
           (when (and k (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
+                     ;; a stranger's update costs no signature check: anyone may publish under the tag,
+                     ;; and 60,000 of them kept a node from serving for 83 s after every start
+                     (or (null sigs) (member (up:update-operator-id u) sigs :test #'equalp))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       (sort out #'< :key #'up:update-seq))))

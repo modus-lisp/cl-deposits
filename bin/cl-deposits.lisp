@@ -69,13 +69,16 @@
     ;; catch-up needs the relay: the pool connects asynchronously, and a catch-up that
     ;; ran first silently did nothing (cld2 sat at seq 11605 of 84k).
     (unless (cl-deposits.nostr-bus:wait-for-bus bus :seconds 20) (format t "~&relay not connected after 20 s; catching up later on demand~%"))
-    (cl-deposits.node:catch-up-all node)   ; replicas may have missed updates while we were down
-    (cl-deposits.node:read-missed node)   ; and who entered, armed, proved or challenged anything on them
-    (cl-deposits.node:start-transfer-timeout-poller node)   ; DEP-11: TransferFail past timeout_height
     (setf cl-deposits.node:*drive-dispute-async* t)   ; a dispute entered drives on its own thread, not the worker
     (setf cl-deposits.node::*acquisition-async* t)   ; consents take minutes; the watch pass does not wait for them
-    (cl-deposits.node:start-expiry-watch node)   ; DEP-19: dispute a quorum its operator let lapse
-    (dolist (line (reverse (cl-deposits.node:node-log node))) (when (search "caught up" line) (format t "~&~a~%" line)))
+    (cl-deposits.node:start-transfer-timeout-poller node)   ; DEP-11: TransferFail past timeout_height
+    ;; Replicas may have missed updates while we were down, and who entered, armed, proved or challenged anything
+    ;; on them: read on a thread of its own, served meanwhile.  The watch (DEP-19, disputes) starts once it is done.
+    (cl-deposits.node:start-serving
+     node :then (lambda ()
+                  (dolist (line (reverse (cl-deposits.node:node-log node))) (when (search "caught up" line) (format t "~&~a~%" line)))
+                  (format t "~&caught up; the watch starts~%") (finish-output)
+                  (cl-deposits.node:start-expiry-watch node)))
     (format t "~&cl-deposits ~a on ~{~a~^,~}~%" (cl-deposits.node:node-pubkey-hex node) relays)
     (let ((cp (env "CLD_CONTROL_PORT")))
       (when cp (cl-deposits.daemon:start-control-server node (parse-integer cp))
