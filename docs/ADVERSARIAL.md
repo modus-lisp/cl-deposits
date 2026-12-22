@@ -1379,8 +1379,8 @@ which were never credited (no operation on the log names them but their opens): 
 descriptor is judged at its entry only, so a deposit opened before a rule keeps every path it had: it spends,
 exits and rotates (a rotation to a valid descriptor is authorized by the current one) as before; it migrates as
 recorded, the manifest unvalidated. Two kinds lose a path. A count out of bounds authorized something in one
-program before (cl `thresh(-1,…)`, Rust `multi(2^64,…)`) and now nothing in both; validity has refused such a
-deposit descriptor at its open in both since before any recorded deposit, and none is recorded. A reading no
+program before (cl `thresh(-1,…)`, Rust `multi(2^64,…)`) and now nothing in both; validity refuses such a
+deposit descriptor at its open in both, and none is recorded (every recorded descriptor is `pk(K)` or `pk(v6-1234)`). A reading no
 ledger records gives no verdict where the evaluation reaches it (state-descriptors); none is recorded either.
 `pk(v6-1234)` authorized nothing in either program before these rules too.
 
