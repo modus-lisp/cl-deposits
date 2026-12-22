@@ -219,9 +219,11 @@
           (check "and it signs on" (funcall signs)))
         ;; ... and no member is seated that would refuse what is promised already
         (let ((m (nd:make-node :priv (tk (gen-priv w 40)) :bus (w-bus w))))
-          (check "a member with a stricter limit on descriptors is not seated"
-                 (search "we promise credits under" (or (dd-said (lambda () (nd:append-operation a la (list* :max-descriptor-bytes 100
-                   (list :type :quorum-add-member :member-pubkey (nd:node-pubkey m) :member-ledger-id (u:sha256 (hx "40")) :membership-blocks 100))))) ""))))
+          (let ((said (dd-said (lambda () (nd:append-operation a la ;; as the wire has it: an op no member could read is refused before it is judged
+                                                                   (list :type :quorum-add-member :quorum-member (nd:node-pubkey m)
+                                                                         :quorum-member-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)
+                                                                         :member-ledger-id (u:bytes->hex (u:sha256 (hx "40"))) :max-descriptor-bytes 100))))))
+            (check "a member with a stricter limit on descriptors is not seated" (search "we promise credits under" (or said "")) said)))
         (check-equal "the unsigned offer's payment is still tried" (length (nd::ow-owed (nd::offer-watch-state a))) 1)))))
 
 (with-gate ("splices and migrations wait as long")
