@@ -95,9 +95,15 @@
         (nd:wallet-transfer w2 id d1 d2 1000 :height *height*))
       (check-signals "insufficient balance is refused" nd:node-error
         (nd:wallet-transfer w1 id d1 d2 999999 :height *height*))
-      (let ((forged (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)))  ; same key, stale nonce counter
-        (check-signals "replayed nonce is refused" nd:node-error
-          (nd:wallet-transfer forged id d1 d2 1000 :height *height*)))
+      ;; A wallet takes a nonce no request of the deposit has (LOCK-ONCE); one signed with a nonce the ledger took:
+      (let* ((took (find-if (lambda (o) (and (eq (op:operation-type o) :transfer-lock) (equalp (op:field o :source-deposit-id) d1)))
+                            (mapcar (lambda (u) (op:decode-operation (up:update-message u))) (nd:record-history la))))
+             (tn (u:sha256 (hx "dead")))
+             (o (list :type :transfer-lock :transfer-nonce tn :source-deposit-id d1 :destination-deposit-id d2 :amount 1000 :fee 0
+                      :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "dead")))) :timeout-height (+ *height* 144)
+                      :transfer-id (u:sha256 (u:cat tn d1 d2)) :nonce (op:field took :nonce) :expiry (+ *height* 144) :witness '())))
+        (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 id d1)))
+        (check-signals "replayed nonce is refused" nd:node-error (nd::wallet-send-lock w1 id o)))
       ;; DEP-17 §duplicate delivery: one transfer_lock delivered twice is committed once, and both
       ;; deliveries get the original answer (the signet soak, 2026-10-21, answered the second
       ;; "nonce already accepted").
@@ -1009,6 +1015,36 @@
           (declare (ignore res))
           (check "reference-shaped transfer_complete accepted" ok err))
         (check-equal "balances after the field-by-field transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(55894 10000)))
+      ;; `transfer` makes up its secret.  It made one at random each time, and skipped LOCK-ONCE: a lock answered late
+      ;; and the same command again were two payments (review, 2026-12-22).  The secret is the payment's now, so the same
+      ;; command again is that payment, list or no list.
+      (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory))))
+             (cli (lambda (nonce)       ; what bin/cl-deposits-wallet.lisp's transfer does, in a process of its own
+                    (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
+                      (setf (nd::wallet-nonce w) nonce)
+                      (nd:wallet-transfer w id d1 d2 1500 :height *height* :preimage (nd:wallet-transfer-secret w id d1 d2 1500)))))
+             (hash (u:bytes->hex (u:sha256 (nd:wallet-transfer-secret w1 id d1 d2 1500))))
+             (locks (lambda () (count-if (lambda (u) (let ((o (op:decode-operation (up:update-message u))))
+                                                       (and (eq (op:operation-type o) :transfer-lock) (search hash (op:field o :completion-script)))))
+                                         (nd:record-history la)))))
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
+        (let ((nd::*cosign-timeout* 1/2))
+          (check-signals "the transfer's lock is not answered" nd:node-error (funcall cli 80001)))
+        (setf (nd:node-ignore-actions a) '())
+        (multiple-value-bind (tid pre) (funcall cli 80002)
+          (check-equal "the same transfer again is the first one's lock" (multiple-value-list (funcall cli 80003)) (list tid pre))
+          (check-equal "on the ledger once" (funcall locks) 1)
+          (delete-file file)
+          (check "without the list, the ledger shows it, and nothing is signed again"
+                 (handler-case (progn (funcall cli 80004) nil) (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
+          (check-equal "still once" (funcall locks) 1)
+          (nd:wallet-complete-transfer w2 id tid pre)
+          (check "paid: the same command pays nothing more"
+                 (handler-case (progn (funcall cli 80005) nil) (nd:node-error (e) (search "paid already" (princ-to-string e)))))
+          (check-signals "nor does a lock longer than the wallet allows go out" nd:node-error
+            (nd:wallet-transfer w1 id d1 d2 1600 :height *height* :timeout-blocks 289))
+          (check-equal "and none went out" (funcall locks) 1))
+        (mapc (lambda (f) (ignore-errors (delete-file f))) (list file (format nil "~a.lock" file))))
       ;; One command for each payment: the file beside the key is what the next one knows.
       (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory)))) (hash (u:sha256 (hx "5e47")))
              (command (lambda (nonce) (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
@@ -1183,7 +1219,11 @@
       (check-equal "nothing is held there" (multiple-value-list (nd:wallet-balance w id2 d2)) '(100000 0))
       (let ((why (nd:wallet-shared-key-warning w id1 old)))
         (check "whoever uses the bare key is told which other ledger" (and why (search id2 why) (not (search id1 why))) why))
-      (check "a deposit with its own key has no warning" (null (nd:wallet-shared-key-warning w id1 d1))))
+      (check "a deposit with its own key has no warning" (null (nd:wallet-shared-key-warning w id1 d1)))
+      ;; and the command line warns for each command that signs for such a deposit or is paid into it
+      (dolist (c `(("transfer" ,(u:bytes->hex old) "x" "1") ("invoice" ,(u:bytes->hex old) "1000") ("offer" "10" "144" ,(u:bytes->hex old))))
+        (check (format nil "~a names the deposit it is for" (first c)) (equalp (nd:wallet-action-deposit w id1 (first c) (rest c)) old)))
+      (check "an offer for the ledger's own key names none" (null (nd:wallet-action-deposit w id1 "offer" '("10")))))
     ;; with no height given it is the chain's, and the payment does not expire at block 144
     (nd:wallet-transfer w id1 d1 to1 3000)
     (let ((o (op:decode-operation (up:update-message (first (nd:record-history l1))))))

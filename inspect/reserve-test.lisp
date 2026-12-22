@@ -178,15 +178,15 @@
       (check "the quorum has a cap" (and (integerp cap) (plusp cap)))
       (let ((before (funcall seq)))
         (check-signals "the operator does not build a lock a block past the cap" nd:node-error
-          (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks (1+ cap)))
+          (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks (1+ cap) :max-blocks (1+ cap)))
         (check-equal "nothing was committed" (funcall seq) before)
         ;; The operator skips its own checks: now the refusal is its members'.
         (setf (getf (nd::node-adversary a) :sign-invalid) t)
         (check-signals "nor does a member cosign one" nd:node-error
-          (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks (1+ cap)))
+          (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks (1+ cap) :max-blocks (1+ cap)))
         (check-equal "still nothing committed" (funcall seq) before)
         (setf (getf (nd::node-adversary a) :sign-invalid) nil)
-        (check "a lock at the cap is built and cosigned" (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks cap))
+        (check "a lock at the cap is built and cosigned" (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks cap :max-blocks cap))
         (check "on every replica" (every (lambda (n) (= (funcall locked n) 1000)) (list a b c d)))))))
 
 ;;; Ruled 2026-12-16, as the reference: a TransferComplete is judged on a ledger over its reserves as on
