@@ -7,7 +7,7 @@
                     (#:up #:cl-deposits.update) (#:op #:cl-deposits.operation)
                     (#:lg #:cl-deposits.ledger) (#:d17 #:cl-deposits.dep17) (#:d16 #:cl-deposits.dep16) (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:lot #:cl-deposits.lottery)
                     (#:btx #:cl-consensus.tx) (#:nd #:cl-deposits.node) (#:w #:cl-deposits.wire)
-                    (#:bus #:cl-deposits.bus) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
+                    (#:bus #:cl-deposits.bus) (#:box #:cl-deposits.outbox) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
                     (#:secp #:secp256k1-fast.schnorr))
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
            #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id))
@@ -56,6 +56,14 @@ test integer (or already such a buffer, returned as is).  Tests only."
 (defun %fail (label detail)
   (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
   (format t "~&    FAIL  ~a — ~a~%" label detail))
+
+(defvar *height* 1000)
+
+(defun past-arm-window (node id)
+  "Move *HEIGHT* to the block NODE's view of ID's arm window closes at, if it is below it: a voter signs no
+   confiscation before (DEP-03 §Signing; branch sign-after-window)."
+  (let ((closes (nd:dispute-arm-closes node (nd:find-record node id))))
+    (when (and closes (< *height* closes)) (setf *height* closes))))
 
 (defun check (label ok &optional detail)
   (incf *checks*)

@@ -5,7 +5,8 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:bus-each #:mock-bus #:make-mock-bus
+  (:export #:bus #:bus-publish #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:bus-each
+           #:bus-relays #:bus-relay-url #:bus-held #:bus-publish-to #:bus-keep #:bus-lasting #:bus-give-up #:bus-relays-gone #:mock-bus #:mock-bus-rule #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
 
@@ -16,6 +17,26 @@
 (defgeneric bus-fetch (bus filter)
   (:documentation "Stored events matching FILTER, oldest first; second value :CUT when time ran out
    before every relay had finished, so that what is returned may be a part, or nothing, of what is there."))
+;; One relay at a time: what each of them holds is its own (relay-gaps.lisp).
+(defgeneric bus-relays (bus) (:documentation "The relays connected now.") (:method ((bus t)) (list bus)))
+(defgeneric bus-relay-url (bus relay) (:method ((bus t) relay) (declare (ignore relay)) "mock"))
+(defgeneric bus-held (bus relay filter)
+  (:documentation "What RELAY has of FILTER, as BUS-FETCH: :CUT when it did not finish, or refused.")
+  (:method ((bus t) relay filter) (declare (ignore relay)) (bus-fetch bus filter)))
+(defgeneric bus-publish-to (bus relay event)
+  (:documentation "Publish EVENT to RELAY alone and wait for its word: T when it took it, else NIL and why."))
+;; What is sent once is kept until each relay has confirmed it (outbox.lisp).
+(defgeneric bus-keep (bus dir keypair)
+  (:documentation "Keep what no relay has confirmed in DIR across a restart, and go on with what is there; our own by
+   KEYPAIR is dated anew when it is late.  How many were there.")
+  (:method ((bus t) dir keypair) (declare (ignore dir keypair)) 0))
+(defgeneric bus-lasting (bus)
+  (:documentation "((event . everywhere-p) ...): those sent once that some relay has not confirmed, and whether none has.")
+  (:method ((bus t)) '()))
+(defgeneric bus-give-up (bus event) (:documentation "Nobody needs EVENT any more.")
+  (:method ((bus t) event) (declare (ignore event)) nil))
+(defgeneric bus-relays-gone (bus) (:documentation "The urls of the relays we use that are not there now.")
+  (:method ((bus t)) '()))
 (defgeneric bus-each (bus)
   (:documentation "A bus for each connected relay of BUS.  A read that pages walks each by itself: the
    oldest event of one relay's page says nothing of how far another's reached.")
@@ -31,12 +52,24 @@
 (defclass mock-bus (bus)
   ((subscriptions :initform '() :accessor subscriptions)
    (events :initform '() :accessor mock-bus-events)
+   ;; (lambda (event)) -> NIL: it is stored; :LOSE: it is not, and nobody is told; a string: refused
+   (rule :initform nil :accessor mock-bus-rule)
    (lock :initform (bt:make-lock "mock-bus") :reader lock)))
 
 (defun make-mock-bus () (make-instance 'mock-bus))
 
+(defun mock-verdict (bus event) (and (mock-bus-rule bus) (funcall (mock-bus-rule bus) event)))
+
+(defmethod bus-publish-to ((bus mock-bus) relay event)
+  (declare (ignore relay))
+  (let ((v (mock-verdict bus event)))
+    (cond ((null v) (bus-publish bus event) t)
+          ((eq v :lose) (values nil "not confirmed"))
+          (t (values nil v)))))
+
 (defmethod bus-publish ((bus mock-bus) event)
   (let (subs)
+    (when (mock-verdict bus event) (return-from bus-publish event))
     (bt:with-lock-held ((lock bus))
       (unless (ephemeral-kind-p (ev:event-kind event))
         (push event (mock-bus-events bus)))

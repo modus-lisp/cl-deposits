@@ -55,6 +55,7 @@
       (dolist (m (list b c d)) (nd:arm-dispute m (nd:find-fork m id (nd:node-pubkey m)) :replacement (list (u:sha256 (nd:node-pubkey m)) 0 10000000)))
       (check "settles after arming" (settled bus))
       (check "everyone sees three armers" (every (lambda (m) (= 3 (length (nd:armers-of m id)))) (list b c d)))
+      (past-arm-window b id)
       (multiple-value-bind (ctx lottery) (handler-case (nd:confiscate b id)
                                          (error (e) (format t "      confiscate failed: ~a~%" e) (dolist (m (list b c d)) (format t "      ~a log: ~{~a~^ | ~}~%" (subseq (nd:node-pubkey-hex m) 0 4) (reverse (nd:node-log m)))) (error e)))
         (declare (ignore lottery))
