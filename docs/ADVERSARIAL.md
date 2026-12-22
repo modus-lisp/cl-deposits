@@ -1095,7 +1095,46 @@ theft judged in 12 s and an honest confiscation in 7; 20,000 in 49, 54 and 28 s.
 grow in step with the length. Scaled up, not run: the default window of 6 blocks, about an hour, is missed at very
 roughly 500,000 updates. deposits-rust's 600 s for one proof (branch `loop-free`) end at about 220,000, for a judge
 with a replica too, since that is the rebuilding. Before 2026-12-17 the rebuilding grew with the square of the length
-(44 s at 5,000; `entries_of`). Still to run: 50,000, and a member of signet's D (795,268 updates) in both.
+(44 s at 5,000; `entries_of`). Still to run: 50,000.
+
+**A member of signet's D (run in deposits-rust, release; here UNFINISHED).** The recorded events of D and of
+8b19a178, which its proofs rest on (1,452,976), read in 25 s. The 593 newest updates on the custody chain (to
+795,147) do not chain back to the LedgerOpen: a link is lost in the recording; the member holds the 794,553 that
+do, the newest 50,000 in memory, ready at 113 s, 7.2 GB resident. Its first verdict took 840 s, at most 12.7 GB:
+about ten minutes of it verifying each of the 794,553 updates once (an operator signature and 2 to 4
+cosignatures), the rest some 60 s a call. That is past deposits-rust's 600 s for one proof, inside the arm
+window. The first spend (e9d23b81, block 4125) is no confiscation, "no DisputeEnter": every entry is at sequence
+279,985 or later, and it is a rotation. The second (6424f5fc, block 5964, spending the vault the first made) is
+no verdict at each call, "input 0 is not the vault" under the dispute from 279,984; why it is not "no
+confiscation" is not found yet. A host at load 75 to 110 meanwhile (other agents' suites). Here, `follow-ledger`
+over D took about 55 minutes (pure-CL signatures, each verified twice then), after 744 s reading the events; the
+run that measures a restart from its file is not through.
+
+**Every signature verified again at each reading past 200,000 updates (run, both; fixed).** What was found
+authentic was remembered (deposits-rust `custody::authentic`, here `*authentic-memo*`) and emptied at 200,000, so
+a judge of a longer history verified it whole at every pass: D's first verdict had not come after twenty
+minutes. The room is now at least twice the longest history read through it, and what nobody reads is still
+emptied at 200,000 (deposits-rust `a_history_longer_than_the_least_remembered_is_verified_once`, gate in
+custodian-test; each fails without it).
+
+**A member verified its whole replica again after each start (run, both; fixed).** A start forgets what was
+found authentic, and a member verified D's 794,553 updates again at its first verdict: ten minutes. A mark beside
+the replica now says "verified through N, H": H a running sha256 over the hash of each whole encoding from the
+LedgerOpen up, written only after each of them was found authentic. Read back with the replica, what reaches H is
+taken as verified; the rest is verified (in deposits-rust on up to 8 threads) and the mark moved. A file changed
+in a cosignature, which the content hash does not cover, or cut below N reaches nothing and is verified again,
+and what was changed refused. What a member takes in it verifies once there and remembers. A judge with no
+replica verifies everything, as before. deposits-rust `a_member_judges_its_replica_without_verifying_it_again`,
+gate `replica-mark`; each fails with the mark not read. Not covered: the first start of a node with no mark
+still verifies its replica whole, once.
+
+**A judge with no replica never judged a parked proof again (deposits-rust, on `embed-limits`; run; fixed
+there, f060ad8).** With `loop-free`, a proof it could not judge yet (a relay refused) is parked under the needs of
+the spent ledger, and released when our tip of it meets or passes them. Of a ledger it holds nothing of the tip
+is none and never moves: the member stayed out after the relay came back, until PARK_TTL. Such a proof is now
+judged again at most every PROGRESS_REJUDGE (`a_proof_on_a_ledger_we_hold_nothing_of_is_judged_again`, and
+`a_member_that_could_not_judge_yet_stays_out_of_the_others_dispute`; both fail without it). Here: read, not
+run; a parked proof is judged again on its own clock.
 
 **A ledger of more than 50,000 updates could not be confiscated (deposits-rust; run).** Memory keeps the newest 50,000,
 and where the relay did not give the whole ledger a builder found no arms and a voter refused: "DepositNotFound". Both
