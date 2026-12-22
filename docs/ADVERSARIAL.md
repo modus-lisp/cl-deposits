@@ -1313,3 +1313,29 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A fault the member never disputed (2026-12-22)
+
+Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
+hidden-challenge tests beside them. The cause was the node, not the fixture: `handle_ledger_update` handed a
+cosigned update to the ledger's actor and only then read the ledger to judge it, at the next sequence alone. When
+the actor applied it first, the check found it applied and passed over it. The member never disputed a fault its
+quorum had cosigned, and that is what dereliction convicts.
+
+| Way in | Rust before | Rust now | cl (run) |
+|---|---|---|---|
+| Live, the check reads the ledger first | disputed | disputed | disputed |
+| Live, the actor applies it first | **not disputed** | disputed | the refusal is the apply: no such order |
+| Read off the relay (`deliver_update`: catch-up, a cosign request's history) | **not disputed** | disputed | disputed |
+| A catch-up (`apply_updates_to_ledger`, the re-import) | **not disputed, not even noted** | disputed | disputed (`catch-up-all` after missing it) |
+| A gap before it that closes | disputed (the update came again through `handle_ledger_update`) | disputed | disputed |
+| Noted, then a restart before the dispute | **not disputed**: the replica is past it and nothing applies it again | disputed when the node starts (`faults_not_disputed`, from `<id>.rulebreak`) | disputed: cl never applies the update, so the catch-up after the restart refuses it again and reports it |
+
+Rust now judges where the replica applies an update (`DepositsHandler::found_cosigned_fault`, called by the actor
+and by `apply_updates_to_ledger`) and the node disputes what it sends (`Node::dispute_cosigned_fault`); the check
+in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*`, four of them fail without the change;
+cl's `dispute-on-fault` gate.
+
+Still open: a fault that Rust's restart sweep finds is disputed only if the update at the noted sequence is in the
+replica's history and cosigned. A `.rulebreak` left by a header violation goes the same way, and the proof is verified
+from the history before anything is published, as for a live one.
