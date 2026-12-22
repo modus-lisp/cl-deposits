@@ -1,0 +1,8 @@
+#!/bin/sh
+# bin/cl-deposits-wallet KEYFILE LEDGER ACTION ARGS...: bin/cl-deposits-wallet.lisp with the heap it needs.
+# Its first run compiles the system, which SBCL's default of 1 GB does not always hold: SBCL 2.2.9 ran out of heap
+# compiling node.lisp once in seven builds (2026-12-22), none in eleven at 1.25 and 1.5 GB, peak use under 1 GB; a
+# long ledger's custody reading fits in 1 GB.  2 GB, then.  CLD_WALLET_HEAP_MB: another
+# size; CLD_SBCL: another SBCL.
+here=$(dirname "$0")
+exec "${CLD_SBCL:-sbcl}" --dynamic-space-size "${CLD_WALLET_HEAP_MB:-2048}" --script "$here/cl-deposits-wallet.lisp" "$@"

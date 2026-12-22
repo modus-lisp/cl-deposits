@@ -1,5 +1,5 @@
 ;;;; bin/cl-deposits-wallet.lisp — a one-shot wallet.
-;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
+;;;;   bin/cl-deposits-wallet KEYFILE LEDGER ACTION ARGS...   (sbcl --script this file, with the heap it needs)
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] [--again] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT] [--again]
