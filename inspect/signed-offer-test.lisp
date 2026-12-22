@@ -5,7 +5,7 @@
 (in-package #:cl-deposits.test)
 (load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
-(defun spk-of (wallet) (lot:key-path-spk (up:x-only (nd:wallet-pubkey wallet))))
+(defun spk-of (wallet id) "Where a confiscation pays WALLET's deposit on ledger ID: its key there." (lot:key-path-spk (up:x-only (cdr (nd::wallet-ledger-key wallet id)))))
 (defun liar-of (w) (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)))
 (defun address-paid (w seed key sats)
   "KEY's address, paid SATS in the next block: (values address txid block)."
@@ -48,7 +48,7 @@
           (check-equal "a DisputeEnter that carries one has no grounds" (nd::arm-grounds view (w-id w) (nd:find-fork view (w-id w) (nd:node-pubkey m))) :ungrounded))
         (dolist (x ms) (ignore-errors (nd:drive-disputes x))) (mine w 30)
         (loop repeat 4 do (dolist (x ms) (ignore-errors (nd:drive-disputes x))) (mine w 1))
-        (check "the vault is not spent" (notany (lambda (e) (some (lambda (o) (equalp (btx:txout-script o) (spk-of liar))) (btx:tx-outputs (first e))))
+        (check "the vault is not spent" (notany (lambda (e) (some (lambda (o) (equalp (btx:txout-script o) (spk-of liar (w-id w)))) (btx:tx-outputs (first e))))
                                                 (loop for e being the hash-values of (w-txs w) collect e)))
         (check "and the operator operates its ledger" (equalp (nd:node-pubkey a) (lg:ledger-operator-key (nd:record-ledger (base (first ms) w)))))))))
 
@@ -73,7 +73,7 @@
         (let* ((win (second-winner w ms)) (fork (and win (or (winner-fork w win) (fork-of-ours w win))))
                (conf (and fork (first (gethash (lg:ledger-confiscation-txid (nd:record-ledger fork)) (w-txs w))))))
           (check "the ledger is confiscated" conf)
-          (flet ((paid (wallet) (loop for o in (btx:tx-outputs conf) when (equalp (btx:txout-script o) (spk-of wallet)) sum (btx:txout-value o))))
+          (flet ((paid (wallet) (loop for o in (btx:tx-outputs conf) when (equalp (btx:txout-script o) (spk-of wallet (w-id w))) sum (btx:txout-value o))))
             (check-equal "the depositor is paid, the liar nothing" (list (paid (w-wallet w)) (paid liar)) '(2914 0)))
           (check-equal "and of the residue the winner owes the real payment alone"
                        (mapcar (lambda (i) (getf i :msats)) (nd::residue-owed win fork (nd::record-latest fork :dispute-acquire) conf)) '(300000)))))))
