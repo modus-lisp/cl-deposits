@@ -338,7 +338,7 @@
         ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
         ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
         (bus:bus-add-idle-hook bus (lambda () (and (null (node-fast-inbox node)) (not (node-fast-busy node))
-                                                   (null (node-inbox node)) (not (node-busy node)) (null (node-ask-inbox node))))))
+                                                   (null (node-inbox node)) (not (node-busy node)) (null (node-ask-inbox node)))))))
     (setf (node-subscription node)
           ;; SINCE a minute ago: the relay would otherwise replay its whole store
           ;; (tens of thousands of events) into this subscription at every start;

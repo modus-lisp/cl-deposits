@@ -238,10 +238,10 @@
     (mine w 1) (dolist (m members) (nd:drive-disputes m))
     win))
 
-(defun offer-world (name &key (members 3) dirs)
+(defun offer-world (name &key (members 3) dirs (bus (bus:make-mock-bus)))
   "A live ledger of node 0's with MEMBERS others in its quorum for 1000 blocks: (values world operator
-   its members its record), the wallet W-WALLET a depositor of it."
-  (let* ((w (make-world :name name :bus (bus:make-mock-bus)))
+   its members its record), the wallet W-WALLET a depositor of it.  BUS: where they meet."
+  (let* ((w (make-world :name name :bus bus))
          (nodes (loop for i to members collect (w-node w (gen-priv w i) :dir dirs))) (a (first nodes)) (ms (rest nodes)))
     (setf (w-nodes w) nodes *height* 1000)
     (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
