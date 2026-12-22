@@ -55,11 +55,11 @@
                    :forks (mapcar (lambda (f) (list :ledger (subseq (getf f :ledger) 0 16) :by (subseq (getf f :by) 0 16)
                                                     :state (getf f :state) :live (getf f :live)))
                                   (nd:fork-summaries node))))
-        (:log (let* ((all (nd:node-log node)) (len (length all))
+        (:log (let* ((all (nd:node-log node)) (kept (length all)) (len (+ kept (nd::node-log-dropped node)))
                      ;; (:log [:tail N] [:since K]) — the last N entries, or every entry after the
                      ;; first K (K from an earlier :count), so a flood cannot push a line out of reach
                      (n (or (arg form :tail) (let ((k (arg form :since))) (and k (max 0 (- len k)))) len)))
-                (ok :count len :log (reverse (subseq all 0 (min n len))))))
+                (ok :count len :log (reverse (subseq all 0 (min n kept))))))
         (:backdated-rearm   ; (:backdated-rearm :ledger ID :height H) — testing only: a round-1 re-arm signed at H, published now
          (let* ((pl (getf (cdr form) :pledge))   ; "txid:vout:sats", else a fresh pledge
                 (parts (and pl (uiop:split-string pl :separator ":")))

@@ -691,7 +691,10 @@
                           (and (not own-only)
                                (or (loop for f in (forks-of node id) thereis (recorded (fork-own-updates f :obligation-record)))
                                    (and (getf a :source)
-                                        (multiple-value-bind (nu qu) (ignore-errors (migration-source-updates node a (bytes->hex (getf a :source))))
+                                        (multiple-value-bind (nu qu)
+                                            (handler-case (migration-source-updates node a (bytes->hex (getf a :source)))
+                                              (chain-unread (c) (return-from residue-migration (values nil (princ-to-string c))))
+                                              (error () nil))
                                           (and qu (cons (up:encode-update nu) (up:encode-update qu))))))))))
           (if (null source)
               (values nil (and (not own-only) (cdr (coerce (btx:tx-inputs conf) 'list))   ; it swept more than the vault
@@ -728,7 +731,7 @@
       (setf history (record-chain rec) prefix (remove-if-not (lambda (u) (< (up:update-seq u) aseq)) history))
       (when own-only (setf jsons (fr::recorded-payments history aseq))))
     (loop for json in jsons for i from 0
-          do (let* ((proof (ignore-errors (fr:json->proof (w:parse-json json))))
+          do (let* ((proof (ignore-errors (fr:json->proof (w:parse-json-strict json))))
                     (txid (and proof (offer-proof-p proof) (ignore-errors (hex->bytes (fr::e proof :txid))))) (vout (and txid (fr::e proof :vout))))
                (when (and txid (string-equal (getf proof :ledger-id) id) (not (member (cons txid vout) seen :test #'equalp))
                           (not (fr::onchain-credited-p history through txid vout)))

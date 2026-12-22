@@ -5,7 +5,7 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:*fetch-timeout* #:bus-unsubscribe #:bus-each
+  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:bus-fetch-all #:bus-map-pages #:*fetch-timeout* #:bus-unsubscribe #:bus-each
            #:bus-relays #:bus-relay-url #:bus-held #:bus-publish-to #:bus-keep #:bus-lasting #:bus-give-up #:bus-relays-gone #:mock-bus #:mock-bus-rule #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
@@ -45,6 +45,40 @@
   (:documentation "A bus for each connected relay of BUS.  A read that pages walks each by itself: the
    oldest event of one relay's page says nothing of how far another's reached.")
   (:method ((bus t)) (list bus)))
+
+(defun bus-map-pages (bus pages fn &rest filter)
+  "FN on each page, newest first, of the stored events matching FILTER, flt:make-filter's arguments, each event
+   once: a relay answers one request with its newest few hundred, and whoever publishes more than that of a kind
+   anyone may publish hides the rest.  Each relay is read by itself (BUS-EACH), the next from the newest again.
+   Returns NIL at the end of them, :CUT after PAGES requests of one, :SHORT when an answer was cut short by time;
+   second, the UNTIL to go on from: of the first answer cut short (NIL: that was the first), or after PAGES."
+  (let ((all (make-hash-table :test #'equal)) (worst nil) (from 0))
+    (dolist (relay (bus-each bus) (values worst (and worst from)))
+      (multiple-value-bind (cut until)
+          (%map-pages relay pages (lambda (page) (let ((new (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) page))) (when new (funcall fn new))))
+                      filter)
+        (when cut
+          (setf worst (if (or (eq cut :short) (eq worst :short)) :short :cut)
+                from (and from until (max from until))))))))
+
+(defun %map-pages (bus pages fn filter)
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (cut nil) (from nil))
+    (dotimes (i pages (if cut (values cut from) (values :cut until)))
+      (multiple-value-bind (events short) (bus-fetch bus (apply #'flt:make-filter (append (and until (list :until until)) filter)))
+        (when (and short (not cut)) (setf cut :short from until))
+        (let ((fresh (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)))
+          (dolist (e fresh) (setf (gethash (ev:event-id e) seen) t))
+          (when fresh (funcall fn fresh))
+          (when (null events) (return (values cut from)))
+          ;; a page of nothing new lies within one second: step past it
+          (let ((oldest (reduce #'min events :key #'ev:event-created-at)))
+            (setf until (if fresh oldest (1- oldest)))))))))
+
+(defun bus-fetch-all (bus pages &rest filter)
+  "Every event BUS-MAP-PAGES reads, oldest first; :CUT when the number of pages, or time, ended it."
+  (let* ((all '()) (cut (apply #'bus-map-pages bus pages (lambda (page) (setf all (append page all))) filter)))
+    (values (stable-sort all #'< :key #'ev:event-created-at) (and cut :cut))))
+
 (defgeneric bus-unsubscribe (bus fn) (:documentation "Stop delivering to the handler FN.")
   (:method ((bus t) fn) (declare (ignore fn)) nil))
 (defgeneric bus-async-p (bus)

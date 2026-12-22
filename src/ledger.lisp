@@ -113,7 +113,11 @@
         (when v
           (loop with i = 0 while (< i (length v))
                 do (let ((n (aref v i)))
-                     (push (map 'string #'code-char (subseq v (1+ i) (min (length v) (+ 1 i n)))) out)
+                     ;; one that does not read voids the declaration
+                     (when (> (+ 1 i n) (length v)) (return-from member-supported-rulesets nil))
+                     (push (handler-case (bytes->ascii (subseq v (1+ i) (+ 1 i n)))
+                             (error () (return-from member-supported-rulesets nil)))
+                           out)
                      (incf i (1+ n)))))
         (nreverse out)))))
 

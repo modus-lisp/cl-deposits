@@ -56,7 +56,8 @@
         (:non-conforming-cosignature
          (cat (s :fault-ledger-id) (int->le (getf ev :fault-sequence) 8) (int->le (getf ev :governing-quorumbegin-seq) 8) (s :fault-update-hex)))
         (:stale-cosignature (cat (s :stale-update-hash) (s :declared-member-hash) (s :member-later-hash)))
-        (:uncredited-lightning-payment (cat (s :payment-hash) (b :deposit-id) (int->le (getf ev :amount-msat) 8) (s :preimage)))
+        (:uncredited-lightning-payment (cat (s :payment-hash) (b :deposit-id) (int->le (getf ev :amount-msat) 8) (s :preimage)
+              (if (getf ev :operator-signature) (s :operator-signature) #())))
         (:uncredited-onchain-payment
          (if (getf ev :source-qb-update)
              ;; DEP-20 §8.3 migration evidence (the reference's UncreditedMigration).
@@ -1031,19 +1032,28 @@
     "577cee55219b89f14d03f9509c09fc5aff6c9ad0f47009997b4ecf7c743b47cf"
     "39f6b27957b3964021e156ecf91380f2aa31e9ec15d5ae89c7ffb0bf2de48229"
     "e2b04bdd8990b571fc66208be2e86a1beca06ed0157dbb033b3ddf1bcbbff5b5"
-    "6f7769b49abf28c9aeb6175b455af11c3d1f17bbd90ea530f3c6fbee4e409104")
+    "6f7769b49abf28c9aeb6175b455af11c3d1f17bbd90ea530f3c6fbee4e409104"
+    "8c74b25162aedb70fd7f281c74d4c9166f0384ad3cdc8f063cbea898a4e1cc2c")
   "DEP-06 §Recorded offers: the cosign digests of the offers that convicted an operator before operators
    signed their offers (regtest, 2026-12).  Their disputes, confiscations and residue are history and are
    judged as they were; no other unsigned offer is evidence.  Vector: recorded_offers.json.")
+
+(defun evidence-key (hex)
+  "The compressed public key HEX spells.  Signals when it is none, a point off the curve too: the reference
+   reads no such key, and an offer without its operator's signature asks nothing else of the key it names."
+  (let ((b (hex->bytes hex)))
+    (unless (and (= (length b) 33) (member (aref b 0) '(2 3)) (progn (secp256k1-fast:secp-init) (schnorr:lift-x (be->int b :start 1))))
+      (error "~a: expected a compressed public key" hex))
+    b))
 
 (defun check-offer-signatures (proof &key on-record)
   "The offer PROOF's evidence carries is the accused operator's, by its signature, and the stated
    cosigner's, by its own, over one set of terms (DEP-10).  Signals otherwise.  Returns the least the
    operator signed to credit, in sats.  An unsigned offer passes only when it is one of
    *RECORDED-UNSIGNED-OFFERS*, or ON-RECORD: where a record is read, not judged."
-  (let* ((operator (hex->bytes (e proof :accused-operator-pubkey))) (signature (e proof :operator-signature))
+  (let* ((operator (evidence-key (e proof :accused-operator-pubkey))) (signature (e proof :operator-signature))
          (offer-id (hex->bytes (e proof :offer-id))) (deposit (offer-deposit-id proof)) (hash (hex->bytes (e proof :cosigner-ledger-hash)))
-         (sane (or (and (= (length operator) 33) (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
+         (sane (or (and (= (length offer-id) 32) (= (length deposit) 16) (= (length hash) 32)
                         (typep (e proof :deadline-block) '(unsigned-byte 32))
                         (every (lambda (k) (typep (e proof k) (if signature '(unsigned-byte 64) '(or null (unsigned-byte 64))))) '(:min-sats :max-sats))
                         (typep signature '(or null string)))
@@ -1058,7 +1068,7 @@
                        (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
                          (error "the operator's signature on the offer does not verify"))
                        (lg:signed-offer-cosign-digest terms operator signature hash)))))
-    (unless (schnorr:schnorr-verify (up:x-only (hex->bytes (e proof :cosigner-pubkey))) digest (hex->bytes (e proof :cosign-signature)))
+    (unless (schnorr:schnorr-verify (up:x-only (evidence-key (e proof :cosigner-pubkey))) digest (hex->bytes (e proof :cosign-signature)))
       (error "offer cosignature does not verify"))
     (when (and legacy (not on-record) (not (member (bytes->hex legacy) *recorded-unsigned-offers* :test #'string=)))
       (error "the operator did not sign the offer"))
@@ -1108,27 +1118,64 @@
     (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
     (error (c) (values nil (princ-to-string c)))))
 
+(defun check-invoice-signatures (proof)
+  "The invoice PROOF's evidence carries is the accused's, by its signature, and the stated cosigner's, by
+   its own over that, on one set of terms (DEP-10).  Signals otherwise."
+  (let ((operator (evidence-key (getf proof :accused))) (signature (e proof :operator-signature)) (hash (hex->bytes (e proof :payment-hash)))
+        (deposit (offer-deposit-id proof)) (tip (hex->bytes (e proof :cosigner-ledger-hash))))
+    (unless (and (= (length hash) 32) (= (length deposit) 16) (= (length tip) 32))
+      (error "malformed invoice"))
+    (unless signature (error "the operator did not sign the invoice"))
+    (let ((terms (cl-deposits.lightning::invoice-digest (getf proof :ledger-id) hash deposit (e proof :amount-msat))) (signature (hex->bytes signature)))
+      (unless (and (= (length signature) 64) (schnorr:schnorr-verify (up:x-only operator) terms signature))
+        (error "the operator's signature on the invoice does not verify"))
+      (unless (schnorr:schnorr-verify (up:x-only (evidence-key (e proof :cosigner-pubkey)))
+                                      (cl-deposits.lightning::invoice-cosign-digest terms operator signature tip)
+                                      (hex->bytes (e proof :cosign-signature)))
+        (error "invoice cosignature does not verify")))))
+
+(defun payment-known-height (proof history pu)
+  "DEP-06 §Uncredited Lightning payments: the height by which the payment of the type-2 PROOF is shown to
+   have been made: the lowest signed height of an update below PU that the accused signed on this ledger
+   and that holds the proof's hash, which the preimage is part of (a transfer's nonce, or a
+   DeliveryEmbed's request; neither can be in a batch).  Signals when there is none.  Nothing else dates
+   a Lightning payment.  The reference's payment_known_height."
+  (let* ((hash (proof-hash proof))
+         (heights (loop for u in history
+                        for o = (and (< (up:update-seq u) (up:update-seq pu)) (equalp (up:update-operator-id u) (up:update-operator-id pu))
+                                     (ignore-errors (op:decode-operation (up:update-message u))))
+                        when (and o (case (op:operation-type o)
+                                      (:transfer-lock (equalp (op:field o :transfer-nonce) hash))
+                                      (:delivery-embed (equalp (op:field o :request-hash) hash))))
+                          collect (up:update-block-height u))))
+    (unless heights (error "the proof's hash is in no earlier update of the accused's: nothing dates the payment"))
+    (reduce #'min heights)))
+
 (defun verify-uncredited-lightning (proof history)
   "DEP-06 type 2's own evidence (mirrors the reference's verify_uncredited_lightning): the preimage
-   hashes to the payment hash; a member of a quorum the accused had on the ledger cosigned the
-   invoice (anyone can make a preimage, its hash, and a key to sign with); the accused signed
-   PROOF-SEQUENCE; and no credit of the payment at or before it.  Entering a dispute on one also
-   needs its embedding, which we verify nowhere and so decline (HANDLE-OPERATOR-FRAUD); grounds
-   carried by a DisputeEnter are this evidence alone (DEP-03 §Grounded arms)."
+   hashes to the payment hash; the accused signed the invoice and a member of a quorum it had on the
+   ledger cosigned that (CHECK-INVOICE-SIGNATURES: anyone can make a preimage, its hash, and a key to
+   sign with, and a member an invoice its operator never made); the accused signed PROOF-SEQUENCE, at
+   least CREDIT-TERMS of the ledger's service_response_blocks and no depth above PAYMENT-KNOWN-HEIGHT; and no credit of the payment at or
+   before it.  Who pays an invoice can cite any update before the credit: the dating is what makes an
+   uncredited one out of it."
   (handler-case
       (let* ((hash (hex->bytes (e proof :payment-hash))) (cosigner (hex->bytes (e proof :cosigner-pubkey)))
              (seq (e proof :proof-sequence)) (pu (find seq history :key #'up:update-seq)))
         (unless (equalp (sha256 (hex->bytes (e proof :preimage))) hash) (error "the preimage does not hash to the payment hash"))
-        (unless (schnorr:schnorr-verify (up:x-only cosigner)
-                                        (cl-deposits.lightning::invoice-cosign-message (getf proof :ledger-id) hash (offer-deposit-id proof) (e proof :amount-msat)
-                                                               (hex->bytes (e proof :cosigner-ledger-hash)))
-                                        (hex->bytes (e proof :cosign-signature)))
-          (error "invoice cosignature does not verify"))
+        (check-invoice-signatures proof)
         (unless pu (error "proof_sequence not in the accused's history"))
         (check-cosigner history proof cosigner pu)
+        ;; a window after the payment was known, as an on-chain payment's after its block; signed, as there
+        ;; no depth to wait for: a preimage settles the payment
+        (let ((terms (credit-terms (governing-service-response-blocks history seq) 0)))
+          (unless (>= (- (up:update-block-height pu) (payment-known-height proof history pu)) terms)
+            (error "the proof update is fewer than ~a blocks (the ledger's terms) after the payment was known" terms)))
+        ;; Only the credit that was promised answers: of the signed deposit, for the signed amount or
+        ;; more.  An InvoiceFulfill debits who pays; its own deposit is credited beside it or not at all.
         (labels ((hit (o) (case (op:operation-type o)
-                            (:invoice-credit (equalp (op:field o :payment-hash) hash))
-                            (:invoice-fulfill (equalp (sha256 (op:field o :preimage)) hash))
+                            (:invoice-credit (and (equalp (op:field o :payment-hash) hash) (equalp (op:field o :deposit-id) (offer-deposit-id proof))
+                                                  (>= (op:field o :amount) (e proof :amount-msat))))
                             (:batch (some #'hit (op:batch-operations o))))))
           (when (some (lambda (u) (and (<= (up:update-seq u) seq)
                                        (let ((o (ignore-errors (op:decode-operation (up:update-message u))))) (and o (hit o)))))
@@ -1181,7 +1228,7 @@
    descriptor hashing to its deposit_id, signed by the operator it names and by a member of LEDGER's
    quorum.  One that carries no operator's signature is read, as recorded forks hold some, and adds
    nothing: what is owed is judged by VERIFY-UNCREDITED-ONCHAIN."
-  (let ((proof (json->proof (w:parse-json (bytes->ascii bytes)))))
+  (let ((proof (json->proof (w:parse-json-strict (bytes->ascii bytes)))))
     (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (not (e proof :source-qb-update)) (e proof :offer-id))
       (error "not an UncreditedOnchainPayment with offer evidence"))
     (unless (equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))) (error "the proof is against another ledger"))
@@ -1242,7 +1289,7 @@
   (let ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
         (aseq (up:update-seq acquire-update)))
     (if (getf evidence :uncredited-proof)
-        (let* ((proof (json->proof (w:parse-json (getf evidence :uncredited-proof))))
+        (let* ((proof (json->proof (w:parse-json-strict (getf evidence :uncredited-proof))))
                (txid (hex->bytes (e proof :txid))) (vout (e proof :vout)) (sats (e proof :amount-sats)))
           (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (e proof :offer-id)
                        (string-equal (getf proof :ledger-id) (bytes->hex (up:update-ledger-id acquire-update))))
@@ -1446,7 +1493,6 @@
 ;;; JSON (the reference's serde shapes: externally tagged enums, hex for [u8;32])
 
 (defun kebab->snake (k) (substitute #\_ #\- (string-downcase (symbol-name k))))
-(defun snake->kebab (s) (intern (string-upcase (substitute #\- #\_ s)) :keyword))
 
 (defun proof->json (proof)
   (let ((ev (w:json-object)))
@@ -1470,38 +1516,72 @@
         (:stale-cosignature "StaleCosign") (:non-conforming-update "NonConformingUpdate")
         (t (cdr (assoc type +type-names+)))))
 
-(defparameter +hex-fields+ '(:spend-block-hash :lapse-block-hash :anchor-block-hash :confirmed-at-block-hash :claim-block-hash :deposit-id))
+(defparameter +proof-forms+
+  '((:uncredited-onchain-payment "UncreditedOnchain"
+     (:offer-id :text) (:deposit-id :text "") (:descriptor :text "") (:funding-address :text) (:accused-operator-pubkey :text) (:deadline-block :u32)
+     (:cosigner-pubkey :text) (:cosigner-ledger-hash :text) (:cosign-signature :text) (:txid :text) (:vout :u32) (:amount-sats :u64)
+     (:confirmed-at-block-hash :bytes32) (:required-confirmations :u32) (:proof-sequence :u64) (:min-sats :u64 nil) (:max-sats :u64 nil) (:operator-signature :text nil))
+    (:uncredited-onchain-payment "UncreditedMigration"
+     (:source-notice-update :text) (:source-qb-update :text) (:confirmed-at-block-hash :bytes32) (:proof-update :text)
+     (:source-chain :texts nil))
+    (:unhonoured-obligation "UnhonouredObligation"
+     (:source-notice-update :text "") (:source-qb-update :text "") (:uncredited-proof :text "") (:acquire-update :text) (:confiscation-tx :text) (:proof-update :text))
+    (:uncredited-lightning-payment "UncreditedLightning"
+     (:invoice :text) (:payment-hash :text) (:deposit-id :bytes16) (:amount-msat :u64) (:cosigner-pubkey :text) (:cosigner-ledger-hash :text)
+     (:cosign-signature :text) (:preimage :text) (:proof-sequence :u64) (:operator-signature :text nil))
+    (:stale-cosignature "StaleCosign"
+     (:stale-update-sequence :u64) (:stale-update-hash :text) (:declared-member-hash :text) (:member-later-sequence :u64) (:member-later-hash :text) (:member-ledger-id :text))
+    (:dispute-dereliction "DisputeDereliction"
+     (:original-proof :proof) (:original-fraud-hash :text) (:disclosure-update :text) (:quorum-begin-update :text) (:visibility-update :text) (:member-ledger-id :text)
+     (:member-active-sequence :u64) (:member-pubkey :text))
+    (:winner-collateral-deviation "WinnerCollateralDeviation" (:winner-armed-update-hex :text) (:claim-txid :text) (:claim-block-hash :bytes32))
+    (:quorum-expired "QuorumExpired" (:anchor-block-hash :bytes32) (:quorum-expiry :u32))
+    (:equivocation "Equivocation" (:sequence :u64) (:update-a-hex :text) (:update-b-hex :text))
+    (:non-conforming-cosignature "NonConformingCosignature" (:fault-ledger-id :text) (:fault-sequence :u64) (:governing-quorumbegin-seq :u64) (:fault-update-hex :text))
+    (:unauthorized-vault-spend "UnauthorizedVaultSpend"
+     (:spent-ledger-id :text) (:governing-quorumbegin-seq :u64) (:spend-tx-hex :text) (:spend-block-hash :bytes32) (:prevouts :texts)
+     (:challenge-update :text nil) (:lapse-block-hash :bytes32 nil))
+    (:non-conforming-update "NonConformingUpdate" (:fault-sequence :u64) (:fault-update-hex :text)))
+  "DEP-06 §Broadcast, JSON form: each type's variants, and their fields (KEY KIND), or (KEY KIND DEFAULT) where
+   the field may be absent: with a NIL default, null as well.")
+
+(defun read-field (kind v)
+  (flet ((bytes (n) (let ((b (cond ((stringp v) (hex->bytes v))
+                                   ;; the earlier form of a block hash: an array of byte values
+                                   ((and (= n 32) (vectorp v) (every (lambda (x) (typep x '(unsigned-byte 8))) v)) (coerce v 'octets)))))
+                      (if (and b (= (length b) n)) b (error "not ~a bytes" n))))
+         (of (type) (if (typep v type) v (error "~s is not of type ~s" v type))))
+    (ecase kind
+      (:text (of 'string)) (:u32 (of '(unsigned-byte 32))) (:u64 (of '(unsigned-byte 64))) (:bytes32 (bytes 32)) (:bytes16 (bytes 16)) (:proof (json->proof v))
+      (:texts (if (and v (typep v 'sequence) (not (stringp v)) (every #'stringp v)) v (error "not an array of strings"))))))
 
 (defun json->proof (j)
-  (let* ((type (car (rassoc (w:jget j "proof_type") +type-names+ :test #'string=)))
-         (evj (w:jget j "evidence"))
-         (variant (and (hash-table-p evj) (car (loop for k being the hash-keys of evj collect k))))
-         (fields (and variant (gethash variant evj)))
-         (ev '()))
-    (when (hash-table-p fields)
-      (loop for k being the hash-keys of fields using (hash-value v)
-            do (let ((kk (snake->kebab k)))
-                 ;; optional, and null is absent; FALSE, which parses as NIL, is not (the reference refuses the proof)
-                 (when (and (null v) (member kk '(:min-sats :max-sats :operator-signature))) (error "~a is false" k))
-                 (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))
-                 (setf ev (append ev (list kk (cond ((eq kk :original-proof) (json->proof v))
-                                                     ((and (member kk +hex-fields+) (stringp v)) (hex->bytes v))
-                                                     ;; the earlier JSON form: an array of byte values
-                                                     ((and (member kk +hex-fields+) (vectorp v) (every #'integerp v))
-                                                      (coerce v '(vector (unsigned-byte 8))))
-                                                     (t v)))))))))
-    (list :type type :accused (w:jget j "accused") :ledger-id (w:jget j "ledger_id") :evidence ev)))
+  "The proof the object J (W:PARSE-JSON-STRICT's) is.  Signals for anything but the one form DEP-06 gives its
+   type, so that no two readers take it for different proofs; a field the form does not name is ignored."
+  (let* ((text (lambda (k) (let ((v (w:jget j k))) (if (stringp v) v (error "no ~a" k)))))
+         (type (or (car (rassoc (funcall text "proof_type") +type-names+ :test #'string=)) (error "no such proof type")))
+         (evidence (w:jget j "evidence")) (ev '()))
+    (unless (and (hash-table-p evidence) (= (hash-table-count evidence) 1)) (error "the evidence is not one variant"))
+    (let* ((variant (loop for k being the hash-keys of evidence return k)) (fields (gethash variant evidence))
+           (form (or (find-if (lambda (f) (and (eq (first f) type) (string= (second f) variant))) +proof-forms+) (error "~a is no evidence of ~a" variant type))))
+      (unless (hash-table-p fields) (error "the evidence is not an object"))
+      (loop for (key kind . default) in (cddr form)
+            do (multiple-value-bind (v there) (gethash (kebab->snake key) fields)
+                 (cond ((and default (null (first default)) (or (not there) (eq v 'null))))
+                       ((and default (not there)) (setf ev (list* (first default) key ev)))
+                       (there (setf ev (list* (read-field kind v) key ev)))
+                       (t (error "no ~a" key))))))
+    (list :type type :accused (funcall text "accused") :ledger-id (funcall text "ledger_id") :evidence (nreverse ev))))
 
 (defun requires-embedding-p (type)
-  "DEP-06 (Embedding): only a proof whose evidence is off the ledger and depends on when
-   something was known needs its hash embedded and causally chained: an uncredited lightning
-   payment, whose preimage does not say when the payment settled.  Every other type is itself
-   cryptographic evidence of non-conformity, and verifiers must not require one.  An uncredited
-   on-chain payment dates itself (its confirming block, and the accused's own update signed at
-   least service_response_blocks later without crediting it), so it needs none either; before
-   2026-11-04 the reference required one and refused disputes we entered on offer proofs.
-   The reference classifies the same way (FraudProofType::requires_embedding)."
-  (member type '(:uncredited-lightning-payment)))
+  "DEP-06 (Embedding): whether a broadcast of TYPE must say where its proof's hash was embedded.  None
+   must, and verifiers must not ask.  Every type is cryptographic evidence of non-conformity on its own,
+   dates itself (an uncredited on-chain payment, by its confirming block), or is dated by its verifier
+   (an uncredited Lightning payment, PAYMENT-KNOWN-HEIGHT: the hash must be embedded, but the broadcast's
+   word for where was never needed to find it, and a DisputeEnter's grounds carry none).  The reference
+   classifies the same way (FraudProofType::requires_embedding)."
+  (declare (ignore type))
+  nil)
 
 (defun dispute-fork-point (proof tip &key cosigned)
   "DEP-06 (Entering a dispute, where it forks): the last_valid_sequence of a dispute entered on
@@ -1566,12 +1646,7 @@
   "A self-evident proof goes out with no embedding key at all.  It used to carry a
    placeholder (sequence 0, field \"inline\"), which the reference rejected as
    'proof_hash not embedded' (docs/REDTEAM.md 9c)."
-  (w:json-object "proof" (proof->json proof)
-                 "embedding" (or embedding
-                                 (and (requires-embedding-p (getf proof :type))
-                                      ;; DEP-20 §8.3 migration evidence is self-evident (DEP-06)
-                                      (not (e proof :source-qb-update))
-                                      (w:json-object "ledger_id" (getf proof :ledger-id) "sequence" 0 "update_hash" "" "field" "inline")))
+  (w:json-object "proof" (proof->json proof) "embedding" embedding
                  "causal_chain" (coerce causal-chain 'vector)))
 
 (defun json->broadcast (j) (values (json->proof (w:jget j "proof")) (w:jget j "embedding") (w:jget j "causal_chain")))

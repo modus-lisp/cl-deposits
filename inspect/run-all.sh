@@ -68,6 +68,8 @@ lisp_gate deposit-depth inspect/deposit-depth-test.lisp
 lisp_gate fault-search inspect/fault-search-test.lisp
 lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
+lisp_gate signed-invoice inspect/signed-invoice-test.lisp
+lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp

@@ -32,7 +32,7 @@
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
                             (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
-    (check-equal "every case" n 96)))
+    (check-equal "every case" n 130)))
 
 (with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
   (let ((n 0))
@@ -46,6 +46,39 @@
                (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature")))))
              (check "the JSON a wallet is sent says the same" (equalp terms (nd::offer-terms-digest (w:jget c "ledger_id") c (hx (w:jget c "operator_id"))))))
     (check-equal "every case" n 3)))
+
+(with-gate ("DEP-10: what an operator and a member sign of an invoice: the shared vector")
+  (let ((n 0))
+    (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "signed_invoice.json"))) "cases")
+          for operator = (hx (w:jget c "operator_pubkey"))
+          for terms = (ln:invoice-digest (w:jget c "ledger_id") (hx (w:jget c "payment_hash")) (hx (w:jget c "deposit_id")) (w:jget c "amount_msat"))
+          do (incf n)
+             (check-equal (format nil "~a: the operator's digest" (w:jget c "name")) (u:bytes->hex terms) (w:jget c "invoice_digest"))
+             (check-bytes "the operator's signature, on what a wallet is sent" (nth-value 1 (nd::invoice-terms-digest (w:jget c "ledger_id") c operator)) (hx (w:jget c "operator_signature")))
+             (let ((digest (ln:invoice-cosign-digest terms operator (hx (w:jget c "operator_signature")) (hx (w:jget c "member_ledger_hash")))))
+               (check-equal "the member's digest" (u:bytes->hex digest) (w:jget c "cosign_digest"))
+               (check "the member's signature" (secp256k1-fast.schnorr:schnorr-verify (up:x-only (hx (w:jget c "cosigner_pubkey"))) digest (hx (w:jget c "cosign_signature"))))))
+    (check-equal "every case" n 3)))
+
+;; What two readers take for two proofs is none.  The evidence of an ObligationRecord is read by the fold,
+;; so there it would be two ledgers.
+(with-gate ("DEP-06 JSON form: a text is one proof, or none: the shared vector")
+  (let ((v (w:parse-json (uiop:read-file-string (vector-path "proof_reading.json")))))
+    (loop for c across (w:jget v "proofs")
+          do (check-equal (w:jget c "name") (handler-case (u:bytes->hex (fr:proof-hash (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))))) (error (e) (princ-to-string e)))
+                          (w:jget c "hash")))
+    (loop for c across (w:jget v "refused")
+          do (check (w:jget c "name") (handler-case (progn (fr:json->broadcast (w:parse-json-strict (w:jget c "broadcast"))) nil) (error () t))))
+    (check-equal "every case" (list (length (w:jget v "proofs")) (length (w:jget v "refused"))) '(18 39))
+    (loop for c across (w:jget v "records")
+          for ledger = (lg::%make-ledger :id (hx (w:jget c "ledger_id")) :quorum-members (list (lg::make-quorum-member :pubkey (hx (w:jget c "member")))))
+          do (check-equal (w:jget c "name") (handler-case (and (fr::check-uncredited-record ledger (hx (w:jget c "evidence"))) t) (error () nil)) (w:jget c "read")))
+    (check-equal "every record" (length (w:jget v "records")) 13)
+    (loop for c across (w:jget v "operations")
+          do (check-equal (w:jget c "name") (handler-case (and (op:decode-operation (hx (w:jget c "message"))) t) (error () nil)) (w:jget c "read")))
+    (check-equal "every operation" (length (w:jget v "operations")) 6))
+  (check-signals "hex with a digit too many is none" error (u:hex->bytes "abc"))
+  (check-signals "nor hex with a sign" error (u:hex->bytes "+1")))
 
 ;; History: the offers that convicted before operators signed are evidence still, and no other is.
 (with-gate ("DEP-06 §Recorded offers: the shared vector")

@@ -10,7 +10,7 @@
 (defpackage #:cl-deposits.lightning
   (:use #:cl #:cl-deposits.util)
   (:export #:ln-make-invoice #:ln-invoice-status #:ln-pay #:ln-payment-status #:ln-payment-record #:clp-backend #:make-clp-backend
-           #:mock-ln #:make-mock-ln #:mock-ln-settle #:mock-ln-external-invoice #:invoice-cosign-message
+           #:mock-ln #:make-mock-ln #:mock-ln-settle #:mock-ln-external-invoice #:invoice-digest #:invoice-cosign-digest
            #:invoice-payment-hash #:invoice-amount-msat #:ln-refused #:mock-ln-hold #:mock-ln-resolve #:mock-ln-pay-error))
 (in-package #:cl-deposits.lightning)
 
@@ -49,11 +49,14 @@
         (ignore-errors (digits->int digits)))
       (cl-deposits.lightning.decode:invoice-amount-msat bolt11)))
 
-(defun invoice-cosign-message (ledger-id-hex payment-hash deposit-id amount-msat signer-ledger-hash)
-  "deposits_protocol::invoice_cosign_signing_message: a tagged hash over
-   ledger_id (hex ascii) || payment_hash || deposit_id || amount_le64 || signer's ledger hash."
-  (tagged-hash "deposits/invoice_cosign"
-               (ascii->bytes ledger-id-hex) payment-hash deposit-id (int->le amount-msat 8) signer-ledger-hash))
+(defun invoice-digest (ledger-id-hex payment-hash deposit-id amount-msat)
+  "DEP-10: what an operator signs of an invoice it made.  The reference's invoice_digest."
+  (tagged-hash "deposits/invoice/v2" (ascii->bytes ledger-id-hex) payment-hash deposit-id (int->le amount-msat 8)))
+
+(defun invoice-cosign-digest (terms operator33 operator-signature member-ledger-hash)
+  "DEP-10: what a quorum member signs of an invoice: the operator's statement TERMS (INVOICE-DIGEST) and its
+   signature on it.  The reference's invoice_cosign_digest."
+  (tagged-hash "deposits/invoice_cosign/v2" terms (subseq operator33 1) operator-signature member-ledger-hash))
 
 ;;; cl-payments over its control socket: one s-expression per line.
 

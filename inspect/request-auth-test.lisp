@@ -79,9 +79,10 @@
                            (sig (secp:schnorr-sign key (lg:offer-digest id (u:hex->bytes oid) dep "tb1qmine" 1100 min max) zero)))
                       (w:json-object "offer_id" oid "deposit_id" (u:bytes->hex dep) "operator_id" (nd:node-pubkey-hex op) "funding_address" "tb1qmine"
                                      "deadline_block" 1100 "min_sats" min "max_sats" shown "operator_signature" (u:bytes->hex sig)))))
-           (invoice (w:json-object "payment_hash" (make-string 64 :initial-element #\3) "deposit_id" (u:bytes->hex dep)
-                                   "amount_msat" 1000 "invoice" "lnbc1")))
-      (loop for (action params) in (list (list "cosign_offer" (funcall offer a)) (list "cosign_invoice" invoice))
+           (invoice (lambda (&key (key (nd::node-priv a)) (amount 1000))
+                      (w:json-object "payment_hash" (make-string 64 :initial-element #\3) "deposit_id" (u:bytes->hex dep) "amount_msat" amount "invoice" "lnbc1"
+                                     "operator_signature" (u:bytes->hex (secp:schnorr-sign key (ln:invoice-digest id (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x33) dep 1000) zero))))))
+      (loop for (action params) in (list (list "cosign_offer" (funcall offer a)) (list "cosign_invoice" (funcall invoice)))
             do (multiple-value-bind (ok why) (asked delegate id action params)
                  (check (format nil "~a: no member signs for a stranger" action) (null ok))
                  (check "and each says why" (and why (every (lambda (e) (search "for this ledger's operator" e)) why)) why))
@@ -91,13 +92,16 @@
                (check "and for the Nostr key it attests" (asked delegate id action params :tags (funcall vouch a))))
       (check "an offer in another operator's name is refused" (null (asked a id "cosign_offer" (funcall offer b))))
       ;; DEP-10: a key the operator attests may ask, and a leaked one does.  It cannot make an offer.
-      (flet ((refused (label why params)
-               (multiple-value-bind (ok errors) (asked delegate id "cosign_offer" params :tags (funcall vouch a))
+      (flet ((refused (label why params &optional (action "cosign_offer"))
+               (multiple-value-bind (ok errors) (asked delegate id action params :tags (funcall vouch a))
                  (check label (and (null ok) errors (every (lambda (e) (search why e)) errors)) errors))))
         (refused "the operator's delegate gets no cosignature on an offer it signed itself" "signature on the offer does not verify" (funcall offer a :key (nd::node-priv delegate)))
         (refused "nor on one whose maximum it raised" "signature on the offer does not verify" (funcall offer a :shown 100000))
         (refused "nor on one with no signature" "no operator_signature" (let ((o (funcall offer a))) (remhash "operator_signature" o) o))
-        (refused "nor on one that credits nothing" "minimum is above" (funcall offer a :min 1001)))
+        (refused "nor on one that credits nothing" "minimum is above" (funcall offer a :min 1001))
+        (refused "nor on an invoice it signed itself" "signature on the invoice" (funcall invoice :key (nd::node-priv delegate)) "cosign_invoice")
+        (refused "nor on one whose amount it raised" "signature on the invoice" (funcall invoice :amount 1001) "cosign_invoice")
+        (refused "nor on one with no signature" "signature on the invoice" (let ((i (funcall invoice))) (remhash "operator_signature" i) i) "cosign_invoice"))
       ;; end to end
       (let ((rec (nd:find-record a id)))
         (check "make_offer still gets its cosignature"

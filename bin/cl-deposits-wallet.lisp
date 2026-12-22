@@ -3,6 +3,8 @@
 ;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
 ;;;;            offer MAX-SATS [BLOCKS-VALID] | prove-payment TXID[:VOUT] (EXPLORER-URL | BLOCK HEIGHT SATS)
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
+;;;;   When the relays do not finish answering, what moves value is refused, and what claims before a deadline
+;;;;   (complete, complete-offer, exit-cancel, escalate) or only shows something goes on with a WARNING on stderr.
 ;;;;   env: CLD_RELAYS
 (load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
 ;;; Every offer this wallet was given, one to a line of KEYFILE.offers: what a payment to it that is never
@@ -35,19 +37,23 @@
          ;; invocations (an operator refuses a nonce it accepted within the expiry window).
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy
                    (setf (cl-deposits.node::wallet-nonce wal) (get-universal-time))))
-         (hx #'cl-deposits.util:hex->bytes) (hex #'cl-deposits.util:bytes->hex)
+         (hx #'cl-deposits.util:hex->bytes) (hex #'cl-deposits.util:bytes->hex) (old nil)
          (*print-pretty* nil))
     (handler-case
-        (cond
+        (handler-bind ((cl-deposits.node:old-ledger-view
+                         (lambda (w) (setf old (princ-to-string w)) (format *error-output* "WARNING: ~a~%" old) (muffle-warning w))))
+         (cond
           ((string= action "pubkey") (format t "~s~%" (list :pubkey (funcall hex (cl-deposits.node:wallet-pubkey wal))
                                                             :descriptor (cl-deposits.node::wallet-descriptor wal))))
           ((string= action "open") (format t "~s~%" (list :deposit (funcall hex (cl-deposits.node:wallet-open-deposit wal ledger)))))
           ((string= action "balance")
-           (multiple-value-bind (b l) (cl-deposits.node:wallet-balance wal ledger (funcall hx (first rest)))
+           (multiple-value-bind (b l unverified) (cl-deposits.node:wallet-balance wal ledger (funcall hx (first rest)))
              ;; :unverified t: the ledger's chain could not be built from the relays, so this is
              ;; whoever answered, not known to be its operator
              (format t "~s~%" (append (list :balance b :locked l)
-                                      (unless (cl-deposits.node:wallet-ledger wal ledger) (list :unverified t))))))
+                                      (when unverified (list :unverified t))
+                                      ;; the relays did not finish: the answer is from whoever operated the ledger as far as we know it
+                                      (when old (list :may-be-old old))))))
           ((string= action "transfer")
            (multiple-value-bind (tid pre)
                (cl-deposits.node:wallet-transfer wal ledger (funcall hx (first rest)) (funcall hx (second rest))
@@ -129,7 +135,7 @@
                   (h (funcall hex (cl-deposits.node:wallet-request-hash wal ledger "transfer_lock" params)))
                   (res (cl-deposits.node:wallet-escalate wal member-ledger (funcall hx h) ledger operator)))
              (format t "~s~%" (list :status :ok :request-hash h :reply res))))
-          (t (error "unknown action ~a" action)))
+          (t (error "unknown action ~a" action))))
       (error (e) (format t "~s~%" (list :status :error :message (princ-to-string e)))))
     (when bus (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus bus)))
     (finish-output)))
