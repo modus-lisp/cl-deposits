@@ -429,6 +429,48 @@ confiscated the vaults of two that did complete, one and two blocks after they c
 | A courier locks 1 msat on leg 2 and claims leg 1 | fixed | The sender takes only a leg 2 of at least what the courier's answer offered, behind the agreed script, with blocks left, and no longer than its own lock (`AgreedLock::forwarded`); the offer is judged before leg 1 is locked |
 | A leaked delegate key redirects a deposit | fixed (2026-12-16) | The wallets take a funding address only under the operator's own signature and a seated member's cosignature (DEP-10 §Offers). A delegate can make neither |
 
+### A lock under an id that is taken (2026-12-17; found by review; fixed as policy, the rule waits for decision 41)
+
+A pending transfer, invoice lock, withdrawal or exit is kept by one id. The first three are what the depositor
+signed, and everybody can read them. Vector `pending_ids.json`; gate `pending-ids`; in deposits-rust `pending_ids_tests`.
+
+| What goes wrong | Now | How it was found, how it is held |
+|---|---|---|
+| **A second lock of the same id takes the first one's place.** Mallory locks 1 msat under Alice's pending `transfer_id`: Bob's preimage is refused, and after the timeout what Alice locked stays locked for good. The same with `withdrawal_id`. Operator and members of both implementations took it, and no judge objects | **fixed as policy.** The operator does not build such an operation and no member cosigns it, each operation of a `Batch` judged after those before it. The refusal names the deposit that holds the id. An honest majority is enough. Up to v9 it is no fault | RUN by the reviewer on whole nodes in both; RUN here with the check in: a stranger's, the depositor's own, two at once, in a batch, over the relays, and a hostile operator against each member |
+| **A payment hash is paid twice.** Lock 1, fulfil 1, lock 2, fulfil 2 of one hash, put past the request handler by the operator: every member cosigned it and the deposit was charged twice (its wallet signs a second lock when told "temporary failure") | **fixed as policy**: no member cosigns a lock for a hash that an `InvoiceFulfill` on that ledger has paid. One whose lock failed stays payable. A ledger that has such a pair goes on and nobody is accused. Both operators' request handlers refused it already | RUN in the reviewer's order, operator hostile and members honest, in both: with the payment in memory, out of memory, and after a restart |
+| **The preimage of somebody's invoice for 1 msat** (deposits-rust only). An invoice the operator issued is paid from another deposit of the same ledger without Lightning. It was found by its payment hash alone, so a payer with an invoice of its own making, with that hash, for 1 msat, was given the real preimage; the payee got 1 msat and its invoice was gone | **fixed**: the locked amount must be the invoice's. 1 msat, one less and one more are refused, and nothing is locked. This is the only path that credits inside the ledger; the node issues no invoice without an amount, and the fee comes on top of the amount | The theft was READ, not run; the refusal is RUN against a fake Lightning node (`ln_settle_tests`, 9a') |
+| **One payment locked and paid twice with a transfer.** `bridge-pay` locks a `TransferLock` to the invoice's hash. Asked again with a new id because the first answer was lost, the operator and members took a second lock of the same deposit, and one preimage completed both | **fixed as policy** (DEP-09 "One lock for a hash", vector `hash_locks.json`): one deposit has one lock to a hash, transfer or invoice, and none to a hash it has paid for within 1008 blocks. Another deposit's lock never counts, so nobody can be kept from paying. **Limit:** a completed transfer is remembered only as far back as a node has its updates in memory; to keep all would take an entry for each of signet's millions | RUN on merge9 as it was, whole operator and three members, in both: both locks committed and completed, the payer out 2,000,000 msat for a payment of 1,000,000. RUN with the rule: refused by the operator and, with that hostile, by each member; a stranger first, a failed lock, a timed-out one, two at once, a ledger read from its file |
+| **A stranger asks a courier for a route to the same hash** | **sound** since the courier keeps its routes (batch 3), in both. Behind the sender it is refused; before the sender, the sender is refused with nothing locked and asks with a new secret. A finished route was kept 7 days from its request, less than the 1008 blocks after its completion for which members now refuse a second leg: **now 28 days** | RUN in Rust on a whole courier and two ledgers, both orders (`a_strangers_route_for_the_same_hash_takes_nobodys_place`) and in cl (gate `courier`) |
+| **A `pointlock` nobody could claim** (deposits-rust only). Every node advertised it while its `transfer_complete` took only a preimage: a courier was given its secret and not paid | **fixed** in batch 3: it takes the scalar. **Not advertised** until a route over a cl and a Rust ledger has been run, so wallets refuse `--ptlc` until then | RUN in Rust: cosigned by three members, completed with the scalar, and with nothing else |
+
+**What a member remembers.** The hashes paid, not the ledger. cl keeps them beside the record and reads only what is
+new; the first question after a start reads the `InvoiceFulfill`s and `Batch`es of the file, nothing else. Rust keeps
+those of the updates it drops from memory, filled when the ledger is loaded, and looks through the ones in memory.
+About 100 bytes a payment (estimated). Transfers are not kept: signet's 3.7 million locks cost nothing, and its relay
+holds no invoice payment.
+
+**Does a depositor gain by it?** RUN on whole Rust nodes with the check switched off and the second lock put past the
+request handler, which refuses a `withdrawal_id` it has seen: after the operator paid 40,000 sats on chain, a second
+lock of 1,000 msat took the id. The fulfilment is never recorded. The depositor has the coins, and its balance is as
+before, 90,000 sats, of which 40,000.5 can never be spent again. The operator is out 40,000 sats, and the ledger owes
+them still. On cl a fulfilment after it charged 2,000 msat of a withdrawal of 1,000,000.
+
+**What frees the money?** Nothing we found in either implementation: the amount leaves `locked_balance` only with its
+own entry, and that is gone. READ: a deposit with something locked cannot be closed, spun out or migrated.
+
+**Recorded ledgers** (both relays' event logs of 2026-12-17, read-only): no collision. Regtest 586 locks on 407
+ledgers; signet 3,666,385 transfer locks and 380 exit requests.
+
+**An operator with a majority of its members** can still do it under v9, and nobody can prove a fault. READ: it gains
+nothing by it. The amount stays an obligation that its reserves must cover. To cheat a courier together with the
+sender it does better to refuse the completion until the timeout, which gives the sender the money back.
+
+**Open.** *Taking an id first.* Requests can be read on the relays, so a stranger who sees one can lock its id before
+it, and the depositor must pick another. It costs the stranger 1 msat and the fee each time. Branch `pending-id-v10`
+ends it: the id is the hash of the lock's terms. *Holding a payment hash.* Whoever knows one can make an invoice of
+its own with it and hold that payment at its own node; until it ends this operator cannot pay the real invoice. That
+is so without our rule, because a Lightning node pays a hash once (DEP-10, "Who gets the hash").
+
 ## Proofs from replayed state (DEP-22 draft)
 
 | Attack | Status | Notes |
@@ -823,6 +865,17 @@ Each was asked: can a forged event or answer make it spend, sign or release anyt
 | A wallet whose answer was lost cannot have its invoice | **fixed** (unit) | A bridge slower than the wallet's patience answered the second `issue_hold_invoice` "payment_hash already seen". The same request gets the same invoice while it is unpaid (DEP-04) |
 | A relay that is away reads as a ledger with nothing new | **fixed** (Rust; whole reader, its connection cut) | The library answers a read over a lost connection at once with an empty list, and after an outage waits up to ten minutes before it connects again. Bridge, courier, swap maker and wallet read their ledgers so: blind to a lock or a reveal, and unaware of it. Now an error, retried every 5 s, and a read cut short does not move the cursor. Seen once (1 run in about 50, a busy disk): a wallet's payment went through, its claim was refused as "Pending transfer not found" and the ledger did not show it for 100 s, so it reported a failure and the test paid again. That this was a lost connection fits and is **not proved**; the wallet now says not to pay again, and whether the ledger could be read |
 | A stranger answers the hub's, or the node CLI's, admin request | open | No money: the hub shows a false status or a false "opened", and `hub bootstrap` given a false ledger id sends the treasury's coins to an address of the node's own seed under that id, from where they can be recovered. The daemon answers under a key the hub has not been told; Register must carry it |
+| Every start read and judged a ledger from its beginning, with all of it in memory | **fixed** (Rust; `a_start_goes_on_from_what_was_kept`) | Signet's ledger D (217f620a, 795,268 updates) took a bridge, courier or maker over 13 minutes and 5.9 GB at each start. The chain is checked once; the state below the newest 1,000 to 2,000 updates is kept on disk, the newest are judged again, signatures too, at each start. D: the first time off a relay 374 s and 334 MB, then 2.3 s and 275 MB at most, a new update 2 ms |
+| The kept state is wrong, or of another chain | **closed** (Rust) | Thrown away, and all judged from the log: if its files do not fit together, were judged by other rules (`JUDGES`: to be raised with any change to what a reader takes), or the relay has another update than the kept tip at its sequence. An update nobody cosigned, written into it above the settled part, is refused. The settled part is trusted: whoever can write to the program's directory can make it believe a balance, as it can take its seed |
+| A long ledger holds up the others at a first start | **fixed** (Rust) | Read one after another, all before the first was served, while locks on the others could lapse. Read side by side; after 20 s the program serves those that are read, and says of the rest that it cannot tell. While D was read for 374 s its other ledger was served from the 20th second. D itself is blind for that long, once |
+| A gap on the relay reads as the ledger's end | **fixed** (Rust; `a_gap_on_the_relay_is_said_and_asked_for_alone`) | Two updates missing from signet's relay: the reader stopped there without a word, and a lock it did not see was "never made", so a courier would have locked a second time. It now says which sequences are missing, asks for those alone, and takes nothing it does not see for absent |
+| One member has every reader wait for an update that does not exist | **fixed** (Rust, before it was merged; the same test) | Any member can sign an update far past the tip, on one nobody has seen. The first version of the gap check took it for a gap, and a program that sees one takes on nothing new on that ledger. Now only the operator's updates, or ones cosigned by a majority of the quorum, say that a ledger goes on. An operator can still have readers of its own ledger wait |
+| A lock that ended in a gap is paid against | have (Rust; the same test, `leg_1_is_claimed_until_the_chain_says_so`) | While the ledger goes on unread, a lock that was pending before the gap counts as unread, not as pending: a bridge would pay an invoice, or a courier lock leg 2, against one that was refunded. What was already earned is claimed all the same, gap or not |
+| Copies of a ledger's updates with cosigners' parity bytes flipped | have (Rust; `copies_of_a_ledgers_updates_cost_a_reader_nothing`) | They verify and have their updates' hashes. 426 of them over 146 updates: one walk with or without; published one by one they neither have the kept state thrown away nor get into the log |
+| A crash while the log is written took the next update with it | **fixed** (Rust) | The next line was glued to the cut one, and the file of what was asked for had moved on: a reader then stood one short for good |
+| Two programs on one data directory | have (Rust; `two_programs_on_one_directory_lose_nothing`) | A swap maker and a wallet command append to the same log; the state says how much of it was read |
+| A stranger fills a reader's disk | open, known | A first read of a long ledger goes to disk as it comes, after the signatures are checked: an update a stranger signed for the ledger is kept there once. Bounded by what the relay holds |
+| A lightning address gateway (`deposits-lnurl`) holds a whole ledger in memory | open | It has no data directory, so nothing to keep a state in: its first read of D is as it was. A zap's receipt no longer reads the ledger anew each time |
 | A cheap courier that never forwards | open, known | Anyone can advertise the lowest fee, take leg 1 and do nothing: the sender's funds wait out the window (288 blocks). The wallet says so before it locks. Needs reputation, or an early release |
 | A failed payment's lock is not released early | open, **needs a ruling** | DEP-09 ends a lock by its completion or its timeout, nothing else, so bridge, courier and maker cannot give one back that they know will not be used. Recommended for v10: a cancel signed by the destination deposit, the only party a completion pays |
 | An operator and a receiver together complete leg 2 after its timeout | open | The same as the bridge's; RULINGS 10 (v10) closes it |
@@ -1109,6 +1162,36 @@ updates back to the entry. It loses its place by waiting, which a threshold of s
 **Recommended:** both parts together in v10, or neither. Until then the SHOULD in DEP-06 §Residue, and a
 depositor's proof that reaches every member.
 
+## Updates a relay refused or lost (2026-12-17)
+
+Signet's relay lacked seq 794553 and 794558 of ledger D (217f620a), and five of its 264 ledgers had such
+gaps. Whoever read D without a replica stopped at 794552, with no word of why. Read in signet's logs: from
+05:52:25 UTC on 2026-12-12 the soak's network chaos had the relay refuse 17% of ref3's events for 809 s;
+ref3 committed 794553 at 05:55:12 and logged it as published. The relay's refusal was not looked at.
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A relay refuses an update, or the connection goes before it is through: it was counted as published and never sent again (both) | **fixed (both)**. Kept until each relay confirms it and sent again, the same event, after 5 s, 10 s ... 1 h; at most 2,000 and 16 MB for a relay | `outbox` gate, `outbox.rs`; a relay that loses a sixth of the events and refuses a sixth: 120 updates, 40 to 45 not taken, all there 5 s after it stops, each once. cl also over a websocket against `devnet/relay.py` with a drop rule (by hand, not in the gate) |
+| What was lost before that, or while the node was down | **fixed (both)**. The operator asks each relay by sequence, 100 at a time, at the start and every 5 minutes, remembers on disk how far it is whole, and sends what is missing to that relay alone | `relay-gaps` gate, `heal.rs` `gap_tests`: the two of D go out once, nothing else does, and what was found whole is not read again |
+| Rust's hourly heal read back the newest 500 pages. Of D, 249,000 updates: it took the 545,000 older ones for missing and published the oldest 500 of them again every hour, for good. It never came to the two that were missing | **removed** | `only_what_is_missing_goes_out_and_once`. What it published is still on signet's relay |
+| A read that was cut short taken for "the relay has nothing": a slow relay has the node publish everything again | **closed (both)**. Nothing is sent that was not missing from two finished reads. cl: a subscription the relay CLOSED is not a finished one. Rust: the library can end a read early without saying so, when its queue overflows | a read cut at each of 12 places: no copy goes out |
+| A stranger, or the old heal's copies, fill a relay's answer, and what is behind them seems missing | **closed (both)**, at the cost of one copy for an update somebody else published under a heap of events: asked by sequence alone and by our own key, then published once | `a_full_answer_is_not_the_whole` |
+| A relay that says yes and keeps nothing, or refuses for good | **bounded (both)**: 100 updates a pass, 500 unsettled at a time, each again after 10 minutes, doubling to 6 hours | 3 days against such a relay |
+| A relay that lets go of old events, or was wiped | **kept as it was (Rust), new (cl)**: the first 100 sequences are asked for every hour; one missing there has all of the ledger checked. A loss in the middle of a part already found whole, with the beginning still there, is **not** found | `a_relay_that_lets_go_of_the_oldest_gets_them_back` |
+
+Measured (Rust) on D's 795,268 recorded updates, against a local test relay: 499 s of reading in nine passes of at
+most 60 s, so about 40 minutes at one pass in 5; two events sent, 794553 and 794558; the pass after that took 37 ms
+and sent nothing. cl's was not measured on a ledger of that length.
+
+Open:
+
+- A member's dispute fork has no gap search. Its entry and arms are kept until confirmed, across a restart too
+  ("What is sent once", below); what else it signs there is kept while the node runs.
+- The gap search is the operator's. One that is gone, or wants its ledger unread, leaves the gap; a member that is
+  asked to cosign past it asks for it, a wallet can only say so.
+- `deposits-node archive`'s backfill still compares with a whole read of the relay and takes a cut one for an answer
+  (read, not tried). It runs by hand only.
+
 ## A build with a call to nothing in it (2026-12-17)
 
 | What goes wrong | Now | How it is held |
@@ -1121,5 +1204,24 @@ depositor's proof that reaches every member.
 No gate had run any of `src/nostr-bus.lisp` against a relay: publish, subscribe, fetch with a relay connected,
 `bus-each`, `bus-ready-p` and `wait-for-bus`. The soak had, with one relay.
 
-Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
-`bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
+Both open ends of this section (an answer on a relay that is gone; a relay not there at the start) are closed below.
+
+## What is sent once (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| **One lost event convicted an honest member.** The relay refuses a member's `DisputeEnter` once; it counted as published; every judge that had not heard it took the member for derelict, and its own vault could be confiscated | **fixed (both)**. Entries, arms, proofs, reveals, rotation rungs, challenges, answers and manifests are kept until each relay confirms them, on disk, also for a relay that is not there | shown convicting in both (Rust: merge9; cl: the same send as merge9's, in the gate), and not with the fix: `lasting-events` gate, `an_entry_the_relay_refused_once_convicts_nobody`; a relay that refuses 20 and loses 20 of 120 of every kind |
+| An answer waits behind a backlog of updates | **fixed (both)**: what has a deadline first, then other events sent once, then updates; the same order backwards for what falls out when too much waits | 2,000 updates waiting, all due |
+| An answer lost once, where the public record alone does not excuse the signer | **fixed (both)**. It took a second loss to convict: the judge has to lack the `QuorumBegin`, an arm or the manifest as well | `a_signer_whose_first_answer_is_refused_is_not_convicted`; cl's side is the same send, and not run over a whole confiscation |
+| A challenge lost once: nobody who could answer heard it, and it lapsed all the same | **fixed (both)**: sent until confirmed, and its window counts from a relay's confirmation | gate `lasting-events`; Rust by reading and the watch's own test |
+| A verdict on somebody's silence while a relay that may hold its answer is gone | **fixed (both)**: it waits, at most half of our own `dispute_response_blocks` for each verdict, and says for which relay. One gone for longer is named once a day, and nothing waits for it | vector `relays_gone.json`; over sockets in both |
+| cl: a relay that was not there when the node started was never tried again (Rust's library does) | **fixed**: every minute | both, with the relay coming up last |
+
+Open:
+
+- **A challenger that never publishes its challenge.** Nothing in a lapsed proof shows that anybody could hear the
+  challenge. The accused hears the proof itself, and neither implementation answers that. Read, not tried.
+- A relay that is connected and never finishes a read, or drops the connection at each question, holds off every
+  verdict on silence for good, as before: the wait above is only for one that is gone.
+- A confiscation grounded on such a verdict waits with it.
+- A command line tool still waits for one relay's word and keeps nothing.

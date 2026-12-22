@@ -44,7 +44,9 @@ lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
 lisp_gate delegate inspect/delegate-test.lisp
 lisp_gate short-read inspect/short-read-test.lisp
-lisp_gate nostr-bus inspect/nostr-bus-test.lisp
+lisp_gate relay-gaps inspect/relay-gaps-test.lisp
+lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
+lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
@@ -61,6 +63,7 @@ lisp_gate deposit-depth inspect/deposit-depth-test.lisp
 lisp_gate fault-search inspect/fault-search-test.lisp
 lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
+lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
