@@ -140,6 +140,25 @@
                  (check "nor enters against its ledger" (not (nd:find-fork (third js) jid (nd:node-pubkey (third js)))))))))
       (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
 
+;; Decision 45 as ruled: a judge with a ledger of its own whose quorum has begun records the challenge there,
+;; cosigned, and counts the window from that update; each cosigner publishes the challenge as it signs (48).
+(with-gate ("DEP-06 spend challenge: a judge records the challenge on its own ledger, and its cosigners publish it")
+  (let* ((h (hc-world "hc-record")) (w (hc-w h)) (j (hc-signer h)) (js (hc-judges h)))
+    (mine w 80)
+    (let* ((p (hc-proof h (hc-at h))) (tx (hc-tx h)) (from *height*)
+           (until (nd::may-still-answer j p tx 72))
+           (rec (nd::record-latest (hc-own h) :quorum-challenge)))
+      (check "it is recorded on the judge's ledger" (and rec (equalp (op:field (op:update-op rec) :challenged-txid) (btx:tx-txid tx))))
+      (check "cosigned by its quorum" (and rec (>= (length (up:update-cosignatures rec)) 2)))
+      (check-equal "the window runs from that update" until (+ (up:update-block-height rec) 72))
+      (check-equal "which is now" (up:update-block-height rec) from)
+      (check-equal "asked again, it records no second one" (progn (nd::may-still-answer j p tx 72) (length (nd::record-updates-of (hc-own h) :quorum-challenge))) 1)
+      (let ((by (loop for e in (bus:mock-bus-events (w-bus w))
+                      when (= (cl-nostr.event:event-kind e) w:+kind-spend-challenge+) collect (cl-nostr.event:event-pubkey e))))
+        (check "every cosigner published it as it signed"
+               (every (lambda (c) (member (nd::node-author c) by :test #'string=))
+                      (remove-if-not (lambda (c) (find (nd:node-pubkey c) (up:update-cosignatures rec) :key #'up:cosig-pubkey :test #'equalp)) js)))))))
+
 (with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
   (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
         for kept = nil
