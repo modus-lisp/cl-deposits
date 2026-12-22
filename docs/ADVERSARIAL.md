@@ -1030,6 +1030,23 @@ member and the round waited for them on the one lane every request of the ledger
 
 **Only read, not run:** a Rust node's question lane over a relay; `get_ledger_by_reserves_key` still copies a ledger.
 
+**Decision 53 (for the user): what a signed update nobody can read means.** Today an update whose operator signed it
+and whose quorum cosigned it, but whose operation does not read under DEP-02 §Reading a record (an unknown even type,
+a BigSize not minimal, a bool of 2, text that is not UTF-8, bytes after a witness, a list cut short), is judged by
+nobody: a cl replica and a Rust replica both stop at it ("not judged"), the ledger goes on for nobody, and its
+depositors wait for the quorum's expiry and the dispute that follows. Nobody can be convicted over it.
+*Proposed:* such an update is non-conforming, judged from its bytes alone with `record_forms.json` as the shared
+rule, so that a NonConformingUpdate proof carrying it convicts. *Who could then be convicted who cannot be today:*
+its operator, who signed bytes no one can read; and, by the rule already standing for a non-conforming update, each
+member that cosigned it. Members are protected by the read-back both implementations now do (an operator reads its
+own operation before it asks, a member before it signs), so an honest member cosigns no such update. *Nobody in the
+past:* none of the 21.6 million updates on signet or 329,718 on regtest is unreadable in either implementation.
+*The risk:* a decoder fault in one implementation would make an honest operator's update look unreadable to it,
+and with this rule convict them; today it only stops that replica. The two decoders agree on all 6,146 encodings of
+the comparison (`inspect/decoder-diff.sh`, kept in the release gate). *Options:* (a) as proposed; (b) unreadable
+stays "not judged", and an expiry dispute is the only way out (today); (c) as (a), but only for the operator, members
+never liable for it. *Recommendation:* (a). Only the reading rule is built; no proof type, no verdict.
+
 ## A false conviction on regtest (2026-11-25, explained 2026-12-16)
 
 Two cl faults above (a view with no relay; an entry made below the sequence it names, lost) left honest
