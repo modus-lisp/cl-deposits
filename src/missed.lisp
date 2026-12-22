@@ -76,9 +76,6 @@
                        (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
                        ;; a fetch, unlike a subscription, hands over what the relay said unchecked
                        (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
-                         ;; and a relay may not honour AUTHORS: a stranger's costs no signature check
-                         (when (and first-seen authors)
-                           (setf first-seen (remove-if-not (lambda (e) (member (ev:event-pubkey e) authors :test #'string=)) first-seen)))
                          (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
                        (incf bytes (loop for e in new sum (length (ev:event-content e))))
                        (cond ((or (and most (> (hash-table-count seen) most)) (and most-bytes (> bytes most-bytes))) (return :more))
@@ -98,23 +95,13 @@
    read, whether or not we saw an event of one before: one that came before the chain it continues was
    dropped then.  Only what is an authentic update of such a ledger is kept meanwhile."
   (let* ((held '())
-         ;; Each implementation publishes its own updates under its operator key (deposits-rust's
-         ;; fetch_dispute_acts asks by it too): the relay sends nobody else's.  A stranger's flood
-         ;; under the tag cost a signature check an event, 83 s at a start for 60,000 of them.
-         (signers (make-hash-table :test #'equal))
-         (authors (remove-duplicates
-                   (loop for id in ids
-                         nconc (loop for k in (setf (gethash id signers) (ledger-signers node id)) collect (bytes->hex (up:x-only k))))
-                   :test #'string=))
          (done (apply #'read-pages bus
                       (lambda (events)
                         (dolist (e events)
                           (let ((u (and (not (string= (ev:event-pubkey e) (k:public-hex (node-keypair node)))) (ignore-errors (w:event->update e)))))
-                            (when (and u (member (bytes->hex (up:update-ledger-id u)) ids :test #'string=)
-                                       (member (up:update-operator-id u) (gethash (bytes->hex (up:update-ledger-id u)) signers) :test #'equalp)
-                                       (authentic-memo-p u))
+                            (when (and u (member (bytes->hex (up:update-ledger-id u)) ids :test #'string=) (authentic-memo-p u))
                               (push (cons (up:update-seq u) e) held)))))
-                      (list w:+kind-update+) (list d what) :authors (or (getf keys :authors) authors) keys)))
+                      (list w:+kind-update+) (list d what) keys)))
     (dolist (e (mapcar #'cdr (sort held #'< :key #'car)) done)
       (handler-case (handle-update node e)
         (error (c) (log! node "missed update ~a: ~a" (subseq (ev:event-id e) 0 8) c))))))
