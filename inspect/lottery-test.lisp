@@ -538,7 +538,12 @@
                            (let ((at (with-locktime (third c) (rs:tier-locktime tier))) (n (rs:tier-threshold tier)))
                              (check (format nil "~a at the tier of ~a, holding nothing more" (first c) n)
                                     (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) plain) t))))
-                             (check-equal (format nil "~a at the tier of ~a, with ~a" (first c) n which)
+                             ;; OPEN COST of option 3b (review 2026-12-22): at the tier of 2 or more the respectful
+                             ;; spend is excused over a grounded punitive entry, whether it turned up later or was
+                             ;; left out on purpose (`exact`: 8,000 sats to the lottery, 30,314 of 38,314 back to the
+                             ;; operator)
+                             (check-equal (format nil "~a at the tier of ~a, with ~a~:[~; (the open cost: respectful, over a grounded punitive entry)~]"
+                                                  (first c) n which (>= n 2))
                                           (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
                                           (>= n 2)))))
                        ;; had the late entry's signer been one of the manifest's armers, it plainly held its entry:
