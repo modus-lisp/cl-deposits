@@ -1195,3 +1195,37 @@ publish. A relay that drops the events, as for any challenge.
 
 **Recommended:** (c′) with both publishing duties, in place of (c) as ruled. Otherwise keep today's rule, under
 which a hostile signer that holds back its answer convicts honest judges.
+
+### A record kept back beneath a counted arm (2026-12-22; proposal for decision 51, nothing built)
+
+The attack is in the table above, run in cl. Two parts are proposed together.
+
+1. **The winner's time counts from the judge's first sight.** A judge that first sees a record beneath an arm the
+   claim counted publishes it (Kind 9100, the record and the updates from it to the arm), and has no verdict on an
+   `UnhonouredObligation` over it before `T`. `T` is its tip then plus the governing `service_response_blocks`,
+   and never earlier than the residue's own deadline (`residue_due`). There is one `T` for a winner and a payment,
+   kept, as for the other proofs that rest on silence. Whoever holds the record needs to do nothing new: the winner
+   credits a record it is shown, as it does now.
+2. **A gap is no verdict, not "nothing owed".** An arm the claim counted whose chain back to its `DisputeEnter`
+   the reader cannot follow, because a `previous_hash` names an update it does not hold, has something held back.
+   - For a judge, it is no verdict on what is beneath that arm. The judge asks again, and part 1 applies to
+     whatever turns up.
+   - For the winner, what it owes beneath that arm is undecided. It keeps room for it in its reserves as for any
+     undecided item (`residue-owed`), and goes on asking.
+
+**This and ruling 33 (v10, "What a winner owes: the confiscation's whole arm set").** Ruling 33 says that without
+the set a judge has no verdict, which part 2 says too, for one arm. It also says that an honest winner should
+not claim until it holds the set and each arm's updates back to its entry. With part 1 that sentence is no longer
+needed, and it is the one that costs the honest:
+- **If the winner waits and the armer never publishes,** the winner loses its place in the claim, and nobody is
+  protected by its waiting.
+- **If the armer never publishes, no one can convict anyone.** A judge has no record, so there is no proof. The
+  depositor of a real payment is no worse off than if the record had never been made: once the record turns up,
+  part 1 gives the winner its time to credit it.
+
+So the proposal is to claim regardless, keep room for what an unfollowed arm may hold, and change ruling 33's
+sentence to say that. What is left for the winner is the reserves it keeps aside until each counted arm can be
+followed. How large that room may grow is open: a record is a member's word until it verifies.
+
+**Recommended:** both parts, in this release. Part 1 only narrows what convicts. Part 2 narrows it too, and is
+otherwise the winner's own accounting.
