@@ -1,0 +1,36 @@
+;;;; inspect/catch-up-race-test.lisp — a start's catch-up (START-SERVING, on a thread of its own) and a handler
+;;;; ingesting into the same replica at once.  With inspect/acquire-world.lisp.
+(in-package #:cl-deposits.test)
+
+(with-gate ("start-serving: a catch-up and a handler ingesting one replica at once leave it whole and in order")
+  (multiple-value-bind (w a ms la) (offer-world "race")
+    (declare (ignore ms))
+    (let ((id (w-id w)))
+      (loop for i below 40 do (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (u:int->be (+ 5000 i) 4))))
+      (let* ((chain (reverse (nd:record-history la))) (tip (lg:ledger-sequence (nd:record-ledger la)))
+             (j (w-node w (gen-priv w 600))) (rounds 200) (bad '()))
+        (check "the operator's chain is long enough to race on" (> tip 40) tip)
+        (dotimes (r rounds)
+          (let* ((rec (nd::make-record :id-hex id :ledger (lg:make-ledger)))
+                 (start (random (- tip 20))))
+            ;; the replica as a start finds it: some way behind
+            (loop for u in chain while (<= (up:update-seq u) start) do (nd::accept-update j rec u))
+            (let* ((go nil)
+                   (reader (bt:make-thread (lambda () (loop until go) (nd:catch-up j rec))))
+                   (handler (bt:make-thread (lambda ()
+                                              (loop until go)
+                                              ;; what a relay delivers live meanwhile: the next ones, some twice, out of order
+                                              (dolist (u (append (subseq chain (1+ start) (min (length chain) (+ start 30)))
+                                                                 (reverse (subseq chain (1+ start) (min (length chain) (+ start 15))))))
+                                                (ignore-errors (nd::accept-update j rec u)))))))
+              (setf go t)
+              (bt:join-thread reader) (bt:join-thread handler)
+              (let ((seqs (mapcar #'up:update-seq (reverse (nd:record-history rec)))))
+                (unless (and (equal seqs (loop for s from 0 to tip collect s))
+                             (= (lg:ledger-sequence (nd:record-ledger rec)) tip)
+                             (equalp (lg:ledger-chain-tip (nd:record-ledger rec)) (lg:ledger-chain-tip (nd:record-ledger la)))
+                             (= (lg:total-obligations (nd:record-ledger rec)) (lg:total-obligations (nd:record-ledger la))))
+                  (push (list r start (length seqs) (lg:ledger-sequence (nd:record-ledger rec))) bad))))))
+        (check-equal (format nil "~a rounds: every update once, in order, to the operator's tip and state" rounds) bad '())))))
+
+(report)

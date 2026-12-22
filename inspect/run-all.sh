@@ -48,6 +48,7 @@ lisp_gate relay-gaps inspect/relay-gaps-test.lisp
 lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
 lisp_gate start-serving inspect/relay-process.lisp inspect/start-serving-test.lisp
+lisp_gate catch-up-race inspect/acquire-world.lisp inspect/catch-up-race-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
