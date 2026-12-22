@@ -322,6 +322,40 @@
       (drive-all w 4)
       (check "bumps stop where the vault could no longer be recorded" (settled-p w win)))))
 
+;;; DEP-06 type 7, which nothing proves: a winner that claims less than it declared kept the difference, and its
+;;; members cosigned a vault with the floor of cover (found 2026-12-17).  As deposits-rust's
+;;; a_claim_short_of_the_lottery_gets_no_quorum_until_its_winner_makes_it_up.
+
+(defun short-claim-world (name kept)
+  "An ACQUIRED-WORLD whose winner pays KEPT sats of its claim to itself, in an output beside the one it names."
+  (sb-int:encapsulate 'lot:claim-tx 'short
+                      (lambda (f &rest args)
+                        (let* ((tx (apply f args)) (out (elt (btx:tx-outputs tx) 0)))
+                          (btx:make-tx :version 2 :locktime 0 :inputs (btx:tx-inputs tx)
+                                       :outputs (list (btx:make-txout :value (- (btx:txout-value out) kept) :script (btx:txout-script out))
+                                                      (btx:make-txout :value kept :script (lot:key-path-spk (u:sha256 (hx "5e1f")))))))))
+  (unwind-protect (acquired-world name) (sb-int:unencapsulate 'lot:claim-tx 'short)))
+
+(with-gate ("acquisition: a claim that kept back what it should have paid gets no quorum until a coin makes it up")
+  (let* ((w (short-claim-world "short-claim" 20000)) (out (add-outsider w 50)) (win (winner w)) (claim (claim-of w win)))
+    (declare (ignorable out))
+    (drive-all w 3)
+    (check "its own node moves nothing" (and (not (settled-p w win)) (w-utxo w claim 0)))
+    (check "and says what is missing" (last-log win "a coin of ours must pay the rest"))
+    (w-fund w (hx "c01f") 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey win))))
+    (drive-all w 4)
+    (check "with a coin it is seated" (settled-p w win))
+    (let ((o (op:update-op (nd::record-latest (base win w) :quorum-begin))) (due (nd::claim-due win (base win w) (nd::record-latest (base win w) :dispute-acquire))))
+      (check "the vault holds what the claim should have paid"
+             (>= (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000) (nd::least-moved-sats due 1)))))
+  ;; one that checks nothing itself
+  (let* ((w (short-claim-world "short-claim2" 20000)) (out (add-outsider w 50)) (win (winner w)))
+    (declare (ignorable out))
+    (sb-int:encapsulate 'nd::claim-due 'lax (lambda (f n &rest r) (if (eq n win) 0 (apply f n r))))
+    (unwind-protect (drive-all w 4) (sb-int:unencapsulate 'nd::claim-due 'lax))
+    (check "no member cosigns" (not (settled-p w win)))
+    (check "for that reason" (some (lambda (n) (and (not (eq n win)) (last-log n "the winner's declared pledge come to"))) (w-nodes w)))))
+
 ;;; What a member cosigns.
 
 (defun fake-vault (w win kind f claim ours)

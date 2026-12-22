@@ -1001,10 +1001,15 @@
          (locktime (if cur (rs:tier-locktime (nth tier-index (rs:reserves-tiers cur))) 0))
          (vbytes (if cur (rot:rotation-vsize (length (rs:reserves-voters cur)) (list 34) nil) +acquisition-spend-vbytes+))
          (owed (acquisition-owed node rec)) (least 0) (fee 0) (need nil) (coin nil) (value 0)
+         ;; what its members hold it to, however little our claim paid: a coin of ours makes it up
+         (due (let* ((claim (hex->bytes (getf plan :claim))) (source (hex->bytes (getf plan :source)))
+                     (hops (if (equalp claim source) 0 (claim-descent (lambda (txid) (values (ignore-errors (funcall (node-tx-fn node) txid)))) claim source))))
+                (unless (integerp hops) (fail "not yet: the way from the claim to our vault is unknown"))
+                (least-moved-sats (claim-due node rec (record-latest rec :dispute-acquire)) (1+ hops))))
          (spk (rs:reserves-spk (plan-reserves node plan))))
     ;; The slack is wanted beside what is owed, not owed: with no coin of ours to pay for it, go without.
     (loop for slack in (list *repeat-credit-slack-msat* 0)
-          do (setf least (least-vault-sats (+ owed slack) (acquisition-floor-bps ledger)))
+          do (setf least (max due (least-vault-sats (+ owed slack) (acquisition-floor-bps ledger))))
              (multiple-value-setq (fee need) (acquisition-fee sats least feerate vbytes last))
              (setf coin (and need (acquisition-coin node (record-id-hex rec) need)))
           until (or (null need) coin))
@@ -1204,12 +1209,53 @@
   (loop repeat hops do (decf claim-sats (acquisition-fee-allowance claim-sats)))
   claim-sats)
 
-(defun acquisition-value-refusal (claim-sats hops vault-sats reserves owed)
+(defun first-vault-due (lottery-sats pledge obligations reserves collateral claim-fee)
+  "What a winner's claim should have left in its output, in sats: the lottery output it spent and the PLEDGE
+   its arm declared (NIL where no arm of its declared one), less the claim's fee.  The pledge counts as no less
+   than every participant's had to be (ELIGIBILITY-FLOOR-SATS), the cover of OBLIGATIONS, msat, in the proportion
+   of the disputed vault's RESERVES and COLLATERAL plus a claim's fee: a winner can date a smaller arm back.
+   Of a fee above 2% or 5,000 sats only that much counts, or a miner's friend could pay itself.  Shared with
+   deposits-rust; vector acquisition_quorum.json, `due`."
+  (let* ((cover (if (plusp reserves) (ceiling (floor (* obligations collateral) reserves) 1000) 0))
+         (all (+ lottery-sats (if pledge (max pledge (+ cover lot:+claim-fee-floor+)) 0))))
+    (- all (min claim-fee (max (floor all 50) lot:+claim-fee-floor+) all))))
+
+(defun acquisition-value-refusal (claim-sats due hops vault-sats reserves owed)
   "Why a member refuses the amounts of an acquirer's first QuorumBegin, or NIL: the vault holds the claim
-   whole but for the fees, and the reserves what the ledger owes, the residue on record included
+   whole but for the fees, and what the claim should have paid (DUE, FIRST-VAULT-DUE) likewise, if only by a
+   coin the winner added; and the reserves hold what the ledger owes, the residue on record included
    (RECORDED-OWED).  Vector: `values`."
   (cond ((< vault-sats (least-moved-sats claim-sats hops)) :vault-below-claim)
+        ((< vault-sats (least-moved-sats due hops)) :vault-below-declared)
         ((< reserves owed) :reserves-below-obligations)))
+
+(defun claim-due (node rec acquire)
+  "FIRST-VAULT-DUE of the claim ACQUIRE, on REC, names: what it spent and paid from the chain, its pledge from
+   its author's arm in that lottery, dated no later than the block that locked it."
+  (let* ((txs (or (node-tx-fn node) (fail "not yet: no chain view to read the claim with")))
+         (claim (op:field (op:update-op acquire) :claim-txid)) (author (up:update-operator-id acquire)) (l (record-ledger rec)))
+    (flet ((known (txid) (multiple-value-bind (tx confs) (ignore-errors (funcall txs txid))
+                           (values (or tx (fail "not yet: ~a is unknown to our chain view" (txid-hex txid))) confs))))
+      (let* ((tx (known claim)) (ins (coerce (btx:tx-inputs tx) 'list))
+             (spent (loop for i in ins for outs = (coerce (btx:tx-outputs (known (btx:txin-prev-hash i))) 'list)
+                          collect (btx:txout-value (or (nth (btx:txin-prev-index i) outs) (fail "the claim spends an output that does not exist")))))
+             (confs (nth-value 1 (known (btx:txin-prev-hash (or (first ins) (fail "the claim spends nothing"))))))
+             (locked (if (and confs (plusp confs)) (1+ (- (height node) confs)) (fail "not yet: the lottery's block is unknown to our chain view")))
+             (round (multiple-value-bind (v round)
+                        (judge-own-acquire (lambda (txid) (multiple-value-bind (tx confs) (ignore-errors (funcall txs txid))
+                                                            (and tx (values tx (and confs (plusp confs))))))
+                                           (fork-acquire-vaults rec acquire) claim author (op:field (op:update-op acquire) :new-custodian))
+                      (unless (eq v :binds) (fail "~:[~;not yet: ~]the DisputeAcquire does not bind (~(~a~))" (eq v :unconfirmed) v))
+                      round))
+             (own (lambda (u) (and (equalp (up:update-operator-id u) author) (< (up:update-seq u) (up:update-seq acquire)) (<= (up:update-block-height u) locked))))
+             (entered (loop for u in (record-updates-of rec :dispute-enter) when (funcall own u) maximize (up:update-seq u)))
+             (arms (or (loop for u in (record-updates-of rec :dispute-armed)
+                             when (and (funcall own u) (> (up:update-seq u) (or entered -1))) collect (%arm-row u (op:update-op u)))
+                       (fail "not yet: our replica lacks the winner's arm")))
+             (declared (third (fourth (round-arm-of arms round)))))
+        (first-vault-due (first spent) (or declared (and (some #'fourth arms) 0))
+                         (lg:total-obligations l) (lg:ledger-reserves-amount l) (lg:ledger-collateral-amount l)
+                         (max 0 (- (reduce #'+ spent) (loop for o in (coerce (btx:tx-outputs tx) 'list) sum (btx:txout-value o)))))))))
 
 (defun before-quorum-op-p (type)
   "May an operation of TYPE stand between a DisputeAcquire and the custodian's QuorumBegin (DEP-06 §Phase 4)?"
@@ -1286,8 +1332,10 @@
     (case hops
       (:unknown (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
       ((nil) (fail "the vault is not funded by output 0 of the claim ~a" (txid-hex claim))))
-    (case (acquisition-value-refusal (btx:txout-value (elt (btx:tx-outputs claim-tx) 0)) hops vault-sats reserves
-                                     owed)
+    (case (acquisition-value-refusal (btx:txout-value (elt (btx:tx-outputs claim-tx) 0)) (claim-due node rec acquire) hops vault-sats
+                                     reserves owed)
+      (:vault-below-declared (fail "the vault's ~a sats are less than the ~a the lottery and the winner's declared pledge come to, whole but for the fees"
+                                   vault-sats (claim-due node rec acquire)))
       (:vault-below-claim (fail "the vault's ~a sats are less than the claim output, whole but for the fees" vault-sats))
       (:reserves-below-obligations (fail "reserves ~a are below the ~a msat the ledger owes, its confiscation's residue included" reserves owed)))))
 
@@ -1336,10 +1384,12 @@
                    (hops (claim-descent txs claim (btx:txin-prev-hash in0))))
               (check-own-claim acq (or (funcall txs claim) (fail "not yet: the claim ~a is unknown to our chain view" (txid-hex claim))))
               (when (eq hops :unknown) (fail "not yet: a transaction between the claim and the vault is unknown to our chain view"))
-              (unless (integerp hops) (fail "the vault does not descend from the claim")))
-            (unless (>= (btx:txout-value out0) (max (- (car (aref prevouts 0)) (acquisition-fee-allowance (car (aref prevouts 0))))
-                                                    (least-vault-sats (recorded-owed node rec acq) (acquisition-floor-bps ledger))))
-              (fail "the next vault would hold less than the vault, whole but for the fee, or than the ledger owes"))
+              (unless (integerp hops) (fail "the vault does not descend from the claim"))
+              (unless (>= (btx:txout-value out0) (max (- (car (aref prevouts 0)) (acquisition-fee-allowance (car (aref prevouts 0))))
+                                                      (least-vault-sats (recorded-owed node rec acq) (acquisition-floor-bps ledger))))
+                (fail "the next vault would hold less than the vault, whole but for the fee, or than the ledger owes"))
+              (unless (>= (btx:txout-value out0) (least-moved-sats (claim-due node rec acq) (1+ hops)))
+                (fail "the next vault would hold less than the claim should have paid, whole but for the fees")))
             (log! node "signing ~a's move of its lapsed vault to its next quorum's" (subseq id 0 8))
             (respond node event t
                      :result (w:json-object "signer" (node-pubkey-hex node)

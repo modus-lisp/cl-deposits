@@ -35,16 +35,12 @@
 (defun authorized-p (o d height)
   "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?"
   (let ((desc (lg:deposit-descriptor d)) (witness (field o :witness)))
-    (if (d17:descriptor-key desc)
-        (eq :ok (d17:verify-operation-witness o desc witness))
-        (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
-          (and id
-               (let ((descriptor (handler-case (d16:parse-descriptor desc)
-                                   ;; an unparseable descriptor authorizes nothing (as in the reference)
-                                   (d16:eval-error () (return-from authorized-p nil))))
-                     (op (d16:make-operation :deposit-id id :op-type type :args args :nonce nonce :expiry expiry)))
-                 (handler-case (d16:evaluate descriptor op (snapshot d height) (d16:witness-from-stack witness descriptor op))
-                   (d16:eval-error () nil))))))))
+    (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
+      (and id
+           (if (and (d17:descriptor-key desc) (= (length witness) 1))   ; nearly every deposit: no need to parse it
+               (eq :ok (d17:verify-operation-witness o desc witness))
+               (d16:authorizes-p desc (d16:make-operation :deposit-id id :op-type type :args args :nonce nonce :expiry expiry)
+                                 (snapshot d height) witness))))))
 
 (defun operator-violation (ledger o)
   "DEP-07 FeeCollect, which no depositor signs: the cadence the depositor accepted

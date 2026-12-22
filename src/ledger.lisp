@@ -11,7 +11,7 @@
 (defpackage #:cl-deposits.ledger
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:up #:cl-deposits.update)
-                    (#:tr #:cl-consensus.taproot-script))
+                    (#:tr #:cl-consensus.taproot-script) (#:d16 #:cl-deposits.dep16))
   (:export #:ledger #:make-ledger #:ledger-error
            #:ledger-id #:ledger-genesis-block #:ledger-operator-key #:ledger-reserves-key
            #:ledger-reserves-amount #:ledger-collateral-amount #:ledger-quorum-state
@@ -743,17 +743,14 @@
                      (ruleset-rule-p (ledger-active-ruleset ledger) :signed-header))
             (setf (deposit-seen-nonces d) (nonce-set-prune (deposit-nonces d) *block-height*))))))))
 
-(defun completion-satisfied-p (script witness)
-  "DEP-09: WITNESS (one element) satisfies a transfer's completion SCRIPT: sha256(H) by a
-   preimage of H, pointlock(P) by a scalar s with s·G = P."
-  (let ((arg (and (position #\( script) (position #\) script) (subseq script (1+ (position #\( script)) (position #\) script)))))
-    (and witness (= 1 (length witness)) arg
-         (cond ((search "sha256(" script) (equalp (sha256 (first witness)) (hex->bytes arg)))
-               ((search "pointlock(" script)
-                (let ((s (be->int (first witness))))
-                  (and (= 32 (length (first witness))) (< 0 s secp256k1-fast:*secp256k1-n*)
-                       (equalp (up:public-scalar-point s) (hex->bytes arg)))))
-               (t nil)))))
+(defun completion-satisfied-p (script witness &key (transfer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (height 0))
+  "DEP-09 §Enforcement: WITNESS (a stack) satisfies a transfer's completion SCRIPT, any DEP-16 descriptor.
+   What a signature in it signs is the release of TRANSFER-ID.  Only sha256(H) and pointlock(P) were known
+   here, found by their text, so a lock under pk(K) or multi(...) could never be completed (2026-12-17)."
+  (d16:authorizes-p script
+                    (d16:make-operation :deposit-id transfer-id :op-type "transfer_release"
+                                        :args `(("transfer_id" . (:bytes ,transfer-id))) :nonce 0 :expiry #xffffffff)
+                    (d16:make-snapshot :height height) witness))
 
 (defun fees-due (d height)
   "DEP-07: the custody fee deposit D owes at HEIGHT — one frequency_blocks period at most, none
@@ -1336,7 +1333,8 @@
       (:transfer-complete
        (let ((p (gethash (f :transfer-id) (ledger-pending-transfers ledger))))
          (unless p (fail :transfer-complete "no such pending transfer"))
-         (unless (completion-satisfied-p (getf p :completion-script) (f :script-witness))
+         (unless (completion-satisfied-p (getf p :completion-script) (f :script-witness)
+                                         :transfer-id (f :transfer-id) :height *block-height*)
            (fail :transfer-complete "script_witness does not satisfy the lock's completion script"))
          (remhash (f :transfer-id) (ledger-pending-transfers ledger))
          (when p
