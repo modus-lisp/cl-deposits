@@ -221,6 +221,7 @@
   (awaited (make-hash-table :test (quote equal) :synchronized t))   ; what -> (since why logged-at), AWAIT-VERDICT
   (feerate-fn nil)                             ; (lambda (height)) -> block feerate (DEP-03 Reference feerate)
   (vault-scanned nil)                          ; the last block height scanned for vault spends
+  (vault-scan-marks nil)                       ; (:at (h . hash-hex) :settled (("txid:vout" h . hash-hex) ...)), RECHECK-VAULT-MARKS
   (reported-vault-spend (make-hash-table :test (quote equal) :synchronized t))
   (migrations-watched (make-hash-table :test (quote equal) :synchronized t)) ; "ledger:seq" -> (:height h :hash b) | :done
   (obligation-proofs (make-hash-table :test (quote equal) :synchronized t))  ; ledger id hex -> verified offer-evidence proof JSON texts
@@ -13371,7 +13372,7 @@
     (when f
       (ensure-directories-exist f)
       (let ((tmp (make-pathname :type "tmp" :defaults f))
-            (plist (list :scanned (node-vault-scanned node)
+            (plist (list :scanned (node-vault-scanned node) :marks (node-vault-scan-marks node)
                          :spends (loop for k being the hash-keys of (node-reported-vault-spend node) using (hash-value v)
                                        collect (cons k v)))))
         (with-open-file (out tmp :direction :output :if-exists :supersede)
@@ -13383,7 +13384,7 @@
     (when (and f (probe-file f))
       (let ((plist (ignore-errors (with-open-file (in f) (with-standard-io-syntax (read in))))))
         (when plist
-          (setf (node-vault-scanned node) (getf plist :scanned))
+          (setf (node-vault-scanned node) (getf plist :scanned) (node-vault-scan-marks node) (getf plist :marks))
           (dolist (e (getf plist :spends)) (setf (gethash (car e) (node-reported-vault-spend node)) (cdr e))))))))
 
 (defun vault-watch-targets (node)
@@ -13419,6 +13420,31 @@
                                      (error () (if (> h (- tip *vault-unread-blocks*)) (unless hold (setf hold h)) (setf blind h)) '())))
                       hold blind)))))))
 
+(defun block-hash-hex-at (node h)
+  (let ((b (and (node-block-hash-fn node) (ignore-errors (funcall (node-block-hash-fn node) h)))))
+    (and b (bytes->hex b))))
+
+(defun recheck-vault-marks (node)
+  "After a reorganisation the blocks below our scan height are other blocks, and a theft in them was never
+   read (deposits-rust's recheck_marks).  The block we scanned last, and each block a spend of a vault was
+   read from: one the chain no longer has moves the scan height below it (the first scan's depth below the
+   mark).  A block the chain does not answer for changes nothing."
+  (let* ((marks (node-vault-scan-marks node)) (back nil) (kept '()))
+    (let ((at (getf marks :at)))
+      (when at
+        (let ((now (block-hash-hex-at node (car at))))
+          (when (and now (string/= now (cdr at))) (setf back (max 0 (- (car at) *vault-scan-depth*)))))))
+    (dolist (e (getf marks :settled))
+      (destructuring-bind (op h . hash) e
+        (let ((now (block-hash-hex-at node h)))
+          (if (and now (string/= now hash))
+              (setf back (min (or back (1- h)) (1- h)))
+              (push (list* op h hash) kept)))))
+    (when (and back (node-vault-scanned node) (> (node-vault-scanned node) back))
+      (log! node "vault watch: the chain was reorganised below block ~a; reading from ~a again" (node-vault-scanned node) (1+ back))
+      (setf (node-vault-scanned node) back))
+    (setf (getf (node-vault-scan-marks node) :settled) (nreverse kept))))
+
 (defun drive-vault-watch (node)
   "Scan the blocks that are now GRACE deep for spends of any vault outpoint we replicate.
    A spend its ledger's history does not account for becomes an owed theft record (keyed by
@@ -13427,6 +13453,7 @@
    operates, until every target found has its proof and the publish window has passed.  A spend
    we could not judge holds the scan height below its block, so the next pass retries it."
   (when (node-spender-fn node)
+    (recheck-vault-marks node)
     (let* ((to (- (height node) *vault-spend-grace-blocks*))
            (from (or (and (node-vault-scanned node) (1+ (node-vault-scanned node))) (max 0 (- to *vault-scan-depth*))))
            (watched (make-hash-table :test #'equalp)) (outpoints '()) (hold nil) (dirty nil))
@@ -13446,6 +13473,12 @@
                              (progn (await-verdict node "the spends of our vaults" (format nil "block ~a is not read" unread)) (setf hold unread))
                              (verdict-reached node "the spends of our vaults"))
                          spends))
+          (let ((b (getf spend :block-hash)) (h (getf spend :height)))
+            (when (and b h)
+              (let ((op (format nil "~a:~a" (bytes->hex (getf spend :txid)) (getf spend :vout))))
+                (setf (getf (node-vault-scan-marks node) :settled)
+                      (cons (list* op h (if (stringp b) b (bytes->hex b)))
+                            (remove op (getf (node-vault-scan-marks node) :settled) :key #'first :test #'string=))))))
           (dolist (w (gethash (cons (getf spend :txid) (getf spend :vout)) watched))
             (destructuring-bind (rec . qb-seq) w
             (handler-case (when (note-vault-spend node rec spend qb-seq) (setf dirty t))
@@ -13453,6 +13486,12 @@
                 (log! node "vault watch on ~a: ~a (retrying)" (subseq (record-id-hex rec) 0 8) e)
                 (let ((h (getf spend :height))) (when h (setf hold (min (or hold h) h)))))))))
         (setf (node-vault-scanned node) (if hold (min to (1- hold)) to))
+        ;; only what we still watch, and the block we stopped at
+        (let ((ops (mapcar (lambda (o) (format nil "~a:~a" (bytes->hex (car o)) (cdr o))) outpoints))
+              (at (block-hash-hex-at node (node-vault-scanned node))))
+          (setf (getf (node-vault-scan-marks node) :settled)
+                (remove-if-not (lambda (e) (member (first e) ops :test #'string=)) (getf (node-vault-scan-marks node) :settled))
+                (getf (node-vault-scan-marks node) :at) (and at (cons (node-vault-scanned node) at))))
         (setf dirty t))
       (when (publish-owed-vault-spends node) (setf dirty t))
       (when dirty (ignore-errors (save-vault-watch node))))))

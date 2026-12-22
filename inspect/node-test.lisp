@@ -3124,6 +3124,42 @@
       (check "a spend that failed to judge holds the scan below its block" (< (nd::node-vault-scanned n2) 980)))
     (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))
 
+;;; A reorganisation below the scan height: the watch had read those blocks, and never read them again, so a theft
+;;; the new chain confirms there went unseen (both implementations, until 2026-12-22; deposits-rust's
+;;; a_theft_a_reorganisation_puts_below_the_scan_is_found).
+(with-gate ("a theft a reorganisation puts below the vault watch's scan height is read")
+  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-reorg-~a" (scratch-id))))
+         (vtxid (u:sha256 (hx "f00f"))) (height 1000) (fork 0) (spend-at nil) (judged '())
+         (hash-at (lambda (h) (u:sha256 (u:cat (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h)) (if (>= h 970) (u:octets fork) (u:octets 0))))))
+         (n (nd:make-node :priv (tk 66666666661) :bus (bus:make-mock-bus) :height-fn (lambda () height) :data-dir dir
+                          :block-hash-fn hash-at
+                          :spender-fn (lambda (from to ops) (declare (ignore ops))
+                                        (when (and spend-at (<= from spend-at to))
+                                          (list (list :txid vtxid :vout 0 :tx "00" :height spend-at :block-hash (funcall hash-at spend-at)))))))
+         (rec (nd:open-ledger n :reserves-id "genesis:reorg")))
+    (setf (nd::node-vault-scanned n) 900)
+    (flet ((pass ()
+             (let ((targets (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend))
+                   (rec (nd:find-record n (nd:record-id-hex rec))))
+               (setf (fdefinition 'nd::vault-watch-targets) (lambda (node) (declare (ignore node)) (list (list rec 1 vtxid 0)))
+                     (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+               (unwind-protect (nd:drive-vault-watch n)
+                 (setf (fdefinition 'nd::vault-watch-targets) targets (fdefinition 'nd::note-vault-spend) note)))))
+      (pass)
+      (check-equal "the watch read to the grace depth, and nothing was spent" (list (nd::node-vault-scanned n) judged) '(997 ()))
+      ;; the blocks from 970 up are other blocks now, and the vault is spent in the one at 975
+      (setf fork 1 spend-at 975 height 1001)
+      (pass)
+      (check "the theft in the reorganised block is judged" (member 975 judged) judged)
+      (check "and the scan stands at the grace depth again" (eql (nd::node-vault-scanned n) 998) (nd::node-vault-scanned n))
+      (check "the block it read the spend from is remembered"
+             (find 975 (getf (nd::node-vault-scan-marks n) :settled) :key #'second) (nd::node-vault-scan-marks n))
+      (nd::save-vault-watch n)
+      (let ((again (nd:make-node :priv (tk 66666666661) :bus (bus:make-mock-bus) :height-fn (lambda () height) :data-dir dir)))
+        (nd::load-vault-watch again)
+        (check-equal "and survives a restart" (nd::node-vault-scan-marks again) (nd::node-vault-scan-marks n))))
+    (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))
+
 ;;; DEP-05 §Cosign Rounds.  A member behind a burst of relay traffic answered a re-add after the
 ;;; reference operator's 10 s window, and each retry was a new request it answered just as late
 ;;; (regtest 1013-223054).  Its answer still binds the update: kept, and reused on the retry.
