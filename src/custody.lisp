@@ -312,11 +312,20 @@
   (when (>= (hash-table-count memo) *authentic-room*) (clrhash memo))
   (setf (gethash k memo) t))
 
-(defun authentic-memo-p (u)
+(defvar *verifications* nil
+  "For tests: an EQUALP table, each update's encoding -> how often AUTHENTIC-MEMO-P verified it.")
+
+(defun authentic-memo-p (u &optional (k (up:encode-update u)))
   "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."
-  (let ((k (up:encode-update u)))
-    (or (gethash k *authentic-memo*)
-        (when (up:authentic-p u) (remember-authentic k)))))
+  (or (gethash k *authentic-memo*)
+      (progn (when *verifications* (incf (gethash k *verifications* 0)))
+             (when (up:authentic-p u) (remember-authentic k)))))
+
+(defun verified-at-intake (u)
+  "U, the update at its sequence of a chain, was found authentic where it was taken in: remembered, with
+   room for the chain it is of."
+  (let ((n (* 2 (1+ (up:update-seq u))))) (when (> n *authentic-room*) (setf *authentic-room* n)))
+  (remember-authentic (up:encode-update u)))
 
 (defun chain-of (updates)
   "The updates of UPDATES (a relay's, every signer's, authentic or not) that are their ledger's own
