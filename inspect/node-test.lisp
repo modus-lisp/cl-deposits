@@ -1043,9 +1043,17 @@
 (defmethod bus:bus-subscribe ((b cut-short-relay) filter fn) (bus:bus-subscribe (whole-relay b) filter fn))
 (defmethod bus:bus-unsubscribe ((b cut-short-relay) fn) (bus:bus-unsubscribe (whole-relay b) fn))
 (defmethod bus:bus-fetch ((b cut-short-relay) filter)
-  (remove-if (lambda (e) (and (upto b) (= (cl-nostr.event:event-kind e) w:+kind-update+)
-                              (> (up:update-seq (up:decode-update (u:base64-decode (cl-nostr.event:event-content e)))) (upto b))))
-             (bus:bus-fetch (whole-relay b) filter)))
+  ;; as a relay hands them out: the newest first, as many as asked for (one second holds them all here: by sequence)
+  (flet ((seq (e) (if (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                      (up:update-seq (up:decode-update (u:base64-decode (cl-nostr.event:event-content e))))
+                      0)))
+    (let* ((es (remove-if (lambda (e) (and (upto b) (= (cl-nostr.event:event-kind e) w:+kind-update+) (> (seq e) (upto b))))
+                          (bus:bus-fetch (whole-relay b) filter)))
+           (es (stable-sort (copy-list es) (lambda (x y) (or (> (cl-nostr.event:event-created-at x) (cl-nostr.event:event-created-at y))
+                                                              (and (= (cl-nostr.event:event-created-at x) (cl-nostr.event:event-created-at y))
+                                                                   (> (seq x) (seq y)))))))
+           (limit (cl-nostr.filter::filter-limit filter)))
+      (if limit (subseq es 0 (min limit (length es))) es))))
 
 (with-gate ("a payment is made once: without the list, on a chain cut short, and on other terms")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
@@ -1064,6 +1072,12 @@
     (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "0c3e")))
     (let* ((h1 (u:sha256 (hx "01"))) (before (lg:ledger-sequence (nd:record-ledger la))) (tid (funcall pay w h1)))
       (check "a wallet without its list sees the lock" (search "holds 1000 msats" (funcall says (lambda () (funcall pay (funcall restored) h1)))))
+      ;; a custody reading holds a ledger's newest updates alone: the lock is read apart
+      (let ((busy (+ nd::+custody-newest+ 20)))
+        (dotimes (i busy) (nd:credit-onchain a la d2 1000 :txid (u:sha256 (hx (format nil "c0~8,'0x" i)))))
+        (check "so does one that read its custody alone, with more after it than the newest it reads"
+               (let ((r (funcall restored)))
+                 (and (not (nd::wallet-whole-chain r)) (search "holds 1000 msats" (funcall says (lambda () (funcall pay r h1))))))))
       (check "and signs nothing on a chain that ends before it"
              (search "its operator has another end" (funcall says (lambda () (funcall pay (funcall restored before) h1)))))
       ;; An operator that names no update yet: by what the deposit holds.
@@ -1076,9 +1090,15 @@
                          (let ((v (multiple-value-list (apply told wal lid action more))))
                            (when (string= action "balance_query") (remhash "chain_hash" (second v)))
                            (values-list v)))))
-               (check "nor where the operator names no update"
-                      (search "its operator has another end" (funcall says (lambda () (funcall pay (funcall restored before) h1)))))
-               (check "whose word is taken where it fits" (funcall pay (funcall restored) (u:sha256 (hx "02")))))
+               (check "nor where the operator names no update: a custody reading has no balances to set against it"
+                      (search "names no update" (funcall says (lambda () (funcall pay (funcall restored before) h1)))))
+               (check "nor on the whole chain, where what the deposit holds is not what it says"
+                      (search "its operator has another end"
+                              (funcall says (lambda () (funcall pay (let ((r (funcall restored before))) (setf (nd::wallet-whole-chain r) t) r) h1)))))
+               (check "a custody reading has no balances to take its word by"
+                      (search "names no update" (funcall says (lambda () (funcall pay (funcall restored) (u:sha256 (hx "02")))))))
+               (check "the whole chain takes its word where it fits"
+                      (funcall pay (let ((r (funcall restored))) (setf (nd::wallet-whole-chain r) t) r) (u:sha256 (hx "02")))))
           (setf (fdefinition 'nd:wallet-request) told)))
       ;; Whatever the wallet believes: the second request has the first one's nonce, and no ledger takes it.
       (let* ((nonce (lambda (n) (nd::payment-nonce (nd::wallet-signer w id d1) "signet" (u:hex->bytes id) (format nil "hash ~a" (u:bytes->hex h1)) n)))
