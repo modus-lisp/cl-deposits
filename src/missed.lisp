@@ -491,6 +491,9 @@
    (let ((w (uiop:split-string (string-trim '(#\Space #\Newline) (uiop:read-file-string path)) :separator " ")))
      (and (= (length w) 2) (cons (parse-integer (first w)) (hex->bytes (second w)))))))
 
+(defvar *authentic-memo*)   ; custody.lisp's, loaded after this file
+(defvar *authentic-room*)
+
 (defun vouch-for-replica (node rec)
   "What of REC's history, as read back, needs no verifying again: remembered as authentic; the rest verified now,
    and the mark moved to the last of an unbroken run of authentic ones."

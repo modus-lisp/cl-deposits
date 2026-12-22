@@ -1161,7 +1161,9 @@ member and the round waited for them on the one lane every request of the ledger
 | **A draft its members refuse held the ledger to the round's deadline** | **fixed, both (gate: 26.9 s on the old code, under 5 here; test)** | A Rust member refused in silence (only "behind" was sent): the operator waited 30 s for each. Rust members now send every refusal but a stranger's to the quorum, signed; both operators give a round up once too few are left to reach the threshold. Not a `QuorumBegin`'s, whose refusals pass; nor a member that is only behind |
 | **A balance waited behind every cosign round of its ledger** | **fixed, both (cl gate: answered in under a second while a round waits 14 s; on the old code it timed out); Rust: unit test of the routing only** | `balance_query` has a lane of its own. In deposits-rust it also copied the whole ledger, for any stranger |
 | A well-formed operation its members refuse still costs a round | **limited** | Each such draft now costs about a second (three attempts) when the members answer, and the full 30 s only with members gone. Who can cause one: a depositor whose op the operator judges and a member does not (a member ahead of the operator's tip by a block, a member's own policy), or an operator's state that differs from its members' (what each holds in memory) |
-| **A well-formed `delivery_embed` cost a stranger nothing, and each was a cosigned update** | **limited, both, as members' policy (DEP-12 §What a member embeds; numbers main's); gate `embed-limits`, test `a_member_embeds_a_servable_request_once_and_within_budgets`; vector `request_budgets`** | One stranger took a ledger to sequence 1,982 in minutes; a judge without a replica stops near 220,000 updates. Now a member embeds only a depositor's signed request (it comes along) of a ledger it cosigns, that would conform at its tip (served meanwhile, or no longer servable: refused with the reason, the wallet signs afresh), once, and at most 2 per source deposit and 24 per target ledger in 144 blocks, counted from its chain and a file of sources, so a restart keeps them. A refusal names the block from which there is room; both wallets now send the request and ask the next member |
+| **A well-formed `delivery_embed` cost a stranger nothing, and each was a cosigned update** | **limited, both, as members' policy (DEP-12 §What a member embeds; numbers main's); gate `embed-limits`, test `a_member_embeds_a_servable_request_once_and_within_budgets`; vector `request_budgets`** | One stranger took a ledger to sequence 1,982 in minutes; a judge without a replica stops near 220,000 updates. Now a member embeds only a depositor's signed request (it comes along) of a ledger it cosigns, that would conform at its tip (served meanwhile, or no longer servable: refused with the reason, the wallet signs afresh), once, and at most 2 per source deposit in 144 blocks (the 24 per target ledger first built was the censor's pool, below, and is gone), counted from its chain and a file of sources, so a restart keeps them. A refusal names the block from which there is room; both wallets now send the request and ask the next member |
+| **The per-target embed budget was the censor's off switch** (reviewer, `el-censor.lisp`, on 00bff47; Rust 57102e1 by read) | **fixed, both (gate "the censor cannot fill a member's room ..."; test `the_censor_cannot_fill_a_members_room_for_the_depositor_it_censors`; both fail without the floor; vector `embed_policy.json`)** | The operator opened 12 sock deposits of 1 sat, had each sign two locks it never served, and had every member embed all 24: the depositor it censored was refused everywhere, and a window later the censor, told the block, refilled first. Now there is no pool: 2 per source deposit, 1 per hash; the source deposit must have held 1,000 sats (the member's to set) at every look of the member's for 144 blocks; the request must stay servable through the response window; and a member's embeds stay at most 10% of its updates over 1,008 blocks, a deposit's first of the window exempt. The censor's socks are refused `EmbedFloor`, the depositor is embedded at every member. The sources file is synced before the embed is made, and both counts read inside Batches. *What still bounds growth is capital only*: 100,000 updates a day per member per BTC an operator holds aged on its own ledger (DEP-12) |
+| **DEP-12's censorship proof is described and not enforced** | **open: decision 55** | DEP-12 §Censorship Proof Construction and §Incentives say an embed left unserved past `service_response_blocks` lets a member "initiate a dispute and confiscate"; no proof type in DEP-06, cl or deposits-rust carries it (cl's `verify-censorship` is called by no dispute path). An embed today convicts nobody, whoever brings it |
 | `deposit_open` is open to anyone and each one is a `DepositOpen` kept for good | **limited, both (operator's budget, 144 in 144 blocks by default, refusal names the block)** | Opening with the first credit would need no budget; it changes how wallets, offers and invoices name a deposit: a proposal for after the release |
 | **A cl node could not load its own ledger files** once base64 became strict (this branch, before it was pushed) | **fixed (nodes gate)** | The line reader skipped padding through the decoder's table, which no longer skips it |
 
@@ -1183,6 +1185,49 @@ and with this rule convict them; today it only stops that replica. The two decod
 the comparison (`inspect/decoder-diff.sh`, kept in the release gate). *Options:* (a) as proposed; (b) unreadable
 stays "not judged", and an expiry dispute is the only way out (today); (c) as (a), but only for the operator, members
 never liable for it. *Recommendation:* (a). Only the reading rule is built; no proof type, no verdict.
+
+**Decision 55 (for the user): what an embedded request left unserved costs its operator.** DEP-12 describes a
+censorship proof (the signed request, the member's `DeliveryEmbed`, the operator's update whose member hash is at or
+after the embed, and an update of the operator's at or past the embed's height plus `service_response_blocks` with no
+corresponding operation) and says the member "can initiate a dispute and confiscate". No proof type carries it, in
+DEP-06 or either program: today an embed convicts nobody, whoever brings it. That is also why the embed policy
+(DEP-12 §What a member embeds) bounds a member's ledger only by capital: an operator with 1 BTC aged on its own ledger
+can have every member embed 100,000 of its own requests a day, at the cost of that BTC's time. Three ways to make
+an unserved embed cost more, not exclusive:
+
+*(1) A censorship proof type.* It would carry the signed request (its kind 20101 event and the operation in it), the
+`DeliveryEmbed` update of the member's ledger with that ledger's history up to it (signed by its quorum), the
+accused's update that shows awareness, and the accused's update at or past the deadline. *Who may bring it:* any
+member of the accused's quorum, the embedding member included, and the depositor; it is judged from the accused's and
+the member's chains only. *The corresponding operation:* any committed update of the accused, at or before the
+deadline, that applies the request's operation (same operation hash: a served request), or that makes it
+unservable through the depositor's own act (a later request of the same deposit with the same nonce or one that
+spends what it locked, signed by the deposit's key). *The escape:* an operator that holds the depositor's key (its own
+sock) drains the deposit with a second request before the deadline, and owes nothing. So the proof bites only for
+requests of keys the operator does not hold, which is exactly the censored depositor's, and the flood of the
+operator's own socks costs it one drain update per embed and stays bounded only by capital. *Cost to whom:* a new
+ground for conviction; a decoder or clock disagreement between two judges could convict an honest operator that
+served at the deadline's edge, so it needs a shared vector of deadline cases.
+
+*(2) An embedding fee* (DEP-12 §Pricing, never built). Each embed is paid by whoever asks, in a lock to the member;
+the victim pays once, the flooder 100,000 times a day. A new paid request path; no ground for conviction.
+
+*(3) A member stops consenting to the operator's next rotation.* A member that holds more than N embeds about one
+ledger that are still servable and unserved past the response window (checked by the member itself on its replica:
+the same "would conform at our tip" test as the embed, at the deadline) refuses that operator's next quorum renewal
+or rotation and says why in its refusal. Only the operator can cause it, since only it can serve the requests; it
+needs no new ground for conviction. The ledger then runs to its quorum's expiry and changes hands as at any expiry
+(DEP-05, DEP-06 Phase 4). *What it costs depositors:* a custody change they did not ask for, with the expiry's wait
+(up to the quorum's term) and a new operator; nothing is confiscated, so the censored depositor is made whole only
+as every depositor is at an expiry. *Whether a minority is enough:* a renewal needs the threshold of the quorum; if
+the threshold is t of n, then n - t + 1 members refusing blocks it, a minority when t > n/2 + 1 (with 2 of 3, two
+members are needed; with 5 of 7, three). Below that, refusing members are replaced at the renewal and the operator
+goes on. *The risk:* a member that misjudges servability (a replica behind, a different reading of an expiry) pushes
+an honest ledger to expiry; N and a margin past the deadline absorb a slow operator.
+
+*Recommendation:* (3) first, since it is members' policy with no new conviction, with N small (3) and a margin of a
+window past the deadline; (2) after the release; (1) only with a shared deadline vector, and knowing it does not
+reach an operator's own socks. Nothing is built.
 
 ## A false conviction on regtest (2026-11-25, explained 2026-12-16)
 

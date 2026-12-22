@@ -127,11 +127,11 @@
 
 ;;; DEP-12 §What a member embeds: a depositor's signed request its operator could serve, once, within budgets.
 
-(defun ignored-lock (w wallet from to amount n)
+(defun ignored-lock (w wallet from to amount n &key (expiry (+ *height* 100)))
   "WALLET's signed TransferLock of AMOUNT from FROM to TO, sent to an operator that ignores it: the request event."
   (let ((o (list :type :transfer-lock :transfer-nonce (u:sha256 (u:int->be n 8)) :source-deposit-id from :destination-deposit-id to
                  :amount amount :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 100)
-                 :transfer-id (u:sha256 (u:cat (u:int->be n 8) from)) :nonce (+ 7000 n) :expiry (+ *height* 100) :witness '())))
+                 :transfer-id (u:sha256 (u:cat (u:int->be n 8) from)) :nonce (+ 7000 n) :expiry expiry :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv wallet)))
     (multiple-value-bind (ok res err hash unverified sent)
         (nd:wallet-request wallet (w-id w) "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o))) :timeout 0.3)
@@ -145,6 +145,13 @@
                                     "target_ledger_id" (w-id w) "target_operator" (nd:node-pubkey-hex (first (w-nodes w)))
                                     "request" (and request (w:parse-json (cl-nostr.event:event->json request))))))
 
+(defun age-deposits (members)
+  "Let MEMBERS look at the deposits of the ledgers they cosign, then a window pass: what held the floor is aged."
+  (when (fboundp 'nd::note-aged) (dolist (m members) (funcall 'nd::note-aged m)))   ; (none on 00bff47)
+  (incf *height* nd::*request-budget-window*))
+
+(setf nd::*embed-ceiling-percent* 100)   ; the gates below that are not about the ceiling
+
 (with-gate ("embed-limits: a member embeds a depositor's request its operator could serve, once and within budgets")
   (multiple-value-bind (w a ms la) (offer-world "embed-budgets")
     (let* ((m (first ms)) (lm (nd:own-ledger m)) (lm2 (nd:own-ledger (second ms))) (wal (w-wallet w)) (d1 (w-dep w))
@@ -153,8 +160,9 @@
            (dir (merge-pathnames (format nil "embed-~a/" (random 1000000)) (uiop:temporary-directory))))
       (ensure-directories-exist dir)
       (setf (slot-value m 'nd::data-dir) dir)
-      (nd:credit-onchain a la d1 500000 :txid (u:sha256 (hx "f1")))
-      (nd:credit-onchain a la d2 500000 :txid (u:sha256 (hx "f2")))
+      (nd:credit-onchain a la d1 5000000 :txid (u:sha256 (hx "f1")))
+      (nd:credit-onchain a la d2 5000000 :txid (u:sha256 (hx "f2")))
+      (age-deposits ms)
       (setf (nd:node-ignore-actions a) '("transfer_lock"))
       (flet ((why (ok err) (and (not ok) err)))
         (let ((r1 (ignored-lock w wal d1 to 1000 1)))
@@ -184,15 +192,10 @@
               (declare (ignore res)) (check "after a restart too" (search "EmbedBudget" (or (why ok err) "")) err))
             (check "the next member has room of its own" (nd:wallet-escalate wal (list (nd:record-id-hex lm) (nd:record-id-hex lm2)) r3 (w-id w) (nd:node-pubkey-hex a)))
             (check-equal "and embedded it" (op:operation-type (op:decode-operation (up:update-message (first (nd:record-history lm2))))) :delivery-embed)))
-        ;; per ledger
-        ;; lm holds two embeds about the ledger: with a budget of two, another depositor waits too
+        ;; no budget per ledger: one depositor's embeds leave another's room alone (the censor's pool, 00bff47)
         (let ((r4 (ignored-lock w wal2 d2 to 1000 4)))
-          (setf nd::*embeds-per-target* 2)
-          (unwind-protect
-               (multiple-value-bind (ok res err) (embed-asked wal2 lm w r4)
-                 (declare (ignore res))
-                 (check "beyond the budget for one ledger, another depositor waits too" (search "EmbedBudget: 2 embeds about ledger" (or (why ok err) "")) err))
-            (setf nd::*embeds-per-target* 24)))
+          (multiple-value-bind (ok res err) (embed-asked wal2 lm w r4)
+            (declare (ignore res)) (check "another depositor's is embedded beside them" ok err)))
         ;; served meanwhile, or no longer servable as it stands
         (multiple-value-bind (r5 o5) (ignored-lock w wal2 d2 to 1000 5)
           (setf (nd:node-ignore-actions a) '())
@@ -202,6 +205,104 @@
         (let ((r6 (ignored-lock w wal2 d2 to 9999999 6)))
           (multiple-value-bind (ok res err) (embed-asked wal2 lm2 w r6)
             (declare (ignore res)) (check "nor one it could not serve" (search "EmbedNotConforming" (or (why ok err) "")) err)))))))
+
+(defun refused-for (code ok err) (and (not ok) (search code (or err "")) t))
+
+(with-gate ("embed-limits: the censor cannot fill a member's room for the depositor it censors (reviewer, el-censor)")
+  (multiple-value-bind (w a ms la) (offer-world "censor")
+    (let* ((wal (w-wallet w)) (victim (w-dep w)) (n 0) (nd::*embed-floor-sats* 40)   ; what the world's reserves can fund twelve times
+           (to (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) (w-id w)))
+           (socks (loop for i below 12 collect (nd:make-wallet :priv (tk (gen-priv w (+ 300 i))) :bus (w-bus w))))
+           (sock-deps (mapcar (lambda (s) (nd:wallet-open-deposit s (w-id w))) socks))
+           (mrecs (mapcar #'nd:own-ledger ms)))
+      (nd:credit-onchain a la victim 5000000 :txid (u:sha256 (hx "a1")))
+      (loop for d in sock-deps for i from 0 do (nd:credit-onchain a la d 1000 :txid (u:sha256 (u:int->be (+ 900 i) 4))))
+      (age-deposits ms)
+      (setf (nd:node-ignore-actions a) '("transfer_lock"))
+      (flet ((fill-round (code)
+               ;; every sock asks every member for two embeds: how many are taken, and were the others refused for CODE
+               (let ((taken 0) (refused 0))
+                 (loop for s in socks for d in sock-deps
+                       do (loop repeat 2 for r = (ignored-lock w s d to 1 (incf n))
+                                do (dolist (m mrecs)
+                                     (multiple-value-bind (ok res err) (embed-asked s m w r)
+                                       (declare (ignore res))
+                                       (cond (ok (incf taken)) ((refused-for code ok err) (incf refused)))))))
+                 (values taken refused))))
+        (multiple-value-bind (taken refused) (fill-round "EmbedFloor")
+          (check-equal "socks of 1 sat are embedded nowhere: under the floor" (list taken refused) (list 0 (* 24 (length ms)))))
+        (let ((r (ignored-lock w wal victim to 1000 (incf n))))
+          (dolist (m mrecs)
+            (multiple-value-bind (ok res err) (embed-asked wal m w r)
+              (declare (ignore res)) (check "the censored depositor's request is embedded at every member" ok err))))
+        ;; funded at the floor, the socks buy their own two each, and nobody's room
+        (loop for d in sock-deps for i from 0 do (nd:credit-onchain a la d 40000 :txid (u:sha256 (u:int->be (+ 950 i) 4))))
+        (age-deposits ms)
+        (multiple-value-bind (taken refused) (fill-round "EmbedBudget")
+          (declare (ignore refused))
+          (check-equal "funded socks get two each at each member" taken (* 24 (length ms))))
+        (let ((r (ignored-lock w wal victim to 1000 (incf n))))
+          (dolist (m mrecs)
+            (multiple-value-bind (ok res err) (embed-asked wal m w r)
+              (declare (ignore res)) (check "and the depositor's next is embedded at every member still" ok err))))))))
+
+(with-gate ("embed-limits: the floor is capital held for a window, the expiry covers the response window, and the ceiling")
+  (multiple-value-bind (w a ms la) (offer-world "floor")
+    (let* ((m (first ms)) (lm (nd:own-ledger m)) (wal (w-wallet w)) (d1 (w-dep w)) (n 100)
+           (to (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) (w-id w)))
+           (wal2 (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (d2 (nd:wallet-open-deposit wal2 (w-id w)))
+           (dir (merge-pathnames (format nil "embed-floor-~a/" (random 1000000)) (uiop:temporary-directory))))
+      (ensure-directories-exist dir)
+      (setf (slot-value m 'nd::data-dir) dir)
+      (setf (nd:node-ignore-actions a) '("transfer_lock"))
+      (nd:credit-onchain a la d1 5000000 :txid (u:sha256 (hx "b1")))
+      (let ((start *height*))
+        (multiple-value-bind (ok res err) (embed-asked wal lm w (ignored-lock w wal d1 to 1000 (incf n)))
+          (declare (ignore res))
+          (check "a deposit funded just now is refused" (refused-for "EmbedFloor" ok err) err)
+          (check "and the refusal says the floor and from which block" (and (search "1000 sats" (or err "")) (search (format nil "room from block ~a" (+ start 144)) (or err ""))) err))
+        ;; the looks are on disk: a restart does not age it, nor forget them
+        (setf (slot-value m 'nd::embed-aged) nil)
+        (incf *height* 100)
+        (multiple-value-bind (ok res err) (embed-asked wal lm w (ignored-lock w wal d1 to 1000 (incf n)))
+          (declare (ignore res)) (check "100 blocks on, after a restart, still refused" (refused-for (format nil "room from block ~a" (+ start 144)) ok err) err))
+        (incf *height* 44)
+        (multiple-value-bind (ok res err) (embed-asked wal lm w (ignored-lock w wal d1 to 1000 (incf n)))
+          (declare (ignore res)) (check "a window after our first look, embedded" ok err)))
+      (nd:credit-onchain a la d2 5000000 :txid (u:sha256 (hx "b2")))
+      (age-deposits ms)
+      ;; the expiry: servable through the response window, or nothing is owed
+      (multiple-value-bind (ok res err) (embed-asked wal2 lm w (ignored-lock w wal2 d2 to 1000 (incf n) :expiry (+ *height* 71)))
+        (declare (ignore res))
+        (check "a request that lapses before the response window ends is refused" (refused-for "EmbedExpiry" ok err) err)
+        (check "naming both blocks" (search (format nil "before block ~a" (+ *height* 72)) (or err "")) err))
+      (multiple-value-bind (ok res err) (embed-asked wal2 lm w (ignored-lock w wal2 d2 to 1000 (incf n) :expiry (+ *height* 72)))
+        (declare (ignore res)) (check "one servable to the window's end is embedded" ok err))
+      ;; the ceiling: our embeds a tenth of our updates, but a deposit's first of the window always passes
+      (let ((nd::*embed-ceiling-percent* 10))
+        (multiple-value-bind (ok res err) (embed-asked wal2 lm w (ignored-lock w wal2 d2 to 1000 (incf n)))
+          (declare (ignore res)) (check "past the ceiling, a deposit's second of the window is refused" (refused-for "EmbedCeiling" ok err) err))
+        (let* ((wal3 (nd:make-wallet :priv (tk (gen-priv w 199)) :bus (w-bus w))) (d3 (nd:wallet-open-deposit wal3 (w-id w))))
+          (nd:credit-onchain a la d3 5000000 :txid (u:sha256 (hx "b3")))
+          (age-deposits ms)
+          (multiple-value-bind (ok res err) (embed-asked wal3 lm w (ignored-lock w wal3 d3 to 1000 (incf n)))
+            (declare (ignore res)) (check "and another deposit's first is embedded" ok err)))))))
+
+(with-gate ("embed-limits: the shared floor and ceiling vector (embed_policy.json)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "embed_policy.json")))))
+    (loop for c across (gethash "aged_since" v) do
+      (check-equal (gethash "name" c)
+                   (nd::aged-since (let ((x (gethash "since" c))) (and (integerp x) x)) (gethash "held_msats" c) (gethash "floor_sats" c) (gethash "height" c))
+                   (let ((x (gethash "result" c))) (and (integerp x) x))))
+    (loop for c across (gethash "aged" v) do
+      (check-equal (gethash "name" c)
+                   (nd::aged-p (let ((x (gethash "since" c))) (and (integerp x) x)) (gethash "tip" c) (gethash "window" c))
+                   (eq (gethash "result" c) t)))
+    (loop for c across (gethash "ceiling" v) do
+      (check-equal (gethash "name" c)
+                   (nd::embed-ceiling-p (coerce (gethash "our_heights" c) 'list) (coerce (gethash "embed_heights" c) 'list)
+                                        (eq (gethash "first" c) t) (gethash "tip" c) (gethash "window" c) (gethash "percent" c))
+                   (eq (gethash "refused" c) t)))))
 
 (with-gate ("embed-limits: deposits a request opens have a budget, and the refusal says when there is room")
   (multiple-value-bind (w a ms la) (offer-world "open-budget")

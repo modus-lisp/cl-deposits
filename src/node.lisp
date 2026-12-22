@@ -178,6 +178,7 @@
   ;; The question lane: what only reads an owned ledger (QUESTION-EVENT-P).  On the main one a balance
   ;; waited behind every cosign round before it, 30 s each when a member is gone.
   (embed-sources nil)                          ; request hash hex -> source deposit hex of our embeds (EMBED-SOURCES)
+  (embed-aged nil)                             ; "target deposit" -> the height from which it held the floor (EMBED-AGED)
   (ask-inbox '()) (ask-lock (bt:make-lock "questions")) (ask-cv (bt:make-condition-variable)) (ask-worker nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
@@ -5554,8 +5555,9 @@
            (unless (= (length h) 32) (fail "request_hash must be 32 bytes"))
            (multiple-value-bind (why source) (embed-refusal node rec params h target operator)
              (when why (fail "~a" why))
-             (append-operation node rec (list :type :delivery-embed :request-hash h :target-ledger-id target :target-operator operator))
-             (note-embed-source node h source))
+             ;; on disk first: an embed whose source we lost would count for no deposit
+             (note-embed-source node h source)
+             (append-operation node rec (list :type :delivery-embed :request-hash h :target-ledger-id target :target-operator operator)))
            (respond node event t :result (w:json-object "ledger_id" (record-id-hex rec)
                                                         "event_id" (record-last-event-id rec)
                                                         "sequence" (lg:ledger-sequence (record-ledger rec))
@@ -5673,8 +5675,15 @@
 
 (defparameter *embed-policy* t "NIL: embed what is asked, as before (tests that need a cheap cosigned update).")
 (defparameter *request-budget-window* 144 "Blocks over which the budgets below are counted.")
-(defparameter *embeds-per-target* 24 "DeliveryEmbeds about one ledger on ours, per window.")
 (defparameter *embeds-per-deposit* 2 "DeliveryEmbeds of one depositor's requests, per window.")
+(defparameter *embed-floor-sats* (or (ignore-errors (parse-integer (uiop:getenv "CLD_EMBED_FLOOR_SATS"))) 1000)
+  "What a request's source deposit held at every look of ours over the window, for us to embed it (CLD_EMBED_FLOOR_SATS;
+   member's policy).  Capital held for a window, not a pool: no one fills it for another.")
+(defparameter *embed-ceiling-window* 1008 "Blocks over which our own embeds are weighed against all our updates.")
+(defparameter *embed-ceiling-percent* 10
+  "Our embeds at most this share of our updates over *EMBED-CEILING-WINDOW*; a deposit's first embed of a window is never
+   refused for it.")
+(defvar *embed-aged-lock* (sb-thread:make-mutex :name "embed-aged"))
 (defparameter *deposit-opens* (or (ignore-errors (parse-integer (uiop:getenv "CLD_DEPOSIT_OPEN_BUDGET"))) 144)
   "DepositOpens a request may make on one of our ledgers per window (CLD_DEPOSIT_OPEN_BUDGET; operator's policy).")
 (defparameter +embeddable-actions+ '("transfer_lock" "transfer_complete" "exit_request" "exit_cancel" "pay_invoice")
@@ -5686,6 +5695,79 @@
   (let ((in (sort (remove-if-not (lambda (h) (> h (- tip window))) (copy-list heights)) #'<)))
     (when (>= (length in) limit)
       (+ (nth (- (length in) limit) in) window))))
+
+(defun aged-since (since held-msats floor-sats height)
+  "DEP-12 §What a member embeds, the floor (vector embed_policy.json): a deposit we look at at HEIGHT, holding HELD-MSATS.
+   SINCE: the height from which every look found it at FLOOR-SATS or more, or NIL; returns the new one."
+  (cond ((< held-msats (* 1000 floor-sats)) nil)
+        (since since)
+        (t height)))
+
+(defun aged-p (since tip window)
+  "Whether a deposit has held the floor at every look for WINDOW blocks up to TIP."
+  (and since (<= since (- tip window))))
+
+(defun embed-ceiling-p (our-heights embed-heights first-p tip window percent)
+  "Whether one more embed is refused for the ceiling (vector embed_policy.json): unless FIRST-P (its deposit's first of the
+   budget window), when our embeds would be more than PERCENT of our updates in the WINDOW blocks up to TIP, it among them.
+   OUR-HEIGHTS: all our updates' blocks, EMBED-HEIGHTS those of our embeds."
+  (and (not first-p)
+       (let ((n (count-if (lambda (h) (> h (- tip window))) our-heights))
+             (e (count-if (lambda (h) (> h (- tip window))) embed-heights)))
+         (> (* 100 (1+ e)) (* percent (1+ n))))))
+
+(defun embed-aged-file (node) (and (node-data-dir node) (merge-pathnames "embed-aged.txt" (node-data-dir node))))
+
+(defun embed-aged (node)
+  "\"target deposit\" (hex) -> the height from which it held the floor at our every look; kept on disk with the floor it is of."
+  (or (node-embed-aged node)
+      (setf (node-embed-aged node)
+            (let ((h (make-hash-table :test #'equal)) (f (embed-aged-file node)))
+              (when (and f (probe-file f))
+                (with-open-file (in f)
+                  (when (equal (read-line in nil) (format nil "floor ~a" *embed-floor-sats*))
+                    (loop for line = (read-line in nil) while line
+                          for sp = (position #\Space line :from-end t)
+                          when sp do (setf (gethash (subseq line 0 sp) h) (parse-integer (subseq line (1+ sp))))))))
+              h))))
+
+(defun cosigned-replicas (node)
+  "The ledgers we hold as a member of their quorum (not ours)."
+  (loop for (id . rec) in (loop for k being the hash-keys of (node-ledgers node) using (hash-value v) collect (cons k v))
+        when (and (= (length id) 64) (not (record-owned-p rec)) (not (record-fork-base rec))
+                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp))
+          collect rec))
+
+(defun note-aged (node &optional (recs nil some))
+  "Look at every deposit of RECS (every ledger we cosign, by default) at our tip: which hold the floor, and since when.  Each
+   look is a sample: the same sats are at one deposit at a time, so the deposits that held the floor at every look of a
+   window are funded by capital held that long.  What changed is written (fsync) before anything is embedded on it."
+  (let ((tip (height node)) (changed nil) (recs (if some recs (cosigned-replicas node))))
+    (sb-thread:with-recursive-lock (*embed-aged-lock*)
+      (let* ((old (embed-aged node))
+             ;; a whole look forgets what is no longer there (a deposit closed, a ledger we left)
+             (new (if some (alexandria:copy-hash-table old) (make-hash-table :test #'equal))))
+        (dolist (rec recs)
+          (let ((id (record-id-hex rec)))
+            (sb-thread:with-recursive-lock ((record-apply-lock rec))
+              (loop for d being the hash-values of (lg:ledger-deposits (record-ledger rec))
+                    for k = (format nil "~a ~a" id (bytes->hex (lg:deposit-id d)))
+                    for since = (aged-since (gethash k old) (lg:deposit-balance d) *embed-floor-sats* tip)
+                    do (remhash k new) (when since (setf (gethash k new) since))))))
+        (setf changed (or (/= (hash-table-count new) (hash-table-count old))
+                          (loop for k being the hash-keys of new using (hash-value v) thereis (not (eql v (gethash k old))))))
+        (when changed
+          (setf (node-embed-aged node) new)
+          (let ((f (embed-aged-file node)))
+            (when f
+              (let ((tmp (make-pathname :type "tmp" :defaults f)))
+                (with-open-file (out tmp :direction :output :if-exists :supersede)
+                  (format out "floor ~a~%" *embed-floor-sats*)
+                  (loop for k being the hash-keys of new using (hash-value v) do (format out "~a ~a~%" k v))
+                  (fsync-stream out))
+                (uiop:rename-file-overwriting-target tmp f)
+                (ignore-errors (fsync-dir (node-data-dir node)))))))))
+    changed))
 
 (defun embed-sources (node)
   "Request hash hex -> source deposit hex, for the embeds we made: what a DeliveryEmbed does not say, kept on disk."
@@ -5705,7 +5787,8 @@
     (setf (gethash h (embed-sources node)) source)
     (when f
       (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
-        (format out "~a ~a~%" h source)))))
+        (format out "~a ~a~%" h source)
+        (fsync-stream out)))))
 
 (defun request-operation (params)
   "The signed operation a depositor's request carries (its params' operation, base64): what a censorship proof reads."
@@ -5717,7 +5800,10 @@
    stands, once, and within the budgets."
   (unless *embed-policy* (return-from embed-refusal (values nil "-")))
   (let* ((th (bytes->hex target)) (trec (find-record node th)) (tip (height node)))
-    (flet ((our-embeds () (record-updates-of rec :delivery-embed)))
+    (flet ((our-embeds ()
+             ;; (update . embed), newest first: inside a Batch too
+             (loop for u in (append (record-updates-of rec :delivery-embed) (record-updates-of rec :batch))
+                   append (loop for o in (op:leaves (op:update-op u)) when (eq (op:operation-type o) :delivery-embed) collect (cons u o)))))
       (unless (and trec (not (record-owned-p trec))
                    (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger trec)) :key #'lg:member-pubkey :test #'equalp))
         (return-from embed-refusal (format nil "EmbedNotOurs: we do not cosign ledger ~a" (subseq th 0 (min 16 (length th))))))
@@ -5750,28 +5836,50 @@
                                         (lg:speculate tl (lg:fill-balance-commitments tl o tip seq) tip seq) nil)
                           (error (c) (princ-to-string c))))))
           (when why (return-from embed-refusal (format nil "EmbedNotConforming: ~a; a fresh request is to be signed" why)))
-          (let ((again (find hash (our-embeds) :key (lambda (u) (op:field (op:update-op u) :request-hash)) :test #'equalp)))
-            (when again (return-from embed-refusal (format nil "EmbedAgain: request ~a is embedded at our seq ~a" (subseq (bytes->hex hash) 0 16) (up:update-seq again)))))
+          ;; servable for the whole response window, or the operator lets it lapse unserved and owes nothing
+          (let* ((deadline (+ tip (governing-terms tl)))
+                 (until (if (eq (op:operation-type o) :transfer-complete)
+                            (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :timeout-height)
+                            (op:field o :expiry))))
+            (when (and until (< until deadline))
+              (return-from embed-refusal
+                (format nil "EmbedExpiry: the request is servable until block ~a, before block ~a, the end of the response window; a fresh request is to be signed"
+                        until deadline))))
+          (let ((again (find hash (our-embeds) :key (lambda (x) (op:field (cdr x) :request-hash)) :test #'equalp)))
+            (when again (return-from embed-refusal (format nil "EmbedAgain: request ~a is embedded at our seq ~a" (subseq (bytes->hex hash) 0 16) (up:update-seq (car again))))))
           (let* ((src (and source (bytes->hex source)))
-                 (about (loop for u in (our-embeds) when (equalp (op:field (op:update-op u) :target-ledger-id) target) collect u))
-                 (room (budget-room (mapcar #'up:update-block-height about) *embeds-per-target* *request-budget-window* tip)))
+                 (sources (embed-sources node))
+                 (theirs (loop for (u . o) in (our-embeds)
+                               when (and (equalp (op:field o :target-ledger-id) target)
+                                         (equal (gethash (bytes->hex (op:field o :request-hash)) sources) src))
+                                 collect (up:update-block-height u)))
+                 (room (budget-room theirs *embeds-per-deposit* *request-budget-window* tip)))
             (when room
-              (return-from embed-refusal (format nil "EmbedBudget: ~a embeds about ledger ~a in ~a blocks; room from block ~a"
-                                                 *embeds-per-target* (subseq th 0 16) *request-budget-window* room)))
-            (let* ((sources (embed-sources node))
-                   (room (budget-room (loop for u in about
-                                            when (equal (gethash (bytes->hex (op:field (op:update-op u) :request-hash)) sources) src)
-                                              collect (up:update-block-height u))
-                                      *embeds-per-deposit* *request-budget-window* tip)))
-              (when room
-                (return-from embed-refusal (format nil "EmbedBudget: ~a embeds for deposit ~a in ~a blocks; room from block ~a"
-                                                   *embeds-per-deposit* src *request-budget-window* room))))
+              (return-from embed-refusal (format nil "EmbedBudget: ~a embeds for deposit ~a in ~a blocks; room from block ~a"
+                                                 *embeds-per-deposit* src *request-budget-window* room)))
+            ;; the floor: capital the deposit held at our every look for a window
+            (note-aged node (list trec))
+            (let ((since (and src (gethash (format nil "~a ~a" th src) (embed-aged node)))))
+              (unless (aged-p since tip *request-budget-window*)
+                (return-from embed-refusal
+                  (format nil "EmbedFloor: deposit ~a has not held ~a sats at our every look for ~a blocks~@[; it has since block ~a, room from block ~a~]"
+                          (or src "-") *embed-floor-sats* *request-budget-window* since (and since (+ since *request-budget-window*))))))
+            ;; the ceiling: our own ledger stays mostly ours; a deposit's first embed of the window passes it
+            (when (embed-ceiling-p (loop for u in (record-hot rec) while (> (up:update-block-height u) (- tip *embed-ceiling-window*))
+                                         collect (up:update-block-height u))
+                                   (mapcar (lambda (x) (up:update-block-height (car x))) (our-embeds))
+                                   (zerop (count-if (lambda (h) (> h (- tip *request-budget-window*))) theirs))
+                                   tip *embed-ceiling-window* *embed-ceiling-percent*)
+              (return-from embed-refusal
+                (format nil "EmbedCeiling: our embeds are ~a% of our updates in ~a blocks; deposit ~a has had its first of this window"
+                        *embed-ceiling-percent* *embed-ceiling-window* src)))
             (values nil (or src "-"))))))))
 
 (defun deposit-open-refusal (node rec)
   "Why a deposit_open request is refused on REC for its budget (operator's policy), or NIL."
-  (let ((room (budget-room (mapcar #'up:update-block-height
-                                   (remove-if (lambda (u) (eq (op:update-type u) :batch)) (record-updates-of rec :deposit-open)))
+  (let ((room (budget-room (loop for u in (append (record-updates-of rec :deposit-open) (record-updates-of rec :batch))   ; inside a Batch too
+                                 append (loop for o in (op:leaves (op:update-op u))
+                                              when (eq (op:operation-type o) :deposit-open) collect (up:update-block-height u)))
                            *deposit-opens* *request-budget-window* (height node))))
     (when room
       (format nil "DepositOpenBudget: ~a deposits opened in ~a blocks; room from block ~a" *deposit-opens* *request-budget-window* room))))
@@ -7489,6 +7597,7 @@
       (wstep :relays-gone (lambda () (note-relays-gone node)))
       (wstep :outbox (lambda () (weed-outbox node)))
       (wstep :missed (lambda () (read-missed node)))
+      (wstep :embed-aged (lambda () (note-aged node)))
       (wstep :manifests (lambda () (mend-manifests node)))
       (wstep :parked-proofs (lambda () (rejudge-parked-proofs node)))
       (wstep :accusations (lambda () (drive-accusations node)))
@@ -8163,7 +8272,7 @@
         (when ok (return-from wallet-escalate res))
         (push (format nil "~a: ~a" (subseq m 0 (min 8 (length m))) err) errors)
         ;; only a member that has no room yet, or did not answer, sends us to the next; the others' no is the request's
-        (unless (or (search "EmbedBudget" (or err "")) (search "timeout" (or err "")) (search "EmbedNotOurs" (or err "")))
+        (unless (or (search "EmbedBudget" (or err "")) (search "EmbedCeiling" (or err "")) (search "timeout" (or err "")) (search "EmbedNotOurs" (or err "")))
           (return))))
     (fail "delivery_embed: ~{~a~^; ~}" (reverse errors))))
 
