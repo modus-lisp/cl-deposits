@@ -138,13 +138,10 @@
 ;; The records a winner must honour are those beneath the arms its lottery drew among (ruled 2026-12-16): any
 ;; member could sign a fork dated back, with a payment on it, and convict a winner that never saw it.
 (defun loser-told-world (name)
-  "RESIDUE-WORLD whose dust one member that did not win has on record, and nobody else: (values world winner dust member).
-   Which member wins changes from run to run, and three worlds could all be won by the member told (an abort,
-   `NIL is not of type WORLD', in a full run 2026-12-22): it tries up to twelve, and says so if none will do."
-  (loop for k below 12 for i = (mod k 3)
-        do (multiple-value-bind (w win dust) (residue-world (format nil "~a-~a" name k) :unproven t :told i :other t)
-             (let ((m (nth (1+ i) (w-nodes w)))) (unless (eq m win) (return (values w win dust m)))))
-        finally (error "twelve worlds, each won by the member told")))
+  "RESIDUE-WORLD whose dust one member that did not win has on record, and nobody else: (values world winner dust member)."
+  (loop for i below 12   ; the draw picks the told one in a world of three: with three worlds, one run in 27 had none
+        do (multiple-value-bind (w win dust) (residue-world (format nil "~a-~a" name i) :unproven t :told (mod i 3) :other t)
+             (let ((m (nth (1+ (mod i 3)) (w-nodes w)))) (unless (eq m win) (return (values w win dust m)))))))
 (defun signed-again (w m payment &key (arm t))
   "A second fork M signs: its entry, PAYMENT (a JSON text) on record, then, with ARM, its own arm as it was."
   (let* ((f (nd:find-fork m (w-id w) (nd:node-pubkey m))) (enter (nd::fork-op f :dispute-enter)) (armed (nd::fork-op f :dispute-armed)) (prev nil))

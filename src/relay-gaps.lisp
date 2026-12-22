@@ -1,0 +1,215 @@
+;;;; src/relay-gaps.lisp — what a relay lacks of the ledgers we operate is published to it again.
+;;;;
+;;;; A publish is fire-and-forget.  (Signet, 2026-12-12: its relay dropped 17% of one operator's
+;;;; events for 13 minutes, two updates of ledger D among them, and whoever read D from then on
+;;;; stopped at the first.)  The outbox sends again what a relay does not confirm; what was lost
+;;;; before, or while we were down, or what a relay lets go of, is found here: at the start, and
+;;;; then every few minutes, the operator asks each relay for what it holds.
+;;;;
+;;;; - By sequence, a window at a time, and once: up to where a relay was found to have everything is
+;;;;   remembered on disk, and the next pass goes on from there.  The first window is asked for
+;;;;   again every hour: what a relay lets go of, or a relay that was wiped, shows there, and then
+;;;;   all of it is checked.
+;;;; - A read that was cut short is no answer.  Only an update missing from two finished reads is sent.
+;;;; - Each relay by itself, and its word that it took the update is waited for.  Few go out in a pass,
+;;;;   and one that does not stay is sent again less and less often.
+;;;; - Only the operator does this, for all of the ledger's chain: also what came before it took the
+;;;;   ledger over.  If every member did, each would add a copy of its own.
+;;;;
+;;;; deposits-rust: node/heal.rs, the same rules and numbers.
+
+(in-package #:cl-deposits.node)
+
+(defparameter *gap-window* 100 "Sequences asked for at once.")
+(defparameter *gap-closer* 20 "And when some seem missing.")
+(defparameter *gap-relay-cap* 100
+  "No relay gives fewer events than this of what it has: an answer of as many may not be all.")
+(defparameter *gap-reads-for* 60 "Seconds a pass goes on reading from one relay about one ledger.")
+(defparameter *gap-send-most* 100 "The most sent to one relay for one ledger in a pass.")
+(defparameter *gap-owed-most* 500 "With this many known missing and not yet there, no more are looked for.")
+(defparameter *gap-again* (cons 600 (* 6 3600)) "Seconds before an update is sent a second time; it doubles, up to the CDR.")
+(defparameter *gap-first-again* 3600 "How often the first window is asked for again.")
+
+(defstruct (checked (:constructor make-checked (&key (next 0) last owed (first 0))))
+  next     ; the relay has every update below this one, but for those owed
+  last     ; the chain hash (hex) of the update before NEXT: of another chain nothing was checked
+  owed     ; (seq times-sent when-to-look-again) ...: missing, or sent and not seen there since
+  first)   ; when the first window was last asked for
+
+(defun relay-holds (bus relay id-hex seqs &optional author)
+  "What RELAY has of the ledger at SEQS: the encodings, as a set, and how many events; NIL when it
+   did not finish.  AUTHOR: only what it published."
+  (multiple-value-bind (events cut)
+      (bus:bus-held bus relay (flt:make-filter :kinds (list w:+kind-update+) :limit 500 :authors (and author (list author))
+                                               :tags (list (cons "d" (list (subseq id-hex 0 16)))
+                                                           (cons "n" (mapcar #'princ-to-string seqs)))))
+    (unless cut
+      (let ((set (make-hash-table :test #'equal)))
+        (dolist (e events) (setf (gethash (ev:event-content e) set) t))
+        (values set (length events))))))
+
+(defun missing-there (bus relay id-hex ours author)
+  "Those of OURS (updates) RELAY lacks; :CUT when it did not finish an answer.  Told by the whole
+   encoding: a copy someone altered is not the update."
+  (flet ((holds (us &optional by)
+           (multiple-value-bind (set n) (relay-holds bus relay id-hex (mapcar #'up:update-seq us) by)
+             (unless set (return-from missing-there :cut))
+             (values (remove-if (lambda (u) (gethash (base64-encode (up:encode-update u)) set)) us) n))))
+    ;; Asked a second time, for fewer: the first answer may have been full.
+    (loop with seem = (and ours (holds ours))
+          while seem
+          append (let ((some (loop repeat *gap-closer* while seem collect (pop seem))))
+                   (multiple-value-bind (still n) (holds some)
+                     (if (< n *gap-relay-cap*)
+                         still
+                         ;; Anyone can publish any number of events at a sequence.
+                         (loop for u in still
+                               when (multiple-value-bind (lacks n) (holds (list u))
+                                      (and lacks (or (< n *gap-relay-cap*) (holds (list u) author))))
+                                 collect u)))))))
+
+(defun check-relay (bus relay id-hex chain tip now known author publish)
+  "Check RELAY for a ledger of ours, whose updates FROM..TO are (CHAIN from to) (NIL: not to be had
+   now), through sequence TIP, and send it what it lacks by PUBLISH (update -> T, or NIL and why).
+   KNOWN, what earlier passes found, is brought up to date.  => (:sent seqs :refused n :why why :cut t)"
+  (let ((sent '()) (refused 0) (why nil) (cut nil) (to-send '())
+        (end (+ (get-internal-real-time) (* *gap-reads-for* internal-time-units-per-second))))
+    (symbol-macrolet ((next (checked-next known)) (last-hash (checked-last known)) (owed (checked-owed known)))
+      (flet ((done () (return-from check-relay
+                        (append (and sent (list :sent (reverse sent)))
+                                (and (plusp refused) (list :refused refused :why why))
+                                (and cut (list :cut t)))))
+             (hash (u) (bytes->hex (up:chain-hash u))))
+        (when (plusp next)
+          (let ((u (first (or (funcall chain (1- next) (1- next)) (done)))))
+            (unless (equal (hash u) last-hash)
+              (setf next 0 last-hash nil owed '() (checked-first known) 0))))
+        (when (and (> next *gap-window*) (>= now (+ (checked-first known) *gap-first-again*)))
+          (let ((lacks (missing-there bus relay id-hex (or (funcall chain 0 (1- *gap-window*)) (done)) author)))
+            (if (eq lacks :cut)
+                (setf cut t)
+                (progn (setf (checked-first known) now)
+                       (when (some (lambda (u) (not (assoc (up:update-seq u) owed))) lacks)
+                         (setf next 0 last-hash nil))))))
+        ;; Those sent before: there by now?
+        (let ((due (loop for (seq nil when) in owed when (>= now when) collect seq into d
+                         while (< (length d) *gap-send-most*) finally (return d))))
+          (when (and due (not cut))
+            (let* ((ours (loop for s in due collect (first (or (funcall chain s s) (done)))))
+                   (lacks (missing-there bus relay id-hex ours author)))
+              (if (eq lacks :cut)
+                  (setf cut t)
+                  (setf to-send lacks
+                        owed (remove-if (lambda (o) (and (member (first o) due)
+                                                         (not (find (first o) lacks :key #'up:update-seq))))
+                                        owed))))))
+        (loop until (or cut (> next tip) (>= (length owed) *gap-owed-most*) (>= (get-internal-real-time) end))
+              do (let* ((to (min tip (+ next *gap-window* -1)))
+                        (ours (or (funcall chain next to) (return)))
+                        (lacks (missing-there bus relay id-hex ours author)))
+                   (when (eq lacks :cut) (setf cut t) (return))
+                   (when (zerop next) (setf (checked-first known) now))
+                   (let ((new (remove-if (lambda (u) (assoc (up:update-seq u) owed)) lacks)))   ; (one owed already has its time)
+                     (setf owed (sort (append owed (mapcar (lambda (u) (list (up:update-seq u) 0 now)) new)) #'< :key #'first)
+                           to-send (append to-send new)))
+                   (setf next (1+ to) last-hash (hash (car (last ours))))))
+        ;; What is left over is due at the next pass.
+        (loop for u in to-send repeat *gap-send-most*
+              do (let ((o (assoc (up:update-seq u) owed)))
+                   (setf (third o) (+ now (min (cdr *gap-again*) (* (car *gap-again*) (expt 2 (min 16 (second o)))))))
+                   (incf (second o))
+                   (multiple-value-bind (took reason) (funcall publish u)
+                     (if took
+                         (push (up:update-seq u) sent)
+                         (progn (incf refused) (setf why reason)
+                                (when (and (>= refused 3) (null sent)) (return)))))))   ; it takes nothing now
+        (done)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The node's passes
+
+(defvar *relay-checks* (make-hash-table :test #'equal)
+  "What is kept from one pass to the next, by the node's public key and data directory.")
+(defstruct relay-checks (known nil) (tips (make-hash-table :test #'equal)) (lock (bt:make-lock "relay gaps")))
+
+(defun relay-checks-of (node)
+  (let ((key (cons (bytes->hex (node-pubkey node)) (and (node-data-dir node) (namestring (node-data-dir node))))))
+    (sb-ext:with-locked-hash-table (*relay-checks*)
+      (or (gethash key *relay-checks*) (setf (gethash key *relay-checks*) (make-relay-checks))))))
+
+(defun relay-checks-path (node)
+  (and (node-data-dir node) (merge-pathnames "relay-checks.sexp" (node-data-dir node))))
+
+(defun read-relay-checks (node)
+  "((ledger . url) . checked) ...; a file that does not read costs asking for it all again."
+  (let ((path (relay-checks-path node)))
+    (and path (probe-file path)
+         (ignore-errors
+          (with-open-file (in path)
+            (let ((*read-eval* nil) (*package* (find-package '#:keyword)))
+              (loop for (id url next last owed first) in (read in)
+                    do (check-type id string) (check-type next (integer 0)) (check-type first (integer 0))
+                    collect (cons (cons id url) (make-checked :next next :last last :first first
+                                                              :owed (mapcar #'copy-list owed))))))))))
+
+(defun write-relay-checks (node known)
+  (let ((path (relay-checks-path node)))
+    (when path
+      (let ((part (merge-pathnames "relay-checks.sexp.part" path)))
+        (with-open-file (out part :direction :output :if-exists :supersede)
+          (with-standard-io-syntax
+            (prin1 (loop for ((id . url) . c) in known
+                         collect (list id url (checked-next c) (checked-last c) (checked-owed c) (checked-first c)))
+                   out)))
+        (sb-posix:rename (namestring part) (namestring path))))))
+
+(defun chain-range (rec from to)
+  "REC's updates FROM..TO, those that are authentic, or NIL."
+  ;; (a dispute we won stands on the deposed operator's chain, whose last update an earlier binary may
+  ;;  have signed again with our key: that one is not published)
+  (loop for seq from from to to
+        for u = (record-update-at rec seq)
+        do (unless u (return nil))
+        when (authentic-memo-p u) collect u))
+
+(defun fill-relay-gaps (node &key (now (get-universal-time)))
+  "Check every relay for every ledger we operate.  One pass at a time."
+  (let ((checks (relay-checks-of node)) (did '()))
+    (when (bt:acquire-lock (relay-checks-lock checks) nil)
+      (unwind-protect
+           (progn
+             (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
+             (dolist (rec (loop for r being the hash-values of (node-ledgers node)
+                                when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
+                                  collect r))
+               (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec)))
+                      ;; what came since the last pass may still be on its way
+                      (through (min tip (or (gethash id (relay-checks-tips checks)) tip))))
+                 (setf (gethash id (relay-checks-tips checks)) tip)
+                 (dolist (relay (bus:bus-relays (node-bus node)))
+                   (let* ((url (bus:bus-relay-url (node-bus node) relay)) (key (cons id url))
+                          (known (or (cdr (assoc key (relay-checks-known checks) :test #'equal))
+                                     (let ((c (make-checked))) (push (cons key c) (relay-checks-known checks)) c)))
+                          (before (list (checked-next known) (checked-last known) (copy-tree (checked-owed known)) (checked-first known)))
+                          (pass (check-relay (node-bus node) relay id (lambda (a b) (chain-range rec a b)) through now known (node-author node)
+                                             (lambda (u) (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u))))))
+                     (when (getf pass :sent)
+                       (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a" url (subseq id 0 8)
+                             (length (getf pass :sent)) (first (getf pass :sent))))
+                     (when (getf pass :refused)
+                       (log! node "~a lacks updates of ledger ~a, and did not take ~a: ~a" url (subseq id 0 8) (getf pass :refused) (getf pass :why)))
+                     (unless (equal before (list (checked-next known) (checked-last known) (checked-owed known) (checked-first known)))
+                       (handler-case (write-relay-checks node (relay-checks-known checks))
+                         (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
+                     (when pass (push (list* id url pass) did)))))))
+        (bt:release-lock (relay-checks-lock checks))))
+    did))
+
+(defun start-relay-gap-watch (node &key (interval 300))
+  "FILL-RELAY-GAPS soon after the start, then every INTERVAL s, on a thread of its own."
+  (bt:make-thread (lambda ()
+                    (sleep (min 10 interval))
+                    (loop (handler-case (fill-relay-gaps node)
+                            (error (e) (log! node "what the relays lack: ~a" e)))
+                          (sleep interval)))
+                  :name "cld-relay-gaps"))
