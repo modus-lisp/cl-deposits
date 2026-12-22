@@ -3045,7 +3045,12 @@
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
                     (when v (lg::fail :non-conforming v))
-                    (lg:apply-update-atomically ledger update))
+                    ;; Folded into a copy and swapped in, never in place: a reader off the apply lock (a
+                    ;; question, a vote, an embed check, while a start's catch-up folds on its own thread)
+                    ;; holds a whole ledger, the one before or the one after.  Refused, the copy is dropped.
+                    (let ((next (lg:copy-ledger ledger)))
+                      (lg:apply-update next update)
+                      (setf (record-ledger rec) next)))
       (lg:ledger-error (e)
         ;; Signed by the operator, cosigned by the threshold, the next sequence —
         ;; and the rules reject it.  That is provable fraud, not a glitch to retry.
@@ -3186,26 +3191,28 @@
 (defun catch-up (node rec)
   "A replica that missed an update (a restart, a relay that dropped us) can never
    apply another: every later one fails 'expected seq N'.  Fetch the operator's
-   chain past our sequence and apply it in order.  Returns how many applied."
-  (sb-thread:with-recursive-lock ((record-apply-lock rec)) (%catch-up node rec)))
+   chain past our sequence and apply it in order.  Returns how many applied.
+   The fetches are made off the apply lock (each at most *FETCH-TIMEOUT* s a relay): ACCEPT-UPDATE takes
+   it for each update, so a live one for this ledger waits for one fold, not for a slow relay."
+  (%catch-up node rec))
 
 (defun %catch-up (node rec)
-  (let ((ledger (record-ledger rec)) (n 0) (from (lg:ledger-sequence (record-ledger rec))) (window 200))
+  (let ((n 0) (from (lg:ledger-sequence (record-ledger rec))) (window 200))
     ;; The operator's next update was already refused by the rules (reported and
     ;; disputed then): nothing past it can chain onto our tip.  Every later update
     ;; showed a gap and sent us back into the same refusal, logged each time.
-    (when (or (eql (gethash (record-id-hex rec) (node-refused node)) (1+ (lg:ledger-sequence ledger)))
+    (when (or (eql (gethash (record-id-hex rec) (node-refused node)) (1+ (lg:ledger-sequence (record-ledger rec))))
               (lagging-p node (record-id-hex rec)))
       (return-from %catch-up 0))
     ;; Windows of WINDOW sequences past our tip, until a window adds nothing.
     (loop
-      (let* ((lo (1+ (lg:ledger-sequence ledger))) (hi (+ lo window -1)) (applied 0)
+      (let* ((lo (1+ (lg:ledger-sequence (record-ledger rec)))) (hi (+ lo window -1)) (applied 0)
              (updates (handler-case (ledger-updates-from-relays node (record-id-hex rec) :from lo :to hi)
                         (error (e) (log! node "catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex rec) 0 8) e) '()))))
         (dolist (u updates)
-          (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
-          (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                     (equalp (up:update-operator-id u) (lg:ledger-operator-key ledger))
+          (when (<= (up:update-seq u) (lg:ledger-sequence (record-ledger rec))) (note-rival node rec u))
+          (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence (record-ledger rec))))
+                     (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec)))
                      ;; Not one that follows something else: a relabelled update here
                      ;; failed the chain check, was taken for a rule the operator broke,
                      ;; and stopped this replica's catch-up for good.
@@ -3225,7 +3232,7 @@
               ;; it at the same sequence.
               (error (e) (log! node "catch-up on ~a: not seq ~a: ~a" (subseq (record-id-hex rec) 0 8) (up:update-seq u) e)))))
         (when (zerop applied) (return))))
-    (when (plusp n) (log! node "caught up ~a from seq ~a to ~a" (subseq (record-id-hex rec) 0 8) from (lg:ledger-sequence ledger)))
+    (when (plusp n) (log! node "caught up ~a from seq ~a to ~a" (subseq (record-id-hex rec) 0 8) from (lg:ledger-sequence (record-ledger rec))))
     n))
 
 ;;; AN UPDATE AHEAD OF OUR REPLICA whose predecessor the relays do not have yet.  The relay
@@ -3299,11 +3306,11 @@
         finally (return total)))
 
 (defun %catch-up-fork-window (node fork lo hi)
-  (let* ((ledger (record-ledger fork)) (n 0))
+  (let* ((n 0))
     (dolist (u (handler-case (ledger-updates-from-relays node (record-id-hex fork) :from lo :to hi)
                  (error (e) (log! node "fork catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex fork) 0 8) e) '()))
                n)
-      (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
+      (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence (record-ledger fork))))   ; swapped in by each fold
                  (equalp (up:update-operator-id u) (record-fork-operator fork))
                  (chains-on-p fork u))
         (handler-case (when (eq (accept-update node fork u) :applied) (incf n))
@@ -3416,10 +3423,9 @@
   (let ((n 0) (id (hex->bytes (record-id-hex rec))))
     (when (or (record-owned-p rec) (lagging-p node (record-id-hex rec))) (return-from apply-update-run 0))
     (sb-thread:with-recursive-lock ((record-apply-lock rec))
-      (let ((ledger (record-ledger rec))
-            (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
+      (let ((operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
         (dolist (u updates)
-          (let ((next (1+ (lg:ledger-sequence ledger))))
+          (let ((next (1+ (lg:ledger-sequence (record-ledger rec)))))   ; swapped in by each fold
             (cond ((< (up:update-seq u) next)                         ; held already, or its rival
                    (unless (record-fork-p rec) (note-rival node rec u)))
                   ((or (> (up:update-seq u) next) (>= (up:update-seq u) below)) (return))
@@ -3696,10 +3702,13 @@
       ((not (and (>= (length data) 112) (= (length data) (+ 112 (le->int (subseq data 108 112))))))
        (respond node event nil :error "malformed cosign_data"))
       (t
+       ;; Checked and signed between two folds of this replica: a start's catch-up (START-SERVING) and the watch's
+       ;; reads fold into it from other threads, and a rival at this sequence folded meanwhile would be signed
+       (sb-thread:with-recursive-lock ((record-apply-lock rec))
        ;; DEP-02 v2 cosign_data: seq8 || ledger_id32 || height4 || block_hash32 || prev32 || len4 || message.
        ;; We sign exactly these, so we check what they claim.
-       (let* ((ledger (record-ledger rec))
-              (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
+       (symbol-macrolet ((ledger (record-ledger rec)))   ; each fold swaps a new ledger in (the catch-ups below)
+       (let* ((ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))
               (candidate (up:make-signed-update :operator-id (lg:ledger-operator-key ledger) :ledger-id ledger-id
                                                 :seq seq :prev-hash prev :message message
@@ -3781,7 +3790,7 @@
                                                  "sequence_number" seq
                                                  "member_ledger_hash_hex" (bytes->hex mlh)))))
            (error (e) (log! node "refused cosign seq ~a: ~a" seq e)
-             (respond node event nil :error (princ-to-string e)))))))))
+             (respond node event nil :error (princ-to-string e)))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: consent_request (an operator wants us in their quorum)
@@ -10651,7 +10660,8 @@
    stood before it.  One signature per rung (and per rung for a vault-script splice-in)."
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-rotation-sign nil))
-    (handler-case
+    (sb-thread:with-recursive-lock ((record-apply-lock rec))   ; judged on the replica between two folds (as cosign)
+      (handler-case
         (let* ((qu (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no quorum_begin")))))
                (o (op:decode-operation (up:update-message qu)))
                (proposed (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
@@ -10717,7 +10727,7 @@
                                   "splice_signatures" (and vault-splice
                                                            (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash tx 1 prevouts leaf) (random-aux)))) ours) 'vector))))))))
       (error (e) (log! node "refused rotation_sign for ~a: ~a" (subseq id 0 8) e)
-        (respond node event nil :error (princ-to-string e))))))
+        (respond node event nil :error (princ-to-string e)))))))
 
 (defun arg-theft-destination (node tx)
   "The destination address of a theft tx: its single output's spk, re-encoded as
@@ -12749,7 +12759,8 @@
    refuse such an update left the ledger's fraud to someone else — on the soak a
    majority-cosigned credit of twice the reserves went unreported by every
    replica that rejected it (docs/REDTEAM.md attack #1)."
-  (let ((id (record-id-hex rec)) (ledger (record-ledger rec)))
+  (symbol-macrolet ((ledger (record-ledger rec)))   ; a repair swaps a new ledger in
+  (let ((id (record-id-hex rec)))
     (when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                (equalp (up:update-prev-hash update) (lg:ledger-chain-tip ledger))
                (> (up:update-seq update) (lg:ledger-sequence ledger))
@@ -12774,7 +12785,7 @@
           ;; DEP-19 §6: our DisputeEnter cites the proof; watch co-members who ignore it.
           (watch-derelicts node id proof
                            (enter-dispute node rec (lg:ledger-sequence ledger) :reason "non_conforming_update"
-                                                                                :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))))))
+                                                                                :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof))))))))
 
 ;;; Contagion (DEP-19 §5-6).  A cosigner of a non-conforming update is slashable on
 ;;; every ledger it operates, by that ledger's own quorum.  Without it, signing a
