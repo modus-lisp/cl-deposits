@@ -1225,3 +1225,10 @@ Open:
   verdict on silence for good, as before: the wait above is only for one that is gone.
 - A confiscation grounded on such a verdict waits with it.
 - A command line tool still waits for one relay's word and keeps nothing.
+
+## A start served nothing until its reads were done (2026-12-22; branch `start-serving`; run)
+
+| Finding | Status | Detail |
+|---|---|---|
+| **A cl node answered nothing for the 20 s (83 s with 60,000 strangers' events) its start's reads took** (review of cl 7a6cc58) | **fixed, cl (gate `start-serving`: answered 0.0 s after a start, 20.1 s on merge9)**; deposits-rust serves 2 s after a start, per the reviewer | `catch-up-all` and `read-missed` run on a thread of their own; the expiry watch starts when they are done. A replica behind refuses to cosign past its tip meanwhile, as at any time |
+| **Strangers' events under a ledger's tag still cost a signature check each** | **open** | The start's reads take 19.4 s with 60,000 of them, beside the serving now. A filter by the ledger's signers was tried and removed: it dropped the arms and entries of members seated in the same read (gates missed, unjudgeable-entry, reader-poison). A correct one would follow who is seated as it reads |
