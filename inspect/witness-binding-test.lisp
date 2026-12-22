@@ -11,6 +11,7 @@
                  (let ((s (make-string (file-length in)))) (subseq s 0 (read-sequence s in)))))
          (v (json-simple:parse text)) (cases (gethash "cases" v)))
     (check "the vector has cases" (> (length cases) 85))
+    (check-equal "the limits are the vector's" (list d16:+max-witness-trials+ d16:+max-evaluation-steps+) (list (gethash "max_trials" v) (gethash "max_steps" v)))
     (map nil (lambda (c)
                (let* ((d (if (gethash "repeat" c)
                              (with-output-to-string (s)

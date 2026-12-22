@@ -1266,6 +1266,15 @@ What changed in each program, and whether an update that its nodes took becomes 
 None of it is on record. The 20,169,210 updates of signet, all its resets, and the 108,354 of regtest hold only
 deposits `pk(K)`, witnesses of one item and releases `sha256(H)`. No recorded verdict changes.
 
+**How much work a witness may ask for** (branch `work-limits`, decision 43). Until `multi-key-witness` cl gave up
+after 100,000 steps and deposits-rust never did, so one long descriptor was authorized by one and fraud to the
+other. `multi-key-witness` alone leaves both without any limit: whoever opens a deposit, or sets a release
+condition, decides what it costs every member and every judge, and the spend comes again at each replay. **So the
+answer to decision 43 is a condition for any node.** Proposed, and built here: over 1,000 trials of an item, or
+100,000 steps, and the witness authorizes nothing, in both programs and as a rule of DEP-16 in place of an
+operator's policy. The vector has a case just below and one just above, for trials by hash and by signature and
+for steps of each cost.
+
 Open: the request `transfer_complete` of Rust takes only `sha256(...)` (read, not tried), so a wallet can't ask
 for another release there, though the ledger would take it.
 
