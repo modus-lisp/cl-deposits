@@ -2551,7 +2551,10 @@
                   (flet ((judged (p n) (multiple-value-list (nd::dereliction-verdict b p (nd:find-record b (nd::node-member-ledger-hex n)) hob))))
                     (let ((against-c (second (car (last cases)))) (read (fdefinition 'nd::relay-read)))
                       (check "a judge that missed the accused's entry acquits it" (null (first (judged against-c c))))
-                      (check "and convicts the one that sat idle" (first (judged pd d)))
+                      ;; DEP-19 §6, "The window is the judge's own": none before d's window from b's first sight
+                      (check-equal "b gives d its window first" (let ((v (judged pd d))) (list (first v) (third v) (fourth v))) (list nil :unknown (+ *height* 5)))
+                      (setf (gethash (fr:rests-on-silence pd) (nd::answer-by b)) *height*)   ; as if it had passed
+                      (check "and when it has passed, convicts the one that sat idle" (first (judged pd d)))
                       ;; large entries a relay cannot give in time: a stranger's hide c's from nobody, and the
                       ;; idle one's own hold off no verdict on it
                       (flet ((flooded-by (who p n)
