@@ -1053,6 +1053,21 @@
                    (handler-case (progn (nd:wallet-transfer lone id d1 d2 1700 :height *height* :preimage secret) nil)
                      (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
             (check-equal "and nothing more is locked behind it" (funcall behind h) 1))
+          ;; How near the lock's timeout is goes by the height told, not by the ledger's newest update, which can
+          ;; be far behind the chain (review, 2026-12-22: it went on with 2 blocks left).
+          (let ((at (lambda (nonce height)
+                      (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
+                        (setf (nd::wallet-nonce w) nonce)
+                        (nd:wallet-transfer w id d1 d2 1800 :height height :preimage (nd:wallet-transfer-secret w id d1 d2 1800)))))
+                (says (lambda (fn) (handler-case (progn (funcall fn) "went on") (nd:node-error (e) (princ-to-string e))))))
+            (multiple-value-bind (tid3 pre3) (funcall at 80020 *height*)
+              (ignore-errors (delete-file file))
+              (check "two blocks before its timeout, its secret is not given"
+                     (search "too near" (funcall says (lambda () (funcall at 80021 (+ *height* 142))))))
+              (check "nor where no height is told"
+                     (let ((why (funcall says (lambda () (funcall at 80022 0)))))
+                       (or (search "cannot be told" why) (search "height is not known" why))))
+              (check-equal "and far enough from it, it is gone on with" (multiple-value-list (funcall at 80023 *height*)) (list tid3 pre3))))
           (nd:wallet-complete-transfer w2 id tid pre)
           (check "paid: the same command pays nothing more, without the list"
                  (handler-case (progn (funcall cli 80005) nil) (nd:node-error (e) (search "paid already" (princ-to-string e)))))

@@ -8,7 +8,7 @@ ROOT="$(pwd -P)"; SBCL="${SBCL:-sbcl}"; NODES="${CLD_SBCL:-/usr/bin/sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""
 T="$(mktemp -d "${TMPDIR:-/tmp}/cld-compile-XXXXXX")"; trap 'rm -rf "$T"' EXIT
 load () { XDG_CACHE_HOME="$T/$2" CL_SOURCE_REGISTRY="(:source-registry (:tree \"$3\")$QL :inherit-configuration)" \
-            "$1" --noinform --non-interactive --load "$3/bin/load.lisp" 2>&1; }
+            "$1" --noinform --dynamic-space-size "${CLD_BUILD_HEAP_MB:-8192}" --non-interactive --load "$3/bin/load.lisp" 2>&1; }
 bad=0; pids=(); sbcls=("$SBCL")
 [ -x "$(command -v "$NODES")" ] && [ "$("$NODES" --version)" != "$("$SBCL" --version)" ] && sbcls+=("$NODES")
 for i in "${!sbcls[@]}"; do CLD_STRICT=1 load "${sbcls[$i]}" "c$i" "$ROOT" >"$T/out$i" & pids+=($!); done
