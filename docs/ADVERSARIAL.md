@@ -1365,9 +1365,22 @@ one-byte digest (369 regtest, 41 signet). Both programs judge a completion of on
 the fix and after (three vector cases), so they agree on that history; from now on such a lock is refused.
 **Other places a script or descriptor arrives:** an offer's descriptor (validated in both before the offer is
 made); invoice, on-chain and exit locks carry none; a pointlock, a courier's or a bridge's release is a
-TransferLock's completion script (now validated). Unvalidated still, in both: the descriptors of a dormancy
-migration's manifest, which open deposits on the receiving ledger (MigrationCredit) with no validity check
-there; they were valid at their source ledger's open unless opened before that rule. Read only.
+TransferLock's completion script (now validated). **Open, for the user:** the descriptors of a dormancy
+migration's manifest open deposits on the receiving ledger (MigrationCredit) with no validity check there, in
+both; they were valid at their source ledger's open unless opened before that rule. Not refused on purpose: a
+receiver refusing them would strand a migrating deposit's money (coordinator, 2026-12-22). Read only.
+**Who made the `sha256(00)` locks:** the red team's `:forge-lock` daemon command (src/daemon.lisp), an operator's
+lock with no depositor witness, which colluding members cosign so a fault lands; every one of the 410 has an
+empty witness. It now locks under a valid `sha256` of a random digest, so its one fault is the missing witness
+(the forging operator skips its own refusals and a blind member skips its own, so the scenarios still land).
+A pending lock under a script nothing satisfies fails back at its timeout in both (TransferFail reads no script).
+**Deposits the new rules would refuse, already open:** on record, only the four regtest `pk(v6-1234)` opens,
+which were never credited (no operation on the log names them but their opens): nothing is held. In general a
+descriptor is judged at its entry only, so a deposit opened before a rule keeps every path it had: it spends,
+exits and rotates (a rotation to a valid descriptor is authorized by the current one) as before; it migrates as
+recorded, the manifest unvalidated. What it cannot do is what it never could: a descriptor that authorizes
+nothing (`pk(v6-1234)`, a count out of bounds, a reading no ledger records where the evaluation reaches it)
+held nothing in either program before these rules either.
 
 **Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
 `receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
