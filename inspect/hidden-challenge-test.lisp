@@ -48,8 +48,9 @@
 (defun hc-refuses (h j)
   "Why J cosigns nothing on the signer's ledger, if it does not."
   (handler-case (progn (nd::check-not-deposed j (nd:find-record j (hc-own-id h))) nil) (error (e) (princ-to-string e))))
-(defun hc-send (h proof)
-  (let ((e (w:fraud-event (w:nostr-keypair (w:even-y-privkey (tk 987654321987654321))) (hc-own-id h) (getf proof :accused) (fr:broadcast->json proof))))
+(defun hc-send (h proof &optional (by 987654321987654321))
+  "PROOF, as BY sent it: each sender's copy is another event."
+  (let ((e (w:fraud-event (w:nostr-keypair (w:even-y-privkey (tk by))) (hc-own-id h) (getf proof :accused) (fr:broadcast->json proof))))
     (bus:bus-publish (w-bus (hc-w h)) e)))
 (defun hc-vault-spent (h)
   (let ((o (op:update-op (nd::record-latest (hc-own h) :quorum-begin))))
@@ -180,7 +181,7 @@
                                                        (bus:mock-bus-events (w-bus w))))
       (clrhash (nd::node-dereliction-answered (hc-signer h)))
       (check-equal "its entry is lost" (hc-entries h id) 0)
-      (hc-send h p)
+      (hc-send h p 123456789)
       (check "accused, it sends it again" (plusp (hc-entries h id))))))
 
 (with-gate ("DEP-19 dereliction: a member that stays idle is confiscated, by judges that heard of it apart")
