@@ -69,6 +69,7 @@ lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
+lisp_gate strange-entries inspect/strange-entries-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
