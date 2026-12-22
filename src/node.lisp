@@ -11204,6 +11204,25 @@
       (unless (find (first a) manifest :key #'first :test #'equalp)
         (fail "the proposal leaves out the armer ~a" (subseq (bytes->hex (first a)) 0 8)))))))
 
+(defparameter *voter-window-slack* 2
+  "How many blocks before the arm window closes, as a voter counts it, it signs: a builder that proposes
+   at the close may be a block or two ahead of us.")
+
+(defun arm-window-open (node id-hex)
+  "Why we sign no confiscation of ID-HEX yet, or NIL.  DEP-03 §Signing: a voter signs only after the arm
+   window closes.  Its builder waits for that in its own drive; a hostile one does not (found 2026-12-22:
+   two honest members that had entered and not yet armed signed, five blocks early, a lottery of the
+   accomplice alone).  We count the window from the entries we hold (DISPUTE-ARM-CLOSES), and never close
+   it before our own entry's window has passed: an entry's signer chooses its date, so a colluder's
+   backdated one would close it early, and an entry we have not read only makes it close later."
+  (let* ((base (find-record node id-hex)) (fork (find-fork node id-hex (node-pubkey node)))
+         (own (and fork (dispute-enter-of node id-hex fork)))
+         (closes (max (or (and base (dispute-arm-closes node base)) 0)
+                      (if own (+ (up:update-block-height own) (arm-window-of (lg:ledger-quorum-members (record-ledger base)))) 0)))
+         (tip (height node)))
+    (when (< (+ tip *voter-window-slack*) closes)
+      (format nil "not yet: the arm window closes at ~a, we are at ~a" closes tip))))
+
 (defun handle-confiscation-sign (node event params)
   "A recovery-quorum member: rebuild the confiscation from public state and sign
    only a transaction byte-identical to that rebuild (FINDINGS D2: never a sighash
@@ -11218,6 +11237,7 @@
                            (when (getf (node-adversary node) :hold-arm) (fail "holding our arm (:hold-arm)"))
                            (let ((held (confiscation-refusal node id))) (when held (fail "~a" held)))
                            (need-dispute-read node id :age *dispute-read-age*)   ; an arm we never received is one we refuse
+                           (let ((why (arm-window-open node id))) (when why (fail "~a" why)))
                            (btx:parse-tx (bw:make-reader (hex->bytes (or (w:jget params "unsigned_tx") (w:jget params "tx_hex") (fail "no unsigned_tx")))))))
                ;; DEP-03: the fee is the rule's and the shape our own dispute's reason, never the proposer's.
                (fee nil)
