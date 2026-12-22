@@ -1225,3 +1225,75 @@ Open:
   verdict on silence for good, as before: the wait above is only for one that is gone.
 - A confiscation grounded on such a verdict waits with it.
 - A command line tool still waits for one relay's word and keeps nothing.
+
+Open: an answer that only a relay now gone has is not seen, and a judge does not wait for that relay (as before, in
+`bus-each`). A relay that could not be reached when a node started is not tried again until the next start.
+
+## One witness, judged differently by the two programs (2026-12-17)
+
+A ledger's witness is a list of byte strings; the two programs bound them to a descriptor's obligations each in its
+own way. cl put every 64-byte item under every key and then found the last one under each of them, so no
+descriptor that needs two signatures could be satisfied. One honest spend from an `and(pk(A),pk(B))` deposit, on a
+ledger run by deposits-rust, made every cl member dispute it, and a lost dispute takes the honest
+operator's collateral. Any depositor can open such a deposit. A release condition was looked for as text in
+cl (`sha256(` or `pointlock(` anywhere), so `pk(bob)` could never release a transfer, and
+`and(pk(bob),sha256(H))` was released without Bob.
+
+**Fixed.** DEP-16 §The stack says which item goes to which obligation, both programs do it, and
+`witness_binding.json` is the shared vector. cl evaluates a release condition as any other descriptor (DEP-09).
+Gate `vectors` (inspect/witness-binding-test.lisp): the vector, and on whole nodes one spend by two keys and one
+release by a key. On the old code three members of three dispute the ledger. Beside the vector, 36,000 random
+descriptors with random witnesses were judged by both without a difference; what Rust couldn't read then
+(heights, balances and the like) was left out of those. `inspect/compare-witness.sh RUST-TREE [SEED]`
+runs 4,500 of them again.
+
+What changed in each program, and whether an update that its nodes took becomes invalid:
+
+| | Before | Now | Taken before, invalid now |
+|---|---|---|---|
+| Two or more signatures | cl: only the last item counted, under every key | each key gets its own | no: cl refused, now takes it |
+| A release by `pk`, `multi`, or a compound one | cl: refused, or released by the hash alone | evaluated | **yes**: a compound one released by its hash alone |
+| `ripemd160(H)` | cl: compared with hash160 | ripemd160 | **yes** |
+| One item for two obligations (one preimage under two hash functions, a preimage that is also a scalar) | cl: counted for both | the first that it fits | **yes** |
+| Text after `pk(K)` | cl: ignored | does not parse | **yes**; `DepositOpen` has refused such a text since descriptor validity |
+| `tr(K)` | cl: BIP-340 | ECDSA, as any key of a deposit | **yes** |
+| A quotient below zero, `pct`, `bps` | cl: rounded down | towards zero | either way |
+| Paths | cl: rooted at the body | at the descriptor | either way |
+| `match` on what is no symbol | cl: the `else` branch | can't be evaluated | **yes** |
+| A name (`with`) as key or hash | Rust: no target | its value | no: Rust refused, now takes it |
+| `tr(K)` by its key | Rust: no target, refused | a target | no |
+
+None of it is on record. The 20,169,210 updates of signet, all its resets, and the 108,354 of regtest hold only
+deposits `pk(K)`, witnesses of one item and releases `sha256(H)`. No recorded verdict changes.
+
+Open: the request `transfer_complete` of Rust takes only `sha256(...)` (read, not tried), so a wallet can't ask
+for another release there, though the ledger would take it.
+
+## One event from a stranger that ends a node (2026-12-17)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| Rust cut ids for its log, and for a ledger's tag, as `&text[..16]`. That panics inside a character and beyond the end, in the main task, and the process ends. A fraud proof whose `accused` is no key, an update whose `d` tag has a character across byte 16, a request for such a ledger id: each ended every Rust node that read it, at the default log level. The proof and the request did so again at every start: a node asks for what is dated from five seconds ago on, the date is the sender's, and relays take one some minutes ahead. The update with the strange tag ended whoever was running when it came, each time it was sent. About 1,300 places in the workspace had this form | **fixed** (Rust `no-slice-panics`). `short`, `tail` and `x_only` cut where a character ends. `clippy::string_slice` is an error in the workspace, and a test runs it; `bin/cut-text.py` rewrites what a merge brings. Behind it, a panic while an event is decoded loses that event, which is logged once with its id. The layer is only round code that changes nothing and holds no ledger's lock: what a half-done change leaves is worse than a stop | `strange_text_tests.rs`: a node beside strange text in events of 17 kinds, then started again beside what the relay kept, dated ahead. On the old code five kinds end it, two of them at the second start too. `no_string_slices.rs` |
+| A transfer whose release script is `sha256(`, the payer's to choose, was cut `[7..len-1]` when it was completed: a range that ends before it starts | **fixed** there too | the lint; not run on a node |
+| Every reading of a ledger's state by a deposit's descriptor (`balance`, `height`, …) was `unimplemented!()` in Rust, and a predicate with too few arguments was indexed past its end. The first withdrawal from such a deposit ended every node that judged it, and again after a restart; so did a transfer's release condition `after(1)`, which any depositor may choose | **fixed** (Rust `contain-unjudged`). Arguments are counted first, a reading we don't have is remembered, and the evaluation is then no verdict: grounds to refuse a cosignature, never to convict | `unjudged_tests.rs`, two whole nodes; both fail on the old code |
+
+cl has not the first fault. `subseq` beyond the end of a text is an `error`, and both lanes handle an event inside
+one `handler-case` that logs it and goes on; what the relay's own thread does before that (`fast-event-ledger`)
+asks for the length first. The reviewer's wave of strange events went past cl's nodes without harm. What isn't an
+`error`, a full heap or stack, ends the lane. Started with `--non-interactive`, as our scripts do, the whole
+daemon then ended and said so in `death.log`. Started without it, the lane's thread waited for a terminal and the
+node went on without it, cosigning or applying nothing, and said nothing. **Fixed**: the daemon switches the
+debugger off itself (`bin/last-words.lisp`, gate `last-words`), so it always ends. Nothing starts it again but
+whoever runs it. The one known way to fill a stack from outside, deep nesting, is refused (gate `stranger-events`).
+
+**Open, proposed: a limit on how far ahead an event may be dated.** Neither program has one. A node subscribes
+to what is dated since shortly before it started (5 seconds in Rust, 60 in cl), and the date is the sender's: an
+event dated a year ahead comes back at each start, and whatever it costs is paid each time. Proposal, for both and
+for DEP-04: what a node hears live (requests, answers, and notices that make it look again) it ignores when it is
+dated more than 900 seconds ahead of its clock. That is the limit our relays have in
+`config/strfry.conf`, though nobody is bound to run ours. It must not apply to what is read by name: an
+update, a proof or a challenge answer counts whatever its date, or two nodes whose clocks differ would judge one
+chain differently, and a date chosen by its author could hide an update from some of them.
+
+Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
+`overflow-checks`, so arithmetic there wraps in silence.

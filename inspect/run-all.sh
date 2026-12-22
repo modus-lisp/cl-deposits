@@ -25,7 +25,7 @@ lisp_gate () {  # name, then test files
 bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
 echo "== cl-deposits offline gate suite =="
 run_gate compile bash inspect/compile-gate.sh
-lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
+lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
 lisp_gate chaos    inspect/chaos-test.lisp
@@ -49,6 +49,7 @@ lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
+lisp_gate last-words inspect/last-words-test.lisp
 lisp_gate stranger-events inspect/acquire-world.lisp inspect/stranger-events-test.lisp
 lisp_gate second-dispute inspect/second-dispute-test.lisp
 lisp_gate acquire-author inspect/acquire-author-test.lisp
