@@ -1185,7 +1185,7 @@ only the height. And a `pk_h(H)` with no key of its own beside it can be satisfi
 | | Before | Now | Taken before, invalid now |
 |---|---|---|---|
 | Balance, activity, age, height of a deposit | Rust: no verdict | read, as DEP-16 §Value functions has them, of the deposit before the operation | no: Rust refused, now judges |
-| `blocks_since_activity`, `older` | cl: since any operation naming the deposit | since its last signed activity (DEP-20 §8) | **yes**: one a credit or fee collection had held back |
+| `blocks_since_activity`, `older` | cl: since any operation naming the deposit | since its last signed activity (DEP-20 §8), as DEP-16's "last authorized operation" says: a fix to cl, no ruling | **yes**: one a credit or fee collection had held back |
 | A rolling window, the spending by path, the last credit | cl: read as 0 | no verdict, and a descriptor naming one is not valid (DEP-16 rule 8) | **yes**: one that a 0 let through |
 | A release condition that reads more than the height | cl: read as 0 | authorizes nothing (DEP-09) | **yes** |
 | `pk_h(H)` with no key that hashes to H | valid, never satisfied | not valid (DEP-16 rule 9) | no: a `DepositOpen` is refused, never convicted (§descriptor validity) |
@@ -1204,8 +1204,10 @@ no verdict in cl and refused in Rust. It decides only which of two faults comes 
 reading could be no verdict. cl now takes them as Rust does, DEP-16 §Errors says so, and the vector has five
 cases of it (133 in all). Nine seeds, 49,500 cases, then gave the same answer from both.
 
-Open: `blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows here,
-which goes beyond the ruling's words. A `pk_h` whose hash is computed is not judged by rule 9. A modification
+`blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows for this
+release (DEP-16 rule 8), one word past the ruling, agreed and put to the user.
+
+Open: A `pk_h` whose hash is computed is not judged by rule 9. A modification
 (`insert`, `replace`) is subject to admission, not to validity, and neither program carries one out.
 
 ## One event from a stranger that ends a node (2026-12-17)
