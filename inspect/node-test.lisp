@@ -4318,6 +4318,16 @@
           (check "behind with a slow relay: the catch-up ends" (funcall settle n))
           (check "behind with a relay: caught up and disputed, no watch pass needed" (and (nd:find-fork n id (nd:node-pubkey n)) t))
           (check-equal "behind with a relay: nothing parked" (funcall parked n) 0))
+;; A judge that holds nothing of the ledger reads it on the relays: no tip of ours advances, and
+        ;; it is judged again every *CHAIN-REJUDGE-SECONDS* (never, before: a member that could not read
+        ;; while a relay refused stayed out once it came back; deposits-rust f060ad8).
+        (let ((n (nd:make-node :priv (tk 44444444444444444484) :bus (bus:make-mock-bus) :height-fn hf))
+              (now (get-universal-time)))
+          (nd::park-proof n proof (list (cons id tip)) :now now)
+          (check-equal "held nothing of: parked" (funcall parked n) 1)
+          (check-equal "held nothing of: not again at once" (nd::rejudge-parked-proofs n now) 0)
+          (check-equal "held nothing of: judged again a minute on" (nd::rejudge-parked-proofs n (+ now nd::*chain-rejudge-seconds*)) 1)
+          (check-equal "held nothing of: and still parked until a verdict" (funcall parked n) 1))
         ;; A parked proof expires.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof) (funcall settle n)

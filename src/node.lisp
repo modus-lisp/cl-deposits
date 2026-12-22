@@ -14973,7 +14973,8 @@
   "Drop expired parked proofs and judge again every one whose needs our replicas now meet, or
    whose replicas have advanced since it was last judged: the needs are an upper bound (a fault
    that SKIPS, signed at T+2 onto T, needs T, not T+1).  An advanced one stays parked, so its
-   expiry runs from when it was first parked.  Returns how many were judged."
+   expiry runs from when it was first parked.  One on a ledger we hold nothing of, read on the relays,
+   is judged again every *CHAIN-REJUDGE-SECONDS*.  Returns how many were judged."
   (let ((ready '()) (expired 0))
     (loop for id in (and (zerop (node-rejudging node))     ; else the last are not all judged yet
                          (loop for k being the hash-keys of (node-parked-proofs node) collect k))
@@ -14990,6 +14991,11 @@
                           (when (>= (- now (getf p :judged)) *chain-rejudge-seconds*) (setf (getf p :judged) now) (push p ready))
                           (push p keep))
                          ((null (proof-unmet-needs node (getf p :needs))) (push p ready))
+                         ;; of a ledger we hold nothing of no tip of ours advances: we read the relays, and
+                         ;; what they give may have changed
+                         ((member -1 tips)
+                          (when (>= (- now (getf p :judged)) *chain-rejudge-seconds*) (setf (getf p :judged) now) (push p ready))
+                          (push p keep))
                          ((some #'> tips (getf p :tips))
                           (setf (getf p :tips) tips) (push p ready) (push p keep))
                          (t (push p keep)))))
