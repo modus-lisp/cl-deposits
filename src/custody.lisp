@@ -189,6 +189,7 @@
   "UPDATES without what a custodian signed beside the ledger's chain (its QuorumBegins that are not of it,
    and past one that is, what that quorum did not cosign), nor the disputes entered on that."
   (let ((custody (custody-of updates)) (gone (make-hash-table :test #'equalp)))
+    (authentic-reading updates)
     (dolist (span custody)
       (multiple-value-bind (begins cosigned) (%span-quorum-begins span updates tip)
         (when cosigned
@@ -296,13 +297,26 @@
 (defvar *authentic-memo* (make-hash-table :test #'equalp :synchronized t)
   "Whole encodings of updates found authentic (never a hash: PARITY-COPIES).")
 
+(defconstant +authentic-at-least+ 200000)
+
+(defvar *authentic-room* +authentic-at-least+
+  "How many *AUTHENTIC-MEMO* holds before it is emptied, so a stranger's updates cannot grow it without
+   end; but never less than twice the longest history read through it (AUTHENTIC-READING): one that
+   forgot as it went would verify a ledger longer than itself again on every reading.")
+
+(defun authentic-reading (updates)
+  "Room in *AUTHENTIC-MEMO* for UPDATES, a history read again and again."
+  (let ((n (* 2 (length updates)))) (when (> n *authentic-room*) (setf *authentic-room* n))))
+
+(defun remember-authentic (k &optional (memo *authentic-memo*))
+  (when (>= (hash-table-count memo) *authentic-room*) (clrhash memo))
+  (setf (gethash k memo) t))
+
 (defun authentic-memo-p (u)
   "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."
   (let ((k (up:encode-update u)))
     (or (gethash k *authentic-memo*)
-        (when (up:authentic-p u)
-          (when (> (hash-table-count *authentic-memo*) 200000) (clrhash *authentic-memo*))
-          (setf (gethash k *authentic-memo*) t)))))
+        (when (up:authentic-p u) (remember-authentic k)))))
 
 (defun chain-of (updates)
   "The updates of UPDATES (a relay's, every signer's, authentic or not) that are their ledger's own
@@ -310,7 +324,7 @@
    derives from), and authentic.  What reads a ledger's operator, vault or quorum out of a set
    anyone can add to reads it from this, never from the set."
   (let ((custody (custody-of updates)))
-    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
+    (and custody (progn (authentic-reading updates) t) (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
 
 (defun settled-updates (updates binds)
   "UPDATES without what follows a DisputeAcquire that moved no custody (BINDS refused it, or another
@@ -358,7 +372,7 @@
    by the DisputeAcquires BINDS upholds: CHAIN-OF takes every acquire as published, and anyone can
    publish a complete one (DisputeEnter, DisputeAcquire, a copied QuorumBegin)."
   (let ((custody (custody-of updates :binds binds)))
-    (and custody (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
+    (and custody (progn (authentic-reading updates) t) (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (authentic-memo-p u))) updates))))
 
 (defun updates-as-of-vault (updates txid vout)
   "UPDATES as they stood before custody left the custodian whose QuorumBegin created TXID:VOUT:
