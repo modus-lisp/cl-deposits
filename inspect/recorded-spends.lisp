@@ -76,9 +76,11 @@
 
 (defun as-member (node id dir)
   "MEMBER=1: NODE follows ID, keeps it in DIR, and holds it as a restarted member does: from its file."
+  (ensure-directories-exist dir)
   (setf (nd::node-data-dir node) dir)
   (said "following ~a" (subseq id 0 16))
   (let ((rec (nd:follow-ledger node id)))
+    (said "followed")
     (nd::save-record node rec)
     (said "it holds ~a updates" (1+ (lg:ledger-sequence (nd:record-ledger rec))))
     (remhash id (nd::node-ledgers node))
