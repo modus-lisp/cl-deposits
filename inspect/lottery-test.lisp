@@ -430,6 +430,18 @@
                                 (coerce (gethash "participants" (gethash "expect" case)) 'list))
                    (check-equal (format nil "~a: snapshot" (gethash "name" case)) snapshot (gethash "snapshot" (gethash "expect" case)))))))))
 
+(defun spend-tier-threshold (view id hex)
+  "How many signers the tier of the spend HEX names by its nLockTime needs, in VIEW's dispute of ID."
+  (let ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex)))))
+    (let ((tier (find (btx:tx-locktime tx) (rs:reserves-tiers (nd::disputed-reserves view (nd:find-record view id))) :key #'rs:tier-locktime)))
+      (if tier (rs:tier-threshold tier) 0))))
+
+(defun with-locktime (hex locktime)
+  "The spend HEX, its nLockTime LOCKTIME, as hex."
+  (let ((tx (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes hex)))))
+    (setf (btx:tx-locktime tx) locktime)
+    (u:bytes->hex (btx:serialize-tx tx))))
+
 ;;; inspect/vectors/authorised_confiscation.txt: DEP-06 "Authorised confiscation", shared with
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
@@ -510,9 +522,34 @@
                         (views (nd::named-views proto id with m :closes h)) (view (first views)))
                    (when (integerp fork)
                      (check-equal (format nil "the fork point of the manifest's dispute, with ~a" which) (nd::dispute-last-valid-seq view id) fork))
+                   ;; decision 17 (option 3b): an entry nobody built it from, turned up later (an `open` hole), still
+                   ;; stands where one signature is enough; where two are needed the confiscation is right for its
+                   ;; own manifest's arms
                    (check-equal (format nil "~a, by its manifest, with ~a" (first c) which)
                                 (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
-                                (and (string= (second c) "1") (not (eq fork :open)))))))))))
+                                (and (string= (second c) "1")
+                                     (or (not (eq fork :open)) (>= (spend-tier-threshold view id (third c)) 2))))
+                   (when (and (eq fork :open) (string= (second c) "1"))
+                     ;; the same spend at each tier: a judge that holds the late entry and one that does not
+                     ;; agree wherever two signers are needed
+                     (let ((plain (nd::named-views proto id held m :closes h)))
+                       (dolist (tier (rs:reserves-tiers (nd::disputed-reserves view (nd:find-record view id))))
+                         (unless (rs:tier-tie-breaker-p tier)
+                           (let ((at (with-locktime (third c) (rs:tier-locktime tier))) (n (rs:tier-threshold tier)))
+                             (check (format nil "~a at the tier of ~a, holding nothing more" (first c) n)
+                                    (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) plain) t))))
+                             (check-equal (format nil "~a at the tier of ~a, with ~a" (first c) n which)
+                                          (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
+                                          (>= n 2)))))
+                       ;; had the late entry's signer been one of the manifest's armers, it plainly held its entry:
+                       ;; left out, it still gives the shape and the accused
+                       (let* ((authors (mapcar (lambda (u) (list (up:update-operator-id u) 0)) late))
+                              (theirs (loop for r in (nd::dispute-readings (nd::judged-updates with) :manifest m :closes h :tip h)
+                                            for only = (nd::manifest-only-reading r (append m authors))
+                                            collect (let ((v (nd::reading-view proto id (or only r) :closes h)))
+                                                      (setf (gethash :manifest-only (nd::node-dispute-notes v)) t) v))))
+                         (check (format nil "~a, with ~a signed by one of its own armers" (first c) which)
+                                (not (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) theirs) t)))))))))))))))
      (dolist (sib (cons nil (reverse siblings)))
       (dolist (c (reverse cases))
         (destructuring-bind (name0 verdict hex) c

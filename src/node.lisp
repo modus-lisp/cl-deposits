@@ -9283,9 +9283,32 @@
 
 (defun named-views (node id-hex updates manifest &key closes)
   "The views (READING-VIEW) of each reading of the dispute MANIFEST names among UPDATES, the rule's
-   first."
-  (mapcar (lambda (r) (reading-view node id-hex r :closes closes))
-          (dispute-readings (judged-updates updates) :manifest manifest :closes closes :tip (or closes (height node)) :held (%held-chain node id-hex))))
+   first; then, for a judge, each reading again by the manifest's own entries only (MANIFEST-ONLY-READING),
+   where that leaves out an entry."
+  (let ((readings (dispute-readings (judged-updates updates) :manifest manifest :closes closes :tip (or closes (height node))
+                                                             :held (%held-chain node id-hex))))
+    (append (mapcar (lambda (r) (reading-view node id-hex r :closes closes)) readings)
+            (loop for r in readings
+                  for only = (manifest-only-reading r manifest)
+                  when only
+                    collect (let ((view (reading-view node id-hex only :closes closes)))
+                              (setf (gethash :manifest-only (node-dispute-notes view)) t)
+                              view)))))
+
+(defun manifest-only-reading (reading manifest)
+  "Decision 17 (option 3b): READING with its counted entries those MANIFEST's armers signed, or NIL when it
+   leaves out none.  The shape and the accused are then read from the manifest's own entries, and from an entry
+   of its own an armer left out, since it plainly held that one; another's entry plays no part, whenever it
+   was signed.  It excuses only at a tier of two signers or more (REBUILD-MATCHES-P), or a guilty member could
+   leave out the entry that convicts it and take the vault alone.  As deposits-rust's manifest_only."
+  (let* ((armers (mapcar #'first manifest))
+         (theirs (remove-if (lambda (u) (and (eq (%op-type u) :dispute-enter)
+                                             (not (member (up:update-operator-id u) armers :test #'equalp))))
+                            (reading-counted reading))))
+    (when (< (length theirs) (length (reading-counted reading)))
+      (let ((only (copy-reading reading)))
+        (setf (reading-counted only) theirs)
+        only))))
 
 (defun named-view (node id-hex updates manifest &key closes)
   "The view a builder or a voter reads the dispute MANIFEST names from: the first of NAMED-VIEWS."
@@ -10946,7 +10969,10 @@
          (want (unsigned-bytes tx))
          (tried '()))
     (when (and ti (not (rs:tier-tie-breaker-p (nth ti tiers))) all
-               (if manifest (= (length all) (length manifest)) (<= (length all) 8)))
+               (if manifest (= (length all) (length manifest)) (<= (length all) 8))
+               ;; decision 17 (option 3b): a manifest read by its own entries only excuses where two
+               ;; signers or more were needed
+               (or (not (gethash :manifest-only (node-dispute-notes view))) (>= (rs:tier-threshold (nth ti tiers)) 2)))
       (loop for mask from (1- (ash 1 (length all))) downto (if manifest (1- (ash 1 (length all))) 1)
             for arms = (loop for a in all for i from 0 when (logbitp i mask) collect a)
             thereis (multiple-value-bind (in out snapshot) (split-armers arms floor-sats (node-pledge-fn view) :tip (height view))

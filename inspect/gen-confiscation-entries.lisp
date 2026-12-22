@@ -36,8 +36,10 @@
     "# dispute forks from m, the highest sequence an entry names on a chain its quorum stands behind, and"
     "# the cases hold as written (w 1) or none is excused (w 0: that member's latest entry is below the"
     "# fork point, so its arm no longer counts); `-`: not stated, since then the answer depends on which"
-    "# of two arms at one sequence a judge takes. `open <name> <update,...>`: an open hole, pinned: with"
-    "# these, no case is excused, by its manifest or without (docs/ADVERSARIAL.md)."))
+    "# of two arms at one sequence a judge takes. `open <name> <update,...>`: an entry nobody built the"
+    "# confiscation from, turned up later. With it no case is excused without a manifest; by its"
+    "# manifest a case holds as written where its tier needs two signers or more, and none is excused"
+    "# where one is enough (decision 17, DEP-03 §Arm manifests; docs/ADVERSARIAL.md)."))
 
 (defun ge-entries ()
   (let* ((lines (uiop:read-file-lines (vector-path "authorised_confiscation.txt")))
@@ -128,7 +130,7 @@
             (format o "#   late_punitive_unproven: it enters for a fault it does not prove.~%")
             (format o "#   late_punitive (open): the same with a proof, of an update the accused signs for it, and an arm~%")
             (format o "#     pledging a coin confirmed long before the window closed. Every grounded entry gives the~%")
-            (format o "#     shape, so the respectful confiscation is not the rebuild.~%")
+            (format o "#     shape, so without its manifest the respectful confiscation is not the rebuild.~%")
             (format o "network signet~%ledger ~a~%spend_height ~a~%" id *height*)
             (dolist (u ups) (format o "update ~a~%" (ge-hex u)))
             (dolist (m in) (format o "pledge ~a 0 10000000 1~%" (u:bytes->hex (u:sha256 (nd:node-pubkey m)))))
