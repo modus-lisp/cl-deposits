@@ -1206,9 +1206,18 @@ type 1, type 2, migration, obligation and acquisition verifiers, `vault_spend.rs
 seated makes every one of those proofs against its operator mature never: its operator cannot be convicted of an
 uncredited payment, migration or obligation. Seating it needs the quorum's threshold to cosign the QuorumBegin: since
 this branch honest members refuse past 288 (policy), so it needs colluding members, or a quorum seated before.
-*Proposed:* the rule reads the governing value as at most 288 (a conformance change: a verdict on a ledger that seated
-more changes from "not yet" to "due"). *Nobody in the past:* to be checked on the signet and regtest histories before
-it is ruled. *Options:* (a) as proposed; (b) policy only (today). *Recommendation:* (a), after the history check.
+*Proposed:* the rule reads the governing value as at least 36 and at most 288 (a conformance change: a verdict on a
+ledger that seated more changes from "not yet" to "due", one that seated less from "due" to "not yet").
+*Nobody in the past (read 2026-12-22):* every `QuorumAddMember` ever recorded, 268,093 of them (232,304 on regtest,
+35,789 across signet's current log and its seven pre-reset logs, all decoded), declares no `service_response_blocks`:
+every recorded ledger governs by the default 72, inside both bounds, so neither bound changes any recorded verdict.
+*The floor:* the same value is the time an honest operator has to credit a confirmed payment, serve a request and
+answer an obligation, and a member declares it, the operator's accuser among them. At 0 or 1 every uncredited-payment
+proof matures the block after its payment is deep enough, and a relay's delay or one failed cosign round convicts an
+honest operator. 36 blocks (six hours) leaves a cosign round many retries and a slow relay its catch-up, and is half
+the default; deposits-rust already refuses an offer whose terms leave no time to credit (`ledger_queries.rs`). The
+floor wants the same policy halves as the cap: an operator does not stage, and a member does not seat, one below 36.
+*Options:* (a) as proposed, both bounds; (b) the cap only; (c) policy only (today, the cap). *Recommendation:* (a).
 
 **Decision 55 (for the user): what an embedded request left unserved costs its operator.** DEP-12 describes a
 censorship proof (the signed request, the member's `DeliveryEmbed`, the operator's update whose member hash is at or
