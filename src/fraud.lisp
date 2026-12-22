@@ -305,7 +305,8 @@
                (let* ((l (funcall prefix-ledger-fn prefix))
                       (v (cf:violation l (op:decode-operation (up:update-message fault)) (up:update-block-height fault))))
                  (if v
-                     (values t v)
+                     ;; no verdict (DEP-16 §Errors): what we cannot evaluate, we convict nobody on
+                     (values (not (cf:unjudged-p v)) v)
                      (handler-case (progn (lg:apply-update l fault) (values nil "fault update applies cleanly: conforming"))
                        (lg:ledger-error (c) (values t (princ-to-string c))))))))))
     (error (c) (values nil (princ-to-string c)))))

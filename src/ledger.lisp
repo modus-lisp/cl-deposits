@@ -746,7 +746,10 @@
   (d16:authorizes-p script
                     (d16:make-operation :deposit-id transfer-id :op-type "transfer_release"
                                         :args `(("transfer_id" . (:bytes ,transfer-id))) :nonce 0 :expiry #xffffffff)
-                    (d16:make-snapshot :height height) witness))
+                    ;; DEP-09: of the ledger's state a completion script may read only the height
+                    (d16:make-snapshot :height height :balance :release :blocks-since-activity :release :blocks-since-open :release
+                                       :blocks-since-received :release :rolling :release :cumulative :release)
+                    witness))
 
 (defun fees-due (d height)
   "DEP-07: the custody fee deposit D owes at HEIGHT — one frequency_blocks period at most, none

@@ -19,21 +19,27 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
 
 (defun snapshot (d height)
+  "What a deposit's descriptor reads of D, its state before the operation, at HEIGHT (DEP-16 §Value
+   functions): the balance, the blocks since its last authorized operation (its last signed activity,
+   DEP-20 §8) and since it was opened, and the height.  No ledger records a rolling window, the spending
+   by path or the last credit: a reading of one has no verdict, and a descriptor that has one is not
+   valid (§Descriptor validity)."
   (d16:make-snapshot :balance (lg:deposit-balance d)
-                     :blocks-since-activity (max 0 (- height (lg:deposit-last-activity-block d)))
+                     :blocks-since-activity (max 0 (- height (lg::deposit-last-signed-activity d)))
                      :blocks-since-open (max 0 (- height (lg:deposit-opened-at-block d)))
-                     :blocks-since-received (max 0 (- height (lg:deposit-last-received-block d)))
+                     :blocks-since-received :unread :rolling :unread :cumulative :unread
                      :height height))
 
 (defun authorized-p (o d height)
-  "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?"
+  "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?  Second value: what it
+   read that no ledger records, when it did, and then there is no verdict."
   (let ((desc (lg:deposit-descriptor d)) (witness (field o :witness)))
     (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
       (and id
@@ -65,6 +71,11 @@
       (batch-violation ledger o height)
       (or (operator-violation ledger o) (depositor-violation ledger o height))))
 
+(defun unjudged-p (violation)
+  "Whether VIOLATION, of CF:VIOLATION, is no verdict (DEP-16 §Errors): grounds to refuse a cosignature,
+   never to convict."
+  (and (stringp violation) (eql 0 (search "Unjudged:" violation))))
+
 (defun batch-violation (ledger o height)
   "DEP-02 §Batch: every inner operation judged exactly as if it stood alone, in order, against the
    state the ones before it left.  An inner operation the fold refuses ends the walk: the fold
@@ -86,7 +97,9 @@
             ((and expiry (< expiry height)) (format nil "ExpiryPassed: expiry ~a is below height ~a" expiry height))
             ((and (integerp nonce) (lg:nonce-live-p (lg:deposit-nonces d) nonce height))
              (format nil "NonceReplay: nonce ~a" nonce))
-            ((not (authorized-p o d height)) "Unauthorized: the depositor's witness does not authorize this operation")))))
+            (t (multiple-value-bind (ok unread) (authorized-p o d height)
+                 (cond (unread (format nil "Unjudged: the descriptor reads ~a, which no ledger records" unread))
+                       ((not ok) "Unauthorized: the depositor's witness does not authorize this operation"))))))))
 
 ;;; DEP-05 §Operation expiry window: cosign policy, never conformance.  Within the quorum's window a
 ;;; member MUST cosign an otherwise valid depositor-signed operation; past it a member MAY refuse, and

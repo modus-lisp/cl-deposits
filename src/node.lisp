@@ -3040,12 +3040,13 @@
     (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
-                    (when v (lg::fail :non-conforming v))
+                    (when v (lg::fail (if (cf:unjudged-p v) :unjudged :non-conforming) v))
                     (lg:apply-update-atomically ledger update))
       (lg:ledger-error (e)
         ;; Signed by the operator, cosigned by the threshold, the next sequence —
-        ;; and the rules reject it.  That is provable fraud, not a glitch to retry.
-        (report-non-conforming node rec update e)
+        ;; and the rules reject it.  That is provable fraud, not a glitch to retry.  What we cannot
+        ;; evaluate we do not apply, and convict nobody on (DEP-16 §Errors).
+        (unless (eq (lg::ledger-error-kind e) :unjudged) (report-non-conforming node rec update e))
         (error e)))
     (record-push rec update)
     (save-record node rec)
@@ -5227,13 +5228,7 @@
 
 (defun deposit-snapshot (node ledger d)
   (declare (ignore ledger))
-  (let ((h (height node)))
-    (d16:make-snapshot :balance (lg:deposit-balance d)
-                       :blocks-since-activity (max 0 (- h (lg:deposit-last-activity-block d)))
-                       :blocks-since-open (max 0 (- h (lg:deposit-opened-at-block d)))
-                       :blocks-since-received (max 0 (- h (lg:deposit-last-received-block d)))
-                       :height h)
-    ))
+  (cf::snapshot d (height node)))
 
 (defun authorized-p (node rec o d witness)
   "Does deposit D's descriptor authorize operation O with WITNESS (a stack)?

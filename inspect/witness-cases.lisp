@@ -13,9 +13,30 @@
 (defun h (b) (u:bytes->hex (u:sha256 b)))
 (defun out (name kind d w ok &rest more)
   (push (apply #'w:json-object "name" name "kind" kind "descriptor" d
-               "operation" (u:bytes->hex (op:encode-operation (if (string= kind "deposit") (exit-op w) (rel-op w)))) "authorized" (if ok t :false) more) *cases*))
+               "operation" (u:bytes->hex (op:encode-operation (if (string= kind "deposit") (exit-op w) (rel-op w)))) "authorized" (case ok ((nil) :false) (:unjudged "unjudged") (t t)) more) *cases*))
 (defmacro dep (name d w ok) `(out ,name "deposit" ,d ,w ,ok))
 (defmacro rel (name d w ok) `(out ,name "release" ,d ,w ,ok))
+;; What a descriptor reads (DEP-16 §Value functions): of the deposit before the operation, at the height.
+;; A case without one: nothing in the deposit, at height 100.  OK is T, NIL or :UNJUDGED.
+(defun state (&key (balance 0) (last-signed-activity 0) (opened-at-block 0) (height 100))
+  (w:json-object "balance" balance "last_signed_activity" last-signed-activity "opened_at_block" opened-at-block "height" height))
+(defun state-of (c)
+  "A case's state, read from the vector, as a plist."
+  (let ((s (gethash "state" c)))
+    (if s
+        (list :balance (gethash "balance" s) :last-signed-activity (gethash "last_signed_activity" s)
+              :opened-at-block (gethash "opened_at_block" s) :height (gethash "height" s))
+        (list :balance 0 :last-signed-activity 0 :opened-at-block 0 :height 100))))
+(defun judge-case (kind d o st)
+  "T, NIL or :UNJUDGED: what the ledger rules make of operation O under D, of KIND deposit or release, in state ST."
+  (if (string= kind "deposit")
+      (multiple-value-bind (ok unread)
+          (cl-deposits.conformance:authorized-p o (lg::make-deposit :id (op:field o :deposit-id) :descriptor d :balance (getf st :balance)
+                                                                    :last-signed-activity (getf st :last-signed-activity)
+                                                                    :opened-at-block (getf st :opened-at-block))
+                                                (getf st :height))
+        (cond (unread :unjudged) (ok t) (t nil)))
+      (and (lg::completion-satisfied-p d (op:field o :script-witness) :transfer-id (op:field o :transfer-id) :height (getf st :height)) t)))
 (defun write-cases (file head)
   "HEAD, then the cases, to FILE."
   (with-open-file (s file :direction :output :if-exists :supersede)

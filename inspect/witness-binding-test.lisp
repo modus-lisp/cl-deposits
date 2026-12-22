@@ -6,6 +6,9 @@
 
 (in-package #:cl-deposits.test)
 
+;; how a case is judged, as the vector's writer judges it
+(load (merge-pathnames "witness-cases.lisp" (or *load-truename* *compile-file-truename*)))
+
 (with-gate ("witness binding (shared vector)")
   (let* ((text (with-open-file (in (vector-path "witness_binding.json") :external-format :utf-8)
                  (let ((s (make-string (file-length in)))) (subseq s 0 (read-sequence s in)))))
@@ -19,11 +22,10 @@
                                (write-string (gethash "suffix" c) s))
                              (gethash "descriptor" c)))
                       (o (op:decode-operation (u:hex->bytes (gethash "operation" c)))) (want (gethash "authorized" c))
-                      (got (handler-case (if (string= (gethash "kind" c) "deposit")
-                                             (cl-deposits.conformance:authorized-p o (lg::make-deposit :id (op:field o :deposit-id) :descriptor d) 100)
-                                             (lg::completion-satisfied-p d (op:field o :script-witness) :transfer-id (op:field o :transfer-id) :height 100))
+                      (got (handler-case (judge-case (gethash "kind" c) d o (state-of c))
                              (error (e) (princ-to-string e)))))
-                 (check (gethash "name" c) (if (and want (not (eq want :false))) (eq got t) (null got)) (format nil "want ~a, got ~s" want got))))
+                 (check (gethash "name" c) (cond ((equal want "unjudged") (eq got :unjudged)) ((and want (not (eq want :false))) (eq got t)) (t (null got)))
+                        (format nil "want ~a, got ~s" want got))))
          cases)))
 
 ;;; What it costs when the two programs bind a witness differently: an honest operator's collateral.
