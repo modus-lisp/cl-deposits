@@ -309,7 +309,9 @@
       (multiple-value-bind (us ok) (from-relays :judged t) (take us) (setf whole ok))
       (take (second kept))
       (progn
-        (when rec (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))
+        (when rec
+          (vouch-for-replica node rec)
+          (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))
         ;; not all of the dispute, and the rest is read all the same: it can still excuse
         (setf whole (and (fill-in) whole))
         (let ((custody (custody-of relay)) (disputes (make-hash-table :test #'equalp)))
@@ -474,3 +476,45 @@
              (log! node "the relays have not finished giving us what was published since ~a; asking again next pass"
                    (if mark (when-said mark) "the beginning"))))
     whole))
+
+;;; What a member verified of its replica, kept beside it: "N H", verified through sequence N, H a running
+;;; sha256 over the sha256 of each whole encoding from the LedgerOpen up.  A file changed (a cosignature, which
+;;; the content hash does not cover) or cut below N does not reach H, and nothing of it is vouched for.  Without
+;;; it a member verified a replica of 794,553 updates whole at its first verdict after each start (signet's D,
+;;; 2026-12-22; deposits-rust: ten minutes).
+
+(defun mark-path (node rec)
+  (merge-pathnames (format nil "verified_~a.txt" (subseq (record-id-hex rec) 0 16)) (node-data-dir node)))
+
+(defun read-mark (path)
+  (ignore-errors
+   (let ((w (uiop:split-string (string-trim '(#\Space #\Newline) (uiop:read-file-string path)) :separator " ")))
+     (and (= (length w) 2) (cons (parse-integer (first w)) (hex->bytes (second w)))))))
+
+(defun vouch-for-replica (node rec)
+  "What of REC's history, as read back, needs no verifying again: remembered as authentic; the rest verified now,
+   and the mark moved to the last of an unbroken run of authentic ones."
+  (when (and (node-data-dir node) (not (record-fork-p rec)))
+    (let* ((chain (coerce (reverse (record-history rec)) 'vector))
+           (n (length chain)))
+      (when (and (plusp n) (zerop (up:update-seq (aref chain 0))))
+        (let* ((keys (map 'vector #'up:encode-update chain))
+               (digests (make-array n))
+               (mark (read-mark (mark-path node rec)))
+               (through 0))
+          (let ((d (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+            (dotimes (i n)
+              (setf d (sha256 (cat d (sha256 (aref keys i)))) (aref digests i) d)
+              (when (and mark (= (up:update-seq (aref chain i)) (car mark)) (equalp d (cdr mark)))
+                (setf through (1+ i)))))
+          (let ((room (* 2 n))) (when (> room *authentic-room*) (setf *authentic-room* room)))
+          (when (> (+ (hash-table-count *authentic-memo*) through) *authentic-room*) (clrhash *authentic-memo*))
+          (dotimes (i through) (setf (gethash (aref keys i) *authentic-memo*) t))
+          (let ((unbroken (or (loop for i from through below n
+                                    unless (authentic-memo-p (aref chain i) (aref keys i)) return i)
+                              n)))
+            (when (> unbroken through)
+              (let ((path (mark-path node rec)) (new (merge-pathnames (format nil "verified_~a.tmp" (subseq (record-id-hex rec) 0 16)) (node-data-dir node))))
+                (with-open-file (s new :direction :output :if-exists :supersede)
+                  (format s "~a ~a~%" (up:update-seq (aref chain (1- unbroken))) (bytes->hex (aref digests (1- unbroken)))))
+                (rename-file new path)))))))))

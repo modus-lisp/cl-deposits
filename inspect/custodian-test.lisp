@@ -8,3 +8,17 @@
            (want (w:jget c "custodian")))
       (check (format nil "custodian: ~a" (w:jget c "name"))
              (equal (and l (u:bytes->hex (lg:ledger-operator-key l))) want))))))
+
+(with-gate ("a history longer than the least remembered is verified once")
+  ;; forgetting at 200,000 had each verdict on signet's 795,268 updates check every signature again
+  (let* ((n (+ nd::+authentic-at-least+ (floor nd::+authentic-at-least+ 2)))
+         (key (lambda (i) (let ((k (make-array 8 :element-type '(unsigned-byte 8))))
+                            (dotimes (b 8 k) (setf (aref k b) (ldb (byte 8 (* 8 b)) i))))))
+         (nd::*authentic-room* nd::+authentic-at-least+)
+         (memo (make-hash-table :test #'equalp)))
+    (nd::authentic-reading (make-list n))
+    (dotimes (i n) (nd::remember-authentic (funcall key i) memo))
+    (check "one reading is remembered whole" (loop for i below n always (gethash (funcall key i) memo)))
+    (let ((nd::*authentic-room* nd::+authentic-at-least+) (memo (make-hash-table :test #'equalp)))
+      (dotimes (i n) (nd::remember-authentic (funcall key i) memo))
+      (check "and what nobody reads does not grow it without end" (<= (hash-table-count memo) nd::+authentic-at-least+)))))

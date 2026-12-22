@@ -3242,7 +3242,9 @@
 
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
-    (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
+    (unless (authentic-memo-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
+    ;; verified here, so a judge of this ledger does not verify it again
+    (verified-at-intake update)
     (when (and (record-fork-p rec) (not (equalp (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
@@ -3873,7 +3875,7 @@
                      (or (zerop (up:update-seq u))
                          (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec))))
                      (chains-on-p rec u)
-                     (up:authentic-p u))
+                     (authentic-memo-p u))
             ;; One short of its cosignatures is passed over: the genuine one may be beside it.
             (handler-case (accept-update node rec u)
               (lg:ledger-error (e) (error e))
