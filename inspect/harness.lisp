@@ -57,6 +57,14 @@ test integer (or already such a buffer, returned as is).  Tests only."
   (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
   (format t "~&    FAIL  ~a — ~a~%" label detail))
 
+(defvar *height* 1000)
+
+(defun past-arm-window (node id)
+  "Move *HEIGHT* to the block NODE's view of ID's arm window closes at, if it is below it: a voter signs no
+   confiscation before (DEP-03 §Signing; branch sign-after-window)."
+  (let ((closes (nd:dispute-arm-closes node (nd:find-record node id))))
+    (when (and closes (< *height* closes)) (setf *height* closes))))
+
 (defun check (label ok &optional detail)
   (incf *checks*)
   (if ok (format t "~&    ok    ~a~%" label) (%fail label (or detail "assertion failed")))

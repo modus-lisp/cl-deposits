@@ -70,6 +70,24 @@
             (check-equal (format nil "the same ~a" k) (w:jget ours k) (gethash k req)))
           (check-equal "the same arms, by digest" (w:manifest-arms-of (w:jget ours "arms")) (w:manifest-arms-of (gethash "arms" req))))))))
 
+;;; DEP-03 §Signing, ruling 50 (2026-12-22): any member that entered signs, armed or not.  deposits-rust's
+;;; refused one that had not armed, so where a tier needs every member nothing was confiscated before + 720.
+(with-gate ("DEP-03 signing: a member that entered and did not arm signs deposits-rust's proposal (shared vector)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "confiscation_unarmed_voter.json")))) (id (gethash "ledger" v))
+         (req (gethash "request" v)))
+    (dolist (m '(0 2))
+      (let* ((bus (bus:make-mock-bus)) (n (cv-node v m bus)) (answer nil)
+             (fork (nd:find-fork n id (nd:node-pubkey n))))
+        (check (format nil "member ~a entered~:[ and armed~;, and did not arm~]" m (= m 2))
+               (and fork (nd::fork-op fork :dispute-enter) (if (= m 2) (not (nd::fork-op fork :dispute-armed)) (nd::fork-op fork :dispute-armed))))
+        (sb-int:encapsulate 'nd::respond 'ear (lambda (f node request success &key result error)
+                                                (declare (ignore f node request)) (setf answer (list success result error))))
+        (unwind-protect (nd::handle-confiscation-sign n (w:request-event (nd::node-keypair n) id "confiscation_sign" req) req)
+          (sb-int:unencapsulate 'nd::respond 'ear))
+        (check (format nil "member ~a signs it" m) (first answer) (third answer))
+        (when (first answer)
+          (check-equal "a signature for each rung" (length (w:jget (second answer) "rung_signatures")) (length (gethash "unsigned_rungs" req))))))))
+
 ;;; An entry dated below the update it follows: our replica refuses it, a judge reads it, and so do
 ;;; deposits-rust's builders and voters.  So do ours, or a colluder's one entry would have the two
 ;;; implementations start the dispute at different updates and sign nothing of each other's (found
