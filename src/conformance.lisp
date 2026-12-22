@@ -97,7 +97,10 @@
 ;;; one the quorum cosigns anyway conforms.  Pinned by inspect/vectors/cosign_expiry_window.json,
 ;;; shared with deposits-rust (cosign_expiry_verdict).
 
-(defparameter +default-op-expiry-margin+ 144 "What a wallet adds to its tip for an operation's expiry.")
+(defparameter +default-op-expiry-margin+ (+ 144 288)
+  "What a wallet adds to its tip for an operation's expiry: a day to escalate it in, then the most a member's embed check
+   counts for the response window (DEP-12 §What a member embeds, +SERVICE-RESPONSE-CAP+), so an escalated request is
+   servable to its deadline.")
 (defparameter +default-max-op-expiry-blocks+ 1008 "The window an operator records in its QuorumBegins by default.")
 
 (defun cosign-expiry-verdict (window expiry height)
@@ -106,7 +109,7 @@
   (if (and window (> expiry (+ height window))) :may-refuse :must-cosign))
 
 (defun op-expiry-for (tip window)
-  "The expiry a wallet signs at TIP under a quorum whose window is WINDOW (NIL: unknown): tip + 144,
+  "The expiry a wallet signs at TIP under a quorum whose window is WINDOW (NIL: unknown): tip + 432,
    never past the window."
   (+ tip (if window (min window +default-op-expiry-margin+) +default-op-expiry-margin+)))
 

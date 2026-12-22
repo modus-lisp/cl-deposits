@@ -3983,6 +3983,7 @@
                    ;; Depositor authorization, nonce window, expiry: at the height we sign.
                    (let ((v (or (cf:violation (record-ledger rec) o block-height)
                                 (cf:descriptor-refusal (record-ledger rec) o)
+                                (service-terms-refusal (record-ledger rec) o)
                                 (cf:expiry-window-refusal (record-ledger rec) o block-height *cosign-beyond-expiry-window*)
                                 (cf:lock-timeout-refusal (record-ledger rec) o block-height)
                                 (taken-refusal rec o)
@@ -4781,10 +4782,36 @@
 
 (defun strict-member-refusal (op)
   "Why we do not seat the member OP, a QuorumAddMember, names: its limit on descriptors is below what we
-   promise credits under, and the offers we signed outlive the quorum that would have opened their deposits."
+   promise credits under, and the offers we signed outlive the quorum that would have opened their deposits;
+   or its service_response_blocks are past the cap."
   (let ((max (and (eq (op:operation-type op) :quorum-add-member) (op:field op :max-descriptor-bytes))))
-    (when (and max (< max *max-promised-descriptor-bytes*))
-      (format nil "a member that takes descriptors of ~a bytes at most: we promise credits under ~a" max *max-promised-descriptor-bytes*))))
+    (cond ((and max (< max *max-promised-descriptor-bytes*))
+           (format nil "a member that takes descriptors of ~a bytes at most: we promise credits under ~a" max *max-promised-descriptor-bytes*))
+          ((service-terms-refusal nil op)))))
+
+(defparameter +service-response-cap+ 288
+  "DEP-05 (member policy): the most service_response_blocks a member consents to seat, or cosigns a QuorumBegin with,
+   and the most an embed check counts.  One member declaring more made every request lapse inside the response window
+   (review of 2026-12-22), and the same u32 is every window its accused is given.")
+
+(defun service-terms-cap-refusal (declared)
+  "The first of DECLARED (integers or NIL) past the cap, or NIL (vector embed_policy.json, service_terms)."
+  (find-if (lambda (v) (and v (> v +service-response-cap+))) declared))
+
+(defun service-terms-refusal (ledger op)
+  "NIL, or why we do not cosign OP: it would seat a member whose service_response_blocks are past the cap (a
+   QuorumAddMember's own; a QuorumBegin's members' as staged on LEDGER), inside a Batch too."
+  (let ((v (service-terms-cap-refusal
+            (loop for o in (op:leaves op)
+                  append (case (op:operation-type o)
+                           (:quorum-add-member (list (op:field o :service-response-blocks)))
+                           (:quorum-begin
+                            (and ledger
+                                 (loop for k in (op:field o :quorum-members)
+                                       for m = (or (find k (lg:ledger-next-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+                                                   (find k (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp))
+                                       collect (and m (lg::member-service-response-blocks m))))))))))
+    (when v (format nil "ServiceTermsCap: service_response_blocks ~a is past ~a" v +service-response-cap+))))
 
 (defun check-promised-descriptor (rec descriptor)
   "Fail unless the deposit of DESCRIPTOR is open on REC, or can be.  An offer is a debt from the moment a
@@ -5739,16 +5766,19 @@
           collect rec))
 
 (defun note-aged (node &optional (recs nil some))
+  (declare (ignorable some))
   "Look at every deposit of RECS (every ledger we cosign, by default) at our tip: which hold the floor, and since when.  Each
    look is a sample: the same sats are at one deposit at a time, so the deposits that held the floor at every look of a
    window are funded by capital held that long.  What changed is written (fsync) before anything is embedded on it."
   (let ((tip (height node)) (changed nil) (recs (if some recs (cosigned-replicas node))))
     (sb-thread:with-recursive-lock (*embed-aged-lock*)
       (let* ((old (embed-aged node))
-             ;; a whole look forgets what is no longer there (a deposit closed, a ledger we left)
-             (new (if some (alexandria:copy-hash-table old) (make-hash-table :test #'equal))))
+             ;; a look forgets the deposits of a ledger it read that are gone, and keeps what it did not read
+             (new (alexandria:copy-hash-table old)))
         (dolist (rec recs)
           (let ((id (record-id-hex rec)))
+            (loop for k in (loop for k being the hash-keys of new when (eql 0 (search (format nil "~a " id) k)) collect k)
+                  do (remhash k new))
             (sb-thread:with-recursive-lock ((record-apply-lock rec))
               (loop for d being the hash-values of (lg:ledger-deposits (record-ledger rec))
                     for k = (format nil "~a ~a" id (bytes->hex (lg:deposit-id d)))
@@ -5824,8 +5854,9 @@
         (let* ((tl (record-ledger trec))
                (o (handler-case (request-operation (w:parse-json (ev:event-content e)))
                     (error (c) (return-from embed-refusal (format nil "EmbedRequest: ~a" c)))))
+               ;; whose request it is: a completion is the payee's, charged to its deposit, which holds the floor
                (source (or (op:field o :source-deposit-id) (op:field o :deposit-id)
-                           (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :source)))
+                           (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :destination)))
                ;; served, or no longer servable as it stands: nothing to embed (DEP-12: the wallet signs it afresh)
                (why (or (and (eq (op:operation-type o) :transfer-complete)
                              (let ((p (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl))))
@@ -5837,7 +5868,7 @@
                           (error (c) (princ-to-string c))))))
           (when why (return-from embed-refusal (format nil "EmbedNotConforming: ~a; a fresh request is to be signed" why)))
           ;; servable for the whole response window, or the operator lets it lapse unserved and owes nothing
-          (let* ((deadline (+ tip (governing-terms tl)))
+          (let* ((deadline (+ tip (min (governing-terms tl) +service-response-cap+)))   ; a member's u32 is no off switch
                  (until (if (eq (op:operation-type o) :transfer-complete)
                             (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :timeout-height)
                             (op:field o :expiry))))

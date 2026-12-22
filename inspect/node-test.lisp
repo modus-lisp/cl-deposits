@@ -794,6 +794,10 @@
            (ka (nd:wallet-open-deposit kwa ida)) (ke (nd:wallet-open-deposit kwe ide)))
       (nd:credit-onchain a la d1 500000 :txid (u:sha256 (hx "01")))
       (nd:credit-onchain e le ke 800000 :txid (u:sha256 (hx "02")))
+      ;; DEP-12 §What a member embeds: b embeds a deposit's request once it has seen the deposit funded for a window
+      ;; (w1's 500 sats: under the default floor, so none here)
+      (setf nd::*embed-floor-sats* 0)
+      (nd::note-aged b) (incf *height* 144)
       ;; --- DEP-12: A ignores w1's transfer; w1 escalates through member b.
       (setf (nd:node-ignore-actions a) '("transfer_lock"))
       (let* ((sign-lock (lambda (amount)   ; w1's signed TransferLock from d1 to the courier's deposit on A
@@ -849,6 +853,7 @@
                              :nonce 9400 :expiry (+ *height* 400) :witness '())))
               (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-priv w3)))
               (nd:credit-onchain a la d3 500000 :txid (u:sha256 (hx "d3")))
+              (nd::note-aged b) (incf *height* 144)
               (let* ((p4 (w:json-object "operation" (u:base64-encode (op:encode-operation o4))))
                      (h4 (nd:wallet-request-hash w3 ida "transfer_lock" p4)))
                 (check-bytes "the request escalated is the one hashed" (u:sha256 (u:ascii->bytes (cl-nostr.event:event-content (w:request-event (nd::wallet-keypair w3) ida "transfer_lock" p4)))) h4)
@@ -893,6 +898,8 @@
 
 ;; The messaging gate moved time on for good (an operator never signs below a height it signed).
 (setf *height* 1000)
+
+(setf nd::*embed-floor-sats* 1000)   ; as before the escalation gate above
 
 (with-gate ("lightning pay path and reference-shaped requests")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (mock-ln (ln:make-mock-ln))
@@ -4029,7 +4036,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:chain-fault :relays-gone :outbox :missed :manifests :parked-proofs :accusations :cosigned-gaps :behind-forks :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:chain-fault :relays-gone :outbox :missed :embed-aged :manifests :parked-proofs :accusations :cosigned-gaps :behind-forks :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))

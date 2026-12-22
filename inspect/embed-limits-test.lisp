@@ -288,6 +288,74 @@
           (multiple-value-bind (ok res err) (embed-asked wal3 lm w (ignored-lock w wal3 d3 to 1000 (incf n)))
             (declare (ignore res)) (check "and another deposit's first is embedded" ok err)))))))
 
+(with-gate ("embed-limits: sats that hop from sock to sock between looks age none of them")
+  (multiple-value-bind (w a ms la) (offer-world "hop")
+    (declare (ignore la))
+    (let* ((m (first ms)) (rec (nd:find-record m (w-id w))) (l (nd:record-ledger rec))
+           (socks (loop for i below 3 collect (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w (+ 400 i))) :bus (w-bus w)) (w-id w))))
+           (deps (mapcar (lambda (id) (gethash id (lg:ledger-deposits l))) socks)))
+      (declare (ignore a))
+      ;; 1,000 sats, at one sock at each look, moved on before the next: every look reads the ledger at one tip
+      (loop for i below 300
+            do (loop for d in deps for k from 0 do (setf (lg:deposit-balance d) (if (= k (mod i 3)) 1000000 0)))
+               (nd::note-aged m (list rec))
+               (incf *height*))
+      (check-equal "no sock is aged after 300 blocks of hops"
+                   (loop for id in socks count (nd::aged-p (gethash (format nil "~a ~a" (w-id w) (u:bytes->hex id)) (nd::embed-aged m)) *height* 144))
+                   0)
+      ;; and held still, one of them is, a window on
+      (loop for d in deps for k from 0 do (setf (lg:deposit-balance d) (if (zerop k) 1000000 0)))
+      (loop repeat 145 do (nd::note-aged m (list rec)) (incf *height*))
+      (check-equal "the sats held still for a window age the one sock they are in"
+                   (loop for id in socks count (nd::aged-p (gethash (format nil "~a ~a" (w-id w) (u:bytes->hex id)) (nd::embed-aged m)) *height* 144))
+                   1)
+      (dolist (d deps) (setf (lg:deposit-balance d) 0)))))
+
+(with-gate ("embed-limits: a completion is the payee's request, charged to its deposit (reviewer F1, eb-attack)")
+  (multiple-value-bind (w a ms la) (offer-world "payee")
+    (let* ((m (first ms)) (lm (nd:own-ledger m)) (wal (w-wallet w)) (victim (w-dep w))
+           (sockw (nd:make-wallet :priv (tk (gen-priv w 501)) :bus (w-bus w))) (sock (nd:wallet-open-deposit sockw (w-id w)))
+           (pre (u:sha256 (hx "77"))))
+      (nd:credit-onchain a la victim 5000000 :txid (u:sha256 (hx "c1")))
+      ;; the victim pays the censor's empty sock, and the operator serves the lock
+      (let ((tid (nd:wallet-transfer wal (w-id w) victim sock 1000 :preimage pre :timeout-blocks 1000 :height *height*)))
+        (age-deposits ms)
+        (setf (nd:node-ignore-actions a) '("transfer_complete"))
+        (let* ((o (list :type :transfer-complete :transfer-id tid :script-witness (list pre)))
+               (r (w:request-event (nd::wallet-keypair sockw) (w-id w) "transfer_complete" (w:json-object "operation" (u:base64-encode (op:encode-operation o))))))
+          (multiple-value-bind (ok res err) (embed-asked sockw lm w r)
+            (declare (ignore res))
+            (check "the sock's withheld completion is charged to the sock, under the floor" (refused-for "EmbedFloor" ok err) err)
+            (check "naming the sock's deposit" (search (u:bytes->hex sock) (or err "")) err)))))))
+
+(with-gate ("embed-limits: service_response_blocks past the cap are not seated, nor counted (reviewer F2)")
+  (multiple-value-bind (w a ms la) (offer-world "terms")
+    (let* ((k (tk (gen-priv w 502)))
+           (qam (lambda (v) (list :type :quorum-add-member :quorum-member (up:compressed-pubkey k) :quorum-member-signature (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)
+                                  :member-ledger-id (make-string 64 :initial-element #\a) :service-response-blocks v :max-descriptor-bytes 10000))))
+      (check "an operator does not seat a member declaring 289" (search "ServiceTermsCap" (or (nd::strict-member-refusal (funcall qam 289)) "")))
+      (check "nor does a member cosign it" (search "ServiceTermsCap" (or (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 289)) "")))
+      (check "288 is seated" (null (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 288))))
+      (check "a real QuorumAddMember of 4294967295 is refused at append"
+             (search "ServiceTermsCap" (handler-case (progn (nd:append-operation a la (funcall qam 4294967295)) "") (error (e) (princ-to-string e)))))
+      ;; a member already seated with more (before the cap) counts as the cap in the embed check
+      (let* ((m (first ms)) (lm (nd:own-ledger m)) (wal (w-wallet w)) (d (w-dep w))
+             (to (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 503)) :bus (w-bus w)) (w-id w))))
+        (nd:credit-onchain a la d 5000000 :txid (u:sha256 (hx "c2")))
+        (age-deposits ms)
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
+        (dolist (q (lg:ledger-quorum-members (nd:record-ledger (nd:find-record m (w-id w)))))
+          (setf (lg::member-service-response-blocks q) 145))
+        (multiple-value-bind (ok res err) (embed-asked wal lm w (ignored-lock w wal d to 1000 601 :expiry (+ *height* 432)))
+          (declare (ignore res)) (check "terms of 145 seated: a request a wallet signs now is embedded" ok err))
+        (dolist (q (lg:ledger-quorum-members (nd:record-ledger (nd:find-record m (w-id w)))))
+          (setf (lg::member-service-response-blocks q) 100000))
+        (multiple-value-bind (ok res err) (embed-asked wal lm w (ignored-lock w wal d to 1000 602 :expiry (+ *height* 288)))
+          (declare (ignore res)) (check "terms of 100,000 seated count as the cap" ok err))
+        (dolist (q (lg:ledger-quorum-members (nd:record-ledger (nd:find-record m (w-id w)))))
+          (setf (lg::member-service-response-blocks q) nil))
+        (check-equal "a wallet signs tip + 432" (cl-deposits.conformance:op-expiry-for 1000 nil) 1432)))))
+
 (with-gate ("embed-limits: the shared floor and ceiling vector (embed_policy.json)")
   (let ((v (json-simple:parse (uiop:read-file-string (vector-path "embed_policy.json")))))
     (loop for c across (gethash "aged_since" v) do
@@ -298,6 +366,10 @@
       (check-equal (gethash "name" c)
                    (nd::aged-p (let ((x (gethash "since" c))) (and (integerp x) x)) (gethash "tip" c) (gethash "window" c))
                    (eq (gethash "result" c) t)))
+    (loop for c across (gethash "service_terms" v) do
+      (check-equal (gethash "name" c)
+                   (nd::service-terms-cap-refusal (map 'list (lambda (x) (and (integerp x) x)) (gethash "declared" c)))
+                   (let ((x (gethash "refused" c))) (and (integerp x) x))))
     (loop for c across (gethash "ceiling" v) do
       (check-equal (gethash "name" c)
                    (nd::embed-ceiling-p (coerce (gethash "our_heights" c) 'list) (coerce (gethash "embed_heights" c) 'list)
