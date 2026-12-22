@@ -13620,6 +13620,17 @@
                (hash (and (>= (height node) end) (node-block-hash-fn node) (funcall (node-block-hash-fn node) end))))
           (values (and hash cu) hash opened)))))
 
+(defun seated-ledgers (node id-hex pubkey33)
+  "DEP-19 §10: the ledgers ID-HEX's own chain seated PUBKEY33 with (its QuorumAddMembers' member_ledger_id).
+   Every member holds them; no advertisement is needed (regtest 2026-12-22: a theft by a member whose
+   ledger was never advertised was seen by every member and proven by none)."
+  (let ((rec (find-record node id-hex)) (ids '()))
+    (when rec
+      (dolist (u (record-updates-of rec :quorum-add-member) ids)
+        (let* ((o (op:update-op u)) (lid (op:field o :member-ledger-id)))
+          (when (and (equalp (op:field o :quorum-member) pubkey33) (stringp lid) (= (length lid) 64))
+            (pushnew lid ids :test #'string=)))))))
+
 (defun publish-owed-vault-spends (node)
   "Publish every owed theft proof not yet published; T if anything changed.  An owed challenge
    is re-judged each pass: answered, it is done; lapsed, its proofs go out in the lapsed form."
@@ -13693,9 +13704,12 @@
                                       (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                                 (push "self" (getf e :published)) (setf changed t))
                            ;; x-only key; the operated ledgers are advertised under the full key, either parity
+                           (let ((targeted nil))
                            (dolist (full (list (cat (octets 2) x) (cat (octets 3) x)))
                              (multiple-value-bind (targets ok) (ledgers-operated-by node full :strict t)
                                (unless ok (setf complete nil))
+                               (setf targets (union targets (seated-ledgers node (getf e :id) full) :test #'string=))
+                               (when targets (setf targeted t))
                                (dolist (target targets)
                                  (let ((pk (format nil "~a:~a" (bytes->hex full) target)))
                                    (unless (member pk (getf e :published) :test #'string=)
@@ -13705,7 +13719,12 @@
                                                             full (hex->bytes target) (hex->bytes (getf e :id)) (getf e :qb) tx prevouts bh
                                                             :challenge-update cu :lapse-block-hash lapse))
                                      (push pk (getf e :published))
-                                     (setf changed t))))))))))
+                                     (setf changed t))))))
+                           ;; owed, never done with nothing sent: said at every pass until a ledger is known
+                           (unless targeted
+                             (setf complete nil)
+                             (log! node "VAULT SPEND UNPROVEN: ~a signed ~a's spend ~a, and no ledger of its is known (none advertised, none held, none seated by the vault's chain); kept owed"
+                                   (subseq xh 0 8) (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))))))))
                      (when (and complete (or (eq (getf e :form) :unanchored) lapse)
                                 (> h (+ (or (getf e :height) 0) *vault-spend-publish-blocks*)))
                        (setf (getf e :done) t changed t))
