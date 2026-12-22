@@ -1194,9 +1194,15 @@ only the height. And a `pk_h(H)` with no key of its own beside it can be satisfi
 None of it is on record: no recorded deposit reads state, has more than one key, or uses `pk_h` (the scan of all
 20.2 million signet updates and 108,000 of regtest, above). **Proven:** `witness_binding.json` has 30 new cases (a
 state for each deposit, the height for each release; 128 in all), `descriptor_validity.json` 19 (110), both
-passed by both programs. `inspect/compare-witness.sh` now gives each random case a state of its own, reads
+passed by both programs (the vector has 35 new cases now, below). `inspect/compare-witness.sh` now gives each random case a state of its own, reads
 state among its terms, and has release conditions: 5,500 cases a seed, 1,180 of them authorized and 57 no
 verdict under seed 20261217, the same answer from both.
+
+The comparison found one more difference, on seed 5: cl evaluated all of a function's arguments before it
+checked any, deposits-rust checks each as it takes it, so `max(operation_type(), blocks_since_received())` was
+no verdict in cl and refused in Rust. It decides only which of two faults comes first, and mattered only once a
+reading could be no verdict. cl now takes them as Rust does, DEP-16 §Errors says so, and the vector has five
+cases of it (133 in all). Nine seeds, 49,500 cases, then gave the same answer from both.
 
 Open: `blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows here,
 which goes beyond the ruling's words. A `pk_h` whose hash is computed is not judged by rule 9. A modification

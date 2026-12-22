@@ -733,10 +733,13 @@
     (:var (or (cdr (assoc (second vt) env :test #'string=)) (fail "unresolved variable ~a" (second vt))))
     (:op (check-arity (second vt) (third vt))
          (when (member (second vt) '("operation_subtree" "ast_ref") :test #'string=) (charge +reflective-charge+))
-         (let* ((fn (second vt)) (args (loop with n = (cdr (assoc fn +arity+ :test #'string=)) for a in (third vt) for i from 0
-                                              while (cond ((string= fn "path")) (n (< i n)))    ; what it takes, and no more
-                                              collect (eval-v a env d op st))))
-           (flet ((i (k) (as-int (nth k args))))
+         ;; Each argument is evaluated when it is taken, in order, and what it is checked at once, as the
+         ;; reference does: an argument of the wrong kind ends the evaluation before the next is read
+         ;; (which, a reading no ledger records, would make it no verdict).  What it does not take is
+         ;; never evaluated.
+         (let* ((fn (second vt)) (terms (third vt)) (got (make-array (length terms) :initial-element nil)))
+           (flet ((arg (k) (or (aref got k) (setf (aref got k) (eval-v (nth k terms) env d op st))))
+                  (i (k) (as-int (or (aref got k) (setf (aref got k) (eval-v (nth k terms) env d op st))))))
              (cond ((string= fn "add") (list :int (sat (+ (i 0) (i 1)))))
                    ((string= fn "sub") (list :int (sat (- (i 0) (i 1)))))
                    ((string= fn "mul") (list :int (sat (* (i 0) (i 1)))))
@@ -747,7 +750,7 @@
                    ((string= fn "bps") (list :int (bps (i 0) (i 1))))
                    ((string= fn "operation_type") (list :symbol (getf op :op-type)))
                    ((string= fn "operation_arg")
-                    (let ((name (second (nth 0 args)))) (or (cdr (assoc name (getf op :args) :test #'string=)) (fail "operation has no arg ~a" name))))
+                    (let ((name (second (arg 0)))) (or (cdr (assoc name (getf op :args) :test #'string=)) (fail "operation has no arg ~a" name))))
                    ((string= fn "operation_path") (or (cdr (assoc "path" (getf op :args) :test #'string=)) (fail "operation has no path")))
                    ((string= fn "operation_subtree") (or (cdr (assoc "subtree" (getf op :args) :test #'string=)) (fail "operation has no subtree")))
                    ((string= fn "blocks_since_activity") (list :int (reading st :blocks-since-activity "the deposit's last activity")))
@@ -755,18 +758,18 @@
                    ((string= fn "blocks_since_received") (list :int (or (reading st :blocks-since-received "the deposit's last credit") 0)))
                    ((string= fn "deposit_balance") (list :int (reading st :balance "the balance")))
                    ((string= fn "rolling_window")
-                    (let* ((field (let ((f (nth 0 args))) (if (eq (first f) :symbol) (second f) (fail "rolling_window field not a symbol"))))
+                    (let* ((field (let ((f (arg 0))) (if (eq (first f) :symbol) (second f) (fail "rolling_window field not a symbol"))))
                            (period (i 1)) (rolling (reading st :rolling "a rolling window")))
                       (list :int (or (third (find-if (lambda (r) (and (string= (first r) field) (= (second r) period))) rolling)) 0))))
                    ((string= fn "cumulative_spent_via")
-                    (let* ((path (as-path (nth 0 args))) (spent (reading st :cumulative "the spending by path")))
+                    (let* ((path (as-path (arg 0))) (spent (reading st :cumulative "the spending by path")))
                       (list :int (or (cdr (assoc path spent :test #'equal)) 0))))
-                   ((string= fn "path") (list :path (mapcar #'as-int args)))
+                   ((string= fn "path") (list :path (loop for k below (length terms) collect (i k))))
                    ((string= fn "ast_ref")
-                    (multiple-value-bind (node kind) (node-at d (as-path (nth 0 args)))
+                    (multiple-value-bind (node kind) (node-at d (as-path (arg 0)))
                       (cond ((null node) (fail "path out of range")) ((eq kind :key) (list :key node)) (t (list :subtree node)))))
                    ((string= fn "ast_shape_at")
-                    (multiple-value-bind (node kind) (node-at d (as-path (nth 0 args)))
+                    (multiple-value-bind (node kind) (node-at d (as-path (arg 0)))
                       (cond ((null node) (fail "path out of range")) ((eq kind :key) (list :symbol "internal_key")) (t (list :symbol (shape node))))))
                    (t (fail "unknown value function ~a" fn))))))))
 
