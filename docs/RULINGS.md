@@ -43,6 +43,7 @@ The owner accepted every recommendation in the table below except 28, 46 and 49,
 |---|---|---|
 | 47 | A dereliction proof whose dispute the accused was never shown (`dereliction-heard`) | The judge publishes the entry and the original proof at first sight; the accused has its own `dispute_response_blocks` from then, and an entry of its own at any time before the confiscation clears it |
 | 48 | An answer to a spend challenge that comes after the confiscation | A signer is excused if its own ledger holds a `QuorumChallenge` of that spend, cosigned at height H, and the confiscation confirmed at or after H + w; whoever cosigns a `QuorumChallenge` publishes it. With it, 45's window starts at the judge's own cosigned record |
+| 48, reopened the same day | The excuse as ruled also excuses signers who ignored an answer that came in time: nothing dates an answer. Held back, not built | Proposed (c′): answers are recorded on the answerer's own ledger too, and an answer record dated at or before H + w defeats the excuse; whoever cosigns it publishes the answer. Waits for the owner |
 | 50 | Who signs a confiscation | Any member that entered, armed or not; nobody before the arm window has closed (`sign-after-window`) |
 
 ## The table as it was put (28, 46 and 49 still wait)
