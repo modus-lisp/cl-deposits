@@ -66,6 +66,26 @@
              (let ((u (ignore-errors (w:event->update e))))
                (when u (let ((id (u:bytes->hex (up:update-ledger-id u)))) (when (uiop:string-prefix-p short id) (return id))))))))
 
+(defvar *began* (get-internal-real-time))
+(defun said (fmt &rest args)
+  "MEMBER: how long since the start, and the heap after a collection."
+  (sb-ext:gc :full t)
+  (format t "~&MEMBER ~,1f s, heap ~,1f GB: ~?~%" (/ (- (get-internal-real-time) *began*) internal-time-units-per-second)
+          (/ (sb-kernel:dynamic-usage) 1d9) fmt args)
+  (finish-output))
+
+(defun as-member (node id dir)
+  "MEMBER=1: NODE follows ID, keeps it in DIR, and holds it as a restarted member does: from its file."
+  (setf (nd::node-data-dir node) dir)
+  (said "following ~a" (subseq id 0 16))
+  (let ((rec (nd:follow-ledger node id)))
+    (nd::save-record node rec)
+    (said "it holds ~a updates" (1+ (lg:ledger-sequence (nd:record-ledger rec))))
+    (remhash id (nd::node-ledgers node))
+    (let ((again (nd::load-record node (merge-pathnames (nd::record-file-name rec) dir))))
+      (setf (gethash id (nd::node-ledgers node)) again)
+      (said "and from its file again, ~a of them in memory" (length (nd::record-hot again))))))
+
 (let* ((relay (uiop:ensure-directory-pathname (uiop:getenv "RELAY"))) (tip (recorded-chain (uiop:getenv "TXS")))
        (only (let ((o (uiop:getenv "ONLY"))) (and o (plusp (length o)) (uiop:split-string o :separator ","))))
        (part (let ((p (uiop:getenv "PART"))) (if p (mapcar #'parse-integer (uiop:split-string p :separator "/")) '(0 1))))
@@ -81,6 +101,8 @@
                       (spends (sort (remove-duplicates (loop for v in vaults for s = (gethash v *spent*) when s collect s) :test #'eq)
                                     (lambda (a b) (or (< (cdr a) (cdr b)) (and (= (cdr a) (cdr b)) (string< (u:bytes->hex (reverse (btx:tx-txid (car a)))) (u:bytes->hex (reverse (btx:tx-txid (car b)))))))))))
                  (incf n)
+                 (when (uiop:getenv "MEMBER")
+                   (as-member node id (uiop:ensure-directory-pathname (format nil "~a/member-~a/" (uiop:getenv "TMPDIR") (subseq id 0 16)))))
                  (change-class (nd::node-bus node) 'page-bus)
                  (loop for (tx . h) in spends
                        do (flet ((verdict ()
@@ -95,6 +117,10 @@
                                        (clrhash nd::*rebuilt-misses*)
                                        (setf said (verdict)))
                               (incf judged) (when (string= said "excused") (incf excused))
-                              (format t "~&SPEND ~a ~a at ~a: ~a~%" (subseq id 0 16) (u:bytes->hex (reverse (btx:tx-txid tx))) h said))
-                            (finish-output)))))))
+                              (format t "~&SPEND ~a ~a at ~a: ~a~%" (subseq id 0 16) (u:bytes->hex (reverse (btx:tx-txid tx))) h said)
+                              (when (uiop:getenv "MEMBER") (said "judged")))
+                            (finish-output)))
+                 (when (uiop:getenv "MEMBER")
+                   (said "what a builder makes of the dispute, and a voter checks: ~a"
+                         (handler-case (length (nth-value 1 (nd::dispute-to-confiscate node id))) (error (e) (princ-to-string e))))))))))
   (format t "~&~a disputed ledgers, ~a spends of their vaults, ~a confiscations excused~%" n judged excused))
