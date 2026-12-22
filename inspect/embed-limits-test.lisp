@@ -336,6 +336,10 @@
       (check "an operator does not seat a member declaring 289" (search "ServiceTermsCap" (or (nd::strict-member-refusal (funcall qam 289)) "")))
       (check "nor does a member cosign it" (search "ServiceTermsCap" (or (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 289)) "")))
       (check "288 is seated" (null (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 288))))
+      (check "36 is seated" (null (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 36))))
+      (check "35 is not: under the floor, at operator and member" (and (search "ServiceTermsCap" (or (nd::strict-member-refusal (funcall qam 35)) ""))
+                                                                        (search "ServiceTermsCap" (or (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 35)) ""))))
+      (check "nor 1" (nd::service-terms-refusal (nd:record-ledger la) (funcall qam 1)))
       (check "a real QuorumAddMember of 4294967295 is refused at append"
              (search "ServiceTermsCap" (handler-case (progn (nd:append-operation a la (funcall qam 4294967295)) "") (error (e) (princ-to-string e)))))
       ;; a member already seated with more (before the cap) counts as the cap in the embed check

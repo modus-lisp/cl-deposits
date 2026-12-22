@@ -4794,9 +4794,14 @@
    and the most an embed check counts.  One member declaring more made every request lapse inside the response window
    (review of 2026-12-22), and the same u32 is every window its accused is given.")
 
+(defparameter +service-response-floor+ 36
+  "DEP-05 (member policy): the least service_response_blocks a member consents to seat, or an operator stages: six hours.
+   The same value is the time an honest operator has to credit, serve and answer, and a member declares it, its accuser
+   among them; at 0 or 1 a relay's delay convicts an honest operator.")
+
 (defun service-terms-cap-refusal (declared)
-  "The first of DECLARED (integers or NIL) past the cap, or NIL (vector embed_policy.json, service_terms)."
-  (find-if (lambda (v) (and v (> v +service-response-cap+))) declared))
+  "The first of DECLARED (integers or NIL) past the cap or under the floor, or NIL (vector embed_policy.json, service_terms)."
+  (find-if (lambda (v) (and v (not (<= +service-response-floor+ v +service-response-cap+)))) declared))
 
 (defun service-terms-refusal (ledger op)
   "NIL, or why we do not cosign OP: it would seat a member whose service_response_blocks are past the cap (a
@@ -4811,7 +4816,7 @@
                                        for m = (or (find k (lg:ledger-next-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
                                                    (find k (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp))
                                        collect (and m (lg::member-service-response-blocks m))))))))))
-    (when v (format nil "ServiceTermsCap: service_response_blocks ~a is past ~a" v +service-response-cap+))))
+    (when v (format nil "ServiceTermsCap: service_response_blocks ~a is outside ~a..~a" v +service-response-floor+ +service-response-cap+))))
 
 (defun check-promised-descriptor (rec descriptor)
   "Fail unless the deposit of DESCRIPTOR is open on REC, or can be.  An offer is a debt from the moment a
