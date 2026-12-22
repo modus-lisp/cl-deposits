@@ -5,13 +5,15 @@
 (in-package #:cl-deposits.test)
 (setf nd::*drive-dispute-on-enter* nil)
 
-(defun sw-world (name)
-  "Three members of A's ledger, of which only the first (the accomplice) holds a coin to pledge."
+(defun sw-world (name &key fund-all)
+  "Three members of A's ledger, of which only the first (the accomplice) holds a coin to pledge (all of
+   them, with FUND-ALL)."
   (let* ((w (make-world :name name :bus (bus:make-mock-bus)))
          (nodes (loop for i to 3 collect (w-node w (gen-priv w i)))) (a (first nodes)) (ms (rest nodes)))
     (setf (w-nodes w) nodes *height* 1000)
     (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
-    (let ((m (first ms))) (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+    (dolist (m (if fund-all ms (list (first ms))))
+      (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
     (let ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves *res* :collateral *col*)))
       (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
       (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 1000))
@@ -76,3 +78,34 @@
         (check "and an honest member says why" (search "arm window closes" (sw-said (first hon))) (sw-said (first hon)))
         (setf *height* own)
         (check "after our own window, it is" (sw-propose w acc hon) (mapcar #'sw-said hon))))))
+
+(with-gate ("sign-after-window: an honest proposer waits for the window as its voters count it, from its own entry")
+  ;; Its voters refuse before their own entry's window has passed; a proposer that counted only from the
+  ;; entries (a backdated one among them) proposed early and was refused (deposits-rust's waited two
+  ;; minutes to ask again: three acquisition tests, batch 4, 2026-12-22).
+  (multiple-value-bind (w a ms) (sw-world (format nil "sw-prop-~a" *acq-run*) :fund-all t)
+    (let* ((acc (first ms)) (hon (rest ms)) (p (first hon)) (id (w-id w)))
+      (let ((back (- *height* 5)) (fn (nd::node-height-fn acc)))
+        (setf *height* (+ *height* 5) (nd::node-height-fn acc) (lambda () back))
+        (unwind-protect (progn (nd:equivocate a (base a w)) (sw-drive ms))
+          (setf (nd::node-height-fn acc) fn)))
+      (mine w 1) (sw-drive hon)
+      (let* ((closes (nd:dispute-arm-closes p (nd:find-record p id)))
+             (own (+ (up:update-block-height (nd::dispute-enter-of p id (nd:find-fork p id (nd:node-pubkey p))))
+                     (nd::arm-window-of (lg:ledger-quorum-members (nd::record-ledger (base p w)))))))
+        (check "every member armed" (every (lambda (m) (nd::fork-op (nd:find-fork m id (nd:node-pubkey m)) :dispute-armed)) ms))
+        (check (format nil "the entries close the window at ~a, the proposer's own entry at ~a" closes own)
+               (>= (- own 3) (+ closes nd::*proposer-grace-blocks*)))
+        (dolist (before '(3 1))
+          (setf *height* (- own before) (nd::node-log p) '())
+          (clrhash (nd::node-dispute-notes p))
+          (ignore-errors (nd:drive-disputes p))
+          (check (format nil "~a block~:p before its own window closes, it does not propose" before before)
+                 (not (last-log p "proposed confiscation")) (last-log p "dispute")))
+        ;; (a proposer not first among the armers leaves the first the grace blocks to go first)
+        (setf *height* (+ own nd::*proposer-grace-blocks*) (nd::node-log p) '())
+        (clrhash (nd::node-dispute-notes p))
+        (ignore-errors (nd:drive-disputes p))
+        (check "past the close (and the first armer's grace) it proposes, and its voters sign"
+               (and (last-log p "proposed confiscation") (some (lambda (m) (last-log m "signed confiscation")) (remove p ms)))
+               (list (last-log p "dispute") (mapcar #'sw-said (remove p ms))))))))
