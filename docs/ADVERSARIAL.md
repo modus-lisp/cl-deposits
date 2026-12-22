@@ -1391,6 +1391,15 @@ deposit descriptor at its open in both, and none is recorded (every recorded des
 ledger records gives no verdict where the evaluation reaches it (state-descriptors); none is recorded either.
 `pk(v6-1234)` authorized nothing in either program before these rules too.
 
+**Uncompressed keys in the evaluators** (the reviewer, 2026-12-22; fixed on `count-bounds`): the reference's
+term parser read a 130-hex word as a key (`bitcoin::PublicKey::from_str`), cl as a name, so `pk(04…)` with its
+signature, `multi(1,[04…])` and `or(pk(04…),true)` held there and nowhere here. Validity refuses such a word in
+both, and now at the lock too, so it could reach money only through a completion script recorded before; the
+scan of every recorded descriptor and script (regtest, signet and its seven archives) finds only 66-hex keys and
+64-hex digests, so none did. Fixed in rust-miniscript f95f894 (a 130-hex word is no key literal; pinned): 7 cases
+in witness_binding.json, old Rust differs on all 7. The reviewer's 257 validity cases, which both programs judged
+alike, are in descriptor_validity.json (367), so that agreement is held by the vector.
+
 **Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
 `receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
 a `receive_witness` of its descriptor. deposits-rust's handlers checked one; cl's checked none, and cl's
