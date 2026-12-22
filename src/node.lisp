@@ -5166,7 +5166,8 @@
                                             :fees (op:make-fees :annualized-msats (or (w:jget params "annualized_msats") 0)
                                                                 :annualized-bps (or (w:jget params "annualized_bps") 0)
                                                                 :frequency-blocks (or (w:jget params "frequency_blocks") 2016))
-                                            :receive-requires-sig nil))
+                                            ;; the owner's choice (DEP-08), which was dropped here
+                                            :receive-requires-sig (eq (w:jget params "receive_requires_sig") t)))
            (respond node event t :result (w:json-object "deposit_id" (bytes->hex id)))))
         ((string= action "balance_query")
          (let ((d (lg:find-deposit (record-ledger rec) (deposit-id-param params))))
@@ -5182,6 +5183,7 @@
                 (src (lg:find-deposit (record-ledger rec) (op:field o :source-deposit-id))))
            (unless (eq (op:operation-type o) :transfer-lock) (fail "not a TransferLock"))
            (unless (authorized-p node rec o src (op:field o :witness)) (fail "witness does not authorize this operation"))
+           (check-receive node rec (op:field o :destination-deposit-id) params :transfer-id (op:field o :transfer-id))
            (unless (check-nonce node rec o) (append-operation node rec o))
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((member action '("exit_request" "exit_cancel") :test #'string=)
@@ -5210,6 +5212,7 @@
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
          (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required"))))
+           (check-receive node rec (op:deposit-id descriptor) params)
            (respond node event t :result (make-offer node rec descriptor
                                                      (or (w:jget params "max_sats") (fail "max_sats required"))
                                                      (or (w:jget params "min_sats") 1) (or (w:jget params "blocks_valid") 144)
@@ -5514,6 +5517,21 @@
 (defun tip-content-hash (rec)
   (if (tip rec) (up:content-hash (tip rec)) (make-array 32 :element-type '(unsigned-byte 8))))
 
+(defun check-receive (node rec deposit-id params &key transfer-id)
+  "DEP-08 §Receive authorization: a deposit that asked for it takes no offer, invoice or incoming transfer
+   without a receive_witness of its descriptor (CF:RECEIVE-REFUSAL), judged at our tip."
+  (let ((d (ignore-errors (lg:find-deposit (record-ledger rec) deposit-id))))
+    (when (and d (lg::deposit-receive-requires-sig d))
+      (let ((why (cf:receive-refusal d (w:jget params "receive_witness") (height node) :transfer-id transfer-id)))
+        (when why (fail "~a" why))))))
+
+(defun receive-witness (deposit-id priv &key transfer-id (nonce 1) (expiry #xffffffff))
+  "What a wallet sends as receive_witness: PRIV's signature of the receive of DEPOSIT-ID (DEP-08)."
+  (let ((pre (d17:operation-preimage (d17::pad-deposit-id deposit-id) "receive"
+                                     (and transfer-id `(("transfer_id" . (:bytes ,transfer-id)))) nonce expiry)))
+    (w:json-object "nonce" nonce "expiry" expiry
+                   "signatures" (w:json-object (bytes->hex (up:compressed-pubkey priv)) (bytes->hex (first (d17::%sign-preimage priv pre)))))))
+
 (defun deposit-id-param (params)
   "Wallets name a deposit by id or by descriptor (the reference wallet sends the descriptor)."
   (cond ((w:jget params "deposit_id") (hex->bytes (w:jget params "deposit_id")))
@@ -5528,6 +5546,7 @@
          (ledger (record-ledger rec))
          (by-owner (requester-owns-p event (lg:deposit-descriptor (lg:find-deposit ledger deposit-id)))))
     (unless (and (integerp amount) (plusp amount)) (fail "amount_msats must be a positive number"))
+    (check-receive node rec deposit-id params)
     (check-promise-room node rec deposit-id amount "invoice" :owner by-owner)
     (multiple-value-bind (bolt11 hash) (ln:ln-make-invoice (node-ln node) amount (w:jget params "description"))
       (setf (gethash hash (node-invoices node))
@@ -7356,8 +7375,9 @@
     (unless ok (fail "balance_query: ~a" err))
     (values (w:jget res "balance_msats") (w:jget res "locked_msats"))))
 
-(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
-  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
+(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0) receive-key)
+  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage).
+   RECEIVE-KEY: the destination owner's key, to sign the receive of this transfer (DEP-08)."
   (let* ((preimage (or preimage (random-aux)))
          (transfer-nonce (random-aux))
          (transfer-id (sha256 (cat transfer-nonce from to)))
@@ -7366,7 +7386,8 @@
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (wallet-send-lock wal ledger-id-hex o)
+    (wallet-send-lock wal ledger-id-hex o
+                      :receive-witness (and receive-key (receive-witness to receive-key :transfer-id transfer-id :expiry (+ height 144))))
     (values transfer-id preimage)))
 
 (defun address->spk (address)
@@ -7580,13 +7601,15 @@
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
     o))
 
-(defun wallet-send-lock (wal ledger-id-hex o)
+(defun wallet-send-lock (wal ledger-id-hex o &key receive-witness)
   "Send the signed TransferLock O; its transfer id, or an error if it was refused or not answered.
    Both shapes: our operator takes the encoded operation; the reference operator wants the fields
-   (and a 64-byte \"signature\" for the witness)."
+   (and a 64-byte \"signature\" for the witness).  RECEIVE-WITNESS: the destination's, when it asks
+   for one (DEP-08)."
   (multiple-value-bind (ok res err)
       (wallet-request wal ledger-id-hex "transfer_lock"
-                      (w:json-object "operation" (base64-encode (op:encode-operation o))
+                      (w:json-object "receive_witness" receive-witness
+                                     "operation" (base64-encode (op:encode-operation o))
                                      "transfer_nonce" (bytes->hex (getf o :transfer-nonce))
                                      "source_deposit_id" (bytes->hex (getf o :source-deposit-id))
                                      "destination_deposit_id" (bytes->hex (getf o :destination-deposit-id))

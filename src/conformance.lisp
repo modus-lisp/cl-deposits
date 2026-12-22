@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:unjudged-p #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
@@ -285,3 +285,48 @@
   "The DEP-17 operation sighash O's depositor signs, or NIL for operations no depositor signs."
   (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
     (when id (d17:operation-sighash (d17:operation-preimage id type args nonce expiry)))))
+
+
+;;; DEP-08 §Receive authorization: a deposit opened with receive_requires_sig takes no new offer, invoice or
+;;; incoming transfer without a witness of its descriptor.  An operator's rule: no member sees the witness, and
+;;; no judge convicts on it.  As deposits-rust has it (Dep16Authorizer::authorize_receive), pinned by
+;;; inspect/vectors/receive_witness.json.
+
+(defun strict-hex (text n)
+  "TEXT as N bytes of hex, either case, or NIL."
+  (and (stringp text) (= (length text) (* 2 n)) (every (function d16::hex-char-p) text) (hex->bytes text)))
+
+(defun receive-refusal (d witness height &key transfer-id)
+  "NIL when WITNESS, the parsed receive_witness {nonce, expiry, signatures: {key hex: signature hex}}, lets
+   deposit D receive at HEIGHT (an offer or invoice; with TRANSFER-ID, that incoming transfer), else why not.
+   It signs the DEP-17 operation `receive` of D's id, zero-padded, with the argument transfer_id when there is
+   one, and its nonce and expiry; it is judged under D's descriptor, which reads D as it stands at HEIGHT."
+  (let ((nonce (and (hash-table-p witness) (gethash "nonce" witness)))
+        (expiry (and (hash-table-p witness) (gethash "expiry" witness)))
+        (sigs (and (hash-table-p witness) (gethash "signatures" witness))))
+    (cond ((member witness (quote (nil null))) "the deposit requires a receive_witness")
+          ((not (and (typep nonce '(integer 0 18446744073709551615)) (typep expiry '(integer 0 4294967295))
+                     (hash-table-p sigs) (loop for v being the hash-values of sigs always (stringp v))))
+           "the receive_witness has not the shape {nonce, expiry, signatures}")
+          ((< expiry height) (format nil "the receive_witness expired (expiry ~a < tip ~a)" expiry height))
+          (t
+           ;; Keyed by key; of two texts for one key (in two cases) the later in byte order stands, as in the
+           ;; reference's map.
+           (let ((keyed '()))
+             (dolist (k (sort (loop for k being the hash-keys of sigs collect k) #'string<))
+               (let ((key (strict-hex k 33)) (sig (strict-hex (gethash k sigs) 64)))
+                 (unless (and key sig (ignore-errors (d17::parse-pubkey key) t))
+                   (return-from receive-refusal "the receive_witness names no key, or no signature, it could"))
+                 (setf keyed (cons (cons key sig) (remove key keyed :key #'car :test #'equalp)))))
+             (multiple-value-bind (ok unread)
+                 (handler-case
+                     (d16:evaluate (d16:parse-descriptor (lg:deposit-descriptor d))
+                                   (d16:make-operation :deposit-id (d17::pad-deposit-id (lg:deposit-id d)) :op-type "receive"
+                                                       :args (and transfer-id `(("transfer_id" . (:bytes ,transfer-id))))
+                                                       :nonce nonce :expiry expiry)
+                                   (snapshot d height) (d16:make-witness :signatures keyed))
+                   (d16:eval-error () nil)
+                   (d16:unread-reading (c) (values nil (d16:unread-what c)))
+                   (error () nil))
+               (cond (unread (format nil "the descriptor reads ~a, which no ledger records" unread))
+                     ((not ok) "the receive_witness does not satisfy the deposit's descriptor"))))))))
