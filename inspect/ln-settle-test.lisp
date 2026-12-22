@@ -22,7 +22,7 @@
            (pay-anew (bolt11 hash amount)
              (let ((o (list :type :invoice-lock :deposit-id dep :amount amount :payment-id hash :sequence-number 0
                             :nonce (incf (nd::wallet-nonce w)) :expiry (+ tip 144) :fee 0 :witness '())))
-               (setf (getf o :witness) (cl-deposits.dep17:sign-operation o (nd::wallet-priv w)))
+               (setf (getf o :witness) (cl-deposits.dep17:sign-operation o (nd::wallet-signer w id dep)))   ; the deposit's own key
                (multiple-value-bind (ok res err)
                    (nd:wallet-request w id "pay_invoice"
                                       (cl-deposits.wire:json-object "deposit_id" (u:bytes->hex dep) "invoice" bolt11 "payment_hash" (u:bytes->hex hash) "amount_msats" amount

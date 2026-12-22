@@ -36,7 +36,7 @@
            #:open-ledger #:append-operation #:add-member #:trim-staged #:prepare-quorum #:begin-quorum #:credit-onchain
            #:node-chain-fn #:node-pledge-fn #:lottery-armers #:split-armers #:eligibility-floor-sats #:node-min-confs #:node-data-dir #:record-pinned #:height #:tip
            #:node-error #:request #:wallet #:make-wallet #:wallet-pubkey #:wallet-shared-key-warning #:wallet-signer #:wallet-request
-           #:wallet-open-deposit #:wallet-prove-payment #:payments-in #:wallet-balance #:wallet-transfer #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
+           #:wallet-open-deposit #:wallet-prove-payment #:payments-in #:wallet-balance #:wallet-transfer #:wallet-action-deposit #:wallet-transfer-secret #:payment-secret #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
            #:wallet-make-invoice #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
            #:rotate-vault #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
@@ -7196,6 +7196,17 @@
       (format nil "this deposit has the key file's bare key.  Whatever it signs on one ledger is valid on every other where that key has a deposit, and anybody can take it there: ~:[the relays asked show no other~;it is on ~:*~{~a~^, ~} too~].  Move it to a deposit opened now, which has a key of its own"
               others))))
 
+(defun wallet-action-deposit (wal ledger-id-hex action args)
+  "The deposit of ours that the command ACTION, with ARGS as its command line has them, signs for or is paid into, or
+   NIL: whoever uses one of the bare key is warned (WALLET-SHARED-KEY-WARNING)."
+  (flet ((hx (x) (and (stringp x) (ignore-errors (hex->bytes x)))))
+    (cond ((member action '("transfer" "pay" "exit" "exit-cancel" "migrate" "invoice") :test #'string=) (hx (first args)))
+          ((string= action "offer") (hx (third args)))
+          ;; what it completes pays a deposit of ours
+          ((string= action "complete")
+           (let ((l (wallet-ledger wal ledger-id-hex)) (tid (hx (first args))))
+             (and l tid (getf (gethash tid (lg:ledger-pending-transfers l)) :destination)))))))
+
 (defun wallet-height (wal ledger-id-hex given)
   "The height to sign at, and the last block the operation may be taken at (as the reference's clock).  The verified
    chain's newest update is a floor: its quorum signed it near the tip.  Above it GIVEN, if the caller gives one, else
@@ -7445,6 +7456,27 @@
       (gossamer:free key))
     (ash (be->int (subseq mac 0 8)) -1)))
 
+(defun payment-secret (priv network ledger-id to amount-msats &optional (n 0))
+  "The secret of the Nth further payment (0: the first) of AMOUNT-MSATS to the deposit TO that the wallet makes up
+   itself, from the paying deposit's key PRIV: the same for the same payment, list or no list, so that the same command
+   run again is that payment and not a second one.  The payee learns the secrets it was paid with, and nothing of
+   another's: that takes the key.  The same in both wallets (inspect/vectors/wallet_secret.json)."
+  (let ((key (w:even-y-privkey priv)) (mac (make-array 32 :element-type '(unsigned-byte 8))))
+    (unwind-protect
+         (natrium:hmac-sha256-into key (list (ascii->bytes "deposits/wallet-secret/v1")
+                                             (ascii->bytes (if (string= network "mainnet") "bitcoin" network)) (octets 0)
+                                             ledger-id to (int->be amount-msats 8) (int->be n 4))
+                                   mac)
+      (gossamer:free key))
+    mac))
+
+(defparameter *max-lock-blocks* 288
+  "The longest a lock of ours holds the money, in blocks (about two days), unless the caller allows more.")
+
+(defun lock-blocks-allowed (blocks max-blocks)
+  (when (> blocks (or max-blocks *max-lock-blocks*))
+    (fail "nothing was locked: the funds could be held for ~d blocks and the most allowed is ~d" blocks (or max-blocks *max-lock-blocks*))))
+
 (defun lock-pays (o)
   "What the operation O pays, as its nonce has it."
   (if (eq (op:operation-type o) :exit-request)
@@ -7660,22 +7692,28 @@
   "A lock of ours that got no answer.  Its secret has gone to nobody, so it pays nobody."
   (format nil "It pays nobody: the secret was not given.  But the ledger may hold the ~d msats until block ~d" amount-msats timeout))
 
-(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
-  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage).
-   With PREIMAGE given, a transfer behind it is signed once (LOCK-ONCE)."
+(defun wallet-transfer-secret (wal ledger-id-hex from to amount-msats &optional (n 0))
+  "The secret of the Nth further payment of AMOUNT-MSATS from deposit FROM to deposit TO (PAYMENT-SECRET): a command
+   that pays with it is the same payment when it is run again.  N is the user's, not the list's: the same without it."
+  (payment-secret (wallet-signer wal ledger-id-hex from) (wallet-network wal) (hex->bytes ledger-id-hex) to amount-msats n))
+
+(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0) max-blocks)
+  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE), at random if not given.  Returns (values
+   transfer-id preimage).  A transfer behind a hash is signed once (LOCK-ONCE): with the secret of the payment
+   (WALLET-TRANSFER-SECRET) the same call again is the same payment.  The lock holds the money for TIMEOUT-BLOCKS, at
+   most MAX-BLOCKS (*MAX-LOCK-BLOCKS*)."
+  (lock-blocks-allowed timeout-blocks max-blocks)
   (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
-    (let* ((given preimage) (preimage (or preimage (random-aux)))
+    (let* ((preimage (or preimage (random-aux)))
            (transfer-nonce (random-aux))
            (transfer-id (sha256 (cat transfer-nonce from to)))
            (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
                     :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
                     :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                     :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
-      (if given
-          (multiple-value-bind (once why) (lock-once wal ledger-id-hex o)
-            (unless once (fail "transfer_lock: ledger ~a is UNVERIFIED (~a): not sent" (subseq ledger-id-hex 0 16) why))
-            (setf o once transfer-nonce (op:field o :transfer-nonce) transfer-id (op:field o :transfer-id) fee (op:field o :fee)))
-          (setf (getf o :witness) (d17:sign-operation o (wallet-signer wal ledger-id-hex from))))
+      (multiple-value-bind (once why) (lock-once wal ledger-id-hex o)
+        (unless once (fail "transfer_lock: ledger ~a is UNVERIFIED (~a): not sent" (subseq ledger-id-hex 0 16) why))
+        (setf o once transfer-nonce (op:field o :transfer-nonce) transfer-id (op:field o :transfer-id) fee (op:field o :fee)))
       (wallet-send-lock wal ledger-id-hex o (lock-unanswered (+ amount-msats fee) (getf o :timeout-height)))
       (values transfer-id preimage))))
 
@@ -7941,9 +7979,10 @@
     (unless ok (wallet-failed "transfer_lock" err heard unanswered))
     (getf o :transfer-id)))
 
-(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point)
+(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point max-blocks)
   "A TransferLock behind an externally chosen sha256 HASH, or a POINT (33 bytes)
-   for a PTLC leg; one for each (LOCK-ONCE).  Returns the transfer id."
+   for a PTLC leg; one for each (LOCK-ONCE).  Returns the transfer id.  At most MAX-BLOCKS (*MAX-LOCK-BLOCKS*)."
+  (lock-blocks-allowed timeout-blocks max-blocks)
   (multiple-value-bind (height expiry) (wallet-height wal ledger-id-hex height)
     (let* ((transfer-nonce (random-aux))
            (transfer-id (sha256 (cat transfer-nonce from to)))

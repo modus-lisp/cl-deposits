@@ -12,7 +12,7 @@ load () { XDG_CACHE_HOME="$T/$2" CL_SOURCE_REGISTRY="(:source-registry (:tree \"
 bad=0; pids=(); sbcls=("$SBCL")
 [ -x "$(command -v "$NODES")" ] && [ "$("$NODES" --version)" != "$("$SBCL" --version)" ] && sbcls+=("$NODES")
 for i in "${!sbcls[@]}"; do CLD_STRICT=1 load "${sbcls[$i]}" "c$i" "$ROOT" >"$T/out$i" & pids+=($!); done
-for i in "${!sbcls[@]}"; do wait "${pids[$i]}" && echo "$("${sbcls[$i]}" --version): clean" || { bad=1; echo "$("${sbcls[$i]}" --version):"; tail -40 "$T/out$i"; }; done
+for i in "${!sbcls[@]}"; do wait "${pids[$i]}" && echo "$("${sbcls[$i]}" --version): clean" || { bad=1; echo "$("${sbcls[$i]}" --version):"; grep -m 3 -B 3 -A 12 -i "error\|exhausted\|debugger" "$T/out$i"; echo "  ..."; tail -40 "$T/out$i"; }; done
 [ $bad = 0 ] || exit 1
 # The same tree with a call to what no library has, on the cache of the good build.
 mkdir "$T/tree" && cp -r bin src cl-deposits.asd "$T/tree/" && ln -s "$ROOT/deps" "$T/tree/deps"

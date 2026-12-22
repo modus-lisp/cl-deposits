@@ -106,6 +106,17 @@
     (check-equal "a payment hash's" (cl-deposits.node::lock-pays (list :type :invoice-lock :payment-id (hx (format nil "~{~a~}" (loop repeat 32 collect "c7")))))
                  (gethash "pays" (aref (gethash "cases" v) 0)))))
 
+;;; inspect/vectors/wallet_secret.json: the secret of a payment a wallet makes up itself.  Shared with deposits-rust and the spec.
+(with-gate ("a payment's own secret against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "wallet_secret.json")))))
+    (check "the vector has cases" (>= (length (gethash "cases" v)) 8))
+    (loop for c across (gethash "cases" v)
+          for key = (gossamer:pooled-copy (hx (gethash "key" c)))
+          for secret = (cl-deposits.node:payment-secret key (gethash "network" c) (hx (gethash "ledger_id" c)) (hx (gethash "to" c)) (gethash "msats" c) (gethash "n" c))
+          do (check-equal (gethash "name" c) (list (cl-deposits.util:bytes->hex secret) (cl-deposits.util:bytes->hex (cl-deposits.util:sha256 secret)))
+                          (list (gethash "secret" c) (gethash "hash" c)))
+             (gossamer:free key))))
+
 ;;; inspect/vectors/nonce_window.json: DEP-17 §nonce and expiry through the fold -- replay and expiry
 ;;; verdicts, and the entries a deposit keeps once expired ones are dropped.  Shared with
 ;;; deposits-rust (deposits-protocol/tests/vectors/nonce_window.json) and the spec.

@@ -1,11 +1,14 @@
 ;;;; bin/cl-deposits-wallet.lisp — a one-shot wallet.
 ;;;;   sbcl --script bin/cl-deposits-wallet.lisp KEYFILE LEDGER ACTION ARGS...
-;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] | complete TRANSFER PREIMAGE
+;;;;   actions: pubkey | open | balance DEPOSIT | transfer FROM TO MSAT [HEIGHT] [FEE] [--again] | complete TRANSFER PREIMAGE
 ;;;;            invoice DEPOSIT MSAT [DESCRIPTION] | pay DEPOSIT BOLT11 MSAT [FEE] [HEIGHT]
 ;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT] [--again]
 ;;;;            prove-payment TXID[:VOUT] (EXPLORER-URL | BLOCK HEIGHT SATS)
 ;;;;            exit-cancel DEPOSIT REQUEST [HEIGHT] | migrate DEPOSIT MSAT TO-LEDGER [HEIGHT] [BLOCKS]
-;;;;   --again: one more exit of the same amount to the same address, while the first is open.
+;;;;   --again: one more exit of the same amount to the same address, while the first is open.  For a transfer,
+;;;;   --again [N]: the Nth payment of the same amount to the same deposit after the first (1 if not said).  The same
+;;;;   transfer, with the same N, is the same payment however often it is run: its secret comes from the payment, and
+;;;;   the request signed the first time is sent again.
 ;;;;   HEIGHT 0 or not given: the verified chain's newest block, or the operator's word if that is past it.
 ;;;;   env: CLD_RELAYS, CLD_NETWORK (signet unless set)
 ;;;;        CLD_WHOLE_CHAIN=1  check every update of a ledger from its start, not only those that decide whose it is
@@ -44,7 +47,13 @@
 (let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
        (ledger (second args)) (action (third args))
-       (again (member "--again" args :test #'string=)) (rest (remove "--again" (cdddr args) :test #'string=)))
+       (again (member "--again" args :test #'string=))
+       ;; --again N, for a transfer: which payment of the same it is
+       (nth-again (let ((n (and again (cadr again) (ignore-errors (parse-integer (cadr again)))))) (cond (n (max n 1)) (again 1) (t 0))))
+       (rest (let ((r (cdddr args)))
+               (when (and again (string= action "transfer") (cadr again) (ignore-errors (parse-integer (cadr again))))
+                 (setf r (remove (cadr again) r :test #'string= :count 1 :start (position "--again" r :test #'string=))))
+               (remove "--again" r :test #'string=))))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
@@ -64,8 +73,8 @@
     (handler-case
        (progn
         ;; A deposit of the bare key signs for every ledger where that key has one.
-        (when (member action '("transfer" "pay" "exit" "exit-cancel" "migrate") :test #'string=)
-          (let ((why (cl-deposits.node:wallet-shared-key-warning wal ledger (funcall hx (first rest)))))
+        (let ((deposit (cl-deposits.node:wallet-action-deposit wal ledger action rest)))
+          (let ((why (and deposit (cl-deposits.node:wallet-shared-key-warning wal ledger deposit))))
             (when why (format t "~s~%" (list :warning why)))))
         (cond
           ((string= action "pubkey") (format t "~s~%" (append (list :pubkey (funcall hex (cl-deposits.node:wallet-pubkey wal)))
@@ -80,9 +89,11 @@
                                       (unless (cl-deposits.node:wallet-ledger wal ledger) (list :unverified t))))))
           ((string= action "transfer")
            (multiple-value-bind (tid pre)
-               (cl-deposits.node:wallet-transfer wal ledger (funcall hx (first rest)) (funcall hx (second rest))
-                                                 (parse-integer (third rest)) :height (parse-integer (or (fourth rest) "0"))
-                                                 :fee (parse-integer (or (fifth rest) "0")))
+               (let ((from (funcall hx (first rest))) (to (funcall hx (second rest))) (amount (parse-integer (third rest))))
+                 (cl-deposits.node:wallet-transfer wal ledger from to amount
+                                                   :height (parse-integer (or (fourth rest) "0")) :fee (parse-integer (or (fifth rest) "0"))
+                                                   ;; the same command again is this payment; --again, another
+                                                   :preimage (cl-deposits.node:wallet-transfer-secret wal ledger from to amount nth-again)))
              (format t "~s~%" (list :transfer (funcall hex tid) :preimage (funcall hex pre)))))
           ((string= action "invoice")
            (multiple-value-bind (bolt11 hash res)
