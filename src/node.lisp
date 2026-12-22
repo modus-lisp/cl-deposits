@@ -6628,7 +6628,7 @@
               ((let ((i (dstep :bump (bump-confiscation node id))))
                  (when i (note-dispute node id "confiscation not in the mempool; rebroadcast rung ~a" i) t)))
               (t
-               (let* ((closes (dstep :arm-closes (dispute-arm-closes node base)))
+               (let* ((closes (dstep :arm-closes (max (dispute-arm-closes node base) (arm-window-closes-for-us node id))))
                       (armers (sort (mapcar #'first (armers-of node id)) #'bytes<))
                       (q (dispute-lottery-n base (dispute-last-valid-seq node id))) (k (length armers)))
                  (cond ((< k 1) (note-dispute node id "armed; waiting for an armer"))
@@ -11215,13 +11215,18 @@
    accomplice alone).  We count the window from the entries we hold (DISPUTE-ARM-CLOSES), and never close
    it before our own entry's window has passed: an entry's signer chooses its date, so a colluder's
    backdated one would close it early, and an entry we have not read only makes it close later."
-  (let* ((base (find-record node id-hex)) (fork (find-fork node id-hex (node-pubkey node)))
-         (own (and fork (dispute-enter-of node id-hex fork)))
-         (closes (max (or (and base (dispute-arm-closes node base)) 0)
-                      (if own (+ (up:update-block-height own) (arm-window-of (lg:ledger-quorum-members (record-ledger base)))) 0)))
-         (tip (height node)))
+  (let ((closes (arm-window-closes-for-us node id-hex)) (tip (height node)))
     (when (< (+ tip *voter-window-slack*) closes)
       (format nil "not yet: the arm window closes at ~a, we are at ~a" closes tip))))
+
+(defun arm-window-closes-for-us (node id-hex)
+  "When the arm window closes as we count it (ARM-WINDOW-OPEN): from the entries we hold, and never before
+   our own entry's window has passed.  The proposer waits for it too, or its voters, which count the same,
+   refuse it (deposits-rust's proposer then waits two minutes to propose again)."
+  (let* ((base (find-record node id-hex)) (fork (find-fork node id-hex (node-pubkey node)))
+         (own (and fork (dispute-enter-of node id-hex fork))))
+    (max (or (and base (dispute-arm-closes node base)) 0)
+         (if (and own base) (+ (up:update-block-height own) (arm-window-of (lg:ledger-quorum-members (record-ledger base)))) 0))))
 
 (defun handle-confiscation-sign (node event params)
   "A recovery-quorum member: rebuild the confiscation from public state and sign
