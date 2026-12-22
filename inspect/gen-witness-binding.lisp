@@ -6,6 +6,24 @@
        (pt1 (u:bytes->hex (up:public-scalar-point 424242))) (pt2 (u:bytes->hex (up:public-scalar-point 434343)))
        (ph (u:bytes->hex (cl-consensus.wire:hash160 (u:hex->bytes a)))))
   (dep "one key, its signature" (format nil "pk(~a)" a) (list (sig 101)) t)
+  ;; DEP-16 counts (thresh, multi): 0 to 2^32 - 1, any other an evaluation error in both programs.  cl read
+  ;; the integer itself, the reference a machine word (thresh(-1, false) held in cl, multi(2^64, [K]) there).
+  (dolist (k '(-1 4294967296 18446744073709551615 18446744073709551616 18446744073709551617))
+    (dep (format nil "thresh of count ~a" k) (format nil "thresh(~a,true)" k) '() nil)
+    (dep (format nil "thresh of count ~a, all false" k) (format nil "thresh(~a,false)" k) '() nil)
+    (dep (format nil "multi of count ~a, no signature" k) (format nil "multi(~a,[~a])" k a) '() nil)
+    (dep (format nil "multi of count ~a, both signatures" k) (format nil "multi(~a,[~a,~a])" k a b) (list (sig 101) (sig 102)) nil)
+    (rel (format nil "a completion under thresh of count ~a" k) (format nil "thresh(~a,false)" k) '() nil)
+    (rel (format nil "a completion under multi of count ~a" k) (format nil "multi(~a,[~a])" k a) '() nil))
+  (dep "thresh of count 2^32 - 1, one true" "thresh(4294967295,true)" '() nil)
+  (dep "thresh of count 0" "thresh(0,false)" '() t)
+  (dep "multi of count 0" (format nil "multi(0,[~a])" a) '() t)
+  (rel "a completion under thresh of count 0" "thresh(0,false)" '() t)
+  ;; recorded on regtest and signet (410 locks, 2026-10 to 2026-12): a one-byte digest, which validity refuses
+  ;; at the lock now; a completion of one is refused alike by both.
+  (rel "a completion under sha256(00), as recorded, nothing" "sha256(00)" '() nil)
+  (rel "a completion under sha256(00), as recorded, a byte" "sha256(00)" (list (bytes 1 0)) nil)
+  (rel "a completion under sha256(00), as recorded, 32 bytes" "sha256(00)" (list (bytes 32 0)) nil)
   ;; DEP-17 §Operations on a ledger: a DepositKeyRotate is presented as `update`, with sub_op `replace` and
   ;; the new descriptor's text; no operation is presented as DEP-16's `insert`, `replace` or `delete`.
   (flet ((rot (name d ok)

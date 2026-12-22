@@ -197,18 +197,26 @@
 
 (defun num () (let ((n (next))) (unless (integerp n) (fail "expected an integer, found ~s" n)) n))
 
+(defun count-num ()
+  "A count (thresh, multi, price_schema): an integer 0 to 2^32 - 1, any other an evaluation error.  Kept as
+   the integer itself, thresh(-1, false) held here where the reference, reading the count as a machine word,
+   refused it; multi(2^64, [K]) the other way (2026-12-22)."
+  (let ((k (num)))
+    (unless (typep k '(integer 0 4294967295)) (fail "a count is 0 to 2^32 - 1, not ~a" k))
+    k))
+
 (defun parse-obligation-body (name)
   (flet ((v () (parse-vterm)))
     (cond ((string= name "pk") (prog1 (list :pk (v)) (expect :rp)))
           ((string= name "pk_h") (prog1 (list :pk-h (v)) (expect :rp)))
           ((string= name "pk_any") (prog1 (list :pk-any (v)) (expect :rp)))
           ((member name '("multi" "pk_threshold") :test #'string=)
-           (let ((k (num))) (expect :comma) (prog1 (list :multi k (v)) (expect :rp))))
+           (let ((k (count-num))) (expect :comma) (prog1 (list :multi k (v)) (expect :rp))))
           ((string= name "hashlock") (prog1 (list :hashlock (v)) (expect :rp)))
           ((string= name "pointlock") (prog1 (list :pointlock (v)) (expect :rp)))
           ((string= name "attest")
            (let ((key (v))) (expect :comma)
-             (let ((schema (let ((w (word))) (expect :lp) (unless (string= w "price_schema") (fail "unknown schema ~a" w)) (let ((n (num))) (expect :rp) (list :price-within-bps n)))))
+             (let ((schema (let ((w (word))) (expect :lp) (unless (string= w "price_schema") (fail "unknown schema ~a" w)) (let ((n (count-num))) (expect :rp) (list :price-within-bps n)))))
                (expect :rp) (list :attest key schema))))
           (t (fail "unknown obligation ~a" name)))))
 
@@ -222,7 +230,7 @@
           (t (expect :lp)
              (cond ((string= name "and") (list :and (parse-bterm-list)))
                    ((string= name "or") (list :or (parse-bterm-list)))
-                   ((string= name "thresh") (let ((k (num))) (expect :comma) (list :thresh k (parse-bterm-list))))
+                   ((string= name "thresh") (let ((k (count-num))) (expect :comma) (list :thresh k (parse-bterm-list))))
                    ((string= name "not") (let ((b (parse-bterm))) (expect :rp) (list :not b)))
                    ((string= name "if") (let ((c (parse-bterm))) (expect :comma) (let ((th (parse-bterm))) (expect :comma) (let ((el (parse-bterm))) (expect :rp) (list :if c th el)))))
                    ((string= name "match") (parse-match))

@@ -249,9 +249,16 @@
 
 (defun descriptor-refusal (ledger o)
   "NIL, or why a DepositOpen or DepositKeyRotate O may not be cosigned on LEDGER: its descriptor
-   is invalid, or longer than the smallest max_descriptor_bytes a quorum member declared."
+   is invalid, or longer than the smallest max_descriptor_bytes a quorum member declared; or a
+   TransferLock: its completion script is invalid."
   (when (eq (op:operation-type o) :batch)
     (return-from descriptor-refusal (some (lambda (leaf) (descriptor-refusal ledger leaf)) (field o :ops))))
+  (when (eq (op:operation-type o) :transfer-lock)
+    ;; DEP-16 §Descriptor validity holds for every script a ledger carries: a completion script the two
+    ;; programs could judge differently (thresh(-1, false)) must not have money put behind it.
+    (return-from descriptor-refusal
+      (let ((v (d16:descriptor-violation (field o :completion-script))))
+        (when v (format nil "UnparseableDescriptor: the completion script: ~a" v)))))
   (let ((text (case (op:operation-type o)
                 (:deposit-open (field o :descriptor))
                 (:deposit-key-rotate (field o :new-descriptor)))))
