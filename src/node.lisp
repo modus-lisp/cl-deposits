@@ -5857,7 +5857,9 @@
                (return-from embed-refusal "EmbedRequest: request_hash is not the hash of the request's content"))
               ((not (member action +embeddable-actions+ :test #'equal))
                (return-from embed-refusal (format nil "EmbedRequest: ~a is not a depositor's request" action))))
-        (let* ((tl (record-ledger trec))
+        (let* (;; judged on the replica as it stands between two updates: a catch-up (START-SERVING's, on its own
+               ;; thread) folds into it in place, under its apply lock
+               (tl (sb-thread:with-recursive-lock ((record-apply-lock trec)) (lg:copy-ledger (record-ledger trec))))
                (o (handler-case (request-operation (w:parse-json (ev:event-content e)))
                     (error (c) (return-from embed-refusal (format nil "EmbedRequest: ~a" c)))))
                ;; whose request it is: a completion is the payee's, charged to its deposit, which holds the floor
