@@ -448,10 +448,10 @@ operator. Open questions (for the user):
 > **Wrong, corrected 2026-12-17: it is not priced.** The share below was never paid: no confiscation in
 > either implementation carries one, and a spend that does convicts its signers. Withholding costs a place
 > in a draw its author was going to lose. It also gains more than is said here. The claim leaves now cover
-> every subset of those that revealed, and both colluders may choose, so a pair of three wins 11 times in
-> 12, not 5 in 6 (2 in 3 if all reveal); two of five 0.66 (0.40), three of five 0.99 (0.60), three of seven
-> 0.91 (0.43). One member alone gains nothing, in any size. It takes 72 blocks more. (By enumeration of the
-> draw, not run on nodes.) Who wins owes the depositors the same, so this takes the ledger and its
+> every subset of those that revealed, and both colluders may choose, so a pair of three wins about 92%
+> of draws (11 in 12), not 5 in 6 (67%, 2 in 3, if all reveal); two of five 0.66 (0.40), three of five
+> 0.99 (0.60), three of seven 0.91 (0.43). One member alone gains nothing, in any size. It takes 72 blocks
+> more. (Simulated: the draw worked out for every contribution; not run on nodes.) Who wins owes the depositors the same, so this takes the ledger and its
 > collateral from the honest member, not deposits from anybody. DEP-06 §"Withholding a reveal costs
 > nothing".
 
