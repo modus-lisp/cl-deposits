@@ -168,6 +168,7 @@
   (fast-inbox '()) (fast-lock (bt:make-lock "cosign-inbox")) (fast-cv (bt:make-condition-variable)) (fast-worker nil) (fast-busy nil)
   ;; The question lane: what only reads an owned ledger (QUESTION-EVENT-P).  On the main one a balance
   ;; waited behind every cosign round before it, 30 s each when a member is gone.
+  (embed-sources nil)                          ; request hash hex -> source deposit hex of our embeds (EMBED-SOURCES)
   (ask-inbox '()) (ask-lock (bt:make-lock "questions")) (ask-cv (bt:make-condition-variable)) (ask-worker nil)
   (subscription nil)                           ; our bus handler, so STOP-NODE can remove it
   (seen (make-hash-table :test #'equal :synchronized t)) (seen-order '())   ; event ids already handled (relays redeliver)
@@ -5288,7 +5289,10 @@
                (target (hex->bytes (w:jget params "target_ledger_id")))
                (operator (hex->bytes (w:jget params "target_operator"))))
            (unless (= (length h) 32) (fail "request_hash must be 32 bytes"))
-           (append-operation node rec (list :type :delivery-embed :request-hash h :target-ledger-id target :target-operator operator))
+           (multiple-value-bind (why source) (embed-refusal node rec params h target operator)
+             (when why (fail "~a" why))
+             (append-operation node rec (list :type :delivery-embed :request-hash h :target-ledger-id target :target-operator operator))
+             (note-embed-source node h source))
            (respond node event t :result (w:json-object "ledger_id" (record-id-hex rec)
                                                         "event_id" (record-last-event-id rec)
                                                         "sequence" (lg:ledger-sequence (record-ledger rec))
@@ -5297,6 +5301,7 @@
         ((string= action "deposit_open")
          (let* ((descriptor (w:jget params "descriptor"))
                 (id (op:deposit-id descriptor)))
+           (let ((why (deposit-open-refusal node rec))) (when why (fail "~a" why)))
            (unless (d17:descriptor-key descriptor) (d16:parse-descriptor descriptor))   ; must be a descriptor we can evaluate
            (append-operation node rec (list :type :deposit-open :deposit-id id :descriptor descriptor
                                             :fees (op:make-fees :annualized-msats (or (w:jget params "annualized_msats") 0)
@@ -5396,6 +5401,132 @@
     (cond ((stringp stack) (list (hex->bytes stack)))
           ((vectorp stack) (map 'list (lambda (e) (if (stringp e) (hex->bytes e) (coerce (map 'list #'identity e) 'octets))) stack))
           (t '()))))
+
+;;; ---------------------------------------------------------------------------
+;;; What a request anyone may send costs (DEP-12 §What a member embeds, DEP-08 §Opening).  Each one that is
+;;; taken is a cosigned update, and a ledger a judge cannot read to its end protects nobody: one stranger took a
+;;; ledger to sequence 1,982 in minutes with embeds.  Budgets are counted from our own chain, so a restart keeps
+;;; them, and a refusal says from which block there is room.
+
+(defparameter *embed-policy* t "NIL: embed what is asked, as before (tests that need a cheap cosigned update).")
+(defparameter *request-budget-window* 144 "Blocks over which the budgets below are counted.")
+(defparameter *embeds-per-target* 24 "DeliveryEmbeds about one ledger on ours, per window.")
+(defparameter *embeds-per-deposit* 2 "DeliveryEmbeds of one depositor's requests, per window.")
+(defparameter *deposit-opens* (or (ignore-errors (parse-integer (uiop:getenv "CLD_DEPOSIT_OPEN_BUDGET"))) 144)
+  "DepositOpens a request may make on one of our ledgers per window (CLD_DEPOSIT_OPEN_BUDGET; operator's policy).")
+(defparameter +embeddable-actions+ '("transfer_lock" "transfer_complete" "exit_request" "exit_cancel" "pay_invoice")
+  "Requests an operator may be shown to ignore: a depositor's, which only it can serve.")
+
+(defun budget-room (heights limit window tip)
+  "NIL when fewer than LIMIT of HEIGHTS fall in the WINDOW blocks up to TIP; else the first block at which one
+   more fits (vector request_budgets.json)."
+  (let ((in (sort (remove-if-not (lambda (h) (> h (- tip window))) (copy-list heights)) #'<)))
+    (when (>= (length in) limit)
+      (+ (nth (- (length in) limit) in) window))))
+
+(defun embed-sources (node)
+  "Request hash hex -> source deposit hex, for the embeds we made: what a DeliveryEmbed does not say, kept on disk."
+  (or (node-embed-sources node)
+      (setf (node-embed-sources node)
+            (let ((h (make-hash-table :test #'equal :synchronized t))
+                  (f (and (node-data-dir node) (merge-pathnames "embed-sources" (node-data-dir node)))))
+              (when (and f (probe-file f))
+                (with-open-file (in f)
+                  (loop for line = (read-line in nil) while line
+                        for sp = (position #\Space line)
+                        when sp do (setf (gethash (subseq line 0 sp) h) (subseq line (1+ sp))))))
+              h))))
+
+(defun note-embed-source (node hash source)
+  (let ((h (bytes->hex hash)) (f (and (node-data-dir node) (merge-pathnames "embed-sources" (node-data-dir node)))))
+    (setf (gethash h (embed-sources node)) source)
+    (when f
+      (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
+        (format out "~a ~a~%" h source)))))
+
+(defun request-operation (rec action params)
+  "The operation a depositor's request of ACTION asks REC's operator for, as its handler builds it."
+  (cond ((string= action "transfer_lock") (transfer-lock-from-request params))
+        ((member action '("exit_request" "exit_cancel") :test #'string=)
+         (op:decode-operation (base64-decode (or (w:jget params "operation") (fail "operation required")))))
+        ((string= action "transfer_complete")
+         (if (w:jget params "operation")
+             (op:decode-operation (base64-decode (w:jget params "operation")))
+             (list :type :transfer-complete :transfer-id (hex->bytes (w:jget params "transfer_id"))
+                   :script-witness (list (hex->bytes (or (w:jget params "preimage") (w:jget params "scalar") (fail "preimage required")))))))
+        ((string= action "pay_invoice")
+         (if (w:jget params "operation")
+             (op:decode-operation (base64-decode (w:jget params "operation")))
+             (list :type :invoice-lock :deposit-id (deposit-id-param params) :amount (w:jget params "amount_msats")
+                   :payment-id (hex->bytes (w:jget params "payment_hash"))
+                   :sequence-number (1+ (lg:ledger-sequence (record-ledger rec)))
+                   :nonce (w:jget params "nonce") :expiry (w:jget params "expiry") :fee (or (w:jget params "fee_msats") 0)
+                   :witness (witness-from-json (w:jget params "witness")))))))
+
+(defun embed-refusal (node rec params hash target operator)
+  "Why we do not embed HASH on REC, our ledger, or NIL; second value: the deposit whose request it is.  We embed
+   only a request a depositor of a ledger whose quorum we are in signed and its operator could still serve as it
+   stands, once, and within the budgets."
+  (unless *embed-policy* (return-from embed-refusal (values nil "-")))
+  (let* ((th (bytes->hex target)) (trec (find-record node th)) (tip (height node)))
+    (flet ((our-embeds () (record-updates-of rec :delivery-embed)))
+      (unless (and trec (not (record-owned-p trec))
+                   (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger trec)) :key #'lg:member-pubkey :test #'equalp))
+        (return-from embed-refusal (format nil "EmbedNotOurs: we do not cosign ledger ~a" (subseq th 0 (min 16 (length th))))))
+      (unless (equalp operator (lg:ledger-operator-key (record-ledger trec)))
+        (return-from embed-refusal (format nil "EmbedNotOurs: ledger ~a is operated by ~a" (subseq th 0 16)
+                                           (bytes->hex (lg:ledger-operator-key (record-ledger trec))))))
+      (let* ((json (w:jget params "request"))
+             (e (or (and (hash-table-p json) (ignore-errors (ev:json->event json)))
+                    (return-from embed-refusal "EmbedRequest: the signed request is to come with it (request)")))
+             (action (w:event-action e)))
+        (cond ((not (ev:valid-event-p e)) (return-from embed-refusal "EmbedRequest: the request's signature does not verify"))
+              ((/= (ev:event-kind e) w:+kind-request+) (return-from embed-refusal "EmbedRequest: not a request"))
+              ((not (equal (w:event-ledger-id e) th)) (return-from embed-refusal "EmbedRequest: the request is about another ledger"))
+              ((not (equalp (sha256 (ascii->bytes (ev:event-content e))) hash))
+               (return-from embed-refusal "EmbedRequest: request_hash is not the hash of the request's content"))
+              ((not (member action +embeddable-actions+ :test #'equal))
+               (return-from embed-refusal (format nil "EmbedRequest: ~a is not a depositor's request" action))))
+        (let* ((tl (record-ledger trec))
+               (o (handler-case (request-operation trec action (w:parse-json (ev:event-content e)))
+                    (error (c) (return-from embed-refusal (format nil "EmbedRequest: ~a" c)))))
+               (source (or (op:field o :source-deposit-id) (op:field o :deposit-id)
+                           (getf (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl)) :source)))
+               ;; served, or no longer servable as it stands: nothing to embed (DEP-12: the wallet signs it afresh)
+               (why (or (and (eq (op:operation-type o) :transfer-complete)
+                             (let ((p (gethash (op:field o :transfer-id) (lg:ledger-pending-transfers tl))))
+                               (cond ((null p) "no such transfer is pending")
+                                     ((not (completion-satisfied-p (getf p :completion-script) (op:field o :script-witness))) "its completion script is not satisfied"))))
+                        (cf:violation tl o tip)
+                        (handler-case (let ((seq (1+ (lg:ledger-sequence tl))))
+                                        (lg:speculate tl (lg:fill-balance-commitments tl o tip seq) tip seq) nil)
+                          (error (c) (princ-to-string c))))))
+          (when why (return-from embed-refusal (format nil "EmbedNotConforming: ~a; a fresh request is to be signed" why)))
+          (let ((again (find hash (our-embeds) :key (lambda (u) (op:field (op:update-op u) :request-hash)) :test #'equalp)))
+            (when again (return-from embed-refusal (format nil "EmbedAgain: request ~a is embedded at our seq ~a" (subseq (bytes->hex hash) 0 16) (up:update-seq again)))))
+          (let* ((src (and source (bytes->hex source)))
+                 (about (loop for u in (our-embeds) when (equalp (op:field (op:update-op u) :target-ledger-id) target) collect u))
+                 (room (budget-room (mapcar #'up:update-block-height about) *embeds-per-target* *request-budget-window* tip)))
+            (when room
+              (return-from embed-refusal (format nil "EmbedBudget: ~a embeds about ledger ~a in ~a blocks; room from block ~a"
+                                                 *embeds-per-target* (subseq th 0 16) *request-budget-window* room)))
+            (let* ((sources (embed-sources node))
+                   (room (budget-room (loop for u in about
+                                            when (equal (gethash (bytes->hex (op:field (op:update-op u) :request-hash)) sources) src)
+                                              collect (up:update-block-height u))
+                                      *embeds-per-deposit* *request-budget-window* tip)))
+              (when room
+                (return-from embed-refusal (format nil "EmbedBudget: ~a embeds for deposit ~a in ~a blocks; room from block ~a"
+                                                   *embeds-per-deposit* src *request-budget-window* room))))
+            (values nil (or src "-"))))))))
+
+(defun deposit-open-refusal (node rec)
+  "Why a deposit_open request is refused on REC for its budget (operator's policy), or NIL."
+  (let ((room (budget-room (mapcar #'up:update-block-height
+                                   (remove-if (lambda (u) (eq (op:update-type u) :batch)) (record-updates-of rec :deposit-open)))
+                           *deposit-opens* *request-budget-window* (height node))))
+    (when room
+      (format nil "DepositOpenBudget: ~a deposits opened in ~a blocks; room from block ~a" *deposit-opens* *request-budget-window* room))))
 
 (defun transfer-lock-from-request (params)
   (if (w:jget params "operation")
@@ -7403,14 +7534,14 @@
     ;; already accepted": the signet soak (2026-10-21) took that one, since responses
     ;; are pushed newest first, and logged a committed lock as a failure.
     (let ((r (car (last (waiter-responses wt)))) (h (sha256 (ascii->bytes (ev:event-content event)))))
-      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone)))
+      (cond (r (values (w:jget r "success") (w:jget r "result") (w:jget r "error") h (eq from :anyone) event))
             ;; Someone answered, and we did not take their word: say so, it is not a timeout.
             ((waiter-held wt)
              (values nil nil
                      (format nil "an answer came, signed by ~a, but the ledger's operator does not vouch for that key: it is not the operator's, no advertisement signed by the operator names it as its delegate, and the answer carries no delegation signed by the operator that is valid now (DEP-04).  Not taken."
                              (car (first (waiter-held wt))))
-                     h (eq from :anyone)))
-            (t (values nil nil "timeout" h (eq from :anyone)))))))
+                     h (eq from :anyone) event))
+            (t (values nil nil "timeout" h (eq from :anyone) event))))))
 
 (defun wallet-request-hash (wal ledger-id-hex action params)
   "The request hash DEP-12 anchors: SHA256 of the signed request's content."
@@ -7632,15 +7763,24 @@
 
 ;;; Wallet: DEP-12 escalation through a quorum member
 
-(defun wallet-escalate (wal member-ledger-hex request-hash target-ledger-hex target-operator-hex)
-  "Ask a quorum member to anchor our unanswered request on its ledger.
-   Returns the member's reply (sequence, tip_hash)."
-  (multiple-value-bind (ok res err)
-      (wallet-request wal member-ledger-hex "delivery_embed"
-                      (w:json-object "request_hash" (bytes->hex request-hash) "target_ledger_id" target-ledger-hex
-                                     "target_operator" target-operator-hex))
-    (unless ok (fail "delivery_embed: ~a" err))
-    res))
+(defun wallet-escalate (wal member-ledgers request target-ledger-hex target-operator-hex)
+  "Ask quorum members, one after the other, to anchor REQUEST (the signed request event its operator left
+   unanswered, WALLET-REQUEST's sixth value) on their ledgers (MEMBER-LEDGERS, a list or one): the first that
+   embeds it ends it.  One that is out of room says from which block, and the next is asked.  Returns the
+   member's reply (sequence, tip_hash)."
+  (let ((errors '()))
+    (dolist (m (if (listp member-ledgers) member-ledgers (list member-ledgers)))
+      (multiple-value-bind (ok res err)
+          (wallet-request wal m "delivery_embed"
+                          (w:json-object "request_hash" (bytes->hex (sha256 (ascii->bytes (ev:event-content request))))
+                                         "target_ledger_id" target-ledger-hex "target_operator" target-operator-hex
+                                         "request" (w:parse-json (ev:event->json request))))
+        (when ok (return-from wallet-escalate res))
+        (push (format nil "~a: ~a" (subseq m 0 (min 8 (length m))) err) errors)
+        ;; only a member that has no room yet, or did not answer, sends us to the next; the others' no is the request's
+        (unless (or (search "EmbedBudget" (or err "")) (search "timeout" (or err "")) (search "EmbedNotOurs" (or err "")))
+          (return))))
+    (fail "delivery_embed: ~{~a~^; ~}" (reverse errors))))
 
 (defun sign-lock (wal from to amount-msats hash &key (fee 0) point timeout-height nonce expiry)
   "A TransferLock of WAL's behind an externally chosen sha256 HASH, or a POINT (33 bytes) for a PTLC leg."
@@ -14645,7 +14785,7 @@
                (cond ((>= v 0)
                       (setf bits (logior (logand (ash bits 6) #xffffff) v)) (incf nbits 6)
                       (when (>= nbits 8) (decf nbits 8) (setf (aref out j) (ldb (byte 8 nbits) bits)) (incf j)))
-                     ((= v -2))
+                     ((= code 61))      ; padding: our own files' lines, written by BASE64-ENCODE
                      (t (error "bad base64 byte ~a" code)))))
     (if (= j (length out)) out (subseq out 0 j))))
 

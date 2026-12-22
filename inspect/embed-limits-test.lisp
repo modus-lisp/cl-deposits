@@ -70,6 +70,10 @@
       (multiple-value-bind (r s) (seconds-of (lambda () (nd:append-operation a la (embed-op w 3))))
         (check "two members gone, and a stranger's refusals: the round is not over before its time" (> s 1.9) (list r s))))))
 
+;; The gates above and the next two use a stranger's delivery_embed for what it was: a cosigned update for nothing.
+;; The members' policy below refuses most of them first; it is set aside here (handlers run on other threads).
+(setf (symbol-value (intern "*EMBED-POLICY*" :cl-deposits.node)) nil)
+
 (with-gate ("embed-limits: a delivery_embed no member could read is refused before anyone is asked")
   (multiple-value-bind (w a ms la) (offer-world "embed-fields")
     (declare (ignore ms))
@@ -118,5 +122,99 @@
         (check-equal "a depositor's balance is answered" (if (listp r) (first r) r) 100000)
         (check "within a second, not after the 14 s that round may take" (< s 1) s))
       (bt:join-thread waiting))))
+
+(setf (symbol-value (intern "*EMBED-POLICY*" :cl-deposits.node)) t)
+
+;;; DEP-12 §What a member embeds: a depositor's signed request its operator could serve, once, within budgets.
+
+(defun ignored-lock (w wallet from to amount n)
+  "WALLET's signed TransferLock of AMOUNT from FROM to TO, sent to an operator that ignores it: the request event."
+  (let ((o (list :type :transfer-lock :transfer-nonce (u:sha256 (u:int->be n 8)) :source-deposit-id from :destination-deposit-id to
+                 :amount amount :fee 0 :completion-script "sha256(00)" :timeout-height (+ *height* 100)
+                 :transfer-id (u:sha256 (u:cat (u:int->be n 8) from)) :nonce (+ 7000 n) :expiry (+ *height* 100) :witness '())))
+    (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv wallet)))
+    (multiple-value-bind (ok res err hash unverified sent)
+        (nd:wallet-request wallet (w-id w) "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o))) :timeout 0.3)
+      (declare (ignore ok res err hash unverified))
+      (values sent o))))
+
+(defun embed-asked (wallet member-rec w request &key hash)
+  "What MEMBER-REC's node answers WALLET's delivery_embed of REQUEST about W's ledger: (values ok result error)."
+  (nd:wallet-request wallet (nd:record-id-hex member-rec) "delivery_embed"
+                     (w:json-object "request_hash" (u:bytes->hex (or hash (u:sha256 (u:ascii->bytes (cl-nostr.event:event-content request)))))
+                                    "target_ledger_id" (w-id w) "target_operator" (nd:node-pubkey-hex (first (w-nodes w)))
+                                    "request" (and request (w:parse-json (cl-nostr.event:event->json request))))))
+
+(with-gate ("embed-limits: a member embeds a depositor's request its operator could serve, once and within budgets")
+  (multiple-value-bind (w a ms la) (offer-world "embed-budgets")
+    (let* ((m (first ms)) (lm (nd:own-ledger m)) (lm2 (nd:own-ledger (second ms))) (wal (w-wallet w)) (d1 (w-dep w))
+           (wal2 (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (d2 (nd:wallet-open-deposit wal2 (w-id w)))
+           (to (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) (w-id w)))
+           (dir (merge-pathnames (format nil "embed-~a/" (random 1000000)) (uiop:temporary-directory))))
+      (ensure-directories-exist dir)
+      (setf (slot-value m 'nd::data-dir) dir)
+      (nd:credit-onchain a la d1 500000 :txid (u:sha256 (hx "f1")))
+      (nd:credit-onchain a la d2 500000 :txid (u:sha256 (hx "f2")))
+      (setf (nd:node-ignore-actions a) '("transfer_lock"))
+      (flet ((why (ok err) (and (not ok) err)))
+        (let ((r1 (ignored-lock w wal d1 to 1000 1)))
+          (multiple-value-bind (ok res err) (embed-asked wal lm w nil :hash (u:sha256 (hx "01")))
+            (declare (ignore res)) (check "a bare hash is refused" (search "EmbedRequest" (or (why ok err) "")) err))
+          (multiple-value-bind (ok res err) (embed-asked wal lm w r1 :hash (u:sha256 (hx "02")))
+            (declare (ignore res)) (check "a hash that is not the request's is refused" (search "EmbedRequest" (or (why ok err) "")) err))
+          (multiple-value-bind (ok res err)
+              (nd:wallet-request wal (nd:record-id-hex lm) "delivery_embed"
+                                 (w:json-object "request_hash" (u:bytes->hex (u:sha256 (u:ascii->bytes (cl-nostr.event:event-content r1))))
+                                                "target_ledger_id" (nd:record-id-hex lm) "target_operator" (nd:node-pubkey-hex m)
+                                                "request" (w:parse-json (cl-nostr.event:event->json r1))))
+            (declare (ignore res)) (check "about a ledger it does not cosign, a member embeds nothing" (search "EmbedNotOurs" (or (why ok err) "")) err))
+          (multiple-value-bind (ok res err) (embed-asked wal lm w r1)
+            (declare (ignore res)) (check "the depositor's signed request is embedded" ok err))
+          (multiple-value-bind (ok res err) (embed-asked wal lm w r1)
+            (declare (ignore res)) (check "once" (search "EmbedAgain" (or (why ok err) "")) err))
+          (let ((r2 (ignored-lock w wal d1 to 1000 2)) (r3 (ignored-lock w wal d1 to 1000 3)))
+            (check "a second of the same deposit's" (embed-asked wal lm w r2))
+            (multiple-value-bind (ok res err) (embed-asked wal lm w r3)
+              (declare (ignore res))
+              (check "a third of the same deposit's waits for room" (search "EmbedBudget" (or (why ok err) "")) err)
+              (check "and says from which block" (search (format nil "room from block ~a" (+ *height* 144)) (or err "")) err))
+            ;; the budget is on disk: a restart does not reset it
+            (setf (slot-value m 'nd::embed-sources) nil)
+            (multiple-value-bind (ok res err) (embed-asked wal lm w r3)
+              (declare (ignore res)) (check "after a restart too" (search "EmbedBudget" (or (why ok err) "")) err))
+            (check "the next member has room of its own" (nd:wallet-escalate wal (list (nd:record-id-hex lm) (nd:record-id-hex lm2)) r3 (w-id w) (nd:node-pubkey-hex a)))
+            (check-equal "and embedded it" (op:operation-type (op:decode-operation (up:update-message (first (nd:record-history lm2))))) :delivery-embed)))
+        ;; per ledger
+        ;; lm holds two embeds about the ledger: with a budget of two, another depositor waits too
+        (let ((r4 (ignored-lock w wal2 d2 to 1000 4)))
+          (setf nd::*embeds-per-target* 2)
+          (unwind-protect
+               (multiple-value-bind (ok res err) (embed-asked wal2 lm w r4)
+                 (declare (ignore res))
+                 (check "beyond the budget for one ledger, another depositor waits too" (search "EmbedBudget: 2 embeds about ledger" (or (why ok err) "")) err))
+            (setf nd::*embeds-per-target* 24)))
+        ;; served meanwhile, or no longer servable as it stands
+        (multiple-value-bind (r5 o5) (ignored-lock w wal2 d2 to 1000 5)
+          (setf (nd:node-ignore-actions a) '())
+          (nd:append-operation a la o5)
+          (multiple-value-bind (ok res err) (embed-asked wal2 lm2 w r5)
+            (declare (ignore res)) (check "a request its operator served is not embedded" (search "EmbedNotConforming" (or (why ok err) "")) err)))
+        (let ((r6 (ignored-lock w wal2 d2 to 9999999 6)))
+          (multiple-value-bind (ok res err) (embed-asked wal2 lm2 w r6)
+            (declare (ignore res)) (check "nor one it could not serve" (search "EmbedNotConforming" (or (why ok err) "")) err)))))))
+
+(with-gate ("embed-limits: deposits a request opens have a budget, and the refusal says when there is room")
+  (multiple-value-bind (w a ms la) (offer-world "open-budget")
+    (declare (ignore a ms))
+    (setf nd::*deposit-opens* (+ 2 (length (nd::record-updates-of la :deposit-open))))
+    (let ((opens (loop for i below 4 collect (nd:make-wallet :priv (tk (gen-priv w (+ 200 i))) :bus (w-bus w)))))
+      (check "the first are opened" (nd:wallet-open-deposit (first opens) (w-id w)))
+      (check "up to the budget" (nd:wallet-open-deposit (second opens) (w-id w)))
+      (let ((err (handler-case (progn (nd:wallet-open-deposit (third opens) (w-id w)) nil) (error (e) (princ-to-string e)))))
+        (check "then refused" (search "DepositOpenBudget" (or err "")) err)
+        (check "until a block it names" (search "room from block" (or err "")) err))
+      (incf *height* 145)
+      (check "and opened once there is room" (nd:wallet-open-deposit (third opens) (w-id w))))
+    (setf nd::*deposit-opens* 144)))
 
 (report)

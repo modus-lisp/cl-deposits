@@ -1010,6 +1010,24 @@ operations and updates (`inspect/decoder-fuzz-test.lisp`, `stranger_fuzz.rs`, `d
 **The comparison of the two decoders** is to be kept, with a fixed seed, and run after any change to a decoder.
 **Only read, not tried:** the hub's cuts of key tails.
 
+### What a request anyone may send makes an operator do (2026-12-22; branch `embed-limits`; run)
+
+A reviewer's `delivery_embed` (kind 20101, open to anyone) with an empty `target_ledger_id`: ten of them, and a
+cl operator answered no `balance_query` in 45 s. The draft was one no member could read; it was put to each
+member and the round waited for them on the one lane every request of the ledger waits in.
+
+| Finding | Status | Notes |
+|---|---|---|
+| **The decoders still read 249 of 2,555 encodings differently** on `batch3-wip`, both ways | **fixed, both; DEP-02 §Reading a record; `record_forms` (106 cases)** | On `short-reads-node` what remained: cl read text that is not UTF-8 and loose base64 (whitespace, no padding, bits left over), Rust a cut list of member ledger ids. `inspect/decoder-diff.sh` gives 6,146 encodings to both: none read differently now. cl's `ascii->bytes` is UTF-8, so what it hashes of text outside ASCII (a request's content, a reserves id, a preimage) is what Rust hashes; no recorded update holds such text (0 of 353,016 texts on regtest, 0 of 4,503,395 in signet's current log) |
+| **cl put a draft no member could read to its quorum** | **fixed, both (gate `embed-limits`, test `an_operation_nobody_could_read_is_not_staged`)** | An operator reads back the bytes it would sign, and judges what it read. The gate fails on the old code: every malformed embed reached the members |
+| **A stranger's answers ended a cl operator's cosign round** | **fixed, cl (gate; fails on the old code: "only 0 of 2")** | The request is public; an answer that named a member's key in `cosigner_pubkey`, with any signature, counted toward the round, and the three attempts ended within 0.94 s while the members' real answers were 1.5 s away. Only a valid signature counts now, and a refusal only as the word of the member's key or its delegate |
+| **A draft its members refuse held the ledger to the round's deadline** | **fixed, both (gate: 26.9 s on the old code, under 5 here; test)** | A Rust member refused in silence (only "behind" was sent): the operator waited 30 s for each. Rust members now send every refusal but a stranger's to the quorum, signed; both operators give a round up once too few are left to reach the threshold. Not a `QuorumBegin`'s, whose refusals pass; nor a member that is only behind |
+| **A balance waited behind every cosign round of its ledger** | **fixed, both (cl gate: answered in under a second while a round waits 14 s; on the old code it timed out); Rust: unit test of the routing only** | `balance_query` has a lane of its own. In deposits-rust it also copied the whole ledger, for any stranger |
+| A well-formed operation its members refuse still costs a round | **limited** | Each such draft now costs about a second (three attempts) when the members answer, and the full 30 s only with members gone. Who can cause one: a depositor whose op the operator judges and a member does not (a member ahead of the operator's tip by a block, a member's own policy), or an operator's state that differs from its members' (what each holds in memory) |
+| **A well-formed `delivery_embed` costs a stranger nothing, and each is a cosigned update** | **open: proposal to main, not built** | One stranger took a ledger to sequence 1,982 in minutes. A judge without a replica stops near 220,000 updates. The same holds for `deposit_open`, open to anyone, which adds a deposit to the state for good |
+
+**Only read, not run:** a Rust node's question lane over a relay; `get_ledger_by_reserves_key` still copies a ledger.
+
 ## A false conviction on regtest (2026-11-25, explained 2026-12-16)
 
 Two cl faults above (a view with no relay; an entry made below the sequence it names, lost) left honest
