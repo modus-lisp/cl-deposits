@@ -7418,15 +7418,16 @@
       (gossamer:free key))
     (ash (be->int (subseq mac 0 8)) -1)))
 
-(defun payment-secret (priv network ledger-id to amount-msats)
-  "The secret of a payment of AMOUNT-MSATS to the deposit TO that the wallet makes up itself, from the paying deposit's
-   key PRIV: the same for the same payment, list or no list, so that the same command run again is that payment and
-   not a second one.  The same in both wallets (inspect/vectors/wallet_secret.json)."
+(defun payment-secret (priv network ledger-id to amount-msats &optional (n 0))
+  "The secret of the Nth further payment (0: the first) of AMOUNT-MSATS to the deposit TO that the wallet makes up
+   itself, from the paying deposit's key PRIV: the same for the same payment, list or no list, so that the same command
+   run again is that payment and not a second one.  The payee learns the secrets it was paid with, and nothing of
+   another's: that takes the key.  The same in both wallets (inspect/vectors/wallet_secret.json)."
   (let ((key (w:even-y-privkey priv)) (mac (make-array 32 :element-type '(unsigned-byte 8))))
     (unwind-protect
          (natrium:hmac-sha256-into key (list (ascii->bytes "deposits/wallet-secret/v1")
                                              (ascii->bytes (if (string= network "mainnet") "bitcoin" network)) (octets 0)
-                                             ledger-id to (int->be amount-msats 8))
+                                             ledger-id to (int->be amount-msats 8) (int->be n 4))
                                    mac)
       (gossamer:free key))
     mac))
@@ -7612,10 +7613,10 @@
   "A lock of ours that got no answer.  Its secret has gone to nobody, so it pays nobody."
   (format nil "It pays nobody: the secret was not given.  But the ledger may hold the ~d msats until block ~d" amount-msats timeout))
 
-(defun wallet-transfer-secret (wal ledger-id-hex from to amount-msats)
-  "The secret of the payment of AMOUNT-MSATS from deposit FROM to deposit TO (PAYMENT-SECRET): a command that pays
-   with it is the same payment when it is run again."
-  (payment-secret (wallet-signer wal ledger-id-hex from) (wallet-network wal) (hex->bytes ledger-id-hex) to amount-msats))
+(defun wallet-transfer-secret (wal ledger-id-hex from to amount-msats &optional (n 0))
+  "The secret of the Nth further payment of AMOUNT-MSATS from deposit FROM to deposit TO (PAYMENT-SECRET): a command
+   that pays with it is the same payment when it is run again.  N is the user's, not the list's: the same without it."
+  (payment-secret (wallet-signer wal ledger-id-hex from) (wallet-network wal) (hex->bytes ledger-id-hex) to amount-msats n))
 
 (defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0) max-blocks)
   "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE), at random if not given.  Returns (values

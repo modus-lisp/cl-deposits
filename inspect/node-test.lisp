@@ -1019,14 +1019,15 @@
       ;; and the same command again were two payments (review, 2026-12-22).  The secret is the payment's now, so the same
       ;; command again is that payment, list or no list.
       (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory))))
-             (cli (lambda (nonce)       ; what bin/cl-deposits-wallet.lisp's transfer does, in a process of its own
+             (cli (lambda (nonce &optional (again 0))   ; what bin/cl-deposits-wallet.lisp's transfer does, in a process of its own
                     (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
                       (setf (nd::wallet-nonce w) nonce)
-                      (nd:wallet-transfer w id d1 d2 1500 :height *height* :preimage (nd:wallet-transfer-secret w id d1 d2 1500)))))
+                      (nd:wallet-transfer w id d1 d2 1500 :height *height* :preimage (nd:wallet-transfer-secret w id d1 d2 1500 again)))))
              (hash (u:bytes->hex (u:sha256 (nd:wallet-transfer-secret w1 id d1 d2 1500))))
-             (locks (lambda () (count-if (lambda (u) (let ((o (op:decode-operation (up:update-message u))))
-                                                       (and (eq (op:operation-type o) :transfer-lock) (search hash (op:field o :completion-script)))))
-                                         (nd:record-history la)))))
+             (behind (lambda (hash) (count-if (lambda (u) (let ((o (op:decode-operation (up:update-message u))))
+                                                            (and (eq (op:operation-type o) :transfer-lock) (search hash (op:field o :completion-script)))))
+                                              (nd:record-history la))))
+             (locks (lambda () (funcall behind hash))))
         (setf (nd:node-ignore-actions a) '("transfer_lock"))
         (let ((nd::*cosign-timeout* 1/2))
           (check-signals "the transfer's lock is not answered" nd:node-error (funcall cli 80001)))
@@ -1034,17 +1035,31 @@
         (multiple-value-bind (tid pre) (funcall cli 80002)
           (check-equal "the same transfer again is the first one's lock" (multiple-value-list (funcall cli 80003)) (list tid pre))
           (check-equal "on the ledger once" (funcall locks) 1)
+          (uiop:copy-file file (format nil "~a.kept" file))
           (delete-file file)
           (check "without the list, the ledger shows it, and nothing is signed again"
                  (handler-case (progn (funcall cli 80004) nil) (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
           (check-equal "still once" (funcall locks) 1)
           (nd:wallet-complete-transfer w2 id tid pre)
-          (check "paid: the same command pays nothing more"
+          (check "paid: the same command pays nothing more, without the list"
                  (handler-case (progn (funcall cli 80005) nil) (nd:node-error (e) (search "paid already" (princ-to-string e)))))
+          (uiop:copy-file (format nil "~a.kept" file) file)
+          (check "nor with it: a secret that is out is locked behind no more"
+                 (handler-case (progn (funcall cli 80006) nil) (nd:node-error (e) (search "paid already" (princ-to-string e)))))
+          (check-equal "once, paid" (funcall locks) 1)
+          ;; another payment of the same is the user's to number: the same number again is that one
+          (let ((next (u:bytes->hex (u:sha256 (nd:wallet-transfer-secret w1 id d1 d2 1500 1)))))
+            (check "the next one has a secret of its own" (string/= next hash))
+            (multiple-value-bind (tid2 pre2) (funcall cli 80007 1)
+              (check-equal "and asked for again it is the same" (multiple-value-list (funcall cli 80008 1)) (list tid2 pre2))
+              (check-equal "one lock behind it" (funcall behind next) 1)
+              (delete-file file)
+              (check "without the list too" (handler-case (progn (funcall cli 80009 1) nil) (nd:node-error (e) (search "this very payment" (princ-to-string e)))))
+              (check-equal "still one" (funcall behind next) 1)))
           (check-signals "nor does a lock longer than the wallet allows go out" nd:node-error
             (nd:wallet-transfer w1 id d1 d2 1600 :height *height* :timeout-blocks 289))
           (check-equal "and none went out" (funcall locks) 1))
-        (mapc (lambda (f) (ignore-errors (delete-file f))) (list file (format nil "~a.lock" file))))
+        (mapc (lambda (f) (ignore-errors (delete-file f))) (list file (format nil "~a.lock" file) (format nil "~a.kept" file))))
       ;; One command for each payment: the file beside the key is what the next one knows.
       (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory)))) (hash (u:sha256 (hx "5e47")))
              (command (lambda (nonce) (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))

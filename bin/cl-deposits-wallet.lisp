@@ -5,9 +5,10 @@
 ;;;;            offer MAX-SATS [BLOCKS] [DEPOSIT] | complete-offer OFFER TXID VOUT | exit DEPOSIT MSAT ADDRESS [HEIGHT] [EXPIRES-AT] [--again]
 ;;;;            prove-payment TXID[:VOUT] (EXPLORER-URL | BLOCK HEIGHT SATS)
 ;;;;            exit-cancel DEPOSIT REQUEST [HEIGHT] | migrate DEPOSIT MSAT TO-LEDGER [HEIGHT] [BLOCKS]
-;;;;   --again: one more exit of the same amount to the same address, while the first is open; one more transfer of
-;;;;   the same amount to the same deposit.  Without it, the same transfer again is the same payment: its secret comes
-;;;;   from the payment, and the request signed the first time is sent again.
+;;;;   --again: one more exit of the same amount to the same address, while the first is open.  For a transfer,
+;;;;   --again [N]: the Nth payment of the same amount to the same deposit after the first (1 if not said).  The same
+;;;;   transfer, with the same N, is the same payment however often it is run: its secret comes from the payment, and
+;;;;   the request signed the first time is sent again.
 ;;;;   HEIGHT 0 or not given: the verified chain's newest block, or the operator's word if that is past it.
 ;;;;   env: CLD_RELAYS, CLD_NETWORK (signet unless set)
 ;;;;
@@ -44,7 +45,13 @@
 (let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
        (ledger (second args)) (action (third args))
-       (again (member "--again" args :test #'string=)) (rest (remove "--again" (cdddr args) :test #'string=)))
+       (again (member "--again" args :test #'string=))
+       ;; --again N, for a transfer: which payment of the same it is
+       (nth-again (let ((n (and again (cadr again) (ignore-errors (parse-integer (cadr again)))))) (cond (n (max n 1)) (again 1) (t 0))))
+       (rest (let ((r (cdddr args)))
+               (when (and again (string= action "transfer") (cadr again) (ignore-errors (parse-integer (cadr again))))
+                 (setf r (remove (cadr again) r :test #'string= :count 1 :start (position "--again" r :test #'string=))))
+               (remove "--again" r :test #'string=))))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))
@@ -83,7 +90,7 @@
                  (cl-deposits.node:wallet-transfer wal ledger from to amount
                                                    :height (parse-integer (or (fourth rest) "0")) :fee (parse-integer (or (fifth rest) "0"))
                                                    ;; the same command again is this payment; --again, another
-                                                   :preimage (unless again (cl-deposits.node:wallet-transfer-secret wal ledger from to amount))))
+                                                   :preimage (cl-deposits.node:wallet-transfer-secret wal ledger from to amount nth-again)))
              (format t "~s~%" (list :transfer (funcall hex tid) :preimage (funcall hex pre)))))
           ((string= action "invoice")
            (multiple-value-bind (bolt11 hash res)
