@@ -113,6 +113,33 @@
            (check "and the vault is confiscated" (hc-vault-spent h)))
       (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
 
+;; A member that waits a window for the answer is not derelict for it: a dereliction is never proven of a lapsed
+;; vault spend, whose spent ledger is no part of what that proof is judged by (DEP-19 §6).
+(with-gate ("DEP-19 dereliction: a member that waits for the answer to a lapsed challenge is not derelict")
+  (let* ((h (hc-world "hc-waits")) (w (hc-w h)) (js (hc-judges h)) (s (hc-signer h)) (p nil))
+    (mine w 80) (setf p (hc-proof h (hc-at h)))
+    (hc-deaf h t)
+    (unwind-protect
+         (progn
+           (nd::dispatch-fraud (first js) p)
+           (mine w 72) (hc-drive h (list (first js)))
+           (check-equal "the first has waited and entered" (hc-entered h) '(t nil nil))
+           (let* ((disc (nd::record-latest (nd:find-fork (first js) (hc-own-id h) (nd:node-pubkey (first js))) :dispute-enter))
+                  (j (second js)) (jid (nd::node-member-ledger-hex j)))
+             (mine w 1)
+             (nd:credit-onchain s (hc-own h) (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 71)) :bus (w-bus w)) (hc-own-id h)) 1000 :txid (u:sha256 (hx "c1")))
+             (let ((vis (nd::tip (hc-own h))))
+               (mine w 300)
+               (nd:credit-onchain j (nd:find-record j jid) (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 72)) :bus (w-bus w)) jid) 1000 :txid (u:sha256 (hx "c2")))
+               (nd::follow-ledger (third js) jid)
+               (check "the judge holds the accused member's ledger" (nd:find-record (third js) jid))
+               (let ((d (fr:make-dispute-dereliction-proof (nd:node-pubkey j) (hx jid) p disc (nd::record-latest (hc-own h) :quorum-begin) vis (nd::tip (nd:find-record j jid)))))
+                 (multiple-value-bind (ok why) (nd::verify-received-proof (third js) d)
+                   (check (format nil "a judge does not convict it~@[ (~a)~]" why) (not ok)))
+                 (nd::dispatch-fraud (third js) d)
+                 (check "nor enters against its ledger" (not (nd:find-fork (third js) jid (nd:node-pubkey (third js)))))))))
+      (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
+
 (with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
   (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
         for kept = nil
