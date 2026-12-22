@@ -5117,7 +5117,11 @@
           (check-not-deposed node rec)
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'equalp)
             (fail "not a quorum member"))
-          (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node)))
+          (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node))
+                 (end (lg:ledger-quorum-expiry (record-ledger rec))) (tip (known-height node)))
+            ;; past it no credit to the offer can be cosigned: we would vouch for what the ledger cannot take
+            (when (eq (cf:offer-cosign-verdict end tip) :refuse)
+              (fail "the quorum's term ended at block ~d and it is block ~d: no offer is cosigned past it (DEP-10)" end tip))
             (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
             (unless (equalp (hex->bytes (w:jget params "operator_id")) operator) (fail "not this ledger's operator"))
             ;; Our signature makes the offer evidence against the operator, so it goes only on what the

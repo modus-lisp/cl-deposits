@@ -152,6 +152,16 @@
                                                          (gethash "expiry" c) (gethash "height" c))))
                           (gethash "verdict" c)))))
 
+;;; inspect/vectors/offer_past_expiry.json: DEP-10, no offer cosigned at or past the quorum's term.
+(with-gate ("DEP-10 offers past the quorum's term: the cosign decision against the shared vector")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "offer_past_expiry.json")))))
+    (check "the vector has cases" (>= (length (gethash "cases" v)) 5))
+    (loop for c across (gethash "cases" v)
+          do (check-equal (gethash "name" c)
+                          (string-downcase (symbol-name (cl-deposits.conformance:offer-cosign-verdict
+                                                         (%vector-int (gethash "quorum_expiry" c)) (gethash "height" c))))
+                          (gethash "verdict" c)))))
+
 ;;; inspect/vectors/quorum_begin_expiry_window.json: QuorumBegin TLV 375.
 (with-gate ("DEP-02 QuorumBegin max_op_expiry_blocks (TLV 375) against the shared vector")
   (let ((v (json-simple:parse (uiop:read-file-string (vector-path "quorum_begin_expiry_window.json")))))

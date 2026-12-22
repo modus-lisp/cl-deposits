@@ -174,4 +174,15 @@
           (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
           (check-equal "and the operator credits it" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)) 3001000))))))
 
+;; Decision 35: past the quorum's term no credit of a payment to an offer can be cosigned, so no member vouches for one.
+(with-gate ("no member cosigns an offer at or past the quorum's term (DEP-10)")
+  (multiple-value-bind (w a ms la) (offer-world "late")
+    (declare (ignore a ms))
+    (let ((end (lg:ledger-quorum-expiry (nd:record-ledger la)))
+          (ask (lambda () (handler-case (nd:wallet-make-offer (w-wallet w) (w-id w) 3000) (nd:node-error (e) (princ-to-string e))))))
+      (let ((*height* (1- end)))
+        (check "the block before its end an offer is cosigned" (let ((o (funcall ask))) (and (hash-table-p o) (w:jget o "cosign_signature")))))
+      (let ((*height* end))
+        (let ((o (funcall ask))) (check "at its end none is" (and (stringp o) (search "cosigned" o)) o))))))
+
 (report)

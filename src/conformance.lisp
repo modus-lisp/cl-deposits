@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:offer-cosign-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
@@ -104,6 +104,12 @@
   ":MUST-COSIGN when EXPIRY is at most HEIGHT + WINDOW or the quorum recorded no WINDOW (NIL), else
    :MAY-REFUSE.  HEIGHT is the carrying update's block_height, as the expiry rule reads it."
   (if (and window (> expiry (+ height window))) :may-refuse :must-cosign))
+
+(defun offer-cosign-verdict (quorum-expiry height)
+  ":COSIGN an offer (cosign_offer) at HEIGHT, the member's own tip, below the ledger's QUORUM-EXPIRY or where it has
+   none (NIL or 0: no quorum yet); else :REFUSE (DEP-10 §Not past the quorum's term).  The signer's rule: an offer
+   cosigned past it is still evidence."
+  (if (and quorum-expiry (plusp quorum-expiry) (>= height quorum-expiry)) :refuse :cosign))
 
 (defun op-expiry-for (tip window)
   "The expiry a wallet signs at TIP under a quorum whose window is WINDOW (NIL: unknown): tip + 144,
