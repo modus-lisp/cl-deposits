@@ -34,7 +34,7 @@
     (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))        ; whose deposit is not open yet
            (offer (nd:wallet-make-offer payer (w-id w) 4000)) (before (dd-history w a))
            (txid (pay-offer w offer 3000 :seed "d1")) (address (w:jget offer "funding_address"))
-           (dep (op:deposit-id (nd::wallet-descriptor payer))))
+           (dep (op:deposit-id (nd::wallet-descriptor payer (w-id w)))))
       (check-equal "the offer says how many it takes" (w:jget offer "credit_confirmations") 6)
       (nd::drive-offer-watch a)
       (check "named at one confirmation it is told to wait" (search "not yet: the payment has 1 of 6" (dd-said (dd-complete w a offer txid))))
@@ -73,7 +73,7 @@
         (check-signals "nobody else is promised it" nd:node-error (nd:wallet-make-offer rival (w-id w) 7800))
         (check-equal "not credited yet" (dd-credits w a) 0)
         (dd-pass w a 1)
-        (check-equal "credited in full at six" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) (op:deposit-id (nd::wallet-descriptor payer)))) 7800000)
+        (check-equal "credited in full at six" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) (op:deposit-id (nd::wallet-descriptor payer (w-id w))))) 7800000)
         (check "by the payment's own outpoint" (equalp txid (op:field (op:update-op (first (nd::record-updates-of (base a w) :onchain-credit))) :txid)))))))
 
 (with-gate ("a reorganisation before the credit leaves nothing, and a payment confirmed again is credited once")
@@ -100,7 +100,7 @@
 ;; terms.  Blocks that came while it waited, or was busy, or asleep, must not make an honest one sign it.
 (with-gate ("an operator that waited signs nothing that convicts it, however fast the blocks come")
   (multiple-value-bind (w a ms la) (offer-world "fast")
-    (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (desc (nd::wallet-descriptor payer))
+    (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (desc (nd::wallet-descriptor payer (w-id w)))
            (offer (nd:wallet-make-offer payer (w-id w) 4000))
            (proof (lambda (txid block sats) (offer-proof w offer desc txid block sats)))
            (guilty (lambda (p) (nd::verify-proof-here (first ms) p :history (reverse (nd:record-history la)))))
@@ -161,7 +161,7 @@
                        (setf (gethash "cosigner_pubkey" offer) (nd:node-pubkey-hex m) (gethash "cosigner_ledger_hash" offer) (u:bytes->hex mlh)
                              (gethash "cosign_signature" offer)
                              (u:bytes->hex (secp256k1-fast.schnorr:schnorr-sign (nd::node-priv m) (lg:signed-offer-cosign-digest terms (nd:node-pubkey a) signature mlh) (nd::random-aux))))))
-                   (flet ((judged () (multiple-value-list (nd::verify-proof-here m (offer-proof w offer (nd::wallet-descriptor payer) txid block 3000)
+                   (flet ((judged () (multiple-value-list (nd::verify-proof-here m (offer-proof w offer (nd::wallet-descriptor payer (w-id w)) txid block 3000)
                                                                                  :history (reverse (nd:record-history la))))))
                      (funcall stranger 60)
                      (check "five deep, it signs on, and the evidence is too early" (search "fewer than 72 blocks" (or (second (judged)) "")) (judged))
@@ -183,7 +183,7 @@
     (declare (ignore ms))
     (let* ((wallet (lambda (i) (nd:make-wallet :priv (tk (gen-priv w i)) :bus (w-bus w)))) (payer (funcall wallet 98)) (n 59)
            (signs (lambda () (null (dd-said (lambda () (nd:wallet-open-deposit (funcall wallet (incf n)) (w-id w)))))))
-           (dep (lambda (wal) (op:deposit-id (nd::wallet-descriptor wal))))
+           (dep (lambda (wal) (op:deposit-id (nd::wallet-descriptor wal (w-id w)))))
            (pay (lambda (offer sats seed) (pay-offer w offer sats :seed seed)))
            (balance (lambda (wal) (let ((d (gethash (funcall dep wal) (lg:ledger-deposits (nd:record-ledger la))))) (and d (lg:deposit-balance d))))))
       ;; 330 sats to an offer for a deposit no member lets anyone open stopped it
@@ -212,7 +212,7 @@
                      (mapcar balance (list payer gone late)) '(4000000 900000 nil))
         ;; acceptable when it was signed, and not later: the deposit opened by someone else on other terms...
         (let* ((other (funcall wallet 94)) (offer (nd:wallet-make-offer other (w-id w) 1000)))
-          (nd:append-operation a la (list :type :deposit-open :deposit-id (funcall dep other) :descriptor (nd::wallet-descriptor other)
+          (nd:append-operation a la (list :type :deposit-open :deposit-id (funcall dep other) :descriptor (nd::wallet-descriptor other (w-id w))
                                           :fees (op:make-fees :annualized-bps 100 :frequency-blocks 500) :receive-requires-sig t))
           (funcall pay offer 900 "b8") (dd-pass w a 80)
           (check-equal "a deposit someone opened meanwhile, on its own terms, is credited" (funcall balance other) 900000)

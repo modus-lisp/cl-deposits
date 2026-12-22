@@ -57,10 +57,12 @@ it or hands it to an owner).  The decoded heap copy is wiped at once."
 
 (defun write-new-key-file (path)
   "Create PATH holding a fresh random private key as hex (an explicit export: the hex
-string is the key file's content)."
+string is the key file's content), that only its owner can read."
   (gossamer:with-fixed-scratch ((k :octets 32))
     (loop (natrium:random-bytes-into k) (when (secp256k1-fast:seckey-valid-p k) (return)))
-    (with-open-file (s path :direction :output :if-exists :error)
+    ;; its owner's from the start: a mode set afterwards leaves a moment in which anybody reads it
+    (with-open-stream (s (sb-sys:make-fd-stream (sb-posix:open (namestring path) (logior sb-posix:o-creat sb-posix:o-excl sb-posix:o-wronly) #o600)
+                                                :output t :auto-close t))
       (format s "~a~%" (bytes->hex k)))))
 
 (defun nostr-keypair (priv) (k:keypair-from-secret priv))
@@ -196,13 +198,14 @@ string is the key file's content)."
 (defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64 &key arms (round 1))
   "Kind 9112: the signed updates (base64 TLV) answering a challenge of the spent ledger's vault.
    ARMS, a list of (armer-pubkey33 seq &optional operator-digest): DEP-03 §Arm manifests, the arm set
-   the spend TXID-HEX (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from."
+   the spend TXID-HEX (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from.
+   Tagged `x` = TXID-HEX, so that a judge of one spend can ask for its answers alone."
   (ev:build-event keypair +kind-challenge-answer+
                   (json (apply #'json-object "challenged_ledger_id" spent-ledger-id-hex "txid" txid-hex "anchor" anchor-hex
                                "updates" (coerce updates-b64 'vector)
                                (and arms (list "round" round
                                                "arms" (manifest-json arms)))))
-                  :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)))))
+                  :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)) (list "x" txid-hex))))
 
 (defun event-member (event) (ev:first-tag-value event "member"))
 (defun event-d-tag (event) (ev:first-tag-value event "d"))

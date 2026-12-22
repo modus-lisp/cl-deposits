@@ -101,7 +101,7 @@
       ;; end to end
       (let ((rec (nd:find-record a id)))
         (check "make_offer still gets its cosignature"
-               (w:jget (nd::make-offer a rec (nd::wallet-descriptor w) 2000 1000 100) "cosign_signature"))
+               (w:jget (nd::make-offer a rec (nd::wallet-descriptor w id) 2000 1000 100) "cosign_signature"))
         (multiple-value-bind (ok res why) (nd::wallet-request w id "make_invoice" (w:json-object "deposit_id" (u:bytes->hex dep) "amount_msats" 1000))
           (check "and so does make_invoice, asked by a wallet" (and ok (w:jget res "cosign_signature")) why))))))
 

@@ -61,8 +61,8 @@
            (id (nd:record-id-hex la))
            (d1 (nd:wallet-open-deposit w1 id)) (d2 (nd:wallet-open-deposit w2 id)))
       (check-equal "deposit ids derive from pk() descriptors"
-                   (list d1 d2) (list (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w1))))
-                                      (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w2))))))
+                   (list d1 d2) (list (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (cdr (nd::wallet-ledger-key w1 id)))))
+                                      (op:deposit-id (format nil "pk(~a)" (u:bytes->hex (cdr (nd::wallet-ledger-key w2 id)))))))
       (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "c0ffee")))
       (check-equal "balance after credit" (nd:wallet-balance w1 id d1) 100000)
       (multiple-value-bind (tid preimage) (nd:wallet-transfer w1 id d1 d2 40000 :height *height*)
@@ -106,7 +106,7 @@
                       :amount 500 :fee 0 :completion-script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "01"))))
                       :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '())))
-        (setf (getf o :witness) (d17:sign-operation o (tk (cl-deposits.node::wallet-priv w1))))
+        (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 id d1)))
         (let* ((params (w:json-object "operation" (u:base64-encode (op:encode-operation o))))
                (before (lg:ledger-sequence (nd:record-ledger la))))
           (multiple-value-bind (ok1 r1) (nd:wallet-request w1 id "transfer_lock" params)
@@ -120,7 +120,7 @@
           ;; A different operation on the same nonce is still refused.
           (let ((o2 (copy-list o)))
             (setf (getf o2 :amount) 501 (getf o2 :witness) '())
-            (setf (getf o2 :witness) (d17:sign-operation o2 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o2 :witness) (d17:sign-operation o2 (nd::wallet-signer w1 id d1)))
             (multiple-value-bind (ok3 r3 err3)
                 (nd:wallet-request w1 id "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o2))))
               (declare (ignore r3))
@@ -129,7 +129,7 @@
           ;; the operator never signs it.
           (let* ((o3 (copy-list o)) (tn3 (u:sha256 (hx "d0d1"))) (seq (lg:ledger-sequence (nd:record-ledger la))))
             (setf (getf o3 :transfer-nonce) tn3 (getf o3 :transfer-id) (u:sha256 (u:cat tn3 d1 d2)) (getf o3 :witness) '())
-            (setf (getf o3 :witness) (d17:sign-operation o3 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o3 :witness) (d17:sign-operation o3 (nd::wallet-signer w1 id d1)))
             (check "an operation whose nonce was taken while it waited is not appended"
                    (handler-case (progn (nd::append-operation a la o3) nil) (error (e) (search "NonceReplay" (princ-to-string e)))))
             (check-equal "and nothing was signed for it" (lg:ledger-sequence (nd:record-ledger la)) seq))))
@@ -281,7 +281,7 @@
             (let ((u (car (last chron))))
               (lg:apply-update (nd:record-ledger rec) u)
               (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger rec) d1)) 7)   ; as a double apply would
-              (nd::record-push rec u))))
+              (let ((nd::*verify-indexes* nil)) (nd::record-push rec u)))))
           ;; The same off the append path: the live state is copied at the checkpoint, the worker
           ;; replays and compares, and the repair lands at the owner's next push.
           (let ((arec (nd::index-record (nd::make-record :id-hex id :ledger (lg:make-ledger) :history '())))
@@ -295,7 +295,9 @@
               (let ((u (car (last chron))))
                 (lg:apply-update (nd:record-ledger arec) u)
                 (incf (lg:deposit-balance (lg:find-deposit (nd:record-ledger arec) d1)) 7)
-                (nd::record-push arec u))
+                ;; the index check (index-test.lisp) looks at a random sequence: one run in seven it
+                ;; was the one corrupted here, and the gate failed for it
+                (let ((nd::*verify-indexes* nil)) (nd::record-push arec u)))
               (check "and finish again" (nd::checkpoint-quiesce 60))
               (check-equal "a background checkpoint catches the corrupted live state" (nd::record-ckpt-mismatches arec) 1)
               (check "logged, accusing no one" (some (lambda (m) (search "CHECKPOINT MISMATCH" m)) (nd::record-ckpt-events arec)))
@@ -779,7 +781,7 @@
                                          :destination-deposit-id ka :amount amount :fee 0 :completion-script "sha256(00)"
                                          :timeout-height (+ *height* 400) :transfer-id (u:sha256 (u:cat (u:int->be amount 8) d1))
                                          :nonce (+ 7000 amount) :expiry (+ *height* 400) :witness '())))
-                            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv w1)))
+                            (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w1 ida d1)))
                             o)))
              (params (w:json-object "operation" (u:base64-encode (op:encode-operation (funcall sign-lock 100000)))))
              (h (nd:wallet-request-hash w1 ida "transfer_lock" params)))
@@ -787,6 +789,20 @@
           (declare (ignore res))
           (check "operator silently ignored the request" (and (not ok) (string= err "timeout")))
           (check-bytes "request hash = sha256(content)" rh h))
+        ;; What a request without an answer means for the money.
+        (setf (nd:node-ignore-actions a) '("transfer_lock" "exit_request" "pay_invoice"))
+        (let ((nd::*cosign-timeout* 1))
+          (flet ((says (fn &rest parts)
+                   (let ((why (handler-case (progn (funcall fn) "") (error (e) (princ-to-string e)))))
+                     (and (search "timeout" why) (every (lambda (p) (search (princ-to-string p) why)) parts)))))
+            (check "an exit without an answer may be paid, and says until when"
+                   (says (lambda () (nd:wallet-exit w1 ida d1 1000 "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx" :height *height*))
+                         "paid once" (+ *height* 144)))
+            (check "a payment without one is not paid, and says how long it may be held"
+                   (says (lambda () (nd:wallet-transfer w1 ida d1 ka 1000 :height *height* :fee 2 :timeout-blocks 50)) "pays nobody" 1002 (+ *height* 50)))
+            (check "a lock for another's secret may be collected"
+                   (says (lambda () (nd:wallet-lock-to w1 ida d1 ka 1000 (u:sha256 (hx "77")) :height *height*)) "for whoever has the secret" (+ *height* 144)))))
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
         (let* ((lb (nd:own-ledger b))
                (reply (nd:wallet-escalate w1 (nd:record-id-hex lb) h ida (nd:node-pubkey-hex a)))
                (embed (first (nd:record-history lb))))
@@ -823,7 +839,7 @@
                              :destination-deposit-id ka :amount 400000 :fee 0 :completion-script "sha256(00)"
                              :timeout-height (+ *height* 400) :transfer-id (u:sha256 (hx "d5"))
                              :nonce 9400 :expiry (+ *height* 400) :witness '())))
-              (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-priv w3)))
+              (setf (getf o4 :witness) (d17:sign-operation o4 (nd::wallet-signer w3 ida d3)))
               (nd:credit-onchain a la d3 500000 :txid (u:sha256 (hx "d3")))
               (let* ((p4 (w:json-object "operation" (u:base64-encode (op:encode-operation o4))))
                      (h4 (nd:wallet-request-hash w3 ida "transfer_lock" p4)))
@@ -848,14 +864,37 @@
           (check-equal "advertisement lists both ledgers" (length (w:jget ad "ledgers")) 2)
           (check-equal "courier liquidity on E" (cr::courier-balance k ide) 800000))
         (check-equal "route fee = fee_out(A) + fee_in(E)" (cr:route-fee k ida ide 100000) (+ 100 300 100 100))
+        ;; A courier names its own fee: past 5% (at least 10 sats) nothing is locked for it.
+        (cr:courier-serve k ida ka kwa :fee-out-fixed 99000)
+        (let ((before (multiple-value-list (nd:wallet-balance w1 ida d1))))
+          (check "a courier that keeps nearly all of it gets nothing"
+                 (handler-case (progn (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*) nil)
+                   (error (e) (search "nothing sent" (princ-to-string e)))))
+          (check-equal "and nothing is locked" (multiple-value-list (nd:wallet-balance w1 ida d1)) before))
+        ;; The same table the reference wallet is held to.
+        (loop for case across (w:jget (w:parse-json (uiop:read-file-string "inspect/vectors/fee_limit.json")) "cases")
+              for (pays cost most) = (mapcar (lambda (k) (w:jget case k)) '("payment_msats" "cost_sats" "most_sats"))
+              for says = (handler-case (progn (cr:check-cost pays (w:jget case "leaves_msats") (w:jget case "arrives_msats")
+                                                             '(("the bridge" . 1) ("the ledger" . 1001)) (w:jget case "max_fee_sats"))
+                                              nil)
+                           (error (e) (princ-to-string e)))
+              do (check-equal (format nil "fee limit: ~a" (w:jget case "name")) says
+                              (unless (eq (w:jget case "allowed") t)
+                                (format nil "nothing sent: to pay ~d sats would cost ~d sats (1 for the bridge, 2 for the ledger), and the most allowed is ~d. ~@?"
+                                        (floor pays 1000) cost most
+                                        (if (eq (w:jget case "dear") t)
+                                            "That is far too much: the ledger asks for more than anybody should pay. Try another."
+                                            ":max-fee ~d allows it.")
+                                        cost))))
+        (cr:courier-serve k ida ka kwa)
         (multiple-value-bind (leg1 preimage forward) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height*)
           (check-equal "forward amount = amount - fee" forward (- 100000 600))
-          (check-equal "leg 1 locked on A" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100000))
+          (check-equal "leg 1 locked on A, with the operator's fee" (multiple-value-list (nd:wallet-balance w1 ida d1)) '(500002 100202))
           ;; The courier saw leg 1 and locked leg 2 on E.
           (let ((leg2 (nd:wallet-pending-lock kn ide (u:sha256 preimage) d2)))
             (check "courier locked leg 2 to w2 on E behind the same hash" (and leg2 t))
             (check-equal "leg 2 amount is the forward amount" (getf leg2 :amount) forward)
-            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 144)))
+            (check "leg 2 times out before leg 1" (< (getf leg2 :timeout-height) (+ *height* 288)))
             ;; w2 claims leg 2 with the preimage; the courier completes leg 1.
             (check "w2 completes leg 2" (nd:wallet-complete-transfer w2 ide (getf leg2 :transfer-id) preimage))
             (check-equal "w2 received the forward amount" (nd:wallet-balance w2 ide d2) forward)
@@ -926,9 +965,20 @@
             (check-equal "and its lock is held" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
             (check-equal "the poller does not settle what is still in flight" (nd:settle-pending-payments a) '())
             (check-equal "the lock is still held" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
+            ;; One secret opens every lock behind its hash: the user who tries again must not lock twice.
+            (check "paying it again sends the same request" (search "pending" (or (nth-value 2 (nd:wallet-pay-invoice w1 id d1 bolt11 4000 :height *height*)) "")))
+            (check-equal "and locks nothing more" (multiple-value-list (nd:wallet-balance w1 id d1)) '(69898 4000))
+            (let ((restored (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)))
+              (check "nor does a wallet with the same key and no list of what it sent"
+                     (search "holds 4000 msats of ours" (or (nth-value 2 (nd:wallet-pay-invoice restored id d1 bolt11 4000 :height *height*)) "")))
+              (check "nor by a lock to a bridge behind the same hash"
+                     (handler-case (progn (nd:wallet-lock-to w1 id d1 d2 4000 hash :height *height*) nil)
+                       (nd:node-error (e) (search "another lock behind this hash" (princ-to-string e))))))
             (ln:mock-ln-resolve hash :succeeded)
             (check-equal "once it succeeds, the poller settles it" (nd:settle-pending-payments a) (list hash))
             (check-equal "debited, nothing locked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65898 0))
+            (dolist (w (list w1 (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)))
+              (check "what is paid is not paid again" (search "paid already" (or (nth-value 2 (nd:wallet-pay-invoice w id d1 bolt11 4000 :height *height*)) ""))))
             (check-equal "with an InvoiceFulfill" (op:operation-type (op:decode-operation (up:update-message (first (nd:record-history la))))) :invoice-fulfill)))
         (multiple-value-bind (bolt11 hash) (ln:mock-ln-external-invoice mock-ln 3000)
           (ln:mock-ln-hold hash)
@@ -936,14 +986,17 @@
           (check-equal "a second held payment is locked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65898 3000))
           (ln:mock-ln-resolve hash :failed)
           (check-equal "a definitive failure releases it" (nd:settle-pending-payments a) (list hash))
-          (check-equal "unlocked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65896 0))))
+          (check-equal "unlocked" (multiple-value-list (nd:wallet-balance w1 id d1)) '(65896 0))
+          ;; returned on the chain: that one has come to nothing, and the next is signed anew
+          (nd:wallet-pay-invoice w1 id d1 bolt11 3000 :height *height*)
+          (check-equal "a payment the ledger returned may be tried again" (mapcar #'length (list (remove-if-not (lambda (u) (eq (op:operation-type (op:decode-operation (up:update-message u))) :invoice-fail)) (nd:record-history la)))) '(3))))
       ;; Reference-shaped transfer_lock / transfer_complete (field by field, signature).
       (let* ((preimage (u:sha256 (hx "77"))) (hash (u:sha256 preimage)) (nonce (u:sha256 (hx "88")))
              (tid (u:sha256 (u:cat nonce d1 d2)))
              (o (list :type :transfer-lock :transfer-nonce nonce :source-deposit-id d1 :destination-deposit-id d2 :amount 10000 :fee 0
                       :completion-script (format nil "sha256(~a)" (u:bytes->hex hash)) :timeout-height (+ *height* 144) :transfer-id tid
                       :nonce 424242 :expiry (+ *height* 144) :witness '()))
-             (sig (first (d17:sign-operation o (nd::wallet-priv w1)))))
+             (sig (first (d17:sign-operation o (nd::wallet-signer w1 id d1)))))
         (multiple-value-bind (ok res err)
             (nd:wallet-request w1 id "transfer_lock"
                                (w:json-object "transfer_nonce" (u:bytes->hex nonce) "source_deposit_id" (u:bytes->hex d1) "destination_deposit_id" (u:bytes->hex d2)
@@ -955,9 +1008,119 @@
             (nd:wallet-request w2 id "transfer_complete" (w:json-object "transfer_id" (u:bytes->hex tid) "preimage" (u:bytes->hex preimage)))
           (declare (ignore res))
           (check "reference-shaped transfer_complete accepted" ok err))
-        (check-equal "balances after the field-by-field transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(55896 10000))))))
+        (check-equal "balances after the field-by-field transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(55894 10000)))
+      ;; One command for each payment: the file beside the key is what the next one knows.
+      (let* ((file (namestring (merge-pathnames (format nil "wallet-sent-~a" (random (expt 10 12) (make-random-state t))) (uiop:temporary-directory)))) (hash (u:sha256 (hx "5e47")))
+             (command (lambda (nonce) (let ((w (nd:make-wallet :priv (tk 55555555555555555555) :bus bus :sent-file file)))
+                                        (setf (nd::wallet-nonce w) nonce) w)))
+             (locks (lambda () (count-if (lambda (u) (let ((o (op:decode-operation (up:update-message u))))
+                                                       (and (eq (op:operation-type o) :transfer-lock) (search (u:bytes->hex hash) (op:field o :completion-script)))))
+                                         (nd:record-history la)))))
+        (setf (nd:node-ignore-actions a) '("transfer_lock"))
+        (let ((nd::*cosign-timeout* 1/2))
+          (check-signals "the bridge's ledger says nothing" nd:node-error (nd:wallet-lock-to (funcall command 70001) id d1 d2 1000 hash :height *height*)))
+        (check-equal "what was signed is kept for the user alone" (logand #o777 (sb-posix:stat-mode (sb-posix:stat file))) #o600)
+        (setf (nd:node-ignore-actions a) '())
+        (let ((two (list (nd:wallet-lock-to (funcall command 70002) id d1 d2 1000 hash :height *height*)
+                         (ignore-errors (nd:wallet-lock-to (funcall command 70003) id d1 d2 1000 hash :height *height*)))))
+          (check "another command sends the first one's lock" (first two))
+          (check-equal "once on the ledger" (funcall locks) 1)
+          (check "by the first one's nonce, which is the payment's own"
+                 (let ((own (nd::payment-nonce (nd::wallet-signer w1 id d1) "signet" (u:hex->bytes id) (format nil "hash ~a" (u:bytes->hex hash)) 0)))
+                   (find-if (lambda (u) (eql (op:field (op:decode-operation (up:update-message u)) :nonce) own)) (nd:record-history la))))
+          (nd:wallet-complete-transfer w2 id (first two) (hx "5e47")))
+        (check "paid: no further command signs it" (handler-case (progn (nd:wallet-lock-to (funcall command 70004) id d1 d2 1000 hash :height *height*) nil)
+                                                     (nd:node-error (e) (search "paid already" (princ-to-string e)))))
+        (mapc (lambda (f) (ignore-errors (delete-file f))) (list file (format nil "~a.lock" file)))))))
 
 
+
+;;; A wallet that was restored has no list of what it signed, and a relay can serve a chain that ends before its lock
+;;; (run against a node on 2026-12-17: two locks behind one hash).
+(defclass cut-short-relay (bus:bus) ((real :initarg :real :reader whole-relay) (upto :initarg :upto :accessor upto)))
+(defmethod bus:bus-async-p ((b cut-short-relay)) nil)
+(defmethod bus:bus-publish ((b cut-short-relay) event) (bus:bus-publish (whole-relay b) event))
+(defmethod bus:bus-subscribe ((b cut-short-relay) filter fn) (bus:bus-subscribe (whole-relay b) filter fn))
+(defmethod bus:bus-unsubscribe ((b cut-short-relay) fn) (bus:bus-unsubscribe (whole-relay b) fn))
+(defmethod bus:bus-fetch ((b cut-short-relay) filter)
+  (remove-if (lambda (e) (and (upto b) (= (cl-nostr.event:event-kind e) w:+kind-update+)
+                              (> (up:update-seq (up:decode-update (u:base64-decode (cl-nostr.event:event-content e)))) (upto b))))
+             (bus:bus-fetch (whole-relay b) filter)))
+
+(with-gate ("a payment is made once: without the list, on a chain cut short, and on other terms")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111711) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:once" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (key (tk 55555555555555555755)) (w2 (nd:make-wallet :priv (tk 66666666666666666766) :bus bus))
+         (restored (lambda (&optional upto) (nd:make-wallet :priv key :bus (make-instance 'cut-short-relay :real bus :upto upto))))
+         (w (funcall restored)) (d1 (nd:wallet-open-deposit w id)) (d2 (nd:wallet-open-deposit w2 id))
+         (ops (lambda (type) (remove type (mapcar (lambda (u) (op:decode-operation (up:update-message u))) (reverse (nd:record-history la)))
+                                     :key #'op:operation-type :test-not #'eq)))
+         (says (lambda (fn) (handler-case (progn (funcall fn) "done") (nd:node-error (e) (princ-to-string e)))))
+         (pay (lambda (w hash &optional (msats 1000)) (nd:wallet-lock-to w id d1 d2 msats hash :height *height*)))
+         (unheard (lambda (fn) (setf (nd:node-ignore-actions a) '("transfer_lock" "exit_request"))
+                    (let ((nd::*cosign-timeout* 1/2)) (handler-case (funcall fn) (nd:node-error () nil)))
+                    (setf (nd:node-ignore-actions a) '()))))
+    (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "0c3e")))
+    (let* ((h1 (u:sha256 (hx "01"))) (before (lg:ledger-sequence (nd:record-ledger la))) (tid (funcall pay w h1)))
+      (check "a wallet without its list sees the lock" (search "holds 1000 msats" (funcall says (lambda () (funcall pay (funcall restored) h1)))))
+      (check "and signs nothing on a chain that ends before it"
+             (search "its operator has another end" (funcall says (lambda () (funcall pay (funcall restored before) h1)))))
+      ;; An operator that names no update yet: by what the deposit holds.
+      (let ((told (fdefinition 'nd:wallet-request)))
+        (unwind-protect
+             (progn
+               (sb-ext:without-package-locks
+                 (setf (fdefinition 'nd:wallet-request)
+                       (lambda (wal lid action &rest more)
+                         (let ((v (multiple-value-list (apply told wal lid action more))))
+                           (when (string= action "balance_query") (remhash "chain_hash" (second v)))
+                           (values-list v)))))
+               (check "nor where the operator names no update"
+                      (search "its operator has another end" (funcall says (lambda () (funcall pay (funcall restored before) h1)))))
+               (check "whose word is taken where it fits" (funcall pay (funcall restored) (u:sha256 (hx "02")))))
+          (setf (fdefinition 'nd:wallet-request) told)))
+      ;; Whatever the wallet believes: the second request has the first one's nonce, and no ledger takes it.
+      (let* ((nonce (lambda (n) (nd::payment-nonce (nd::wallet-signer w id d1) "signet" (u:hex->bytes id) (format nil "hash ~a" (u:bytes->hex h1)) n)))
+             (o (list :type :transfer-lock :transfer-nonce (u:sha256 (hx "a1")) :source-deposit-id d1 :destination-deposit-id d2 :amount 2000 :fee 0
+                      :completion-script (format nil "sha256(~a)" (u:bytes->hex h1)) :timeout-height (+ *height* 144)
+                      :transfer-id (u:sha256 (hx "a2")) :nonce (funcall nonce 0) :expiry (+ *height* 100) :witness '())))
+        (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w id d1)))
+        (check "the first lock has the payment's own nonce" (find (funcall nonce 0) (funcall ops :transfer-lock) :key (lambda (o) (op:field o :nonce))))
+        (multiple-value-bind (ok res err) (nd:wallet-request w id "transfer_lock" (w:json-object "operation" (u:base64-encode (op:encode-operation o))))
+          (declare (ignore res))
+          (check "another with it is refused" (and (not ok) (search "nonce" err)) err))
+        ;; Once it was returned the next one is free.
+        (let ((*height* (+ *height* 145)))
+          (nd:append-operation a la (list :type :transfer-fail :transfer-id tid :reason 1 :block-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
+          (check "returned, it may be signed again" (funcall pay (funcall restored) h1))
+          (check "with the next nonce" (find (funcall nonce 1) (funcall ops :transfer-lock) :key (lambda (o) (op:field o :nonce)))))))
+    ;; Other terms take the place of a request that nobody answered.  Both reach the operator, in either order.
+    (dolist (late '(nil t))
+      (let* ((h (u:sha256 (hx (if late "04" "03")))) (wal (funcall restored)) (two '())
+             (script (format nil "sha256(~a)" (u:bytes->hex h))))
+        (funcall unheard (lambda () (funcall pay wal h 3000)))
+        (funcall unheard (lambda () (funcall pay wal h 4000)))
+        (setf two (mapcar (lambda (row) (u:base64-decode (getf row :operation))) (nd::wallet-sent wal)))
+        (check-equal "both are kept, with one nonce and one expiry"
+                     (list (length two) (length (remove-duplicates (mapcar (lambda (b) (let ((o (op:decode-operation b))) (list (op:field o :nonce) (op:field o :expiry)))) two) :test #'equal)))
+                     '(2 1))
+        (let ((taken (loop for b in (if late two (reverse two))
+                           collect (and (nd:wallet-request wal id "transfer_lock" (w:json-object "operation" (u:base64-encode b))) t))))
+          (check-equal "the ledger takes the one that comes first" taken '(t nil)))
+        (check-equal "and one lock stands" (loop for o in (funcall ops :transfer-lock) when (equal (op:field o :completion-script) script) collect (op:field o :amount))
+                     (list (if late 4000 3000)))
+        (check "which the wallet knows for its own" (search "not settled" (funcall says (lambda () (funcall pay wal h 5000)))))))
+    ;; An exit, which every ledger pays as often as it is asked for.
+    (let* ((wal (funcall restored)) (to "tb1qw508d6qejxtdg4y5r3zarvary0c5xw7kxpjzsx")
+           (leave (lambda (wal &rest more) (apply #'nd:wallet-exit wal id d1 5000 to :height *height* more))))
+      (funcall unheard (lambda () (funcall leave wal)))
+      (funcall leave wal)
+      (check-equal "asked for again, an exit is the same request" (length (funcall ops :exit-request)) 1)
+      (check "while it is open another is refused" (search "open already" (funcall says (lambda () (funcall leave wal)))))
+      (check "without the list too" (search "open already" (funcall says (lambda () (funcall leave (funcall restored))))))
+      (check "unless it is meant" (funcall leave wal :again t))
+      (check-equal "two, then" (length (funcall ops :exit-request)) 2))))
 
 (with-gate ("descriptor deposits: a spending cap enforced by the calculus")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
@@ -970,7 +1133,7 @@
       (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
     (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d5")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
     (let* ((w1 (nd:make-wallet :priv (tk 55555555555555555555) :bus bus)) (w2 (nd:make-wallet :priv (tk 66666666666666666666) :bus bus))
-           (desc (format nil "wsh(and(pk(~a), amount_at_most(60000), blocks_since_open_at_least(5)))" (u:bytes->hex (nd:wallet-pubkey w1))))
+           (desc (format nil "wsh(and(pk(~a), amount_at_most(60000), blocks_since_open_at_least(5)))" (u:bytes->hex (cdr (nd::wallet-ledger-key w1 id)))))
            (d1 (nd:wallet-open-deposit w1 id :descriptor desc)) (d2 (nd:wallet-open-deposit w2 id)))
       (check-bytes "deposit id is the descriptor's hash" d1 (op:deposit-id desc))
       (nd:credit-onchain a la d1 200000 :txid (u:sha256 (hx "06")))
@@ -985,6 +1148,47 @@
         (nd:wallet-open-deposit w2 id :descriptor "wsh(frob(1))")))))
 
 
+
+;;; A signature before ruleset v10 does not say which ledger it is for, and ledgers are public: what one key signs on
+;;; one is valid on every other where it has a deposit (2026-12-17).
+(with-gate ("wallet: a key of its own on each ledger and network")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (key (tk 55555555555555555777))
+         (op1 (nd:make-node :priv (tk 11111111111111111777) :bus bus :height-fn hf)) (op2 (nd:make-node :priv (tk 22222222222222222777) :bus bus :height-fn hf))
+         (l1 (nd:open-ledger op1 :reserves-id "genesis:k1" :reserves 15600000 :collateral 23400000)) (l2 (nd:open-ledger op2 :reserves-id "genesis:k2" :reserves 15600000 :collateral 23400000))
+         (id1 (nd:record-id-hex l1)) (id2 (nd:record-id-hex l2))
+         (w (nd:make-wallet :priv key :bus bus)) (other (nd:make-wallet :priv (tk 66666666666666666777) :bus bus))
+         (d1 (nd:wallet-open-deposit w id1)) (d2 (nd:wallet-open-deposit w id2))
+         (to1 (nd:wallet-open-deposit other id1)) (bare (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey w)))))
+    (check "another key on another ledger" (not (equalp d1 d2)))
+    (check "and on another network" (not (equalp d1 (op:deposit-id (nd::wallet-descriptor (nd:make-wallet :priv key :bus bus :network "mainnet") id1)))))
+    (check-equal "the same one each time" (nd::wallet-descriptor (nd:make-wallet :priv key :bus bus) id1) (nd::wallet-descriptor w id1))
+    (check "neither is the bare key" (notany (lambda (d) (equalp d (op:deposit-id bare))) (list d1 d2)))
+    (nd:credit-onchain op1 l1 d1 100000 :txid (u:sha256 (hx "7701"))) (nd:credit-onchain op2 l2 d2 100000 :txid (u:sha256 (hx "7702")))
+    (let* ((shop-key (format nil "pk(~a)" (u:bytes->hex (nd:wallet-pubkey other))))      ; a payee with one key everywhere
+           (shop (nd:wallet-open-deposit other id1 :descriptor shop-key)) (old (nd:wallet-open-deposit w id1 :descriptor bare))
+           (pays (lambda (from)
+                   (nd:wallet-transfer w id1 from shop 4000 :height *height*)
+                   (op:decode-operation (up:update-message (first (nd:record-history l1)))))))
+      (nd:wallet-open-deposit other id2 :descriptor shop-key)
+      (check "(a deposit of the bare key has one id on both ledgers)" (equalp old (nd:wallet-open-deposit w id2 :descriptor bare)))
+      (nd:credit-onchain op1 l1 old 50000 :txid (u:sha256 (hx "7703"))) (nd:credit-onchain op2 l2 old 50000 :txid (u:sha256 (hx "7704")))
+      ;; the attack, with the one key: the payment made on the first ledger is taken on the second too
+      (nd:append-operation op2 l2 (funcall pays old))
+      (check-equal "the bare key's payment is taken twice" (multiple-value-list (nd:wallet-balance w id2 old)) '(50000 4000))
+      ;; and with a key for each ledger
+      (let ((taken (funcall pays d1)))
+        (check-signals "a payment signed on one ledger is no payment on another" error (nd:append-operation op2 l2 taken))
+        (setf (getf taken :source-deposit-id) d2)
+        (check-signals "nor with the deposit there put in" error (nd:append-operation op2 l2 taken)))
+      (check-equal "nothing is held there" (multiple-value-list (nd:wallet-balance w id2 d2)) '(100000 0))
+      (let ((why (nd:wallet-shared-key-warning w id1 old)))
+        (check "whoever uses the bare key is told which other ledger" (and why (search id2 why) (not (search id1 why))) why))
+      (check "a deposit with its own key has no warning" (null (nd:wallet-shared-key-warning w id1 d1))))
+    ;; with no height given it is the chain's, and the payment does not expire at block 144
+    (nd:wallet-transfer w id1 d1 to1 3000)
+    (let ((o (op:decode-operation (up:update-message (first (nd:record-history l1))))))
+      (check-equal "no height given: the chain's" (op:field o :expiry) (+ 144 (up:update-block-height (second (nd:record-history l1))))))
+    (check-signals "a deposit of neither key is not signed for" error (nd:wallet-transfer w id1 to1 d1 1000 :height *height*))))
 
 ;;; Signet cld7 (ea90aca): four identical QuorumExpired proofs re-broadcast every ~72 s pass, 43 per
 ;;; ledger per hour, because CHECK-EXPIRED-QUORUMS published on every pass where no fork of ours
@@ -1049,6 +1253,9 @@
 ;; a test reason), and a yielded fork takes no further arm of its round (DEP-06 Phase 4 fold, as
 ;; deposits-rust's Tombstoned).
 (setf cl-deposits.node::*drive-dispute-on-enter* nil)
+;; Nor do they wait for the operator (DEP-05, 144 blocks; inspect/expiry-wait-test.lisp): they dispute
+;; a block or a few past the expiry, some of them on another member's proof.
+(setf nd:*expiry-grace-blocks* 0)
 (with-gate ("respectful dispute on quorum expiry; the winner re-establishes a quorum on its fork")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
@@ -1235,7 +1442,11 @@
              (nd:completion-satisfied-p (format nil "pointlock(~a)" (u:bytes->hex (up:compressed-pubkey (tk 4242)))) (list (u:int->be 4242 32))))
       (check "pointlock completion rejects a wrong scalar"
              (not (nd:completion-satisfied-p (format nil "pointlock(~a)" (u:bytes->hex (up:compressed-pubkey (tk 4242)))) (list (u:int->be 4243 32)))))
-      (multiple-value-bind (leg1 s forward point-p) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t)
+      (check "a wallet takes no such route: not every operator takes the scalar"
+             (handler-case (progn (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t) nil)
+               (error (e) (search "switched off" (princ-to-string e)))))
+      (multiple-value-bind (leg1 s forward point-p)
+          (let ((cr:*ptlc-routes* t)) (cr:wallet-route w1 (nd:node-pubkey-hex kn) ida ide d1 d2 100000 :height *height* :ptlc t))
         (declare (ignore leg1))
         (let ((leg2 (nd:wallet-pending-lock kn ide nil d2 :point point-p)))
           (check "leg 2 locked to P itself on the destination ledger" (and leg2 t))
@@ -1399,10 +1610,11 @@
 
 ;; DEP-03 "The dispute": the fork a member holds for a disputant is a function of the SET of that
 ;; disputant's updates, never of the order they arrived in.  b enters (fork A) and arms, the operator
-;; moves on, b enters again and arms: as a continuation of A (A live: ENTER-DISPUTE appends to it),
-;; or, A yielded first, on a new fork B that supersedes A.  A fresh member is handed b's updates in
+;; moves on, b enters again and arms: on a new fork B that supersedes A, whether A yielded first or
+;; not; or (CONTINUED) as a continuation appended to A, as ENTER-DISPUTE wrote it while A was live
+;; until 2026-12-16 (it chains to no update its entry names, so it names no fork point now).  A fresh member is handed b's updates in
 ;; every order and must end on the fork holding b's later entry and its arm.
-(defun %arrival-order-gate (yield-first tag)
+(defun %arrival-order-gate (yield-first tag &key continued)
   (let ((lg:+current-ruleset+ "yield-evidence-v9"))
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111194) :bus bus :height-fn hf))
@@ -1425,13 +1637,16 @@
                      (nd::commit-update b fa (nd::new-update b fa (list :type :dispute-yield :lost-to (u:sha256 (hx "c1a9")))))
                      (own fa :dispute-yield))))
           (nd:add-member a la (nd:node-pubkey d) :member-ledger-id (nd::node-member-ledger-hex d))
-          (let* ((fb (nd::enter-dispute b (nd:find-record b id) (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))) :reason "quorum_expired"))
+          (let* ((tip (lg:ledger-sequence (nd:record-ledger (nd:find-record b id))))
+                 (fb (if continued
+                         (progn (nd::commit-update b fa (nd::new-update b fa (nd::punitive-enter-op tip "quorum_expired" nil nil nil nil))) fa)
+                         (nd::enter-dispute b (nd:find-record b id) tip :reason "quorum_expired")))
                  (e2 (progn (arm fb 2) (own fb :dispute-enter))) (a2 (own fb :dispute-armed))
                  (four (remove nil (list e1 a1 y1 e2 a2)))
                  (base (nd:find-record c id)) (hist (nd::record-history base))
                  (wrong 0) (orders 0))
             (check "b's updates: two entries, two arms" (and e1 a1 e2 a2 (not (eq e1 e2))))
-            (check "the second entry is on a new fork iff A yielded first" (eq (null yield-first) (eq fa fb)))
+            (check "the second entry is on a new fork, unless it was appended" (eq (and continued t) (eq fa fb)))
             (labels ((perms (l) (if (null l) (list nil) (loop for x in l append (mapcar (lambda (p) (cons x p)) (perms (remove x l)))))))
               (dolist (ord (perms four))
                 (let ((m (nd:make-node :priv (tk 55555555555555555594) :bus (bus:make-mock-bus) :height-fn hf)))
@@ -1449,7 +1664,9 @@
             (check-equal "every order ends on the later entry's fork, with its arm" wrong 0))))))))
 
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a continuation (DEP-03)")
-  (%arrival-order-gate nil "genesis:ao"))
+  (%arrival-order-gate nil "genesis:ao" :continued t))
+(with-gate ("a member's fork of a disputant is the same in every arrival order: a new fork past a live one (DEP-03)")
+  (%arrival-order-gate nil "genesis:aq"))
 (with-gate ("a member's fork of a disputant is the same in every arrival order: a superseding fork (DEP-03)")
   (%arrival-order-gate t "genesis:ap"))
 
@@ -2473,13 +2690,19 @@
             (nd:enter-dispute c (nd:find-record c id) (op:field (op:decode-operation (up:update-message disc)) :last-valid-sequence)
                               :reason "non_conforming_update" :fraud-proof-hash (fr:proof-hash original)))
           (let* ((before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+            (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; b was offline when c entered
+            (let ((*height* (+ *height* 21)) (read (fdefinition 'nd::relay-read)))
+              (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+              (unwind-protect (nd::drive-dereliction b) (setf (fdefinition 'nd::relay-read) read)))
+            (check-equal "a read cut short: nobody is reported yet"
+                         (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))) before)
             (let ((*height* (+ *height* 21))) (nd::drive-dereliction b))
             (let* ((after (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))
                    (der (remove-if-not (lambda (p) (eq :dispute-dereliction (getf p :type)))
                                        (mapcar (lambda (e) (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))) (subseq after before))))
                    (pd (find (nd:node-pubkey-hex d) der :key (lambda (p) (getf p :accused)) :test #'string=))
                    (dhist (lambda (n) (reverse (nd::record-history (nd:find-record b (nd::node-member-ledger-hex n))))))
-                   (all (nd::updates-of-ledger b id))
+                   (all (append (nd::updates-of-ledger b id) (nd::dispute-acts-on-relays b id '())))
                    (verify (lambda (p n) (fr:verify-dispute-dereliction p (funcall dhist n) hob :defrauded-updates all)))
                    (mut (lambda (p &rest kvs) (let ((q (copy-tree p))) (loop for (k v) on kvs by #'cddr do (setf (getf (getf q :evidence) k) v)) q))))
               (check "drive-dereliction reports d, which saw the fraud and stayed active past its window" pd)
@@ -2530,6 +2753,29 @@
                     (destructuring-bind (name p expect n) k
                       (multiple-value-bind (ok why) (funcall verify p n)
                         (check (format nil "~a: ~:[rejected~;verifies~]~@[ (~a)~]" name expect (and (not expect) why)) (eq (and ok t) expect)))))
+                  ;; b, a judge that never heard c enter, asks the relays before it convicts
+                  (flet ((judged (p n) (multiple-value-list (nd::dereliction-verdict b p (nd:find-record b (nd::node-member-ledger-hex n)) hob))))
+                    (let ((against-c (second (car (last cases)))) (read (fdefinition 'nd::relay-read)))
+                      (check "a judge that missed the accused's entry acquits it" (null (first (judged against-c c))))
+                      (check "and convicts the one that sat idle" (first (judged pd d)))
+                      ;; large entries a relay cannot give in time: a stranger's hide c's from nobody, and the
+                      ;; idle one's own hold off no verdict on it
+                      (flet ((flooded-by (who p n)
+                               (setf (fdefinition 'nd::relay-read)
+                                     (lambda (node id-hex filter)
+                                       (let ((by (cl-nostr.filter::filter-authors filter)))
+                                         (if (or (null by) (equal by (list (nd::node-author who))))
+                                             (progn (setf nd::*cut-read* t)
+                                                    (list (cl-nostr.event:build-event (nd::node-keypair who) w:+kind-update+ (make-string 300000 :initial-element #\A)
+                                                                                      :tags (list (list "d" (subseq id 0 16)) (list "t" "54")))))
+                                             (funcall read node id-hex filter)))))
+                               (unwind-protect (let ((v (judged p n))) (list (and (first v) t) (third v))) (setf (fdefinition 'nd::relay-read) read))))
+                        (check-equal "a stranger floods: c is acquitted" (flooded-by o against-c c) '(nil nil))
+                        (check-equal "a stranger floods: d is convicted" (flooded-by o pd d) '(t nil))
+                        (check-equal "d floods: it is convicted all the same" (flooded-by d pd d) '(t nil)))
+                      (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (declare (ignore a)) (setf nd::*cut-read* t) nil))
+                      (unwind-protect (check-equal "with the read cut short: no verdict" (let ((v (judged against-c c))) (list (first v) (third v))) '(nil :unknown))
+                        (setf (fdefinition 'nd::relay-read) read))))
                   ;; the shared vector: every case, the histories, and the block heights
                   (let ((path (vector-path "dereliction.json"))
                         (doc (w:json-object
@@ -2771,12 +3017,12 @@
             (setf (gethash (cons txid 1) chain) (list :value-sats (btx:txout-value out) :confirmations 2 :spk (btx:txout-script out)))
             (let ((r (nd:wallet-complete-offer w dst (w:jget offer "offer_id") (u:bytes->hex (reverse txid)) 1)))
               (check "the destination credits the migration on completion" r))
-            (let ((d2 (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w)))))
+            (let ((d2 (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w dst)))))
               (check-equal "with the output's value" (lg:deposit-balance d2) (* 1000 (- 1000 (* 2 (+ 9 34))))))
             (check-equal "and the source debited it" (lg:deposit-balance (lg:find-deposit (nd:record-ledger la) dep)) 2000000)
             (nd::complete-offer b lb (u:hex->bytes (w:jget offer "offer_id")) txid 1)
             (check-equal "a second completion credits nothing more"
-                         (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w))))
+                         (lg:deposit-balance (lg:find-deposit (nd:record-ledger lb) (op:deposit-id (nd::wallet-descriptor w dst))))
                          (* 1000 (- 1000 (* 2 (+ 9 34)))))))))))
 
 (with-gate ("DEP-10 offer cosign digest of recorded offers: the shared vector (deposits-rust generated)")
@@ -2833,7 +3079,7 @@
                  (out (second (btx:tx-outputs tx))))
             (check-equal "the rotation pays the full balance to the deposit's key" (btx:txout-value out) 3000)
             (check-bytes "at the key-path P2TR of its pk() key"
-                         (btx:txout-script out) (lg:pk-key-path-spk (nd::wallet-descriptor w1)))
+                         (btx:txout-script out) (lg:pk-key-path-spk (nd::wallet-descriptor w1 id)))
             (let* ((u (nd:begin-quorum a la)) (o (op:decode-operation (up:update-message u))))
               (check-equal "the QuorumBegin records the spin-out" (op:field o :dormancy-outputs) (list (list d1 3000000 1)))
               (check-equal "the deposit is debited to zero" (lg:deposit-balance (lg:find-deposit (funcall ledger) d1)) 0)
@@ -3965,7 +4211,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:chain-fault :parked-proofs :accusations :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
+                   '(:chain-fault :relays-gone :outbox :missed :manifests :parked-proofs :accusations :cosigned-gaps :dispute-expired :drive-disputes :drive-rearms :dereliction :migration-watch :obligation-watch :offer-watch :acquisition :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :obligation-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :obligation-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))
@@ -4268,7 +4514,21 @@
                             (list (cons id (+ 999 k)))))
           (check-equal "the parked set is bounded" (funcall parked n) 2)
           (check-equal "a nearer proof displaces the furthest-reaching" (nd::park-proof n proof (list (cons id tip)))
-                       :parked-displacing))
+                       :parked-displacing)
+          ;; Copies of one hash have one place together, and put nothing out (a stale cosignature's sequences are
+          ;; no part of its hash): neither another proof nor one of themselves.
+          (flet ((copy (k) (nd::park-proof n (list :type :stale-cosignature :accused (nd:node-pubkey-hex a) :ledger-id id
+                                                   :evidence (list :stale-update-sequence k :stale-update-hash "aa" :declared-member-hash "bb"
+                                                                   :member-later-sequence 9 :member-later-hash "cc" :member-ledger-id id))
+                                           (list (cons id (+ tip k)))))
+                 (waits (p) (find (nd::parked-proof-key p) (gethash id (nd::node-parked-proofs n)) :key (lambda (e) (getf e :key)) :test #'equalp)))
+            (check-equal "four copies wait, however many come" (loop for k from 1 to 9 collect (copy k))
+                         '(:parked-displacing :parked :parked :parked :full :full :full :full :full))
+            (check "the proof that waited still does" (waits proof))
+            (check-equal "in two places of two" (funcall parked n) 5))
+          ;; by the pass that says so, or waits out a chain that cannot answer
+          (nd::park-proof n proof (list (cons id tip)) :now (+ (get-universal-time) nd::*parked-proof-ttl*))
+          (check-equal "a late one is not dropped because another comes" (funcall parked n) 5))
         ;; Every need met and it still fails: refused, as before.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (funcall catch-up n)
@@ -4762,7 +5022,7 @@
           (let ((member (tk #x0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b))
                 (op33 (lg:ledger-operator-key (nd:wallet-ledger wal id))))
             (labels ((offer (by signed shown &key (operator op33) (key (tk #x0101010101010101010101010101010101010101010101010101010101010101)) (min 1) (max 5000) (deadline 400000000)
-                                                  (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal))))
+                                                  (shown-max max) (deposit (op:deposit-id (nd::wallet-descriptor wal id))))
                        ;; KEY the operator's (the vector's); SIGNED the address both signed, SHOWN the one the answer gives
                        (let* ((offer-id (make-array 32 :element-type '(unsigned-byte 8) :initial-element 5))
                               (mh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 6))
@@ -4794,6 +5054,17 @@
               (refused "does not name" "nor one that names another operator" (offer member "bcrt1qfund" "bcrt1qfund" :operator (up:compressed-pubkey (tk 6666666666666666))))
               (refused "no cosignature" "nor one with no cosignature"
                        (let ((o (offer member "bcrt1qfund" "bcrt1qfund"))) (remhash "cosign_signature" o) o)))))
+        ;; an event says itself when it was made: one dated ahead (a stranger's, for nothing) had the
+        ;; wallet ask from then on, so that it read nothing newer until that day came
+        (let* ((chain (sort (updates (case-of "the chain, as a relay returns it")) #'< :key #'up:update-seq)) (bus (bus:make-mock-bus))
+               (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (seq (lambda () (lg:ledger-sequence (nd:wallet-ledger wal id :refresh t)))))
+          (dolist (u (butlast chain)) (bus:bus-publish bus (w:update-event pub u)))
+          (let ((before (funcall seq)))
+            (bus:bus-publish bus (w:update-event stranger (find :transfer-lock (updates forged) :key #'op:update-type)
+                                                 :created-at (+ (- (get-universal-time) 2208988800) 600)))
+            (check-equal "a stranger's update dated ahead changes nothing" (funcall seq) before)
+            (bus:bus-publish bus (w:update-event pub (car (last chain))))
+            (check-equal "and what comes after it is read" (funcall seq) (1+ before))))
         (let* ((bus (relay cosigned)) (wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))
           (check "the lock its quorum cosigned is" (nd:wallet-verified-lock wal id hash us))
           ;; anyone sees the request's id: a stranger answers first, then the operator
@@ -4912,6 +5183,10 @@
       (check-equal "the tip lookup of a ledger the relays hold nothing of is NIL, not 0"
                    (nd::relay-tip-seq b (make-string 64 :initial-element #\a) (nd:node-pubkey a)) nil)
       (check-equal "b's replica: the relays show it current" (nd::replica-currency b (nd:find-record b id)) :current)
+      (let ((read (fdefinition 'nd::relay-read)))
+        (setf (fdefinition 'nd::relay-read) (lambda (&rest a) (prog1 (apply read a) (setf nd::*cut-read* t))))
+        (unwind-protect (check-equal "a lookup cut short may lack the operator's next: unknown" (nd::replica-currency b (nd:find-record b id)) :unknown)
+          (setf (fdefinition 'nd::relay-read) read)))
       ;; c is behind (it missed the tail), and the newest-20 lookup finds none of the operator's
       ;; updates (on L: the members' forks crowded them out).  Before: "tip NIL" = current, disputed.
       (let* ((rc (nd:find-record c id))
