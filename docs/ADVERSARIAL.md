@@ -1336,6 +1336,39 @@ them to `branch(else, …)`. Fixed in the spec on `receive-witness` (DEP-17 §op
 each ledger operation is presented as; DEP-16 says `update`, and that a later path modification must be held
 to validity too), with six rotation cases in witness_binding.json, the same answer from both programs.
 
+**Counts of `thresh` and `multi`** (found by the reviewer, 2026-12-22; fixed on `count-bounds`) were a cl/Rust
+split that convicts an honest operator. cl read a count as the integer; the reference's pinned miniscript as
+`num() as usize`, so -1 was 2^64 - 1 and 2^64 + 1 was 1. A deposit's descriptor was protected (validity refuses
+a count outside u32 at DepositOpen and DepositKeyRotate in both), but a TransferLock's completion script was
+validity-checked by neither, and is judged at the TransferComplete. **Run** on whole nodes (cl operator and
+members; Rust members and judge in deposits-node count_bounds_tests), on the pre-fix heads, which are what
+merge9 and master carry in both programs (miniscript pin 0aa0efe; cl's `(num)`; no check at the lock):
+- `thresh(-1,false)`, `multi(-1,[K])`: every member of both cosigns the lock. A cl operator completes it with
+  an empty witness and cl members cosign. A Rust member refuses that completion (InvalidWitness), and once cl
+  members commit it, the Rust judge proves it a NonConformingUpdate and the member disputes it.
+- `thresh(2^64,false)`, `multi(2^64,[K])`: the other way. A Rust member cosigns the completion and the judge finds
+  it conforming; a cl operator will not complete it, a cl member refuses it and the cl fold fails it (that a cl
+  judge then convicts is read from the replica's code, not run).
+So in a mixed quorum a depositor could stall a payment for nothing, and in a quorum of one program have the other
+program's judges convict its operator. **Fixed in both, guarded twice**: a count outside 0 to 2^32 - 1 is an
+evaluation error at the parse (cl `count-num`; rust-miniscript babe43f, its branch `count-bounds`, pinned), and
+validity refuses it before any evaluation, now also for a TransferLock's completion script, at the lock, by
+operator and members (a refusal, no fraud ground; DEP-16, DEP-09). witness_binding.json gains 37 count cases
+(old cl fails 6, old Rust 8); inspect/count-bounds-test.lisp (19 of 26 checks fail on the old code) and
+count_bounds_tests (fails without the lock check). The random comparison (compare-witness) missed it on nine
+clean seeds because it drew counts from 0 to 3 only; its generator now draws integers at the machine words' edges
+in counts, integers and paths, and finds 53 differences in 5,500 cases between the old programs.
+**Recorded data** (the Dec 17 scan of every DepositOpen, DepositKeyRotate and TransferLock on regtest and on
+signet, now and its seven pre-reset archives): no `thresh` or `multi` anywhere, so the split never fired. What
+today's validity refuses: `pk(v6-1234)` (4 regtest opens, known) and 410 TransferLocks under `sha256(00)`, a
+one-byte digest (369 regtest, 41 signet). Both programs judge a completion of one as satisfied by nothing, before
+the fix and after (three vector cases), so they agree on that history; from now on such a lock is refused.
+**Other places a script or descriptor arrives:** an offer's descriptor (validated in both before the offer is
+made); invoice, on-chain and exit locks carry none; a pointlock, a courier's or a bridge's release is a
+TransferLock's completion script (now validated). Unvalidated still, in both: the descriptors of a dormancy
+migration's manifest, which open deposits on the receiving ledger (MigrationCredit) with no validity check
+there; they were valid at their source ledger's open unless opened before that rule. Read only.
+
 **Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
 `receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
 a `receive_witness` of its descriptor. deposits-rust's handlers checked one; cl's checked none, and cl's

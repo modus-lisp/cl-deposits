@@ -8,9 +8,15 @@
 (defun pick (&rest l) (nth (r (length l)) l))
 (defparameter *a* (k 101)) (defparameter *b* (k 102)) (defparameter *c* (k 103))
 (defparameter *pre* (bytes 32 7)) (defparameter *sc* (u:int->be 424242 32)) (defparameter *pt* (u:bytes->hex (up:public-scalar-point 424242)))
-(defun int () (pick "0" "1" "2" "3" "-1" "-7" "7" "100" "999999" "1000000" "1000001" "10000" "-10000"
+(defun limit ()
+  "An integer at a machine word's edge: where two readings of one text part (counts as words, 2026-12-22)."
+  (pick "-1" "4294967295" "4294967296" "4294967297" "9223372036854775807" "9223372036854775808" "-9223372036854775808"
+        "-9223372036854775809" "18446744073709551615" "18446744073709551616" "18446744073709551617" "-18446744073709551616"
+        "-18446744073709551617" "340282366920938463463374607431768211457"))
+(defun int () (if (zerop (r 5)) (limit) (int0)))
+(defun int0 () (pick "0" "1" "2" "3" "-1" "-7" "7" "100" "999999" "1000000" "1000001" "10000" "-10000"
                     "170141183460469231731687303715884105727" "-170141183460469231731687303715884105728" "n"))
-(defun path (n) (if (zerop (r 12)) "p" (format nil "path(~{~a~^,~})" (loop repeat (r 4) collect (if (zerop (r 15)) (v (1- n)) (pick 0 0 0 1 1 2 -1 3))))))
+(defun path (n) (if (zerop (r 12)) "p" (format nil "path(~{~a~^,~})" (loop repeat (r 4) collect (if (zerop (r 15)) (v (1- n)) (if (zerop (r 10)) (limit) (pick 0 0 0 1 1 2 -1 3)))))))
 (defun v (n)
   (if (or (<= n 0) (zerop (r 5)))
       (case (r 17) (0 *a*) (1 "0x0102") (2 "ks") (3 "operation_type()") (4 "operation_arg(amount)") (5 "operation_arg(destination)") (6 (path 0)) (7 "word")
@@ -36,14 +42,15 @@
                   (3 (format nil "destination_in(~a)" (pick "ks" "[operation_arg]" (v n)))) (t (format nil "subtree_at(~a,~a)" (pick (v n) (format nil "ast_ref(~a)" (path n))) (path n)))))
 (defvar *proofs* nil)
 (defun ob () (pick (format nil "pk(~a)" *a*) (format nil "pk(~a)" *b*) (format nil "pk(~a)" *c*) "pk(a)" "pk(n)" "pk_any(ks)" "multi(1,ks)" "multi(2,ks)" "pk_any(n)" (format nil "pk_h(~a)" (u:bytes->hex (cl-consensus.wire:hash160 (u:hex->bytes *a*))))
-                   (format nil "sha256(~a)" (h *pre*)) (format nil "hashlock(sha256(~a))" (h (bytes 3 3))) (format nil "pointlock(~a)" *pt*) "pointlock(a)" "hashlock(n)" (format nil "multi(0,[~a])" *b*) (format nil "multi(2,[~a,~a,~a])" *a* *b* *a*) "pk(operation_arg(destination))"))
+                   (format nil "sha256(~a)" (h *pre*)) (format nil "hashlock(sha256(~a))" (h (bytes 3 3))) (format nil "pointlock(~a)" *pt*) "pointlock(a)" "hashlock(n)" (format nil "multi(0,[~a])" *b*) (format nil "multi(2,[~a,~a,~a])" *a* *b* *a*) "pk(operation_arg(destination))"
+                   (format nil "multi(~a,ks)" (limit)) (format nil "multi(~a,[~a])" (limit) *a*)))
 (defun b (n)
   (if (or (<= n 0) (zerop (r 6)))
       (if (and *proofs* (zerop (r 2))) (ob) (pick "true" "false" (pred 0)))
       (let ((m (1- n)))
         (case (r 9)
           (0 (format nil "and(~{~a~^,~})" (loop repeat (r 4) collect (b m)))) (1 (format nil "or(~{~a~^,~})" (loop repeat (r 4) collect (b m))))
-          (2 (format nil "thresh(~a,~{~a~^,~})" (pick 0 1 2 3) (loop repeat (1+ (r 3)) collect (b m)))) (3 (let ((*proofs* (and *proofs* (zerop (r 8))))) (format nil "not(~a)" (b m))))
+          (2 (format nil "thresh(~a,~{~a~^,~})" (if (zerop (r 3)) (limit) (pick 0 1 2 3)) (loop repeat (1+ (r 3)) collect (b m)))) (3 (let ((*proofs* (and *proofs* (zerop (r 8))))) (format nil "not(~a)" (b m))))
           (4 (format nil "if(~a,~a,~a)" (b m) (b m) (b m)))
           (5 (format nil "match(~a,~{branch(~a,~a),~}branch(else,~a))" (pick "operation_type()" (v m)) (loop repeat (r 3) collect (pick "exit" "spend" "and" "true" "pk" "word") collect (b m)) (b m)))
           (6 (pred m)) (t (format nil "cmp(~a,~a,~a)" (pick "=" "<" "<=" ">" ">=" "=") (v m) (v m)))))))
