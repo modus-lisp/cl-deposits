@@ -1329,10 +1329,28 @@ keyless literal; an operator or anyone else can't use it. Rule 9 could refuse it
 **Modifications** (`insert`, `replace`, `delete` at a path, DEP-16 §Modification) are carried by no ledger
 operation, in either program: the only change of a descriptor on a ledger is `DepositKeyRotate`, which both
 present to the descriptor as `update` with `sub_op` `replace` and the whole new text, and whose new descriptor is
-held to validity, rules 8 and 9 included. So nobody can do anything with them today. Two things only read:
-DEP-16 names the operation types `insert`, `replace`, `delete`, where both programs say `update`, so a
-descriptor written to the DEP-16 names never matches a rotation; and a future path-addressed modification must
-be held to validity as well as admission, or it would bring rule 8's readings back.
+held to validity, rules 8 and 9 included. So nobody can do anything with them today. DEP-16 named the
+operation types `insert`, `replace`, `delete`, where both programs say `update`, so a descriptor written to
+DEP-16's names never matched a rotation: a depositor guarding its rotations with `branch(replace, …)` had left
+them to `branch(else, …)`. Fixed in the spec on `receive-witness` (DEP-17 §operations on a ledger lists what
+each ledger operation is presented as; DEP-16 says `update`, and that a later path modification must be held
+to validity too), with six rotation cases in witness_binding.json, the same answer from both programs.
+
+**Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
+`receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
+a `receive_witness` of its descriptor. deposits-rust's handlers checked one; cl's checked none, and cl's
+`deposit_open` wrote the flag nil whatever the wallet asked, so a deposit opened through a cl operator silently
+lost the owner's choice, and a cl lottery winner or custodian of a Rust ledger credited flagged deposits freely.
+No member or judge sees the witness, so nobody was ever convicted or refused a cosignature over it: money moved
+in without consent, and with a descriptor reading `balance_at_most`, an unsolicited credit could close the
+deposit's spending path (a freeze). Now cl's operator keeps the flag and refuses the three requests without the
+witness (`cf:receive-refusal`), the witness and the operation it signs are in DEP-08, and both programs judge
+receive_witness.json (39 cases, signed by cl, judged directly by each) the same; each operator is tested on all
+three paths (inspect/receive-witness-test.lisp, 11 checks fail on the old handlers; deposits-node
+receive_witness_tests). Still open, by ruling not ours: the flag binds only the operator (decision for v10: carry
+the witness in the crediting operation); a migration drops it (decision 54: the manifest has no place for it);
+credits that need no request (a payment to an earlier offer's address, an earlier lock completing, an earlier
+invoice paid, a migration) arrive whatever the flag, as DEP-08 now says.
 
 ## One event from a stranger that ends a node (2026-12-17)
 
