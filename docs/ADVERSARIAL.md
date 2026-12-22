@@ -1141,3 +1141,57 @@ names. Each case was run on whole nodes in both implementations unless it says "
 | **Censorship** (DEP-12, DEP-19 §8) | **read.** No node judges it: there is no wire proof type, only an unused check in cl. The evidence shows the operator a hash, not the request, so it needs the same care before anyone builds it | |
 | Uncredited on-chain payment; expired quorum | **read, not open.** The payment is on the chain; the operator knows its own expiry | |
 | Uncredited migration | **held** by decision 16: judges wait one response window from when they first saw the accusation | |
+
+### The answer after the confiscation: (c) and (c′) (2026-12-22; decision 48, for the user to rule on again)
+
+**The hole in (c) as ruled.** (c) excuses a signer of a confiscation that recorded the challenge on its own
+ledger, cosigned, a window before the confiscation confirmed. It says nothing about when the answer came, and
+nothing could: an answer's time is only the relay's word, and its content is a `QuorumBegin` dated before the
+spend. A colluding majority records the challenge at its real height. Its cosigners publish it, and the
+spend's honest signers answer at once. The majority ignores the answer and confiscates after the window: every
+one of them is excused, and that is (a)'s theft of `V` at no loss.
+
+**(c′): answers are dated too, on the same terms.**
+
+1. A member that answers a challenge of a spend it signed also records the answer on its own ledger, in an update
+   cosigned by its own quorum: one update per challenged spend.
+2. **Whoever cosigns a challenge record publishes the challenge, and whoever cosigns an answer record publishes the
+   answer** (9111 and 9112, tagged with the spent ledger), when it signs. A record only its own cosigners saw is
+   then no secret: one honest cosigner on either side makes it public.
+3. A signer of a confiscation is excused, despite an answer that came later, if:
+   - its own ledger holds a cosigned `QuorumChallenge` of that spend dated `H`;
+   - the confiscation confirmed at or after `H + w + 2t + 1`, `t` being the cosigners' tolerance on
+     `block_height` (6, DEP-02); and
+   - no answer record of that spend is dated at or before `H + w + t`.
+4. An honest judge signs a confiscation that rests on a lapsed challenge only at a tip of at least
+   `H + w + 2t + 1`, and only if it has read no answer.
+
+**Dating.** A cosigner accepts a `block_height` up to `t` blocks from its tip, either way, so each record can be
+dated up to `t` blocks earlier than it was made:
+
+- **A challenge dated back.** A record made at `H + t` and dated `H` takes `t` blocks off the signers' window. The
+  answer deadline is `H + w + t` for that reason: an honest answerer dates at its own tip, so it has at least `w`
+  blocks from when the challenge could first be read.
+- **An answer dated back.** A hostile signer records its answer at block `R` and dates it `R − t`. To defeat the
+  excuse it needs `R − t ≤ H + w + t`, so `R ≤ H + w + 2t`. An honest judge signs only at `H + w + 2t + 1` or
+  later. An answer recorded before that is published as it is cosigned (point 2), so the judge reads it and does
+  not sign. One recorded afterwards is dated `H + w + t + 1` at the earliest, too late to count. The confirmation
+  bound in point 3 is what a later verifier can check in place of the judge's signing time, which nothing
+  records.
+- **An answer within `t` of `H + w`.** Dated `H + w + 1` to `H + w + t`, it counts against the excuse. It was
+  either made in time, or made at most `2t` blocks late and published as it was signed. Both come before an
+  honest judge may sign. So an honest judge never loses its excuse to it, and a dishonest one that signed anyway
+  does.
+
+**Who can still fake it.** A ring of keys that seat each other, so that the cosigners of each record are the
+coalition and publish nothing: the residual DEP-19 §10 already names. Cosigners on old software that don't
+publish. A relay that drops the events, as for any challenge.
+
+**Price.**
+- A confiscation on a lapsed ground waits `2t + 1 = 13` blocks past the window.
+- An honest signer that answered only on the relay, without a record, is not protected.
+- A signer with no ledger of its own can't date its answer. Signers are members, and members have ledgers
+  (DEP-19 §10.1).
+
+**Recommended:** (c′) with both publishing duties, in place of (c) as ruled. Otherwise keep today's rule, under
+which a hostile signer that holds back its answer convicts honest judges.

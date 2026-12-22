@@ -3771,7 +3771,7 @@
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
-                 (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node candidate o)))
+                 (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node data o)))
                  (respond node event t
                           :result (w:json-object "cosign_signature_hex" (bytes->hex (up:cosig-signature c))
                                                  "cosigner_pubkey" (node-pubkey-hex node)
@@ -13178,13 +13178,14 @@
                                                                   (bytes->hex (rot:anchor-of tx)) (base64-encode (up:encode-update u))))
         u))))
 
-(defun publish-cosigned-challenge (node draft o)
+(defun publish-cosigned-challenge (node data o)
   "DEP-06 §Spend challenge (decision 48): a member that cosigns a QuorumChallenge publishes it (Kind 9111) tagged
    with the spent ledger, when it signs: its operator could keep the final update off the relays, and a challenge
-   only its cosigners saw is no challenge the spend's signers could answer.  DRAFT is what we signed."
+   only its cosigners saw is no challenge the spend's signers could answer.  Its `update` is DATA, the cosign_data we
+   signed (DEP-04)."
   (ignore-errors
    (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (bytes->hex (op:field o :challenged-ledger-id)) (bytes->hex (op:field o :challenged-txid))
-                                                             (bytes->hex (op:field o :challenged-anchor)) (base64-encode (up:encode-update draft))))))
+                                                             (bytes->hex (op:field o :challenged-anchor)) (base64-encode data)))))
 
 (defun own-challenge-ledger (node)
   "The ledger of our own whose quorum has begun, on which we record our challenges (and the only kind a record
