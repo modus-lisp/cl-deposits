@@ -1140,7 +1140,7 @@ Gate `vectors` (inspect/witness-binding-test.lisp): the vector, and on whole nod
 release by a key. On the old code three members of three dispute the ledger. Beside the vector, 36,000 random
 descriptors with random witnesses were judged by both without a difference; what Rust couldn't read then
 (heights, balances and the like) was left out of those. `inspect/compare-witness.sh RUST-TREE [SEED]`
-runs 4,500 of them again.
+runs 5,500 of them again, with a state each (decision 40, below).
 
 What changed in each program, and whether an update that its nodes took becomes invalid:
 
@@ -1172,6 +1172,35 @@ for steps of each cost.
 
 Open: the request `transfer_complete` of Rust takes only `sha256(...)` (read, not tried), so a wallet can't ask
 for another release there, though the ledger would take it.
+
+**What a descriptor reads of the ledger** (branch `state-descriptors`, decision 40, ruled 2026-12-22). DEP-16 lets
+a deposit's descriptor read its balance, the blocks since its last activity and since its opening, and the
+height. deposits-rust read none of these: any descriptor that did had no verdict there. cl read them, but its
+"activity" was any operation naming the deposit, a credit and a fee collection among them, where DEP-16 says
+the last *authorized* one; so an operator could keep an heir's `blocks_since_activity_at_least(4320)` from ever
+coming by collecting a fee. cl read the rolling windows, the spending by path and the last credit as 0, so a
+"30 days' cap" capped nothing; a release condition could read the balance too (as 0), where DEP-09 lets it read
+only the height. And a `pk_h(H)` with no key of its own beside it can be satisfied by no witness at all.
+
+| | Before | Now | Taken before, invalid now |
+|---|---|---|---|
+| Balance, activity, age, height of a deposit | Rust: no verdict | read, as DEP-16 §Value functions has them, of the deposit before the operation | no: Rust refused, now judges |
+| `blocks_since_activity`, `older` | cl: since any operation naming the deposit | since its last signed activity (DEP-20 §8) | **yes**: one a credit or fee collection had held back |
+| A rolling window, the spending by path, the last credit | cl: read as 0 | no verdict, and a descriptor naming one is not valid (DEP-16 rule 8) | **yes**: one that a 0 let through |
+| A release condition that reads more than the height | cl: read as 0 | authorizes nothing (DEP-09) | **yes** |
+| `pk_h(H)` with no key that hashes to H | valid, never satisfied | not valid (DEP-16 rule 9) | no: a `DepositOpen` is refused, never convicted (§descriptor validity) |
+| A reading no ledger records, in cl | 0 | no verdict: members refuse, nobody is convicted, a replica does not apply it and publishes no proof | no |
+
+None of it is on record: no recorded deposit reads state, has more than one key, or uses `pk_h` (the scan of all
+20.2 million signet updates and 108,000 of regtest, above). **Proven:** `witness_binding.json` has 30 new cases (a
+state for each deposit, the height for each release; 128 in all), `descriptor_validity.json` 19 (110), both
+passed by both programs. `inspect/compare-witness.sh` now gives each random case a state of its own, reads
+state among its terms, and has release conditions: 5,500 cases a seed, 1,180 of them authorized and 57 no
+verdict under seed 20261217, the same answer from both.
+
+Open: `blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows here,
+which goes beyond the ruling's words. A `pk_h` whose hash is computed is not judged by rule 9. A modification
+(`insert`, `replace`) is subject to admission, not to validity, and neither program carries one out.
 
 ## One event from a stranger that ends a node (2026-12-17)
 
