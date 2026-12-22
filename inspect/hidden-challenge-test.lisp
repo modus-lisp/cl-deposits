@@ -219,6 +219,52 @@
       (loop repeat 4 do (hc-drive h) (mine w 1))
       (check "nothing comes of it" (not (hc-vault-spent h))))))
 
+;; A member that waits a window for the answer is not derelict for it: a dereliction is never proven of a lapsed
+;; vault spend, whose spent ledger is no part of what that proof is judged by (DEP-19 §6).
+(with-gate ("DEP-19 dereliction: a member that waits for the answer to a lapsed challenge is not derelict")
+  (let* ((h (hc-world "hc-waits")) (w (hc-w h)) (js (hc-judges h)) (s (hc-signer h)) (p nil))
+    (mine w 80) (setf p (hc-proof h (hc-at h)))
+    (hc-deaf h t)
+    (unwind-protect
+         (progn
+           (nd::dispatch-fraud (first js) p)
+           (mine w 72) (hc-drive h (list (first js)))
+           (check-equal "the first has waited and entered" (hc-entered h) '(t nil nil))
+           (let* ((disc (nd::record-latest (nd:find-fork (first js) (hc-own-id h) (nd:node-pubkey (first js))) :dispute-enter))
+                  (j (second js)) (jid (nd::node-member-ledger-hex j)))
+             (mine w 1)
+             (nd:credit-onchain s (hc-own h) (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 71)) :bus (w-bus w)) (hc-own-id h)) 1000 :txid (u:sha256 (hx "c1")))
+             (let ((vis (nd::tip (hc-own h))))
+               (mine w 300)
+               (nd:credit-onchain j (nd:find-record j jid) (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 72)) :bus (w-bus w)) jid) 1000 :txid (u:sha256 (hx "c2")))
+               (nd::follow-ledger (third js) jid)
+               (check "the judge holds the accused member's ledger" (nd:find-record (third js) jid))
+               (let ((d (fr:make-dispute-dereliction-proof (nd:node-pubkey j) (hx jid) p disc (nd::record-latest (hc-own h) :quorum-begin) vis (nd::tip (nd:find-record j jid)))))
+                 (multiple-value-bind (ok why) (nd::verify-received-proof (third js) d)
+                   (check (format nil "a judge does not convict it~@[ (~a)~]" why) (not ok)))
+                 (nd::dispatch-fraud (third js) d)
+                 (check "nor enters against its ledger" (not (nd:find-fork (third js) jid (nd:node-pubkey (third js)))))))))
+      (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
+
+;; Decision 45 as ruled: a judge with a ledger of its own whose quorum has begun records the challenge there,
+;; cosigned, and counts the window from that update; each cosigner publishes the challenge as it signs (48).
+(with-gate ("DEP-06 spend challenge: a judge records the challenge on its own ledger, and its cosigners publish it")
+  (let* ((h (hc-world "hc-record")) (w (hc-w h)) (j (hc-signer h)) (js (hc-judges h)))
+    (mine w 80)
+    (let* ((p (hc-proof h (hc-at h))) (tx (hc-tx h)) (from *height*)
+           (until (nd::may-still-answer j p 72))
+           (rec (nd::record-latest (hc-own h) :quorum-challenge)))
+      (check "it is recorded on the judge's ledger" (and rec (equalp (op:field (op:update-op rec) :challenged-txid) (btx:tx-txid tx))))
+      (check "cosigned by its quorum" (and rec (>= (length (up:update-cosignatures rec)) 2)))
+      (check-equal "the window runs from that update" until (+ (up:update-block-height rec) 72))
+      (check-equal "which is now" (up:update-block-height rec) from)
+      (check-equal "asked again, it records no second one" (progn (nd::may-still-answer j p 72) (length (nd::record-updates-of (hc-own h) :quorum-challenge))) 1)
+      (let ((by (loop for e in (bus:mock-bus-events (w-bus w))
+                      when (= (cl-nostr.event:event-kind e) w:+kind-spend-challenge+) collect (cl-nostr.event:event-pubkey e))))
+        (check "every cosigner published it as it signed"
+               (every (lambda (c) (member (nd::node-author c) by :test #'string=))
+                      (remove-if-not (lambda (c) (find (nd:node-pubkey c) (up:update-cosignatures rec) :key #'up:cosig-pubkey :test #'equalp)) js)))))))
+
 (with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
   (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
         for kept = nil

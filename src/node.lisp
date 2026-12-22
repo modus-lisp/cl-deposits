@@ -3772,6 +3772,7 @@
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
+                 (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node data o)))
                  (respond node event t
                           :result (w:json-object "cosign_signature_hex" (bytes->hex (up:cosig-signature c))
                                                  "cosigner_pubkey" (node-pubkey-hex node)
@@ -13174,8 +13175,8 @@
 (defun open-spend-challenge (node e)
   "Record the challenge of owed entry E's anchored spend on our own ledger (QuorumChallenge,
    cosigned as any update) and publish it (Kind 9111).  Returns the challenge update, or NIL when
-   we hold no ledger of our own to record it on."
-  (let ((own (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node)))))
+   we hold no ledger of our own to record it on.  One whose quorum has begun first: only there is it cosigned."
+  (let ((own (or (own-challenge-ledger node) (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))))
     (when (and own (record-owned-p own))
       (let* ((tx (btx:parse-tx (bw:make-reader (hex->bytes (getf e :tx)))))
              (u (append-operation node own (list :type :quorum-challenge
@@ -13185,6 +13186,22 @@
         (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf e :id) (bytes->hex (btx:tx-txid tx))
                                                                   (bytes->hex (rot:anchor-of tx)) (base64-encode (up:encode-update u))))
         u))))
+
+(defun publish-cosigned-challenge (node data o)
+  "DEP-06 §Spend challenge (decision 48): a member that cosigns a QuorumChallenge publishes it (Kind 9111) tagged
+   with the spent ledger, when it signs: its operator could keep the final update off the relays, and a challenge
+   only its cosigners saw is no challenge the spend's signers could answer.  Its `update` is DATA, the cosign_data we
+   signed (DEP-04)."
+  (ignore-errors
+   (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (bytes->hex (op:field o :challenged-ledger-id)) (bytes->hex (op:field o :challenged-txid))
+                                                             (bytes->hex (op:field o :challenged-anchor)) (base64-encode data)))))
+
+(defun own-challenge-ledger (node)
+  "The ledger of our own whose quorum has begun, on which we record our challenges (and the only kind a record
+   on counts for, being cosigned); NIL when we have none."
+  (flet ((ok (r) (and r (record-p r) (record-owned-p r) (not (record-fork-p r)) (record-latest r :quorum-begin) r)))
+    (or (ok (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))
+        (loop for r being the hash-values of (node-ledgers node) thereis (ok r)))))
 
 (defparameter *answer-again-seconds* 3600
   "A challenge repeated within this of our answer is not answered again with the same.")
@@ -13783,10 +13800,21 @@
 (defun may-still-answer (node proof w)
   "The height until which the accused of PROOF, which rests on their silence (FR:RESTS-ON-SILENCE) and is
    otherwise valid here, may still answer, W blocks their window; NIL once it has passed.  It runs from our own
-   challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else from when we published what they are to answer: now,
-   the first time."
-  (let* ((key (fr:rests-on-silence proof))
+   challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else, the first time, from one we record now on a ledger of
+   our own, cosigned (decision 45); a judge with no such ledger, or of a dereliction, publishes what they are to
+   answer, and counts from then."
+  (let* ((key (fr:rests-on-silence proof)) (ev (getf proof :evidence))
          (until (or (gethash key (answer-by node))
+                    (and (fr:lapsed-spend-p proof) (own-challenge-ledger node)
+                         (let ((u (handler-case (open-spend-challenge node (list :tx (getf ev :spend-tx-hex) :id (getf ev :spent-ledger-id)))
+                                    (error (e) (log! node "could not record the challenge a proof carries: ~a" e) nil))))
+                           (if u
+                               (let ((until (+ (up:update-block-height u) w)))
+                                 (log! node "recorded a challenge of ~a's spend on our ledger at seq ~a: its signers may answer until ~a"
+                                       (subseq (getf ev :spent-ledger-id) 0 8) (up:update-seq u) until)
+                                 (note-answer-by node key until))
+                               ;; not recorded: no window yet
+                               (answer-by-height nil (height node) w))))
                     (let ((until (answer-by-height nil (height node) w)))
                       (handler-case
                           (progn (publish-what-is-to-be-answered node proof)
