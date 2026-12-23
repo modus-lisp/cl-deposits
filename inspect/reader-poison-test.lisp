@@ -212,7 +212,8 @@
               (dolist (x (butlast chain)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
               (dolist (f (parity-copies-of last)) (bus:bus-publish bus (w:update-event pub f :created-at 1000)))
               (let ((l5 (nd:wallet-ledger wal id)))
-                (check (format nil "~a: a wallet that has only copies of the tip is one short" name) (and l5 (= (lg:ledger-sequence l5) (1- tip)))))
+                ;; the copy is the update (until 2026-12-23 the wallet was one short here: VERIFIED-LEDGER did not restore)
+                (check (format nil "~a: a wallet that has only copies of the tip reads the tip" name) (and l5 (= (lg:ledger-sequence l5) tip))))
               (bus:bus-publish bus (w:update-event pub last :created-at (+ 10 (get-universal-time))))
               (let ((l6 (nd:wallet-ledger wal id :refresh t)))
                 (check (format nil "~a: and takes the tip when it comes" name) (and l6 (= (lg:ledger-sequence l6) tip)))))))))
@@ -544,3 +545,90 @@
         (format o "# the one the dispute's DisputeEnter chains to, back by hash links, never \"until it forks\".~%")
         (dolist (l lines) (unless (or (zerop (length l)) (char= (char l 0) #\#)) (format o "~a~%" l)))
         (dolist (s out) (format o "sibling ~a ~a~%" (car s) (u:bytes->hex (up:encode-update (cdr s)))))))))
+
+;;; A window reads as the whole does (review 2026-12-23): a relay read of sequences FROM..TO need not hold the
+;;; LedgerOpen, so its key forms come from what the reader's own record seats (HELD-SEATS).  With a parity copy of
+;;; every update on the relay, each window of every node holding the ledger restores exactly the whole read's
+;;; updates in that range.  Meaningful with CLD_TEST_ODD_Y=1 too: with 02 keys only, the even fallback is the
+;;; genuine form and hides a window that was never seeded.
+(with-gate ("a window of the relay reads as the whole: every node holding the ledger, every copy on the relay")
+  ;; (the whole read is compared as a set: the copy a relay hands over first stands at its place among the
+  ;; updates at its sequence, restored to the update it copies)
+  (let* ((w (acquired-world "rp-window")) (id (w-id w))
+         (holders (remove-if-not (lambda (n) (nd:find-record n id)) (w-nodes w)))
+         (all (nd::ledger-updates-from-relays (first holders) id))
+         (top (reduce #'max all :key #'up:update-seq)))
+    (loop for u in all for i from 0 do (dolist (c (parity-copies-of u)) (publish-as-stranger w c (+ 2000 i))))
+    (check "the ledger has updates past its LedgerOpen" (> top 3))
+    (dolist (n holders)
+      (let ((whole (nd::ledger-updates-from-relays n id)))
+        (let* ((e-all (mapcar #'up:encode-update all)) (e-whole (mapcar #'up:encode-update whole))
+               (extra (remove-if (lambda (e) (member e e-all :test #'equalp)) e-whole))
+               (lost (remove-if (lambda (e) (member e e-whole :test #'equalp)) e-all)))
+          (check-equal (format nil "~a: the whole read, with every copy on the relay, is the read without them" (subseq (nd:node-pubkey-hex n) 0 8))
+                       (list (length extra) (length lost)
+                             (mapcar (lambda (e) (let ((u (up:decode-update e))) (list (up:update-seq u) (op:update-type u) (subseq (u:bytes->hex (up:update-operator-id u)) 0 10)
+                                                                                       (mapcar (lambda (c) (subseq (u:bytes->hex (up:cosig-pubkey c)) 0 4)) (up:update-cosignatures u)))))
+                                     (append extra lost)))
+                       (list 0 0 nil)))
+        (loop for (from to) in (list (list 1 top) (list 2 (min top 4)) (list (max 1 (- top 2)) top) (list top top))
+              do (check-equal (format nil "~a: sequences ~a..~a read alone are the whole read's" (subseq (nd:node-pubkey-hex n) 0 8) from to)
+                              ;; as sets: updates at one sequence come in the order they arrived
+                              (sort (mapcar #'up:encode-update (nd::ledger-updates-from-relays n id :from from :to to)) #'u:bytes<)
+                              (sort (mapcar #'up:encode-update (remove-if-not (lambda (u) (<= from (up:update-seq u) to)) whole)) #'u:bytes<)))))))
+
+;;; A relay that holds only the copy: each update's operator-flipped copy in its place, the LedgerOpen's among them
+;;; (review 2026-12-23, the twin bus: a wallet's deposit_open said "no LedgerOpen that derives this ledger's id").
+;;; VERIFIED-LEDGER restores what it is given (ONE-PER-UPDATE) and so reads the chain the updates make.
+(with-gate ("a reader given only parity copies, the LedgerOpen's among them, reads the ledger")
+  (dolist (name '("the lock a majority cosigned, among the forged ones" "a ledger a member disputed and acquired"))
+    (multiple-value-bind (id us) (chain-case name)
+      (multiple-value-bind (l chain) (nd:verified-ledger us id)
+        (flet ((twin (u) (let ((c (copy-up u))) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c)))
+                           (let ((c (copy-up c))) (if (up:authentic-p c) c u)))))
+          (let* ((open (find 0 chain :key #'up:update-seq))
+                 (only-open (mapcar (lambda (u) (if (equalp (up:encode-update u) (up:encode-update open)) (twin u) u)) us))
+                 (all (mapcar #'twin us)))
+            (check (format nil "~a: the LedgerOpen has a copy that is not it" name)
+                   (not (equalp (up:encode-update (twin open)) (up:encode-update open))))
+            (dolist (set (list (list "the LedgerOpen's copy alone" only-open) (list "every update's copy" all)))
+              (multiple-value-bind (l2 c2 why) (nd:verified-ledger (second set) id)
+                (check (format nil "~a, ~a: the ledger is read~@[ (~a)~]" name (first set) (and (not l2) why)) l2)
+                (check (format nil "~a, ~a: the same chain, each update as it was signed" name (first set)) (and l2 (chain= c2 chain)))
+                (check (format nil "~a, ~a: the same operator" name (first set))
+                       (and l2 (equalp (lg:ledger-operator-key l2) (lg:ledger-operator-key l)))))
+              ;; off a relay, as a wallet reads
+              (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242))))
+                (dolist (x (second set)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
+                (multiple-value-bind (l3 c3) (nd:wallet-ledger (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id)
+                  (check (format nil "~a, ~a: a wallet reads it off the relay, to the tip" name (first set))
+                         (and l3 (= (lg:ledger-sequence l3) (lg:ledger-sequence l)) (chain= c3 chain))))))))))))
+
+;;; A live world where the relay holds a parity copy in place of some updates (review 2026-12-23): the cl twin of
+;;; the recorded driver's COPIES=twin.  Every update event published is replaced, when sha256(chain-hash) is odd,
+;;; by one with the operator's key flipped, so a fork's DisputeEnter and its later updates reach the other nodes
+;;; in mixed forms.  The dispute must run as on the plain world: a winner, its claim, the confiscation.
+(defclass twin-bus (bus:mock-bus) ())
+(defmethod bus:bus-publish :around ((bus twin-bus) event)
+  (if (/= (cl-nostr.event:event-kind event) w:+kind-update+)
+      (call-next-method)
+      (let* ((u (ignore-errors (w:event->update event)))
+             (c (and u (oddp (aref (u:sha256 (up:chain-hash u)) 0))
+                     (let ((c (copy-up u))) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c))) (copy-up c)))))
+        (if (and c (up:authentic-p c))
+            (call-next-method bus (w:update-event (w:nostr-keypair (tk 424242424242424241)) c :created-at (cl-nostr.event:event-created-at event)))
+            (call-next-method)))))
+
+(with-gate ("a live dispute whose relay holds a parity copy in place of half the updates runs as on the plain relay")
+  (let ((plain (fdefinition 'bus:make-mock-bus)) w)
+    (unwind-protect
+         (progn (setf (fdefinition 'bus:make-mock-bus) (lambda () (make-instance 'twin-bus)))
+                (setf w (acquired-world "rp-twin-live")))
+      (setf (fdefinition 'bus:make-mock-bus) plain))
+    (check "the copies took the place of updates" (find-if (lambda (e) (equalp (cl-nostr.event:event-pubkey e) (cl-nostr.event:event-pubkey (w:update-event (w:nostr-keypair (tk 424242424242424241)) (first (nd::ledger-updates-from-relays (first (w-nodes w)) (w-id w)))))))
+                                                           (bus:mock-bus-events (w-bus w))))
+    (check "the vault is confiscated and a member wins it" (winner w))
+    (let ((win (winner w)))
+      (dolist (n (w-nodes w))
+        (check (format nil "~a holds the winner's DisputeAcquire" (subseq (nd:node-pubkey-hex n) 0 8))
+               (and win (find-if (lambda (f) (nd::fork-op f :dispute-acquire)) (nd::forks-of n (w-id w)))))))))
