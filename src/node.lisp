@@ -8358,7 +8358,38 @@
   (declare (ignore reason anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof))
   (let ((fault (chain-fault node))) (when fault (chain-unread "~a" fault)))
   (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
+    (adopt-own-fork node rec)
     (apply #'%enter-dispute node rec last-valid-seq args)))
+
+(defun own-arm-preimage (node fork)
+  "The preimage our latest arm on FORK, our own, commits to, derived again from our key; NIL when it has no
+   arm or we cannot derive it."
+  (let ((armed (first (fork-own-updates fork :dispute-armed))))   ; the latest arm
+    (when armed
+      (let* ((aop (op:decode-operation (up:update-message armed)))
+             (round (or (op:field aop :rearm-round) 1)))
+        (find (op:field aop :commitment-hash)
+              (list (lot:derive-preimage (lottery-seed node fork round))
+                    ;; armed by a build before the fork-bound seed
+                    (lot:derive-preimage (lottery-seed-v1 node (record-id-hex fork) round)))
+              :key #'lot:commitment-of :test #'equalp)))))
+
+(defun adopt-own-fork (node rec)
+  "A process that holds no fork of REC's ledger looks, before it enters a dispute, for one its key signed
+   already: a node whose data dir was lost (a machine restored from nothing) signed a second DisputeEnter and
+   a second DisputeArmed at the sequences of its first, with another block and another pledge, and which of
+   the two the others count is then a matter of their content hashes (COUNTED-ENTRY), not of what this node
+   holds (inspect/restore-from-nothing-test.lisp).  The fork the relays hold under our key, in either parity,
+   becomes ours again, with the preimage of its arm.  What no relay holds cannot be found: then we enter anew."
+  (unless (or (find-fork node (record-id-hex rec) (node-pubkey node)) (relay-blind-p node (record-id-hex rec)))
+    (let ((fork (ignore-errors (fork-from-relays node rec (node-pubkey node)))))
+      (when fork
+        (let ((pre (ignore-errors (own-arm-preimage node fork))))
+          (when pre (setf (record-preimage fork) pre))
+          (log! node "our fork of ~a found on the relays (to seq ~a~:[~;, armed~]): held as ours again"
+                (subseq (record-id-hex rec) 0 8) (lg:ledger-sequence (record-ledger fork)) (fork-op fork :dispute-armed))
+          (save-record node fork))
+        fork))))
 
 (defun punitive-fork-carries (rec fork new-lvs)
   "FORK, ours of REC's ledger and perhaps history, when it carries a punitive dispute from NEW-LVS all the
@@ -14801,18 +14832,11 @@
       (setf (node-member-ledger-hex node) (record-id-hex rec)))
     ;; Our own fork, armed before the restart: the preimage is re-derivable.
     (when (and fork-p (record-owned-p rec))
-      (let ((armed (first (fork-own-updates rec :dispute-armed))))   ; the latest arm
-        (when armed
-          (let* ((aop (op:decode-operation (up:update-message armed)))
-                 (round (or (op:field aop :rearm-round) 1))
-                 (preimage (find (op:field aop :commitment-hash)
-                                 (list (lot:derive-preimage (lottery-seed node rec round))
-                                       ;; armed by a build before the fork-bound seed
-                                       (lot:derive-preimage (lottery-seed-v1 node id-hex round)))
-                                 :key #'lot:commitment-of :test #'equalp)))
-            (if preimage
-                (setf (record-preimage rec) preimage)
-                (log! node "fork ~a: armed with a preimage we cannot re-derive" (subseq id-hex 0 8)))))))
+      (when (first (fork-own-updates rec :dispute-armed))
+        (let ((preimage (own-arm-preimage node rec)))
+          (if preimage
+              (setf (record-preimage rec) preimage)
+              (log! node "fork ~a: armed with a preimage we cannot re-derive" (subseq id-hex 0 8))))))
     rec))
 
 (defun load-data-dir (node &rest args)

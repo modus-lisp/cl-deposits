@@ -78,5 +78,6 @@ lisp_gate sign-window inspect/acquire-world.lisp inspect/sign-window-test.lisp
 lisp_gate fork-point inspect/fork-point-test.lisp
 lisp_gate self-by-x inspect/self-by-x-test.lisp
 CLD_TEST_ODD_Y=1 lisp_gate self-by-x-odd inspect/self-by-x-test.lisp   # nodes keep 03 keys: a 03 node seated as 02, a 02 node as 03
+lisp_gate restore-from-nothing inspect/restore-from-nothing-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]
