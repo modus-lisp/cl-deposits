@@ -7561,6 +7561,7 @@
   (format nil "pk(~a)" (bytes->hex (cdr (wallet-ledger-key wal ledger-id-hex)))))
 
 (defun wallet-open-deposit (wal ledger-id-hex &key descriptor)
+  (check-flagged-quorum wal ledger-id-hex :deposit)
   (multiple-value-bind (ok res err) (wallet-request wal ledger-id-hex "deposit_open" (w:json-object "descriptor" (or descriptor (wallet-descriptor wal ledger-id-hex))))
     (unless ok (fail "deposit_open: ~a" err))
     (hex->bytes (w:jget res "deposit_id"))))
@@ -7929,6 +7930,7 @@
   "DEP-10: ask LEDGER-ID-HEX's operator for a cosigned funding offer crediting our pk() deposit there
    (DEPOSIT-ID, for one of the bare key).
    Returns the response object (funding_address, deadline_block, offer_id, cosign...)."
+  (check-flagged-quorum wal ledger-id-hex :offer)
   (multiple-value-bind (ok res err)
       ;; An offer waits on the operator's own cosign round with its quorum (DEP-10): give it
       ;; that round plus slack, not one cosign timeout (a reference operator took 14 s).
@@ -8217,6 +8219,7 @@
   "Ask the operator for an invoice; verify the attestation signatures it and a
    cosigner put on (ledger, payment hash, deposit, amount).  Returns
    (values bolt11 payment-hash attestation)."
+  (check-flagged-quorum wal ledger-id-hex :invoice)
   (multiple-value-bind (ok res err)
       (wallet-request wal ledger-id-hex "make_invoice"
                       (w:json-object "amount_msats" amount-msat "deposit_id" (bytes->hex deposit-id) "description" description)

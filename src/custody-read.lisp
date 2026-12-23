@@ -623,3 +623,32 @@
   "The seat warnings bin/cl-deposits-wallet says before ACTION on the ledger ID-HEX."
   (and (member action +seat-warned-actions+ :test #'string=) (= (length id-hex) 64)
        (wallet-seat-warnings wal id-hex)))
+
+;;; Decisions 1 and 2 (the user's, not ruled): a wallet that opens no deposit, asks no offer and no invoice on a
+;;; ledger whose quorum in force seats one party twice, the custodian's own key, or a seat nobody can show was
+;;; agreed to; an exit out of it is still signed.  A switch, off until ruled.  winner_strangers stays a warning:
+;;; honest winners seat outsiders (16 on the recorded regtest).
+
+(defparameter *refuse-flagged-quorum* nil
+  "Refuse to pay into a ledger whose quorum in force is flagged (FLAGGED-QUORUM-REFUSAL); so does
+   CLD_REFUSE_FLAGGED_QUORUM=1 in the environment, read at each check (the wallet runs from a saved image).  Off
+   otherwise: what a wallet accepts as a ledger is a ruling, not ours.")
+
+(defparameter +flagged-seat-kinds+ '(:seated-twice :custodian-seated :unconsented))
+
+(defun flagged-quorum-refusal (wal id-hex what)
+  "Why WAL does not WHAT (:deposit, :offer, :invoice; never :exit) on the ledger ID-HEX now, when
+   *REFUSE-FLAGGED-QUORUM*: the seat warnings of the QuorumBegin in force that are flagged.  NIL otherwise."
+  (when (and (or *refuse-flagged-quorum* (equal (uiop:getenv "CLD_REFUSE_FLAGGED_QUORUM") "1")) (member what '(:deposit :offer :invoice)))
+    (multiple-value-bind (ledger chain) (wallet-ledger wal id-hex)
+      (when ledger
+        (let* ((qbs (remove-if-not (lambda (u) (eq (ignore-errors (op:update-type u)) :quorum-begin)) chain))
+               (in-force (and qbs (reduce #'max qbs :key #'up:update-seq)))
+               (flagged (remove-if-not (lambda (w) (and (member (first w) +flagged-seat-kinds+) (eql (second w) in-force)))
+                                       (seat-warnings chain id-hex))))
+          (when flagged
+            (format nil "nothing is paid into this ledger (~(~a~)): ~{~a~^; ~}; an exit out of it is still signed"
+                    what (mapcar #'seat-warning-line flagged))))))))
+
+(defun check-flagged-quorum (wal id-hex what)
+  (let ((why (flagged-quorum-refusal wal id-hex what))) (when why (fail "~a" why))))
