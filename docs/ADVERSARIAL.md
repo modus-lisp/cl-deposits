@@ -1623,3 +1623,26 @@ held by anyone. What closes both is a deposits-rust reveal published under the m
 are), so that the read by name finds it; then cl's by-name read and deposits-rust's `finished` both hold. That
 changes under which key a record is published: a ruling, not built.
 
+**Closed on the cl side (2026-12-23, RUN; gate `hidden-reveal`, inspect/hidden-reveal-test.lisp).** The same world
+run to the claim: two armers, the second's reveal on the relay under no party's key beside 1,200 of a stranger's
+in its second, heard live by nobody, the relay giving 500.
+- Before (`nd::*reveals-unheard*` NIL): past the reveal deadline the first armer claimed through the subset leaf
+  of the reveals it held and took custody (`:claimed-behind-the-burst t :b-acquired t`); the armer that had
+  revealed was cut out of the draw.
+- After: `read-dispute` records whether everyone's read of the reveals reached the end; while it did not, an
+  armer whose commitment no preimage in hand opens is unheard (`unheard-armers`), and `claim-or-yield`,
+  `subset-attestations` and the voter's `handle-lottery-subset-attest` refuse ("N armers unheard"). Nobody
+  claimed behind the burst. Once the relay gave the reveals to the end, the hidden reveal was read on the next
+  pass and the lottery was claimed over both.
+- Both programs decide by one function over (armers' commitments, preimages in hand, whether everyone's read
+  was whole): `inspect/vectors/reveals_read.json`, 8 cases, byte-identical in deposits-rust and the spec
+  (deposits-rust `armers_unheard`, test `who_is_unheard_after_a_read_of_the_reveals`: RUN, pass).
+- The price, stated: anyone can hold the claim of a lottery in which some armer truly did not reveal, for as
+  long as a relay keeps one second of junk under the ledger's tag (before, in cl, nobody could; in deposits-rust
+  it was already so). The reveal published under the armer's own key (ruled, being built on `receive-bound`)
+  does not end this for an armer that withholds: a withheld reveal and a hidden one look the same behind the
+  burst. What ends it is the relay letting the burst go, or a relay that does not hold it.
+- READ, not run: deposits-rust's CLI recovery (`node_cli/recovery.rs`) refuses on any unfinished read, also when
+  every armer's reveal is in hand: stricter than the rule, harmless, left for the merge with `receive-bound`.
+- Gates after the change: missed 140/0, node-test 1,211/0, hidden-reveal 16/0.
+

@@ -6213,6 +6213,8 @@
             (fail "not a recovery voter"))
           (need-dispute-read node id :age *dispute-read-age*)   ; the reveals we hold are what we attest
           (unless (reveal-deadline-passed-p node conf) (fail "reveal deadline not reached (~a blocks)" lot:+reveal-csv+))
+          (let ((unheard (reveals-unheard node id lottery)))
+            (when unheard (fail "~a armer~:p unheard: the relays did not give us everyone's reveals to the end" unheard)))
           (multiple-value-bind (idx pre) (revealed-indices node id lottery)
             (let* ((asked (mapcar (lambda (h) (let ((x (let ((k (hex->bytes h))) (if (= (length k) 33) (up:x-only k) k))))
                                                 (or (position x (lot:lottery-participants lottery) :key #'lot:participant-pubkey :test #'equalp)
@@ -11846,7 +11848,15 @@
         (cond ((= k 1) (setf idx '(0) preimages (list nil) full t))
               (full)
               ((null idx) (fail "nobody revealed"))
-              ((not (and conf (reveal-deadline-passed-p node conf))) (fail "missing a reveal before the deadline")))
+              ((not (and conf (reveal-deadline-passed-p node conf))) (fail "missing a reveal before the deadline"))
+              ;; past the deadline, but who revealed is not known: no claim over a subset
+              ((reveals-unheard node id-hex lottery)
+               ;; asked again now: the relay may give them to the end this time, and the set is then built anew
+               (read-dispute node id-hex)
+               (let ((unheard (reveals-unheard node id-hex lottery)))
+                 (if unheard
+                     (fail "~a armer~:p unheard: the relays did not give us everyone's reveals to the end" unheard)
+                     (fail "everyone's reveals are read to the end now: claiming on the next pass")))))
         (let* ((winner (if (= k 1) 0 (lot:subset-winner idx preimages)))
                (winner-pk (lot:participant-pubkey (nth winner participants))))
           ;; ADVERSARY :yield-win — the drawn winner yields its own custody instead of claiming
@@ -11931,7 +11941,11 @@
    lottery_subset_attest until the threshold is met."
   (let* ((voters (lot::sorted-keys (lot:lottery-recovery-voters lottery)))
          (threshold (lot:lottery-recovery-threshold lottery))
-         (me (progn (need-dispute-read node id-hex :proposing t) (up:x-only (node-pubkey node))))
+         (me (progn (need-dispute-read node id-hex :proposing t)
+                    ;; (that read may be the first to say that everyone's reveals were not all given)
+                    (let ((unheard (reveals-unheard node id-hex lottery)))
+                      (when unheard (fail "~a armer~:p unheard: the relays did not give us everyone's reveals to the end" unheard)))
+                    (up:x-only (node-pubkey node))))
          (sigs (and (member me voters :test #'equalp) (list (cons me (schnorr:schnorr-sign (node-priv node) sighash (random-aux)))))))
     (when (< (length sigs) threshold)
       (dolist (r (send-request node id-hex "lottery_subset_attest"

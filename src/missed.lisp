@@ -109,12 +109,17 @@
       (handler-case (handle-update node e)
         (error (c) (log! node "missed update ~a: ~a" (subseq (ev:event-id e) 0 8) c))))))
 
+(defvar *reveals-everyone* nil
+  "How the last read of everyone's reveals ended (READ-PAGES' value), for READ-DISPUTE: REVEALS-UNHEARD.")
+(defparameter *reveals-unheard* t "NIL: as until 2026-12-23, an armer with no reveal in hand did not reveal (to compare).")
+
 (defun read-missed-rest (node bus d ids &rest keys &key &allow-other-keys)
   "READ-PAGES of what else is published about IDS, each event handled as if it had just arrived.  After
    the updates: a proof, a challenge or a reveal is about a dispute we must hold."
   (flet ((take (events) (dolist (e (sort (copy-list events) #'< :key #'ev:event-created-at)) (handle-event node e))))
     (let ((rest (apply #'read-pages bus #'take +dispute-kinds+ (list d) keys))
           (reveals (apply #'read-pages bus #'take (list w:+kind-lottery-reveal+) (list (cons "l" ids)) keys)))
+      (unless (getf keys :authors) (setf *reveals-everyone* reveals))
       (worse-read rest reveals))))
 
 (defun tag-of (id-hex) (subseq id-hex 0 16))
@@ -128,7 +133,35 @@
 (defun dispute-read-state (node id-hex)
   (let ((table (node-dispute-reads node)))
     (sb-ext:with-locked-hash-table (table)
-      (or (gethash id-hex table) (setf (gethash id-hex table) (list :whole-at nil :waiting-since nil :flooders nil))))))
+      (or (gethash id-hex table) (setf (gethash id-hex table) (list :whole-at nil :waiting-since nil :flooders nil :reveals-whole t))))))
+
+;;; A reveal need not be under its armer's key: deposits-rust publishes its own under its messaging key, which no
+;;; record binds to the member, and anyone may carry another's.  Such a reveal is read only with everyone's, and
+;;; one second that holds more events than a relay gives hides whatever else is in it.  READ-DISPUTE reads the
+;;; parties by name then and calls the dispute whole, which is right for what is under their names, and wrong
+;;; here: run 2026-12-23, a reveal under no party's key beside 1,200 of a stranger's in its second was not seen,
+;;; the dispute was "whole", and past the deadline the claim went over the others: an honest armer cut out of
+;;; the draw.  deposits-rust in that world says "unheard" and gives no answer.  So here too: when everyone's
+;;; read of the reveals did not reach the end, an armer with no reveal in hand is UNHEARD, never "did not
+;;; reveal"; nothing is claimed or attested over a subset then.  Every armer's reveal in hand, or everyone's
+;;; read whole: as before.
+
+(defun unheard-armers (commitments preimages whole)
+  "How many of the armers' COMMITMENTS no preimage in hand opens, when everyone's read of the reveals did not
+   reach the end (WHOLE is NIL): those armers are unheard.  0: every one is in hand, or the read was whole and
+   an armer without a reveal did not reveal.  (vectors/reveals_read.json; deposits-rust: armers_unheard.)"
+  (if whole
+      0
+      (count-if-not (lambda (c) (find c preimages :key #'lot:commitment-of :test #'equalp)) commitments)))
+
+(defun reveals-unheard (node id-hex lottery)
+  "How many of LOTTERY's participants have no reveal in hand while the last read of everyone's reveals of
+   ID-HEX did not reach the end (READ-DISPUTE); NIL when none, or that read was whole."
+  (and *reveals-unheard*
+       (let ((n (unheard-armers (mapcar #'lot:participant-commitment (lot:lottery-participants lottery))
+                                (nth-value 1 (revealed-indices node id-hex lottery))
+                                (getf (dispute-read-state node id-hex) :reveals-whole))))
+         (and (plusp n) n))))
 
 (defun read-dispute (node id-hex &key (age 0))
   "Take in all the relays hold of ID-HEX's dispute, unless a whole read is at most AGE seconds old.  T when
@@ -156,7 +189,9 @@
                                ;; a cut read of either is no whole read; past the limit of its re-sends is
                                (and again end))))
                          (ledger-parties node id-hex))))))
-        (let ((*cut-read* nil))
+        (let ((*cut-read* nil) (*reveals-everyone* :unread))
+          (unwind-protect
+               (progn
           (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids (if (getf keys :authors) +dispute-own-ops+ +dispute-ops+) keys))
                             (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-resent-ops+ keys)))
             (setf whole nil))
@@ -165,7 +200,14 @@
             (let ((past (cons "n" (loop with tip = (lg:ledger-sequence (record-ledger f)) for i from 1 to 200 collect (princ-to-string (+ tip i))))))
               (unless (or (record-owned-p f) (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids past keys)))) (setf whole nil))))
           (unless (read-all (lambda (keys) (apply #'read-missed-rest node bus d ids keys))) (setf whole nil))
-          (when *cut-read* (setf whole nil))))
+          (when *cut-read* (setf whole nil)))
+            ;; whether everyone's reveals were read to the end: REVEALS-UNHEARD
+            (unless (eq *reveals-everyone* :unread)
+              (let ((was (getf state :reveals-whole)) (now-whole (eq *reveals-everyone* t)))
+                (setf (getf state :reveals-whole) now-whole)
+                (when (and was (not now-whole))
+                  (log! node "dispute ~a: the relays did not give us everyone's reveals to the end (~a): an armer with no reveal in hand is unheard, not silent"
+                        (subseq id-hex 0 8) *reveals-everyone*)))))))
       (when (and whole (set-exclusive-or flooders (getf state :flooders) :test #'string=))
         (log! node "dispute ~a: more than we read published by ~:[nobody now~;~:*~{~a~^, ~}~]"
               (subseq id-hex 0 8) (mapcar (lambda (p) (subseq p 0 8)) flooders)))
