@@ -1496,6 +1496,33 @@ custody then took every update of its author's from 9 up for the chain's, the fi
 too where another update stands at the number below (a number with nothing at it CHAIN-LACKS asks for already).
 Vector `acquire_branches.json`, from the recorded ledger, gaps by hand.
 
+**What the arm check found (2026-12-23).** The first whole recorded run after "whole means every arm reaches its
+entry" had no verdict on 10 spends the accepted file has as "no confiscation". Three causes, each fixed in both:
+1. deposits-rust took only an entry of the current dispute for one an arm reaches; an arm of an earlier dispute
+   reaches that one's (2fea4c6b: arm at 217 on an entry at 216, before a later acquire). cl took any entry.
+2. An acquire whose fork the read breaks fell back to its author's latest entry and every update of its from there,
+   and put first whichever of its updates at the entry's number came last (cl) or first (Rust) in the list: custody
+   moved or not by that order (0f8ead80). The entry is first now.
+3. A window asked for a gap's signers took a number as read once any one of theirs came, and asked nobody else
+   there. On 1445c7f2 neither disputant publishes under its own key: 02a417's QuorumAddMembers at 14..22 are under
+   a8114066, 02c1e295's under b8333211, whose 1,925 copies are the newest. Logged at each step: asked by author for
+   13..22, nothing; asked anyone, every page all copies of 02c1e295's (the read stops at pages of copies), so ten
+   updates, all 02c1e295's; each number then counted as read, 02a417's never asked for; its arm at 23 reached no
+   entry, no verdict (also 3f2f6377, 697a7998, aa4e8f85). Now a number of a fork's gap is read of anyone until every
+   signer whose gap spans it has an update there (a chain's custodians: until any has, as before).
+   The 600 s gap mark was not the first cause: a fresh process had no verdict on its first call. It made it last:
+   the window said the gap was read, the mark was set, and no call in the next 600 s (wall clock, also in a replay)
+   asked again, so every spend of the ledger judged within ten minutes was "no verdict"; with the mark at 0 the
+   second call read whole and judged "no confiscation". On a live node, the same: a judge whose gap read came back
+   short in this way says no verdict on that ledger for ten minutes, then asks again and, before this fix, came
+   back short the same way. The mark is keyed by the gap (the update above, the first lacking), not by whose updates
+   were asked for; with the window's answer right that is enough, but a mark set on a wrong "all read" keeps the
+   wrong answer for ten minutes.
+   Vector `judge_read_publishers.json` (the ledger's events, copies cut to the newest 3, a relay giving a filter its
+   newest 10): both fail without the fix. Rust also `a_window_reads_each_signer_whoever_published`. 1445c7f2 and
+   2fea4c6b are in the fixed recorded comparison. Before the arm check the same reads were taken as whole, and the
+   spends judged without the arm.
+
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
 
 A confiscation is judged by rebuilding it from the ledger's whole chain up to the fork point. A real relay gives its

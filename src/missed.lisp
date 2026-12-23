@@ -268,19 +268,27 @@
                (let* ((*cut-read* nil) (*crowded-read* nil) (us (apply #'ledger-updates-from-relays node id-hex keys)))
                  (values us (not *cut-read*) *crowded-read*)))
              (late () (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second)))
-             (window (some who)
+             (window (some who &optional need)
                "The updates numbered SOME, and whether that is all the relays have there: what WHO published, whom no stranger
                 can crowd out, then for what that leaves what anyone did (a ledger's operator need not publish under its own
                 key).  Where strangers crowd those, for fewer numbers at once: they hide only the ones they fill."
                (let ((got '()) (there (make-hash-table)) (parts (list some)))
+                 ;; THERE: WHO with an update at a number.  Where none has, or not every one NEED names there (the
+                 ;; signers of forks' gaps over it), anyone's are read: one of them having one says nothing of another's
+                 ;; there, whoever published either (regtest 1445c7f2: neither disputant publishes under its own key, the pages of the read by number were
+                 ;; all copies of one's, and the other's QuorumAddMembers at 14..22 were never asked for)
                  (flet ((note (us) (setf got (append us got))
-                          (dolist (u us) (when (member (up:update-operator-id u) who :test #'equalp) (setf (gethash (up:update-seq u) there) t)))))
+                          (dolist (u us)
+                            (when (member (up:update-operator-id u) who :test #'equalp)
+                              (pushnew (up:update-operator-id u) (gethash (up:update-seq u) there) :test #'equalp)))))
                    (when who
                      (multiple-value-bind (us ok) (from-relays :numbers some :authors (mapcar (lambda (k) (bytes->hex (up:x-only k))) who))
                        (note us)
                        (unless ok (return-from window (values got nil)))))
                    (loop while parts
-                         do (let ((rest (remove-if (lambda (s) (gethash s there)) (pop parts))))
+                         do (let ((rest (remove-if (lambda (s) (let ((have (gethash s there)) (need (and need (gethash s need))))
+                                                      (if need (subsetp need have :test #'equalp) have)))
+                                        (pop parts))))
                               (when rest
                                 (multiple-value-bind (us ok crowded) (from-relays :numbers rest :authors (if (rest rest) :anyone :anyone-whole))
                                   (note us)
@@ -312,7 +320,11 @@
                        do (let* ((some (loop repeat *judge-window* while numbers collect (pop numbers))) (from (first some)) (to (car (last some))))
                             (multiple-value-bind (got ok)
                                 (window some (remove-duplicates (loop for (nil ns who) in open when (and (<= (first ns) to) (>= (car (last ns)) from)) collect who)
-                                                                :test #'equalp))
+                                                                :test #'equalp)
+                                        (let ((need (make-hash-table)))
+                                          (loop for (nil ns who) in open
+                                                do (dolist (n ns) (when (<= from n to) (pushnew who (gethash n need) :test #'equalp))))
+                                          need))
                               (take got)
                               (unless ok (return nil))
                               ;; a gap is read when its last sequence is, in order

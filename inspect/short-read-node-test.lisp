@@ -324,4 +324,27 @@
                           (list (map 'list (lambda (p) (coerce p 'list)) (gethash "gaps" c))
                                 (coerce (gethash "unreached" c) 'list))))))
 
+(with-gate ("vector judge_read_publishers.json: one signer's update at a number says nothing of another's there (regtest 1445c7f2)")
+  ;; A window asked for a fork's signers took a number as read once one of theirs came, and asked nobody else there: a
+  ;; disputant's QuorumAddMembers at 14..22, published under another key beside the other disputant's own, were never
+  ;; read, its arm at 23 reached no entry, and five recorded spends had no verdict (2026-12-23).
+  (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_read_publishers.json"))))
+         (events (map 'list (lambda (e) (cl-nostr.event:json->event e)) (gethash "events" v)))
+         (bus (let ((b (make-instance 'part-bus))) (setf (cap-n b) (gethash "relay_cap" v)) b)) (expect (gethash "expect" v)) (author (u:hex->bytes (gethash "author" expect)))
+         (id (loop for e in events
+                   do (let ((u (ignore-errors (w:event->update e))))
+                        (when u (return (u:bytes->hex (up:update-ledger-id u)))))))
+         (node (progn (dolist (e events) (bus:bus-publish bus e))
+                      (nd:make-node :priv (tk 434343) :bus bus :network "regtest" :height-fn (lambda () 1000000)))))
+    (check "the ledger" (uiop:string-prefix-p (gethash "ledger_prefix" v) id))
+    (multiple-value-bind (us whole)
+        (loop repeat (gethash "calls_at_most" expect)
+              do (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge node id)))
+                   (unless nd::*cut-read* (return (values us t))))
+              finally (return (values nil nil)))
+      (check-equal "read whole" whole (gethash "whole" expect))
+      (check-equal "the author's updates, all of them"
+                   (sort (remove-duplicates (loop for u in us when (equalp (up:update-operator-id u) author) collect (up:update-seq u))) #'<)
+                   (coerce (gethash "author_sequences" expect) 'list)))))
+
 (report)
