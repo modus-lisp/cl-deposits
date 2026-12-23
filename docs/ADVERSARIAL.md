@@ -1600,6 +1600,26 @@ keep their places`, `six_flooded_ledgers_in_rotation_keep_their_places`; both fa
 places only when it judges more than 64 ledgers between two readings of one, or their chains pass 400,000 updates
 together; past that each falls back to paying N / page requests in a single reading.
 
+The longest ledger (coordinator's question): what is kept was capped at 400,000 updates together, and signet's
+217f620a is 794,553 alone. It was kept whole, alone, after every other was let go; the next ledger judged let it go,
+places and all (oldest first), and its next reading started again: a verdict on it took minutes from nothing, and a
+flood on it held the verdict off as long as anything else was judged in between. Now (coordinator's ruling, items 1
+and 3): after a ledger's reading is kept, while more than 64 ledgers or more than 1,200,000 updates are kept, one other
+ledger's is let go: never the one just kept (the reading that would start again without it), a complete one while
+there is one, and of those the one asked for longest ago. An unfinished reading let go, or one longer alone than the
+cap, is said in the no verdict ("no verdict on L yet: its reading, N updates so far, is let go for room ..." / "N of its
+updates read, more than a judge keeps of all ledgers together ..."), never a silent start again. Measured over the 44,063
+distinct updates of the recorded regtest relay, held as a judge holds them: 897 bytes an update in cl (SBCL dynamic
+usage), 585 in Rust (resident memory). So 64 ledgers of the median 36 updates are about 2 MB; the cap, 1,200,000
+updates, about 1.1 GB in cl and 0.7 GB in Rust; 217f620a alone about 0.7 GB and 0.5 GB. The bound: a judge holds an
+unfinished reading of up to 1,200,000 updates less what it keeps of unfinished others (complete ones go first), however
+many small ledgers it judges between; past that it holds it only until the next ledger is judged, and says so. Gates:
+`a long ledger's unfinished reading outlives five small ledgers judged between its readings` (cl) and
+`a_long_unfinished_chain_outlives_small_ledgers_judged_between` (Rust), scaled (what is kept 1.5 times the ledger,
+readings with no time to spare, five small complete ledgers between): read through in 4 / 6 readings, and behind 3,000
+copies of its last updates in 5 / 7; both fail, the ledger let go, with the oldest let go first; and at half the ledger
+kept, no verdict and both reasons said.
+
 A relay that gives fewer than 100 events a page when asked for more (and more after) is now said to be one in the no
 verdict: "relay U gives N events a page at most, fewer than any relay is taken to: past a stranger's copies it is not
 read whole" (cl gate `a relay giving 10 events a page is said to be one`, Rust `a_relay_paging_at_ten_is_said_to_be_one`).

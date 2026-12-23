@@ -470,4 +470,50 @@
                    (sort (remove-duplicates (loop for u in us when (equalp (up:update-operator-id u) author) collect (up:update-seq u))) #'<)
                    (loop for i from 13 to 24 collect i)))))
 
+
+;; (both: an unfinished reading is not let go for complete ones, nor by its own; past what is kept, said so)
+(with-gate ("a long ledger's unfinished reading outlives five small ledgers judged between its readings")
+  ;; At 400,000 updates kept, oldest first, signet's longest ledger (794,553) was let go by the next ledger judged, and
+  ;; its next reading started again (2026-12-23).  Scaled: what is kept is 1.5 times the ledger here, the ledger is
+  ;; read 3 numbers at a time with no time to spare, and five small complete ledgers are judged between its readings.
+  ;; As deposits-rust's a_long_unfinished_chain_outlives_small_ledgers_judged_between.
+  (multiple-value-bind (w conf prevouts) (spent-world "long-kept")
+    (declare (ignore conf prevouts))
+    (let* ((id (w-id w)) (bus (w-bus w)) (base (bus:mock-bus-events bus)) (stranger (w:nostr-keypair (tk 838383838383)))
+           (n 90) (chain (nd::updates-for-judge (w-node w (gen-priv w 89)) id)) (len (length chain)))
+      (format t "~&  the ledger: ~a updates~%" len)
+      (setf (cap-n bus) 500)
+      (labels ((between (j)
+                 ;; five small ledgers judged, each whole
+                 (dotimes (r 5)
+                   (nd::keep-judge-chain j (format nil "~64,'0x" (1+ r))
+                                         (list (get-internal-real-time) (subseq chain 0 (floor len 4)) (make-hash-table :test #'equalp) (make-hash-table :test #'equal))
+                                         t)))
+               (through (what kept)
+                 (let ((nd::*judge-budget* 0) (nd::*judge-window* 3) (nd::*judge-updates-kept* kept) (j (w-node w (gen-priv w (incf n)))) (had 0))
+                   (loop for calls from 1
+                         for part = (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge j id))) (cons (length us) nd::*cut-read*))
+                         do (when (cdr part) (unless (> (car part) had) (return (values nil calls j))))
+                            (setf had (car part))
+                            (cond ((not (cdr part)) (return (values t calls j)))
+                                  ((> calls 60) (return (values nil calls j))))
+                            (between j))
+                   )))
+        (multiple-value-bind (ok calls) (through "plain" (floor (* 3 len) 2))
+          (format t "  read through in ~a readings~%" calls)
+          (check "read through, each reading further than the last, five small ledgers between" ok))
+        (let ((again (last chain 3)))
+          (dotimes (i 3000) (bus:bus-publish bus (w:update-event stranger (elt again (mod i 3)) :created-at (+ (nd::unix-now) 60 i)))))
+        (multiple-value-bind (ok calls) (through "flooded" (floor (* 3 len) 2))
+          (format t "  flooded: read through in ~a readings~%" calls)
+          (check "and behind 3,000 copies of its last updates" ok))
+        (setf (bus:mock-bus-events bus) base)
+        ;; past what is kept: said, never a silent start again
+        (multiple-value-bind (ok calls j) (through "past" (floor len 2))
+          (declare (ignore calls))
+          (let ((log (format nil "~{~a~%~}" (nd::node-log j))))
+            (check "a ledger longer than what is kept: no verdict while others are judged between" (not ok))
+            (check "and said: more than a judge keeps" (search "more than a judge keeps of all ledgers together" log))
+            (check "and said: let go for room" (search "is let go for room" log))))))))
+
 (report)

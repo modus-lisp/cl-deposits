@@ -199,7 +199,36 @@
    stranger's copies paged once): a judge serving many flooded ledgers in rotation loses neither while it judges no more
    than this many (a flood adds no updates to a chain, only copies of them).  Four were kept, and six flooded ledgers
    in rotation each began from the newest again on every reading, and none came whole (2026-12-23).")
-(defparameter *judge-updates-kept* 400000 "And how many updates of them together.")
+(defparameter *judge-updates-kept* 1200000
+  "And how many updates of them together.  Signet's longest ledger (217f620a) is 794,553 updates: at 400,000 a judge
+   held it only while it judged nothing else, and lost it, and where its reading got to, to the next ledger it judged.")
+
+(defun keep-judge-chain (node key chain whole)
+  "Keep CHAIN, (time updates gaps places), as what is read of the ledger KEY, WHOLE or not, and let others go while more
+   than *JUDGE-CHAINS-KEPT* ledgers or *JUDGE-UPDATES-KEPT* updates are kept: never KEY's own (the reading that would
+   start again without it), a complete one before one whose reading is not, and of those the one asked for longest ago.
+   An unfinished reading let go, or one alone past what is kept, is said to be: its next reading starts again."
+  (let ((chains (node-judge-chains node)))
+    (setf (gethash key chains) (append chain (list whole)))
+    (flet ((size () (loop for c being the hash-values of chains sum (length (second c))))
+           (short (k) (subseq k 0 (min 16 (length k)))))
+      (when (and (not whole) (> (length (second chain)) *judge-updates-kept*))
+        (log! node "no verdict on ~a yet: ~a of its updates read, more than a judge keeps of all ledgers together (~a): what is read of it is let go once another ledger is judged, and its next reading starts again"
+              (short key) (length (second chain)) *judge-updates-kept*))
+      (loop while (and (> (hash-table-count chains) 1)
+                       (or (> (hash-table-count chains) *judge-chains-kept*) (> (size) *judge-updates-kept*)))
+            do (let ((go nil))
+                 (maphash (lambda (k v)
+                            (unless (equal k key)
+                              (when (or (null go)
+                                        (and (fifth v) (not (fifth (cdr go))))
+                                        (and (eq (not (fifth v)) (not (fifth (cdr go)))) (< (first v) (first (cdr go)))))
+                                (setf go (cons k v)))))
+                          chains)
+                 (unless (fifth (cdr go))
+                   (log! node "no verdict on ~a yet: its reading, ~a updates so far, is let go for room (a judge keeps ~a updates of all ledgers together): the next starts again"
+                         (short (car go)) (length (second (cdr go))) *judge-updates-kept*))
+                 (remhash (car go) chains))))))
 (defparameter *gap-read* 600 "Seconds a gap in a fork is not asked for again once the relays have given what they have there.")
 ;; NODE-JUDGE-CHAINS: ledger id -> (last asked for, updates, gaps); GAPS is (update above . first lacking) -> when read.
 ;; In memory only: a node that restarts begins again, and has no verdict until it has read it all.
@@ -439,19 +468,14 @@
             ;; what is off the chain is kept only of who disputes it; with no chain known yet (a reading that ran out
             ;; of time before its LedgerOpen), all of it: where its walks got to is kept, never without what they read
             (dolist (u relay) (when (eq (%op-type u) :dispute-enter) (setf (gethash (up:update-operator-id u) disputes) t)))
-            (setf (gethash key (node-judge-chains node))
-                  (list (get-internal-real-time)
-                        (if custody
-                            (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
-                            relay)
-                        gaps
-                        *page-cursors*))
-            (loop for n = (hash-table-count (node-judge-chains node))
-                  while (and (> n 1) (or (> n *judge-chains-kept*)
-                                         (> (loop for c being the hash-values of (node-judge-chains node) sum (length (second c))) *judge-updates-kept*)))
-                  do (let ((oldest nil))
-                       (maphash (lambda (k v) (when (or (null oldest) (< (first v) (cdr oldest))) (setf oldest (cons k (first v))))) (node-judge-chains node))
-                       (remhash (car oldest) (node-judge-chains node)))))))
+            (keep-judge-chain node key
+                              (list (get-internal-real-time)
+                                    (if custody
+                                        (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
+                                        relay)
+                                    gaps
+                                    *page-cursors*)
+                              whole))))
       (unless whole
         (setf *cut-read* t)
         (maphash (lambda (k most)
