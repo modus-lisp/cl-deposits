@@ -1693,3 +1693,89 @@ ledger. Fixed: `newest_ts` is capped at now in `new` and `merge_checked`. Test
 
 Only read: the other `since` cursors in the node (missed proofs, rung harvests, spend
 challenges) all start from our own clock.
+
+### Every read through the pool's fetch, classed (2026-12-23)
+
+Every non-test caller of the pool's fetch in deposits-nostr and deposits-node
+(`fetch_events` on a Client or a Relay; no caller uses `fetch_events_from` or `stream_events*`):
+55 calls. Each is one of three classes. (a) It now goes through `fetch_page` / `fetch_whole` /
+`fetch_answered`, which take a read only after each relay's EOSE. (b) Its short read can only miss
+something whose absence decides nothing, or only delays. (c) Absence or wholeness matters and it
+still used the pool's fetch. Every (c) was moved, so all of them are now (a).
+
+Moved, (c) to (a):
+- deposits-nostr: `read_whole` (moved earlier); `updates_held_by` (what the relay holds, for
+  heal); `fetch_subkey_list` (a short read was "no list": the node took requests from revoked
+  subkeys, and the wallet's attest commands rewrote the list without them); `fetch_custody_lottery_reveals`;
+  `fetch_rotation_txs`; `fetch_ledger_ids_operated_by` (which ledgers a fraud proof is acted on for);
+  `history_pages` (the wallet's view and `fetch_ledger_updates_since`: "whole" now also needs
+  EOSE).
+- deposits-node: `walk_relay` (missed proofs; its mark moves only on a whole read);
+  `harvest_rung_signatures` (its cursor moved past a short read, losing signatures for good);
+  `auto_import_joined_ledgers`; `fetch_ledger_updates_window` (the armer set's reads);
+  `catch_up_joined_ledger`; `catch_up_owned_ledger`; `fetch_uncredited_payment_proofs`;
+  `fetch_fraud_proof_type_for_ledger`; `revealed_lottery_preimages` (the 20101 requests).
+- `fetch_custody_lottery_reveals` is also paged by `read_whole` on member-fill. If that lands
+  after this, its version replaces this one.
+
+Left as (b), each with its reason in `deposits-node/tests/pool_fetch_gate.rs`: our own previous
+dates; discovery of ads; polling fallbacks to live subscriptions; signatures counted toward a
+threshold, where a miss only waits; CLI listings and the archivist; finding one item is enough.
+`fetch_dispute_acts` reads strangers' acts as far as they come, by design: a flood must not hold
+a verdict off. The members' acts are read whole. `fetch_challenge_answers` is the same: its
+strangers' part was moved to `fetch_whole` at first, and `large_answers_hide_no_members_answer`
+failed. A slow flood of strangers' answers then made the whole read fail, members' answers with
+it. It was moved back to (b).
+
+The gate: `pool_fetch_gate` scans the non-test source of both crates and fails on any pool fetch
+that is not listed with its reason, and on any listed entry that is gone. A probe call added to
+agent.rs failed it.
+
+Still open, decision needed: five (c) reads now fail cleanly on a short read, but their callers
+still take the failure as "nothing there". `fetch_uncredited_payment_proofs` returns no proofs,
+so nobody is owed at confiscation. `fetch_fraud_proof_type_for_ledger` returns None, which falls
+back to another fault's evidence or the punitive shape; a builder and a voter that fail
+differently build different shapes. `fetch_ledger_updates_window` ends the walk on an error.
+`revealed_lottery_preimages` skips that source. `harvest_rung_signatures` waits, which is
+harmless. Making "cannot tell" defer the act (no confiscation built on a failed read) changes
+confiscation timing in both programs. cl's behaviour on the same failures is not yet read.
+Options: (1) propagate cannot-tell and defer, in both programs, with a shared vector of read
+outcomes; (2) leave as is and record it. Recommended: (1).
+
+### The lottery cache dated ahead, RUN (2026-12-23)
+
+`a_republished_update_dated_ahead_hides_no_later_arm` (armers.rs) runs it on a node. A dispute:
+an entry and member 11's arm. The node reads the dispute's updates once. Then anyone republishes
+an authentic update of the ledger, dated next year, and member 12 arms now. The node's next read
+(`lottery_updates`, which `lottery_armer_set` is built from) did not have member 12's arm: 8
+updates, the arm missing. It would not have it until the 30-minute sweep. With the cap at now, it
+has it. That is the failing-first check: it fails with `not_ahead` disabled, passes with it.
+
+What that does to the node, read only:
+- `lottery_armer_set` gives a set without the arm. `check_confiscation_confirmed` then rebuilds a
+  lottery address that the confiscation did not pay, so the node never triggers its reveal.
+  `lottery_recovery`'s claim computes the winner from the wrong set.
+- If the confiscation confirms inside the deaf window, the set is cached as final
+  (`set_is_final`), and stays wrong until a restart. The node then does not reveal, and forfeits
+  its armer share when the CSV runs out.
+- A second republish restarts the window, for anyone who keeps doing it.
+- Not read: whether it also misses its own rearm round or another deadline.
+
+So: a row, not a condition.
+
+cl, read: every `:since` cl takes from a relay event's date is capped at its own clock. The
+wallet's ledger read does it (src/node.lisp:7497-7500, `(min now (reduce #'max events
+:key #'ev:event-created-at ...))`). read-missed's mark is `unix-now` (src/missed.lisp:215-232);
+the subscription start is the own clock (src/node.lisp:343). cl has no cache like
+`LotteryUpdates`, so this was a Rust-only difference. No spec text says "never ask from past
+your own clock". Proposed for DEP-08 or DEP-03's reading rules; not added, since that is the
+coordinator's call.
+
+### A run whose tree moved under it (2026-12-23)
+
+q19, the Rust workspace "on 5f67625", ran in /mnt/lisp/wt/rust-rbound, the worktree I edit. It
+started at 07:44. From about 07:55 I edited whole_read_tests.rs, wallet_verify_tests.rs,
+armers.rs and deposits-nostr/src/lib.rs in that same tree. Cargo compiled whichever crates it
+reached after that from the edited files, so its 2,196/0 is of no one commit: it does not count.
+From now on, runs go from a detached worktree pinned at the head under test
+(/mnt/lisp/wt/pin-rbound-<head>), which nothing edits.
