@@ -257,6 +257,13 @@
   (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates)
       (and *synthetic-origin* (find-if (lambda (u) (zerop (up:update-seq u))) updates))))
 
+(defun decodable-updates (updates)
+  "UPDATES without those whose operation does not decode: anyone signs one, under any key of its own, and it is
+   no entry, arm, QuorumBegin or anything else (review 2026-12-23).  UPDATES itself when all decode."
+  (if (every (lambda (u) (ignore-errors (op:update-op u))) updates)
+      updates
+      (remove-if-not (lambda (u) (ignore-errors (op:update-op u))) updates)))
+
 (defun custody-of (updates &key (binds (constantly t)))
   "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
    its LedgerOpen.  A custody change counts once it is complete (%COMPLETES-P); before that the
@@ -266,7 +273,8 @@
    else: anyone can sign an update at sequence 0 under any ledger's id and publish it, and taking
    the first operator from that one judged honest confiscation signers by a stranger's chain
    (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
-  (let ((open (ledger-open-in updates)))
+  ;; one whose operation does not decode is no acquire, QuorumBegin or anything else (review 2026-12-23)
+  (let* ((updates (decodable-updates updates)) (open (ledger-open-in updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
             (acquires (sort (copy-list (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash))
@@ -337,13 +345,6 @@
                      (setf (gethash k named) t more t)
                      (setf (gethash (up:x-only k) by-x) t))))))
     named))
-
-(defun decodable-updates (updates)
-  "UPDATES without those whose operation does not decode: anyone signs one, under any key of its own, and it is
-   no entry, arm, QuorumBegin or anything else (review 2026-12-23).  UPDATES itself when all decode."
-  (if (every (lambda (u) (ignore-errors (op:update-op u))) updates)
-      updates
-      (remove-if-not (lambda (u) (ignore-errors (op:update-op u))) updates)))
 
 (defun one-per-update (updates)
   "UPDATES with each set of parity copies of one update kept once (the same x-only operator and chain hash: what
@@ -492,7 +493,8 @@
 (defun updates-of-spent-vault (updates tx tip)
   "UPDATES-UNDER-VAULT from the vault TX spends, as they stood before custody left it
    (UPDATES-AS-OF-VAULT); UPDATES when they hold no such vault."
-  (let* ((in (first (coerce (btx:tx-inputs tx) 'list)))
+  (let* ((updates (decodable-updates updates)) ; DECODABLE-UPDATES (review 2026-12-23)
+         (in (first (coerce (btx:tx-inputs tx) 'list)))
          (then (if in (updates-as-of-vault updates (btx:txin-prev-hash in) (btx:txin-prev-index in)) updates))
          (qb (and in (spent-vault-quorum-begin then tx))))
     (cosigned-updates (if qb (updates-under-vault then qb tip) then) :tip tip)))
