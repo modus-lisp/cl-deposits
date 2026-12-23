@@ -352,6 +352,7 @@
                                     :event-policy #'event-policy
                                     :retain-ephemeral (lambda (e) (/= (beacon:event-kind e) 20101))
                                     :ephemeral-ttl 600))))
+    (setf *relay* relay)   ; the copy rule looks in its store
     (faults)
     (loop (sleep (parse-integer (env "RELAY_STATS_EVERY" "60")))
           (ignore-errors (say-unlogged))
