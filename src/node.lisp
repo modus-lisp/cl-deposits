@@ -12535,6 +12535,65 @@
         when (equal v id-hex) do (remhash k (node-pledges node)))
   (save-pledges node))
 
+;;; The change of a respectful confiscation is paid to P2WPKH of the deposed operator's 33-byte key
+;;; (LOT:CONFISCATION-OUTPUTS), and the ledger names its operator in the form its LedgerOpen, or the
+;;; DisputeAcquire that made it custodian, gave: for a member seated in the other parity of its key and then
+;;; custodian, the form this node was not started with.  hash160 covers the parity byte, the witness must
+;;; carry that exact key, and its ECDSA signature is by the secret whose point it is: ours, negated.  So our
+;;; change may sit at either of two addresses, and we look at and sign for both.
+(defun own-change-forms (node)
+  "((pubkey33 . negate-p) ...): our key as started, and its other parity, whose secret is ours negated."
+  (let* ((own (node-pubkey node)) (other (copy-seq own)))
+    (setf (aref other 0) (logxor 1 (aref own 0)))
+    (list (cons own nil) (cons other t))))
+
+(defun own-change-spk (pubkey33) (cat (octets 0 20) (lot::hash160 pubkey33)))
+
+(defun own-change-address (node pubkey33)
+  (cl-consensus.encoding:segwit-encode (rs:hrp-for (intern (string-upcase (node-network node)) :keyword)) 0 (lot::hash160 pubkey33)))
+
+(defun own-change-coins (node)
+  "The coins at P2WPKH of either form of our key, as OUR-UTXOS' plists with :PUBKEY and :NEGATE added."
+  (when (node-utxos-fn node)
+    (loop for (pk . negate) in (own-change-forms node)
+          append (mapcar (lambda (u) (list* :pubkey pk :negate negate u))
+                         (funcall (node-utxos-fn node) (own-change-address node pk))))))
+
+(defun sign-own-change-input (node tx index pubkey33 sats)
+  "Sign input INDEX of TX, which spends SATS at P2WPKH of PUBKEY33, one of the two forms of our key: BIP-143,
+   ECDSA under our secret, negated when PUBKEY33 is the form we were not started with."
+  (let ((negate (cond ((equalp pubkey33 (node-pubkey node)) nil)
+                      ((self-p node pubkey33) t)
+                      (t (fail "~a is not our key" (subseq (bytes->hex pubkey33) 0 10)))))
+        (d (gossamer:acquire :octets 32)))
+    (unwind-protect
+         (progn
+           (secp256k1-fast:seckey-negate-into (node-priv node) d :negate negate)
+           (let* ((h (lot::hash160 pubkey33))
+                  (script-code (cat (octets #x76 #xa9 20) h (octets #x88 #xac)))
+                  (sighash (cl-consensus.script:bip143-sighash tx index script-code sats cl-consensus.script:+sighash-all+)))
+             (multiple-value-bind (r s) (secp256k1-fast:ecdsa-sign-raw d sighash)
+               (setf (nth index (btx:tx-witnesses tx))
+                     (list (cat (cl-consensus.wallet::der-encode-sig r s) (octets cl-consensus.script:+sighash-all+)) pubkey33))
+               tx)))
+      (gossamer:free d))))
+
+(defun sweep-own-change (node &key (to-spk (lot:key-path-spk (up:x-only (node-pubkey node)))) (fee-sats 500) (broadcast t))
+  "Every coin at P2WPKH of either form of our key, moved to TO-SPK (our own P2TR, where the node looks for its
+   coins) in one transaction; NIL when there is none or they do not pay FEE-SATS.  Returns the transaction."
+  (let* ((coins (own-change-coins node)) (total (loop for c in coins sum (getf c :sats))))
+    (when (and coins (> total (+ fee-sats lot::+p2wpkh-dust+)))
+      (let ((tx (btx:make-tx :version 2 :locktime 0 :segwit-p t :witnesses (make-list (length coins))
+                             :inputs (mapcar (lambda (c) (btx:make-txin :prev-hash (getf c :txid) :prev-index (getf c :vout)
+                                                                        :script (make-array 0 :element-type '(unsigned-byte 8)) :sequence #xfffffffd))
+                                             coins)
+                             :outputs (list (btx:make-txout :value (- total fee-sats) :script to-spk)))))
+        (loop for c in coins for i from 0 do (sign-own-change-input node tx i (getf c :pubkey) (getf c :sats)))
+        (when (and broadcast (node-broadcast-fn node)) (funcall (node-broadcast-fn node) (btx:serialize-tx tx)))
+        (log! node "swept ~a sats of our change (~a coin~:p~:[~;, ~:*~a under the other parity of our key~]) to our own output"
+              total (length coins) (let ((n (count t coins :key (lambda (c) (getf c :negate))))) (and (plusp n) n)))
+        tx))))
+
 (defun our-utxos (node)
   "Our P2TR's UTXOs, each a plist :txid (wire order) :vout :sats :confirmations."
   (and (node-utxos-fn node) (funcall (node-utxos-fn node) (our-target-address node))))

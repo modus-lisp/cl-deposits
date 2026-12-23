@@ -303,6 +303,12 @@
                            (and l (sort (mapcar (lambda (p) (subseq (bytes->hex (cl-deposits.lottery:participant-pubkey p)) 0 14))
                                                 (cl-deposits.lottery:lottery-participants l))
                                         #'string<)))))))
+        ;; our change of a respectful confiscation, at P2WPKH of either parity of our key, to our own P2TR
+        (:change (ok :coins (mapcar (lambda (c) (list :txid (bytes->hex (reverse (getf c :txid))) :vout (getf c :vout) :sats (getf c :sats)
+                                                      :key (bytes->hex (getf c :pubkey))))
+                                    (nd::own-change-coins node))))
+        (:sweep-change (let ((tx (nd::sweep-own-change node :fee-sats (arg form :fee-sats 500))))
+                         (ok :txid (and tx (bytes->hex (reverse (cl-consensus.tx:tx-txid tx)))))))
         (:forks (ok :forks (mapcar (lambda (f) (list :operator (subseq (bytes->hex (nd::record-fork-operator f)) 0 16) :seq (lg:ledger-sequence (nd:record-ledger f))
                                                      :state (lg:ledger-dispute-state (nd:record-ledger f)) :armed (and (nd:record-preimage f) t)))
                                    (nd:forks-of node (arg form :ledger)))))

@@ -188,6 +188,44 @@
                                 (u:hex->bytes (w:jget c "expect"))))))
          cases)))
 
+;;; The change of a respectful confiscation of a ledger whose operator is named in the other parity of its key.
+(with-gate ("self by x: the operator's change at P2WPKH of either form of its key is found and spent")
+  (let* ((w (make-world :name (format nil "self-by-x-change-~a" (scratch-id)) :bus (bus:make-mock-bus)))
+         (n (w-node w (gen-priv w 1))) (own (nd:node-pubkey n)) (other (sx-flip own))
+         (lottery-spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk 7))))))
+    (setf *height* 1000)
+    (flet ((change-of (operator33)
+             (second (lot:confiscation-outputs lottery-spk 200000 1000 :respectful t :obligations-sats 50000 :operator-pubkey33 operator33))))
+      (let* ((c-own (change-of own)) (c-other (change-of other)))
+        (check "the change is paid to another script for each form" (not (equalp (car c-own) (car c-other))))
+        (check "to P2WPKH of the 33 bytes the ledger names" (equalp (car c-other) (nd::own-change-spk other)))
+        (let ((t-own (w-fund w (hx "c1") (cdr c-own) (car c-own))) (t-other (w-fund w (hx "c2") (cdr c-other) (car c-other))))
+          (declare (ignorable t-own))
+          (let ((coins (nd::own-change-coins n)))
+            (check "the node finds both coins" (= 2 (length coins)))
+            (check "one of them under the other parity" (= 1 (count t coins :key (lambda (c) (getf c :negate))))))
+          ;; signed with the secret as it is, the other form's coin does not verify: the witness needs that key's own secret
+          (let* ((tx (btx:make-tx :version 2 :locktime 0 :segwit-p t :witnesses (list nil)
+                                  :inputs (list (btx:make-txin :prev-hash t-other :prev-index 0 :script (make-array 0 :element-type '(unsigned-byte 8)) :sequence #xfffffffd))
+                                  :outputs (list (btx:make-txout :value (- (cdr c-other) 500) :script lottery-spk))))
+                 (sighash (cl-consensus.script:bip143-sighash tx 0 (u:cat (u:octets #x76 #xa9 20) (lot::hash160 other) (u:octets #x88 #xac)) (cdr c-other) cl-consensus.script:+sighash-all+)))
+            (multiple-value-bind (r s) (secp256k1-fast:ecdsa-sign-raw (nd::node-priv n) sighash)
+              (setf (first (btx:tx-witnesses tx)) (list (u:cat (cl-consensus.wallet::der-encode-sig r s) (u:octets 1)) other)))
+            (check "signed with our secret as it is, the other form's coin is not spent"
+                   (not (ignore-errors (cl-consensus.script:verify-input tx 0 (car c-other) (cdr c-other)))))
+            (nd::sign-own-change-input n tx 0 other (cdr c-other))
+            (check "signed with our secret negated, it is" (ignore-errors (cl-consensus.script:verify-input tx 0 (car c-other) (cdr c-other)))))
+          (let* ((before (loop for u in (nd::our-utxos n) sum (getf u :sats)))
+                 (tx (nd::sweep-own-change n :fee-sats 500)))
+            (check "the sweep spends both" (and tx (= 2 (length (btx:tx-inputs tx)))))
+            (check "each input verifies"
+                   (and tx (loop for c in (list c-own c-other) for i from 0
+                                 always (ignore-errors (cl-consensus.script:verify-input tx i (car c) (cdr c))))))
+            (mine w 1)
+            (check "and the node holds the money at its own output"
+                   (= (- (loop for u in (nd::our-utxos n) sum (getf u :sats)) before) (- (+ (cdr c-own) (cdr c-other)) 500)))
+            (check "nothing is left at either" (null (nd::own-change-coins n)))))))))
+
 ;; every cl node's key is 02 unless CLD_TEST_ODD_Y=1; then both a 03 node seated as 02 and a 02 node seated as 03
 (if w::*odd-y-keys* (progn (sx-seated-gate 3) (sx-seated-gate 2)) (sx-seated-gate nil))
 (let ((p (and w::*odd-y-keys* 3))) (sx-acquired-gate p :m1) (sx-acquired-gate p :other))
