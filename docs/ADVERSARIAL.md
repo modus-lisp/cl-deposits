@@ -1366,3 +1366,36 @@ this way, and that now has an end: the relay still holds the deposed operator's 
 Read, not found: a path by which a relay's answers remove an applied update from our history. Repairs from the relay
 fill holes (and a damaged replica now notes nothing); the re-import appends. The copy makes it moot. Notes of older
 builds have no copy and still rest on the relay search.
+
+## The line of spends whose outcomes are tried (2026-12-22)
+
+When a spend of a vault turns on grounds a judge cannot judge yet, the judge tries what they can come to (up to 256
+rebuilds) on a thread of its own, one spend at a time, and has no verdict until then. Both programs kept one line
+for the whole process: at most 64 waiting, and a 65th of anybody's was refused a place and got "no verdict" until a
+place freed. What a spend is judged by (the entries, their grounds, the arm manifests, the tip until six deep) was the
+key, so one spend took a new place for every entry published on its ledger and every block: measured (Rust, the old
+code, `named_dispute_tests` world), one spend held 10 places after 10 rounds of two entries and a block, 30 after 30,
+one a round, without end. The open questions beside it (64, the one longest not asked making way) let others push a
+judge's question about our own vault out, so that it was asked anew on what came since.
+
+| Who | What they could do | Now |
+|---|---|---|
+| A party to any ledger we judge (its operator, a member, an entrant), with entries we cannot judge | fill the 64 with one or two spends, a new place per entry and per block | **one place for one spend (both)**: a newer question of a spend takes the older one's place where it waits |
+| Someone running throwaway ledgers of their own | fill the 64 with their spends; a theft of a vault we are seated on then has no verdict for as long as they keep asking | **at most 4 of one ledger, 64 of strangers' in all; a spend of a vault we are seated on goes before every stranger's and is never refused a place (both)**; its open question is never the one that makes way |
+| A stranger who seats us on a vault of theirs, to jump the line | (new with the priority) | **refused (both)**: seated is read off our own replica only (its quorum names us and the spend takes its vault's outpoint), never a relay's copy |
+
+Tests: Rust `outcome_queue_tests.rs` (three, each fails with its part of the change taken out) and
+`a_member_is_seated_on_the_vault_spent_and_a_reader_is_not`; cl `outcome-queue` gate (the same three, each fails so
+too, and who is seated on a confiscated vault: a member, not a reader, not the operator that holds the ledger; the
+last fails without the membership test).
+
+Review of the first version (2026-12-22):
+
+| Attack | Before | Now |
+|---|---|---|
+| A stranger sends its own evidence (a proof built on what it chose) for the spend of our vault: it took our question's place where it waited, inherited "seated", ran as ours, and ours was never tried; repeated before each turn, our vault's verdict starved (cl run by the reviewer, `vq-attack.lisp`: our evidence's verdict NIL, the attacker's THEFT) | **open (both)** | **fixed (both)**: a question gives way only to a newer one of the same kind (ours, from the vault watch; a stranger's, from a proof), only once before it is tried, and only our own question of a vault we are seated on goes first. Rust `a_strangers_question_of_our_spend_takes_neither_our_place_nor_our_turn`, `a_question_gives_way_once_before_it_is_tried`; cl `outcome-queue` gate |
+| "Seated" read the latest QuorumBegin's quorum: a member left out of a rotation was not seated on a theft of the old vault before the rotation confirmed (both); one added in the rotation was seated on it (cl) | **open** | **fixed (both)**: a member of the QuorumBegin whose vault (or rung) the spend takes. Rust `seated_is_the_quorum_of_the_vault_spent_not_the_latest`; cl the same gate, over a real rotation |
+
+Still open, and to go in the release notes: strangers' spends still wait behind each other, so 64 junk ledgers, each
+spend needing 256 slow rebuilds, refuse an honest stranger's spend a place and hold its theft without a verdict for
+that long. Only our own vaults have priority.
