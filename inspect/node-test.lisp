@@ -3275,14 +3275,57 @@
     (declare (ignore judged))
     (check "one ledger's unanswered vault costs only its own look" (and (member v1 seen :test #'string=) (not (member v9 seen :test #'string=))))))
 
+;;; Review 2026-12-22: one cursor served both, and each vault newly learned of lowered it, so an upgraded node read
+;;; every block back to its oldest QuorumBegin before its live watch moved again.  The read-back goes beside it, a
+;;; few hundred blocks a pass, and a theft at the tip is judged in the first pass all the same.
+(with-gate ("an upgraded node reads back beside its live watch, and judges a theft at the tip at once")
+  (let* ((v1 (u:sha256 (hx "a9a9"))) (height 1000) (judged '()) (read 0) (theft-at 4995)
+         (hash-at (lambda (h) (and (<= h height) (u:sha256 (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h))))))
+         (n (nd:make-node :priv (tk 66666666673) :bus (bus:make-mock-bus) :height-fn (lambda () height) :block-hash-fn hash-at
+                          :chain-fn (lambda (txid vout) (declare (ignore vout))
+                                      (and (equalp txid v1) (< height theft-at) (list :value-sats 1000 :confirmations (- height 900 -1))))
+                          :spender-fn (lambda (from to ops)
+                                        (incf read (1+ (- to from)))
+                                        (and (<= from theft-at to) (find v1 ops :key #'car :test #'equalp) (<= theft-at height)
+                                             (list (list :txid v1 :vout 0 :tx (spend-of v1) :height theft-at :block-hash (funcall hash-at theft-at)))))))
+         (rec (nd:open-ledger n :reserves-id "genesis:upgraded")))
+    ;; its QuorumBegin at 1000; the node upgraded at 5000, its live watch at the tip, the vault never known
+    (setf height 5000 (nd::node-vault-scanned n) 4990)
+    (flet ((pass ()
+             (setf read 0)
+             (let ((tg (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend)))
+               (setf (fdefinition 'nd::vault-watch-targets) (lambda (node) (declare (ignore node)) (list (list rec 1 v1 0)))
+                     (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+               (unwind-protect (handler-bind ((warning #'muffle-warning)) (let ((nd::*vault-spend-grace-blocks* 3)) (nd:drive-vault-watch n)))
+                 (setf (fdefinition 'nd::vault-watch-targets) tg (fdefinition 'nd::note-vault-spend) note)))
+             read))
+      (let ((first (pass)))
+        (check "the first pass judges the theft at the tip" (member theft-at judged))
+        (check (format nil "and reads no more than its live blocks and one read-back's (~a)" first)
+               (<= first (+ 10 nd::*vault-readback-blocks*))))
+      (let ((rb (getf (nd::node-vault-scan-marks n) :readback)))
+        (incf height) (pass)
+        (check "the read-back goes on from where it stopped"
+               (let ((now (getf (nd::node-vault-scan-marks n) :readback)))
+                 (and rb now (= (car now) (+ (car rb) nd::*vault-readback-blocks*)) (= (cdr now) (cdr rb) 4990)))))
+      (dotimes (i 12) (incf height) (pass))
+      (check-equal "and ends" (getf (nd::node-vault-scan-marks n) :readback) nil))))
+
 (with-gate ("a node with no chain backend takes no seat: it could watch no vault (policy 2026-12-22)")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
          (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
-         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf
-                          :spender-fn (lambda (from to ops) (declare (ignore from to ops)) '())))
+         (up t)
+         ;; a backend: a spender, the tip's hash, and its chain's name; D's is down, E's on another chain
+         (backend (lambda (chain &optional (answers (lambda () up)))
+                    (list :spender-fn (lambda (from to ops) (declare (ignore from to ops)) '())
+                          :block-hash-fn (lambda (h) (if (funcall answers) (u:sha256 (u:ascii->bytes (format nil "block ~a" h))) (error "connection refused")))
+                          :chain-state-fn (lambda () (if (funcall answers) (list :blocks *height* :headers *height* :chain chain) (error "connection refused"))))))
+         (c (apply #'nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf (funcall backend "signet")))
+         (d (apply #'nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf (funcall backend "signet" (lambda () nil))))
+         (e (apply #'nd:make-node :priv (tk 55555555555555555555) :bus bus :height-fn hf (funcall backend "main")))
          (la (nd:open-ledger a :reserves-id "genesis:noseat" :reserves 15600000 :collateral 23400000)))
-    (dolist (m (list b c)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (dolist (m (list b c d e)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
     (unwind-protect
          (progn
            (sb-posix:unsetenv "CLD_ALLOW_NO_VAULT_WATCH")
@@ -3294,7 +3337,24 @@
                   (handler-case (progn (nd:add-member a la (nd:node-pubkey c) :member-ledger-id (nd::node-member-ledger-hex c)) t)
                     (error (e) (print e) nil)))
            (nd:drive-vault-watch b)
-           (check "a node with no chain backend says its watch is off" (find-if (lambda (l) (search "VAULT WATCH OFF" l)) (nd::node-log b))))
+           (check "a node with no chain backend says its watch is off" (find-if (lambda (l) (search "VAULT WATCH OFF" l)) (nd::node-log b)))
+           ;; review 2026-12-22: a backend that is set is not one that answers
+           (flet ((refused (m what)
+                    (handler-case (progn (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)) nil)
+                      (error (x) (and (search "can't watch a vault" (princ-to-string x))
+                                      (find-if (lambda (l) (search what l)) (nd::node-log m)) t)))))
+             (check "one whose backend does not answer refuses the seat" (refused d "does not answer"))
+             (check "one whose backend is on another chain refuses it" (refused e "is on main"))
+             ;; C's stops answering, seated
+             (setf up nil)
+             (dotimes (i 2) (nd:drive-vault-watch c))
+             (check-equal "a seated node whose backend stops answering says so every pass"
+                          (count-if (lambda (l) (search "VAULT WATCH DOWN" l)) (nd::node-log c)) 2)
+             (check "and renews no seat until it answers" (refused c "does not answer"))
+             (setf up t)
+             (check "once it answers again, it does"
+                    (handler-case (progn (nd:add-member a la (nd:node-pubkey c) :member-ledger-id (nd::node-member-ledger-hex c)) t)
+                      (error (x) (print x) nil)))))
       (sb-posix:setenv "CLD_ALLOW_NO_VAULT_WATCH" "1" 1))
     (check "with the override, a test rig's node takes the seat"
            (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) t)
