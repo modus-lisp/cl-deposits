@@ -18,10 +18,12 @@
   (loop repeat (* 10 seconds) until (funcall f) do (sleep 0.1))
   (funcall f))
 
+(defvar *dof-height* 1000)
+
 (defun dof-world (tag)
   "Operator A, colluders B and C, honest D (a node with a data dir, so it can be restarted): a ledger
    with a deposit of 100000 and a function that commits the theft, B and C cosigning blind."
-  (let* ((bus (bus:make-mock-bus)) (hf (lambda () 1000))
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *dof-height*))
          (a (nd:make-node :priv (tk 31111111111111111901) :bus bus :height-fn hf))
          (b (nd:make-node :priv (tk 32222222222222222902) :bus bus :height-fn hf))
          (c (nd:make-node :priv (tk 33333333333333333903) :bus bus :height-fn hf))
@@ -37,6 +39,10 @@
       (setf (getf (nd::node-adversary a) :sign-invalid) t)
       (list :bus bus :hf hf :a a :b b :c c :d d :la la :id id :dep dep
             :credit (lambda (n) (nd:credit-onchain a la dep 1000 :txid (u:sha256 (u:octets n))))
+            :blind-credit (lambda (n)
+                            (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) t))
+                            (prog1 (handler-case (nd:credit-onchain a la dep 1000 :txid (u:sha256 (u:octets n))) (error (e) (format t "~&   blind credit: ~a~%" e) nil))
+                              (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) nil))))
             :theft (lambda ()
                      (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) t))
                      (prog1 (nd:append-operation a la (%batch (list :type :invoice-lock :deposit-id dep :amount 60000 :payment-id (u:sha256 pre)
@@ -91,5 +97,27 @@
       (nd::catch-up-all d2)
       (check "D, restarted, disputes it" (dof-wait (lambda () (dof-disputed d2 id))))
       (nd:stop-node d2))))
+
+(with-gate ("dispute on fault: a header below its predecessor's")
+  ;; DEP-02 §Block height and hash: as provable as a rule the operation breaks (deposits-rust only
+  ;; noted it until 2026-12-22).
+  (let* ((w (dof-world "header")) (id (getf w :id)) (d (getf w :d)) (la (getf w :la)))
+    (funcall (getf w :credit) 7)
+    (let ((top (lg:ledger-sequence (nd:record-ledger la))))
+      ;; the operator's drafts dated below its tip, as a buggy or hostile one signs them
+      (sb-int:encapsulate 'nd::new-update 'dof-low
+                          (lambda (f node rec op &rest k)
+                            (let ((u (apply f node rec op k)))
+                              (when (eq node (getf w :a))
+                                (setf (up:update-block-height u) 997
+                                      (up:update-block-hash u) (nd::block-hash-at node 997 nil)))
+                              u)))
+      (unwind-protect (funcall (getf w :blind-credit) 8)
+        (sb-int:unencapsulate 'nd::new-update 'dof-low))
+      (check "the colluding majority committed an update signed below its predecessor's height"
+             (and (> (lg:ledger-sequence (nd:record-ledger la)) top)
+                  (< (up:update-block-height (nd::record-update-at la (lg:ledger-sequence (nd:record-ledger la)))) 1000)))
+      (check "the honest member disputes it" (dof-wait (lambda () (dof-disputed d id))))
+      (nd:stop-node d))))
 
 (report)
