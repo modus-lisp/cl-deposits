@@ -1588,6 +1588,18 @@ Oldest-first reading (since/until windows forward from a gap's date bounds) is n
 stranger dates copies as it likes, inside any window and in the very second of what it hides, and a relay answers each
 window newest first all the same.
 
+Many flooded ledgers in rotation (coordinator's question): places live with the kept chain, and only 4 ledgers' chains
+were kept. Six flooded ledgers judged in rotation (20,000 copies each; between two readings of one, five others read and
+kept): each fell out between its readings, began from the newest again, and none came whole (cl 60 readings, Rust 40,
+no verdict). Keeping places beyond their chains does not help: what lies above a place is what was already read (the
+copies, newest first), and its updates went with the chain, so going on from the place without them skips them, and
+reading them again pays for the copies again. A flood adds no updates to a chain, only copies of them, so the chain of a
+flooded ledger stays as small as the ledger. So now 64 ledgers' chains are kept (still at most 400,000 updates of them
+together): cl reads the rotated ledger whole in 10 readings, Rust in 20 (gates `six flooded ledgers judged in rotation
+keep their places`, `six_flooded_ledgers_in_rotation_keep_their_places`; both fail at 4). The bound: a judge loses its
+places only when it judges more than 64 ledgers between two readings of one, or their chains pass 400,000 updates
+together; past that each falls back to paying N / page requests in a single reading.
+
 A relay that gives fewer than 100 events a page when asked for more (and more after) is now said to be one in the no
 verdict: "relay U gives N events a page at most, fewer than any relay is taken to: past a stranger's copies it is not
 read whole" (cl gate `a relay giving 10 events a page is said to be one`, Rust `a_relay_paging_at_ten_is_said_to_be_one`).

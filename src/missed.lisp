@@ -194,7 +194,11 @@
 
 (defparameter *judge-window* 200 "Sequences asked for at once.")
 (defparameter *judge-budget* 30 "Seconds one call reads.")
-(defparameter *judge-chains-kept* 4 "Ledgers whose chain is kept between calls, the last judged.")
+(defparameter *judge-chains-kept* 64
+  "Ledgers whose chain is kept between calls, the last judged.  With a chain go its reading's places (*PAGE-CURSORS*: a
+   stranger's copies paged once): a judge serving many flooded ledgers in rotation loses neither while it judges no more
+   than this many (a flood adds no updates to a chain, only copies of them).  Four were kept, and six flooded ledgers
+   in rotation each began from the newest again on every reading, and none came whole (2026-12-23).")
 (defparameter *judge-updates-kept* 400000 "And how many updates of them together.")
 (defparameter *gap-read* 600 "Seconds a gap in a fork is not asked for again once the relays have given what they have there.")
 ;; NODE-JUDGE-CHAINS: ledger id -> (last asked for, updates, gaps); GAPS is (update above . first lacking) -> when read.

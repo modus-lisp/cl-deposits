@@ -437,4 +437,37 @@
     (check "and the relay that pages at 10 said to be one"
            (search "gives 10 events a page at most" (format nil "~{~a~%~}" (nd::node-log node))))))
 
+
+;; (both: a judge serving many flooded ledgers in rotation keeps its place on each)
+(with-gate ("six flooded ledgers judged in rotation keep their places: each is read through")
+  ;; Where only four ledgers' chains were kept, this one's (and its places) fell out between its readings, each began
+  ;; from the newest again, and none came whole (2026-12-23).  As deposits-rust's six_flooded_ledgers_in_rotation_keep_their_places.
+  (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_read_publishers.json"))))
+         (events (map 'list (lambda (e) (cl-nostr.event:json->event e)) (gethash "events" v)))
+         (bus (let ((b (make-instance 'part-bus))) (setf (cap-n b) 500) b))
+         (stranger (w:nostr-keypair (tk 959595959595)))
+         (ups (loop for e in events for u = (and (= (cl-nostr.event:event-kind e) 9100) (ignore-errors (w:event->update e))) when u collect (cons e u)))
+         (other (remove-if-not (lambda (p) (string= "02c1e295" (subseq (u:bytes->hex (up:update-operator-id (cdr p))) 0 8))) ups))
+         (author (u:hex->bytes (gethash "author" (gethash "expect" v))))
+         (id (u:bytes->hex (up:update-ledger-id (cdr (first ups)))))
+         (top (reduce #'max events :key #'cl-nostr.event:event-created-at))
+         (node (nd:make-node :priv (tk 434348) :bus bus :network "regtest" :height-fn (lambda () 1000000))))
+    (dolist (e events) (bus:bus-publish bus e))
+    (dotimes (i 20000)
+      (let ((e (car (nth (mod i (length other)) other))))
+        (bus:bus-publish bus (cl-nostr.event:build-event stranger 9100 (cl-nostr.event:event-content e)
+                                                         :tags (append (cl-nostr.event:event-tags e) (list (list "r" (princ-to-string i))))
+                                                         :created-at (+ top 60 i)))))
+    (multiple-value-bind (us whole calls)
+        (loop for calls from 1 to 60
+              do (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge node id :budget 0.3)))
+                   (when (or (not nd::*cut-read*) (= calls 60)) (return (values us (not nd::*cut-read*) calls)))
+                   ;; five other ledgers judged in between
+                   (dotimes (r 5) (let ((nd::*cut-read* nil)) (nd::updates-for-judge node (format nil "~64,'0x" (1+ r)) :budget 0.3)))))
+      (format t "~&  read through in ~a readings~%" calls)
+      (check "read through" whole)
+      (check-equal "the author's updates, all of them"
+                   (sort (remove-duplicates (loop for u in us when (equalp (up:update-operator-id u) author) collect (up:update-seq u))) #'<)
+                   (loop for i from 13 to 24 collect i)))))
+
 (report)
