@@ -397,6 +397,12 @@
                            (up:sign-operator u priv)
                            (check "it does not decode" (and (eq (op:update-type u) type) (not (ignore-errors (op:update-op u)))))
                            (try (format nil "a ~(~a~) that does not decode, signed by ~a, changes nothing" type name) u)
+                           ;; and the rebuild itself, which the verdict above may not reach (review 2026-12-22: in a
+                           ;; world with per-ledger keys it did, and failed on a TLV error)
+                           (check-equal (format nil "the rebuild, with a ~(~a~) by ~a that does not decode" type name)
+                                        (handler-case (nd::rebuilds-p judge id conf (nd::updates-of-spent-vault (append relay (list u)) conf h) h)
+                                          (error (e) (list :error (princ-to-string e))))
+                                        t)
                            ;; below its author's own: whoever looks for its first of that type finds this one
                            (let ((low (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq 1 :prev-hash (u:sha256 (hx "77"))
                                                              :block-height 1 :block-hash (u:sha256 (hx "01")) :message (up:update-message u))))
@@ -435,6 +441,20 @@
                         do (loop for (what o) in (list (list "an update" close) (list "a QuorumBegin" (lg::op-with other :quorum-members socks)))
                                  for fake = (sib seq prev o h)
                                  do (try (format nil "nor does a member's entry on ~a it signed ~a (at ~a)" what where h) fake (enters (nd:node-pubkey member) (nd::node-priv member) fake h))))))))
+          ;; a copy of any update with a parity byte flipped (review 2026-12-22, found by a peer agent): it
+          ;; verifies, since the signature is over the x-only key, and anyone makes one from public data.
+          ;; One copy of the operator's, or a member's, made the judge convict the honest signer.
+          (setf (bus:mock-bus-events bus) (copy-list saved))
+          (let* ((forks (loop for n in (rest (w-nodes w)) for f = (nd:find-fork n id (nd:node-pubkey n)) when f collect f))
+                 (all (remove-duplicates (append (reverse (nd:record-history rec)) (loop for f in forks append (nd::fork-own-segment f))
+                                                 (nd::ledger-updates-from-relays judge id))
+                                         :key #'up:encode-update :test #'equalp)))
+            (dolist (u all)
+              (dolist (c (parity-copies-of u))
+                (try (format nil "one parity copy (~:[cosigners'~;the operator's~] key) of seq ~a, a ~(~a~) by ~a, changes nothing"
+                             (not (equalp (up:update-operator-id c) (up:update-operator-id u)))
+                             (up:update-seq u) (ignore-errors (op:update-type u)) (subseq (u:bytes->hex (up:update-operator-id u)) 0 8))
+                     c))))
           ;; a node that holds no replica reads another ledger's chain, never the set under its tag
           (setf (bus:mock-bus-events bus) (copy-list saved))
           (let ((fresh (nd:make-node :priv (tk 424242424242424251) :bus bus))
