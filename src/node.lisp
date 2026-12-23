@@ -7214,33 +7214,42 @@
   "The height to sign at, and the last block the operation may be taken at (as the reference's clock).  The verified
    chain's newest update is a floor: its quorum signed it near the tip.  Above it GIVEN, if the caller gives one, else
    the operator's (WALLET-TOLD-HEIGHT).  Nothing is signed past the end of the quorum's term.  Third value: the height
-   the caller or the operator told, 0 if neither did (the newest update can be far behind the chain)."
+   the caller or the operator told, 0 if neither did (the newest update can be far behind the chain); fourth, who told
+   it: :GIVEN, :ANSWER, :ADVERTISEMENT or NIL."
   (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex)
     (unless ledger (fail "ledger ~a is UNVERIFIED (~a): nothing signed" (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why))
+    (multiple-value-bind (told by) (if (plusp given) (values given :given) (wallet-told-height wal ledger-id-hex (first responders) deposit))
     (let* ((seen (up:update-block-height (first (last chain))))
-           (told (if (plusp given) given (wallet-told-height wal ledger-id-hex (first responders) deposit)))
            (tip (max seen told)) (end (lg:ledger-quorum-expiry ledger)))
       (when (zerop tip) (fail "nothing signed: the block height is not known; give it"))
       (when (and end (plusp end) (>= tip end))
         (fail "nothing signed: the ledger's quorum ended at block ~d and it is block ~d.  It takes no payment until its operator seats a quorum again" end tip))
       (values tip (reduce #'min (remove nil (list (+ tip (min 144 (or (lg:ledger-max-op-expiry-blocks ledger) 144)))
                                                   (and end (plusp end) end))))
-              told))))
+              told by)))))
 
-(defparameter *advertisement-fresh-seconds* 3600
+(defparameter *advertisement-fresh-seconds* 1200
   "An operator's advertised block counts for the height only this long after the advertisement was made, by our clock:
    a relay may serve an old one, really signed (the reviewer's replay, 2026-12-22).")
 
+(defparameter *advertised-margin* 12
+  "The blocks a lock must have left past a height only an advertisement told, to give its secret (6 for any other):
+   the height is up to *ADVERTISEMENT-FRESH-SECONDS* old, and the blocks mined since come on top (ruled, 2026-12-22).")
+
 (defun wallet-told-height (wal ledger-id-hex operator-x deposit)
-  "The block height the operator tells: its signed answer to a balance query of our own about DEPOSIT (a random ask
-   makes it a request no earlier answer fits), else its advertisement if that is fresh, else 0."
-  (or (and deposit
-           (multiple-value-bind (ok res)
-               (ignore-errors (wallet-request wal ledger-id-hex "balance_query"
-                                              (w:json-object "deposit_id" (bytes->hex deposit) "ask" (bytes->hex (random-aux)))))
-             (let ((h (and ok (hash-table-p res) (w:jget res "block_height"))))
-               (and (typep h '(integer 1)) h))))
-      (wallet-advertised-height wal ledger-id-hex operator-x)))
+  "The block height the operator tells, and how: its signed answer to a balance query of our own about DEPOSIT (a
+   random ask makes it a request no earlier answer fits), :ANSWER; else its advertisement if that is fresh,
+   :ADVERTISEMENT; else 0 and NIL."
+  (let ((answered (and deposit
+                       (multiple-value-bind (ok res)
+                           (ignore-errors (wallet-request wal ledger-id-hex "balance_query"
+                                                          (w:json-object "deposit_id" (bytes->hex deposit) "ask" (bytes->hex (random-aux)))))
+                         (let ((h (and ok (hash-table-p res) (w:jget res "block_height"))))
+                           (and (typep h '(integer 1)) h))))))
+    (if answered
+        (values answered :answer)
+        (let ((h (wallet-advertised-height wal ledger-id-hex operator-x)))
+          (values h (and (plusp h) :advertisement))))))
 
 (defun wallet-advertised-height (wal ledger-id-hex operator-x &optional (now (- (get-universal-time) 2208988800)))
   "The current_block of OPERATOR-X's newest advertisement for the ledger, if it is at most *ADVERTISEMENT-FRESH-SECONDS*
@@ -7632,7 +7641,7 @@
             (when (and (or (eq type paid) (eq type returned)) (equalp (op:field e id) (op:field (first after) id)))
               (return (if (eq type paid) :paid :returned)))))))))
 
-(defun lock-once (wal ledger-id-hex o &key again go-on (told 0))
+(defun lock-once (wal ledger-id-hex o &key again go-on (told 0) told-by)
   "The signed operation to send for the lock or exit O, not signed yet: O itself, kept (KEEP-SENT); the one signed for
    the same before, as it was; or, where the terms differ and the ledger has not taken that one, O in its place, with
    its nonce and expiry.  Refused when that one was paid or is held for something else, or is another deposit's.  The
@@ -7684,7 +7693,7 @@
                   (:held (unless exit
                            ;; without the list: our own lock of this very payment is gone on with, as it is on the
                            ;; ledger, whose secret the caller can make again (WALLET-TRANSFER-SECRET)
-                           (when (and go-on (own-held-lock-p wal ledger-id-hex had o tip told))
+                           (when (and go-on (own-held-lock-p wal ledger-id-hex had o tip told told-by))
                              (return-from lock-once had))
                            (fail "nothing sent: the ledger holds ~d msats of ours for this very payment~@[ until block ~d~]"
                                  (op:field had :amount) (op:field had :timeout-height)))))))
@@ -7714,12 +7723,13 @@
           (keep-sent wal (list :ledger ledger-id-hex :operation (base64-encode (op:encode-operation o))))
           o)))))
 
-(defun own-held-lock-p (wal ledger-id-hex had o seen told)
+(defun own-held-lock-p (wal ledger-id-hex had o seen told &optional told-by)
   "Whether the lock HAD the ledger holds is the payment O itself, as a wallet without its list makes it again: a
    transfer from the same deposit to the same deposit, of the same amount and fee, behind the same hash, with one of
    the payment's own nonces (PAYMENT-NONCE).  A lock that merely shares the hash is not it.  Then, that it is not about
    to lapse: more than 6 blocks before its timeout, by the height TOLD by the caller or the operator, and never below
-   SEEN, the ledger's newest update; with no height told, how near it is cannot be said, and that is refused."
+   SEEN, the ledger's newest update; more than *ADVERTISED-MARGIN* where only an advertisement told it (TOLD-BY
+   :ADVERTISEMENT).  With no height told, how near it is cannot be said, and that is refused."
   (and (eq (op:operation-type had) :transfer-lock) (eq (op:operation-type o) :transfer-lock)
        (every (lambda (k) (equalp (op:field had k) (op:field o k)))
               '(:source-deposit-id :destination-deposit-id :amount :fee :completion-script))
@@ -7729,9 +7739,14 @@
        (let ((timeout (op:field had :timeout-height)))
          (unless (plusp told)
            (fail "nothing sent: the ledger holds our lock for this payment until block ~d, and how near that is cannot be told: give the height" timeout))
-         (when (<= timeout (+ (max seen told) 6))
-           (fail "nothing sent: the ledger holds our lock for this payment until block ~d, too near (block ~d) to give its secret; it comes back after it"
-                 timeout (max seen told)))
+         (let ((margin (if (eq told-by :advertisement) *advertised-margin* 6)))
+           (when (<= timeout (+ (max seen told) margin))
+             (fail "nothing sent: the ledger holds our lock for this payment until block ~d, too near (block ~d, by ~a) to give its secret, which goes only more than ~d blocks before the timeout by that height; it comes back after it~@[.  ~a~]"
+                   timeout (max seen told)
+                   (case told-by (:given "the height given") (:answer "the operator's answer to our question")
+                     (:advertisement "the operator's advertisement, up to 20 minutes old") (t "the ledger's newest update"))
+                   margin
+                   (unless (eq told-by :given) "Give the HEIGHT for a better one"))))
          t)))
 
 (defparameter +again+ "Try again with the same: that sends this same request, not a second payment")
@@ -7751,7 +7766,7 @@
    (WALLET-TRANSFER-SECRET) the same call again is the same payment.  The lock holds the money for TIMEOUT-BLOCKS, at
    most MAX-BLOCKS (*MAX-LOCK-BLOCKS*)."
   (lock-blocks-allowed timeout-blocks max-blocks)
-  (multiple-value-bind (height expiry told) (wallet-height wal ledger-id-hex height :deposit from)
+  (multiple-value-bind (height expiry told told-by) (wallet-height wal ledger-id-hex height :deposit from)
     (let* ((preimage (or preimage (random-aux)))
            (transfer-nonce (random-aux))
            (transfer-id (sha256 (cat transfer-nonce from to)))
@@ -7759,7 +7774,7 @@
                     :amount amount-msats :fee fee :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 preimage)))
                     :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                     :nonce (incf (wallet-nonce wal)) :expiry expiry :witness '())))
-      (multiple-value-bind (once why) (lock-once wal ledger-id-hex o :go-on t :told told)
+      (multiple-value-bind (once why) (lock-once wal ledger-id-hex o :go-on t :told told :told-by told-by)
         (unless once (fail "transfer_lock: ledger ~a is UNVERIFIED (~a): not sent" (subseq ledger-id-hex 0 16) why))
         (setf o once transfer-nonce (op:field o :transfer-nonce) transfer-id (op:field o :transfer-id) fee (op:field o :fee)))
       (wallet-send-lock wal ledger-id-hex o (lock-unanswered (+ amount-msats fee) (getf o :timeout-height)))

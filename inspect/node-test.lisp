@@ -1075,20 +1075,33 @@
                                                                 :created-at (- (- (get-universal-time) 2208988800) age)))))
                      (untold (lambda (why) (or (search "cannot be told" why) (search "height is not known" why)))))
                 (unwind-protect
-                     (progn
+                     (let ((timeout (+ h0 144)))
                        (setf (nd::node-height-fn a) (lambda () nil))   ; an operator whose answer has no block_height
                        (check "nor where no height is told" (funcall untold (funcall says (lambda () (funcall at 80022 0)))))
-                       (funcall ad *height* 7200)
+                       ;; an advertisement counts within 20 minutes, with 12 blocks to spare (ruled, 2026-12-22); they
+                       ;; go oldest first, as a relay keeps the newest
+                       (funcall ad h0 7200)
                        (check "nor by an advertisement two hours old" (funcall untold (funcall says (lambda () (funcall at 80024 0)))))
-                       (funcall ad *height* 60)
-                       (check-equal "one of a minute ago tells it, where the operator's answer does not"
+                       (funcall ad h0 1230)
+                       (check "nor by one 20 minutes and a half old" (funcall untold (funcall says (lambda () (funcall at 80028 0)))))
+                       (funcall ad (- timeout 13) 1170)
+                       (check-equal "one 19 and a half minutes old tells it, where the operator's answer does not: 13 blocks left, gone on with"
                                     (multiple-value-list (funcall at 80025 0)) (list tid3 pre3))
+                       (funcall ad (- timeout 12) 1)
+                       (check "with 12 left by a fresh one it is refused, and says by what"
+                              (let ((why (funcall says (lambda () (funcall at 80029 0)))))
+                                (and (search "too near" why) (search "advertisement" why) (search "HEIGHT" why))))
                        (setf (nd::node-height-fn a) hf)
                        (check-equal "and so does the operator's answer, with none"
                                     (multiple-value-list (funcall at 80026 0)) (list tid3 pre3))
-                       (incf *height* 142)
+                       (setf *height* (- timeout 2))
                        (check "the advertisement says an older block, the operator's answer two before the timeout: refused"
-                              (search "too near" (funcall says (lambda () (funcall at 80027 0))))))
+                              (let ((why (funcall says (lambda () (funcall at 80027 0)))))
+                                (and (search "too near" why) (search "operator's answer" why))))
+                       (setf *height* (- timeout 6))
+                       (check "six before it by the answer: refused" (search "too near" (funcall says (lambda () (funcall at 80030 0)))))
+                       (setf *height* (- timeout 7))
+                       (check-equal "seven before it: gone on with" (multiple-value-list (funcall at 80031 0)) (list tid3 pre3)))
                   (setf (nd::node-height-fn a) hf *height* h0)))
               (check-equal "and far enough from it, it is gone on with" (multiple-value-list (funcall at 80023 *height*)) (list tid3 pre3))))
           (nd:wallet-complete-transfer w2 id tid pre)
