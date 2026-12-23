@@ -1336,5 +1336,13 @@ Tests: Rust `outcome_queue_tests.rs` (three, each fails with its part of the cha
 too, and who is seated on a confiscated vault: a member, not a reader, not the operator that holds the ledger; the
 last fails without the membership test).
 
-Still open: strangers' spends still wait behind each other, so 64 of them each needing 256 slow rebuilds hold one
-stranger's real theft for that long. Only our own vaults have priority.
+Review of the first version (2026-12-22):
+
+| Attack | Before | Now |
+|---|---|---|
+| A stranger sends its own evidence (a proof built on what it chose) for the spend of our vault: it took our question's place where it waited, inherited "seated", ran as ours, and ours was never tried; repeated before each turn, our vault's verdict starved (cl run by the reviewer, `vq-attack.lisp`: our evidence's verdict NIL, the attacker's THEFT) | **open (both)** | **fixed (both)**: a question gives way only to a newer one of the same kind (ours, from the vault watch; a stranger's, from a proof), only once before it is tried, and only our own question of a vault we are seated on goes first. Rust `a_strangers_question_of_our_spend_takes_neither_our_place_nor_our_turn`, `a_question_gives_way_once_before_it_is_tried`; cl `outcome-queue` gate |
+| "Seated" read the latest QuorumBegin's quorum: a member left out of a rotation was not seated on a theft of the old vault before the rotation confirmed (both); one added in the rotation was seated on it (cl) | **open** | **fixed (both)**: a member of the QuorumBegin whose vault (or rung) the spend takes. Rust `seated_is_the_quorum_of_the_vault_spent_not_the_latest`; cl the same gate, over a real rotation |
+
+Still open, and to go in the release notes: strangers' spends still wait behind each other, so 64 junk ledgers, each
+spend needing 256 slow rebuilds, refuse an honest stranger's spend a place and hold its theft without a verdict for
+that long. Only our own vaults have priority.

@@ -11045,39 +11045,46 @@
 ;; every block; each change was a job of its own, and 64 of them, from anyone's spends, refused every other
 ;; spend a place: a theft of a vault we are seated on had no verdict for as long as strangers kept asking.
 (defvar *outcome-jobs* '()
-  "((evidence thunk ledger . seated) ...), the one being judged first: the line of spends whose outcomes are
+  "((evidence thunk ledger seated own replaced) ...), the one being judged first: the line of spends whose outcomes are
    tried.  Under *OUTCOME-JOBS-LOCK*, as *OUTCOME-JUDGE*.")
 (defvar *outcome-jobs-lock* (bt:make-lock "outcome-jobs"))
 (defvar *outcome-judge* nil "The thread at work on *OUTCOME-JOBS*, or NIL: it ends when none is left.")
 (defparameter *strangers-waiting* 64 "At most this many spends of vaults we are not seated on wait, all ledgers together.")
 (defparameter *one-ledgers-waiting* 4 "At most this many of them of one ledger.")
 (defvar *judged-place* nil
-  "(ledger-id-hex . seated) of the spend REBUILT-CONFISCATION-P judges: whether we are seated on the vault it
-   spent (SEATED-ON-SPENT-VAULT-P).")
+  "(ledger-id-hex seated own) of the spend REBUILT-CONFISCATION-P judges: whether we are seated on the vault
+   it spent (SEATED-ON-SPENT-VAULT-P), and whether we ask it ourselves (not for a proof received).")
 
 (defun judge-outcomes (evidence thunk &optional (place *judged-place*))
   "Have THUNK (TRY-OUTCOMES' values) answer for EVIDENCE in *JUDGED-OUTCOMES*, on a thread of its own:
    up to 256 rebuilds belong neither in the vault watch nor on the worker, and until they are done no
-   verdict is a true answer.  After a failure the next who asks starts it again.  A newer EVIDENCE of a
-   spend takes the older one's place where it waits.  A spend of a vault we are seated on (PLACE) goes
-   before every stranger's and is never refused; strangers' wait in order, at most *ONE-LEDGERS-WAITING*
-   of one ledger and *STRANGERS-WAITING* in all."
-  (bt:with-lock-held (*outcome-jobs-lock*)
-    (unless (assoc evidence *outcome-jobs* :test #'equalp)
-      (let* ((running (and *outcome-jobs* (list (first *outcome-jobs*))))
-             (waiting (rest *outcome-jobs*))
-             (older (find (first evidence) waiting :key (lambda (j) (first (first j))) :test #'equalp))
-             (seated (or (cdr place) (and older (cdddr older))))
-             (strangers (remove-if #'cdddr waiting)))
-        (when (or older seated
-                  (and (< (length strangers) *strangers-waiting*)
-                       (< (count (car place) strangers :key #'third :test #'equal) *one-ledgers-waiting*)))
-          (let* ((waiting (remove older waiting))
-                 (job (list* evidence thunk (car place) seated))
-                 (at (if seated (or (position-if-not #'cdddr waiting) (length waiting)) (length waiting))))
-            (setf *outcome-jobs* (append running (subseq waiting 0 at) (list job) (nthcdr at waiting)))
-            (unless *outcome-judge*
-              (setf *outcome-judge* (bt:make-thread #'outcome-judge :name "cld-outcomes")))))))))
+   verdict is a true answer.  After a failure the next who asks starts it again.  PLACE is (ledger seated
+   own): OWN when the vault watch asks, on our replica and the relays, not a proof a stranger sent, built
+   on what it chose.  A newer EVIDENCE of a spend takes the older one's place where it waits, if it is of
+   the same kind (ours, or a stranger's), and only once before that one is tried: a stranger's never
+   takes ours, nor its turn.  Our own question of a vault we are seated on goes before every other and is
+   never refused; the rest wait in order, at most *ONE-LEDGERS-WAITING* of one ledger and
+   *STRANGERS-WAITING* in all."
+  (destructuring-bind (ledger &optional seated (own t)) place
+    (flet ((first-p (j) (and (fourth j) (fifth j))))
+      (bt:with-lock-held (*outcome-jobs-lock*)
+        (unless (assoc evidence *outcome-jobs* :test #'equalp)
+          (let* ((running (and *outcome-jobs* (list (first *outcome-jobs*))))
+                 (waiting (rest *outcome-jobs*))
+                 (older (find-if (lambda (j) (and (equalp (first (first j)) (first evidence)) (eq (fifth j) own))) waiting))
+                 (seated (or seated (and older (fourth older))))
+                 (strangers (remove-if #'first-p waiting)))
+            (when (and older (sixth older))
+              (return-from judge-outcomes nil))   ; it gave way once: tried before it gives way again
+            (when (or older (and seated own)
+                      (and (< (length strangers) *strangers-waiting*)
+                           (< (count ledger strangers :key #'third :test #'equal) *one-ledgers-waiting*)))
+              (let* ((waiting (remove older waiting))
+                     (job (list evidence thunk ledger seated own (and older t)))
+                     (at (if (first-p job) (or (position-if-not #'first-p waiting) (length waiting)) (length waiting))))
+                (setf *outcome-jobs* (append running (subseq waiting 0 at) (list job) (nthcdr at waiting)))
+                (unless *outcome-judge*
+                  (setf *outcome-judge* (bt:make-thread #'outcome-judge :name "cld-outcomes")))))))))))
 
 (defun outcome-judge ()
   (loop for job = (bt:with-lock-held (*outcome-jobs-lock*)
@@ -11160,17 +11167,18 @@
             latest))))
 
 (defun seated-on-spent-vault-p (node id-hex tx)
-  "Whether TX spends a vault of ID-HEX that we are seated on: our own replica (never a relay's copy, so
-   nobody seats us on a vault of theirs to jump the line) names us in its quorum, and TX takes the outpoint
-   of a rung of one of its latest two QuorumBegins, as the vault watch watches them."
+  "Whether TX spends a vault of ID-HEX that we are seated on: TX takes the outpoint of a rung of one of the
+   latest two QuorumBegins of our own replica (as the vault watch watches them; never a relay's copy, so
+   nobody seats us on a vault of theirs to jump the line), and that QuorumBegin names us among its members.
+   Not the ledger's quorum now: a vault stolen before a rotation confirms is the old quorum's."
   (let ((rec (find-record node id-hex)))
     (and rec (not (record-fork-p rec))
-         (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
          (ignore-errors
-          (let ((qbs (mapcar #'up:update-seq (record-updates-of rec :quorum-begin))))
-            (some (lambda (seq)
-                    (multiple-value-bind (reserves rungs vout) (fr:spent-vault (spent-vault-updates rec) seq)
+          (let ((qbs (record-updates-of rec :quorum-begin)))
+            (some (lambda (qb)
+                    (multiple-value-bind (reserves rungs vout) (fr:spent-vault (spent-vault-updates rec) (up:update-seq qb))
                       (and reserves
+                           (member (node-pubkey node) (op:field (op:update-op qb) :quorum-members) :test #'equalp)
                            (some (lambda (txid)
                                    (some (lambda (in) (and (equalp (btx:txin-prev-hash in) txid) (eql (btx:txin-prev-index in) vout)))
                                          (btx:tx-inputs tx)))
@@ -11190,7 +11198,7 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p (values nil (fourth miss)))))
-    (let* ((*judged-place* (cons id-hex (seated-on-spent-vault-p node id-hex tx)))
+    (let* ((*judged-place* (list id-hex (seated-on-spent-vault-p node id-hex tx) (not (eq *asking* :proof))))
            (updates (judged-updates (or updates (and updates-fn (funcall updates-fn)) (ledger-updates-from-relays node id-hex))))
            ;; A spend is judged against the operator whose vault it spends, as its dispute saw the
            ;; ledger, whatever custody change has followed (DEP-06 §Phase 4).
@@ -11233,7 +11241,7 @@
                                       (when (or (null oldest) (< (first q) (cdr oldest))) (setf oldest (cons k (first q))))))
                                   *open-questions*)
                          (when (>= strangers 64) (remhash (car oldest) *open-questions*)))
-                       (setf (gethash question *open-questions*) (list now updates manifests (cdr *judged-place*)))))
+                       (setf (gethash question *open-questions*) (list now updates manifests (second *judged-place*)))))
               ;; the manifest it rebuilds from may be among those we could not read
               (when (and unread (null read)) (setf read :unknown))
               ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
