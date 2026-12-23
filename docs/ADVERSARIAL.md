@@ -1841,6 +1841,8 @@ The look for any other value remembered from earlier in a read or the process de
 
 Cost, no change: Rust at cap 20 takes about 45 s for 4,800 events (the reviewer's measure).
 
+Found by the landing set on bc82e13 (RUN, 2 Rust failures, both mine): (1) Rust's process-wide mark of a relay "seen giving fewer than 20" was set by an event dated in the past that arrived between a short page and the request below it (`an_event_dated_ahead_does_not_deafen_a_reader`: publish_old backdates; every later read of that relay then said "not whole", for the rest of the process). Anyone can backdate an event, or delete its own mid-read: a permanent mark is an availability attack. Now the mark is per read, as cl's: that read is not whole and stops, the next asks again (DEP-04 says so). (2) `whole_read_tests`' dropping relay sent everything it held whatever was asked (no `until`, no limit): the request below a short page found something there. That test relay now answers as NIP-01 says. cl `relay-retraction` gate: "the relay did not come up" after 600 s (its beacon start, under the host's load, the log gone with its scratch dir): rerun in the next landing set.
+
 `sign_as_operator` with no operator set signs with the transport key (wallets, tools, test transports): now said in its doc, with test `sign_as_operator_tests`; with an operator set to another key and no signer it is an error.
 
 ## A publisher withdraws what is on a ledger's record (2026-12-23)
