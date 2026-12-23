@@ -161,7 +161,7 @@
       (index-record base)
       (setf (record-persisted base) (if offs (length offs) 0) (record-line-offsets base) offs (record-file-base base) 0))
     (clear-rotation node base)
-    (setf (record-owned-p base) (equalp winner (node-pubkey node))
+    (setf (record-owned-p base) (same-party-p winner (node-pubkey node))
           (record-reserves base) (record-reserves fork) (record-pinned base) nil
           (record-offers base) (record-offers fork) (record-last-event-id base) (record-last-event-id fork)
           ;; a thread that still holds the fork may sign nothing on it (APPEND-OPERATION asks again)
@@ -244,13 +244,15 @@
   (or (find-fork node (record-id-hex base) operator)
       (unless (relay-blind-p node (record-id-hex base))
         (let* ((id (record-id-hex base))
-               (enters (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) operator) (or (null before) (< (up:update-seq u) before))))
+               (enters (remove-if-not (lambda (u) (and (same-party-p (up:update-operator-id u) operator) (or (null before) (< (up:update-seq u) before))))
                                        (relay-updates-of-type node id :dispute-enter))))
           (when (and enters (some (lambda (u) (> (op:field (op:update-op u) :last-valid-sequence) (lg:ledger-sequence (record-ledger base)))) enters))
             (catch-up node base))
           (let ((enter (first (sort enters #'> :key #'up:update-seq))))
             (when (and enter (chains-to-base-p base enter))
-              (let ((fork (make-fork node base (op:field (op:update-op enter) :last-valid-sequence) operator)))
+              ;; held under the key its updates name (the relay read restores each to the ledger's form), which
+              ;; need not be the parity OPERATOR was asked for in: our own fork, asked for by the key we were started with
+              (let ((fork (make-fork node base (op:field (op:update-op enter) :last-valid-sequence) (up:update-operator-id enter))))
                 (loop while (plusp (catch-up-fork node fork)))
                 (cond ((plusp (length (fork-own-segment fork)))
                        (save-record node fork)
@@ -813,7 +815,7 @@
   "What the residue REC owes us to credit follows from, or NIL when it owes none: its custody is ours by an
    acquire that names a confiscation, and it has a quorum since."
   (let ((acq (and (record-owned-p rec) (record-latest rec :dispute-acquire))))
-    (and acq (equalp (op:field (op:update-op acq) :new-custodian) (node-pubkey node)) (op:field (op:update-op acq) :confiscation-txid)
+    (and acq (same-party-p (op:field (op:update-op acq) :new-custodian) (node-pubkey node)) (op:field (op:update-op acq) :confiscation-txid)
          (not (custody-acquired-p rec))
          ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
          (not (getf (node-adversary node) :withhold-residue))
@@ -1367,7 +1369,7 @@
                                 (btx:tx-inputs tx)))
                  (in0 (elt (btx:tx-inputs tx) 0)) (out0 (elt (btx:tx-outputs tx) 0)))
             (check-acquisition-chain node rec acq)
-            (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the vault"))
+            (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'same-party-p) (fail "not a member of the vault"))
             (unless (and (eql (btx:txin-prev-index in0) 0) (equalp (cdr (aref prevouts 0)) (rs:reserves-spk cur))) (fail "input 0 is not the vault named"))
             (unless (<= (rs:reserves-quorum-expiry cur) h) (fail "the vault's quorum has not lapsed: its QuorumBegin can be recorded"))
             (unless (and (= (btx:tx-locktime tx) (rs:tier-locktime tier)) (<= (rs:tier-locktime tier) h)) (fail "nLockTime ~a is not that of an open tier" (btx:tx-locktime tx)))

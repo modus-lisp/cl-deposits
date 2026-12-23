@@ -180,7 +180,7 @@
            (progn
              (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
              (dolist (rec (loop for r being the hash-values of (node-ledgers node)
-                                when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
+                                when (and (not (record-fork-p r)) (same-party-p (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
                                   collect r))
                (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec)))
                       ;; what came since the last pass may still be on its way

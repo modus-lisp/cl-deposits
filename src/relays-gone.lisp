@@ -62,7 +62,7 @@
 
 (defun relay-patience (node)
   (patience (loop for rec in (loop for r being the hash-values of (node-ledgers node) collect r)
-                  for m = (and (record-ledger rec) (find (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp))
+                  for m = (and (record-ledger rec) (find (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p))
                   when m collect (lg:member-dispute-response-blocks m))))
 
 (defun rg-overdue (g tip limit)

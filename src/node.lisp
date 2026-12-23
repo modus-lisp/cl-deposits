@@ -494,6 +494,57 @@
           #'> :key #'second)))
 
 (defun find-record (node id-hex) (gethash id-hex (node-ledgers node)))
+
+;;; A node is its key's x-coordinate (DEP-02 "Keys are compared by x").  Whoever writes a QuorumAddMember, a
+;;; QuorumBegin or a new_custodian chooses the parity byte it names us with, and the vault's scripts hold x-only
+;;; keys: named in the form we do not use we are seated all the same.  So we RECOGNISE ourselves by x
+;;; (SELF-P, SEATED-P, and SAME-PARTY-P wherever our key is looked for), and we WRITE our key as the ledger
+;;; names it (SEAT-KEY, SELF-KEY, WRITING-KEY): what counts cosignatures and members by 33 bytes, here, in
+;;; deposits-rust and in any older node, then counts ours.  Vector self_key_form.json.
+(defun self-p (node key)
+  "Whether KEY, 33 bytes, is this node's own, in either parity."
+  (same-party-p key (node-pubkey node)))
+
+(defun own-form (own &rest lists)
+  "The form of the 33-byte key OWN that the lists of keys LISTS name, searched in order: the first key there
+   with OWN's x-coordinate; NIL when none has it.  (deposits-rust: self_key_form.)"
+  (dolist (l lists) (let ((k (find own l :test #'same-party-p))) (when k (return k)))))
+
+(defun seat-key (node ledger)
+  "Our key as LEDGER seats it, 33 bytes: in its quorum, else among those staged for the next; NIL when neither."
+  (and ledger (own-form (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members ledger))
+                        (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members ledger)))))
+
+(defun seated-p (node ledger)
+  "Whether LEDGER's quorum seats us, in either parity of our key."
+  (and ledger (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'same-party-p) t))
+
+(defun self-key (node id-hex)
+  "Our key in the form our replica of ID-HEX names us: as its operator, else as a member of its quorum, else as
+   one staged for the next (HELD-SEATS' order, the seed of KEY-FORMS); the key we were started with when it names
+   us nowhere or we hold none."
+  (let* ((r (find-record node id-hex)) (l (and r (record-ledger r))))
+    (or (and l (own-form (node-pubkey node) (remove nil (list (lg:ledger-operator-key l)))))
+        (seat-key node l)
+        (node-pubkey node))))
+
+(defun writing-key (node rec)
+  "The operator_id of an update we sign on REC: a fork's is the key the fork is held under, a ledger's the key
+   it names as its operator, when those are ours; else the key we were started with."
+  (let ((k (if (record-fork-p rec) (record-fork-operator rec) (and (record-ledger rec) (lg:ledger-operator-key (record-ledger rec))))))
+    (if (and k (self-p node k)) k (node-pubkey node))))
+
+(defun own-fork-key (node rec last-valid-seq)
+  "The key our fork of REC's ledger from LAST-VALID-SEQ is held and signed under: as the ledger names us now,
+   else as the quorum at the fork point seated us, else the key we were started with."
+  (let ((now (self-key node (record-id-hex rec))))
+    (if (not (equalp now (node-pubkey node)))
+        now
+        (or (ignore-errors (seat-key node (ledger-at rec last-valid-seq))) now))))
+
+(defun own-fork (node id-hex)
+  "Our own fork of ID-HEX, whichever parity of our key it is held under (FORK-KEY is by x)."
+  (find-fork node id-hex (node-pubkey node)))
 (defun own-ledger (node)
   "Our own ledger, what we vouch with: the one named at start, else (its custody moved, and we follow
    its new operator now) another we operate."
@@ -1292,7 +1343,7 @@
    reorganisation that lowered our tip leaves us at that height), and naming a block."
   (let* ((t0 (tip rec))
          (height (max height (if t0 (up:update-block-height t0) 0))))
-    (up:make-signed-update :operator-id (node-pubkey node) :ledger-id (hex->bytes (record-id-hex rec))
+    (up:make-signed-update :operator-id (writing-key node rec) :ledger-id (hex->bytes (record-id-hex rec))
                            :seq (if t0 (1+ (up:update-seq t0)) 0)
                            :prev-hash (if t0 (up:chain-hash t0) (make-array 32 :element-type '(unsigned-byte 8)))
                            :message (op:encode-operation op) :block-height height
@@ -1425,7 +1476,7 @@
    what others published of ours is added, as far as it comes."
   (let ((out '()) (id (record-id-hex rec)))
     (flet ((ours (u)
-             (when (and u (= (up:update-seq u) seq) (equalp (up:update-operator-id u) (node-pubkey node))
+             (when (and u (= (up:update-seq u) seq) (same-party-p (up:update-operator-id u) (node-pubkey node))
                         (string= (bytes->hex (up:update-ledger-id u)) id) (up:authentic-p u))
                (pushnew u out :test #'equalp :key #'up:encode-update))))
       (let ((*cut-read* nil))
@@ -1526,7 +1577,7 @@
     (if (not (and enter tip))
         :valid
         (let ((draft (up:make-signed-update
-                      :operator-id (node-pubkey node) :ledger-id (up:update-ledger-id tip)
+                      :operator-id (writing-key node fork) :ledger-id (up:update-ledger-id tip)
                       :seq (1+ (up:update-seq tip)) :prev-hash (up:chain-hash tip) :block-height height
                       :message (op:encode-operation
                                 (append (list :type :dispute-yield)
@@ -2772,7 +2823,7 @@
         ;; and arm on the live subscription, confiscated itself, and had nothing to challenge).
         ((relay-blind-p node id) nil)
         ;; A quorum member's dispute fork (or its continuation).
-        ((not (equalp signer (node-pubkey node)))
+        ((not (same-party-p signer (node-pubkey node)))
          (ingest-member-update node rec id signer update)
          ;; the new custodian's QuorumBegin makes its fork the ledger's base
          (when (eq (%op-type update) :quorum-begin) (promote-acquired node id)))))))
@@ -2985,7 +3036,7 @@
   "Same sequence, different content, both signed by the operator: equivocation, whether UPDATE's
    rival is the one we applied or another we hold and could not apply (HOLD-EARLY)."
   (when (and (not (record-fork-p rec))            ; a fork's is not the operator's
-             (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp))
+             (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p))
     (let* ((seq (up:update-seq update))
            (applied (and (<= seq (lg:ledger-sequence (record-ledger rec))) (record-update-at rec seq)))
            ;; By what the operator signed, not CONTENT-HASH, which also covers each cosignature's
@@ -3601,7 +3652,7 @@
       (let ((e (assoc (up:update-operator-id u) latest :test #'equalp)))
         (cond ((null e) (push (cons (up:update-operator-id u) u) latest))
               ((> (up:update-seq u) (up:update-seq (cdr e))) (setf (cdr e) u)))))
-    (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'equalp) t)) latest)))
+    (some (lambda (e) (and (member (node-pubkey node) (op:field (op:update-op (cdr e)) :quorum-members) :test #'same-party-p) t)) latest)))
 
 (defvar *deferred-saves* nil "When a list, SAVE-RECORD queues the record here instead of writing.")
 (defvar *verify-on-load* (let ((v (uiop:getenv "CLD_VERIFY_ON_LOAD"))) (and v (plusp (length v)) (not (string= v "0"))))
@@ -3622,8 +3673,8 @@
   (handler-case
       (let* ((rec (let ((*deferred-saves* (list nil))) (follow-ledger node id-hex)))   ; one write at the end, below
              (l (record-ledger rec)))
-        (if (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'equalp)
-                (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'equalp))
+        (if (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p)
+                (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p))
             (progn (log! node "rebuilt our replica of ~a from the relay (seq ~a)" (subseq id-hex 0 8) (lg:ledger-sequence l))
                    (remhash id-hex (node-not-ours node)) (save-record node rec) rec)
             ;; Not in its quorum any more, but a fork of it we hold is built on this replica:
@@ -3696,8 +3747,8 @@
       ((getf (node-adversary node) :refuse-cosign) nil)
       ;; Only a member (or a staged member, for the QuorumBegin that promotes it) answers.
       ((not (let ((l (record-ledger rec)))
-              (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'equalp)
-                  (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'equalp))))
+              (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p)
+                  (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p))))
        nil)
       ;; DEP-04 §Who may ask: its operator's word.  The request carries no signature of the operator's,
       ;; and a member that signs a stranger's draft at the next sequence spends its one signature there
@@ -3783,12 +3834,12 @@
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
                (let* ((mlh (member-ledger-hash node))
-                      (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
+                      (c (up:sign-cosignature candidate (node-priv node) (or (seat-key node ledger) (node-pubkey node)) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
                  (respond node event t
                           :result (w:json-object "cosign_signature_hex" (bytes->hex (up:cosig-signature c))
-                                                 "cosigner_pubkey" (node-pubkey-hex node)
+                                                 "cosigner_pubkey" (bytes->hex (up:cosig-pubkey c))
                                                  "sequence_number" seq
                                                  "member_ledger_hash_hex" (bytes->hex mlh)))))
            (error (e) (log! node "refused cosign seq ~a: ~a" seq e)
@@ -3867,7 +3918,7 @@
   (let* ((own (joining-ledger node)) (tip (known-height node))
          (seats-us-p (lambda (id)
                        (let ((r (find-record node id)))
-                         (and r (or (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger r)) :key #'lg:member-pubkey :test #'equalp)
+                         (and r (or (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger r)) :key #'lg:member-pubkey :test #'same-party-p)
                                     (let ((f (acquired-fork node id)))
                                       (and f (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger f))
                                                      :key #'lg:member-pubkey :test #'equalp))))
@@ -5124,7 +5175,7 @@
     (handler-case
         (progn
           (check-not-deposed node rec)
-          (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'equalp)
+          (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'same-party-p)
             (fail "not a quorum member"))
           (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node)))
             (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
@@ -5137,7 +5188,7 @@
                        :result (w:json-object "signature_hex" (bytes->hex (schnorr:schnorr-sign (node-priv node)
                                                                                               (lg:signed-offer-cosign-digest terms operator signature mlh)
                                                                                               (random-aux)))
-                                              "cosigner_pubkey" (node-pubkey-hex node)
+                                              "cosigner_pubkey" (bytes->hex (or (seat-key node (record-ledger rec)) (node-pubkey node)))
                                               "member_ledger_hash_hex" (bytes->hex mlh))))))
       (error (e) (respond node event nil :error (princ-to-string e))))))
 
@@ -5605,7 +5656,7 @@
                                               (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount mlh)
                                               (random-aux))))
               (respond node event t :result (w:json-object "cosign_signature" (bytes->hex sig)
-                                                           "cosigner_pubkey" (node-pubkey-hex node)
+                                                           "cosigner_pubkey" (bytes->hex (or (seat-key node ledger) (node-pubkey node)))
                                                            "cosigner_ledger_hash" (bytes->hex mlh)))))
         (error (e) (respond node event nil :error (princ-to-string e)))))))
 
@@ -6582,7 +6633,7 @@
           ;; kept disputes from before their operators re-established and never opened new
           ;; ones).  A dispute opened on a stale replica, its quorum live now, ends too.
           (let ((expiry (lg:ledger-quorum-expiry (record-ledger base)))
-                (confirmed (or (assoc (node-pubkey node) (reveals-of node id) :test #'equalp)
+                (confirmed (or (assoc (node-pubkey node) (reveals-of node id) :test #'same-party-p)
                                (and conf (node-chain-fn node) (dstep :chain-conf (funcall (node-chain-fn node) (btx:tx-txid conf) 0))))))
             ;; strict-lottery-v8 (:expiry-ends-on-spend, judged at the fork point, never by the
             ;; QuorumBegin under judgement): only a re-establishment whose spend of the vault
@@ -6667,8 +6718,8 @@
               ;; fresh one; the latest arm counts and moves E, reopening the window, up
               ;; to +max-arms+ arms in all.
               ((and (null conf) (not (eq lstate :pending)) (not (getf (node-adversary node) :spend-pledge))
-                    (< (count (node-pubkey node) (%all-arms node id) :key #'first :test #'equalp) +max-arms+)
-                    (let ((ours (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
+                    (< (count (node-pubkey node) (%all-arms node id) :key #'first :test #'same-party-p) +max-arms+)
+                    (let ((ours (find (node-pubkey node) (armers-of node id) :key #'first :test #'same-party-p)))
                       (and ours (fourth ours)
                            (or (and (dstep :custody-check (pledge-custody-rearm-p node (fourth ours) (not reserves-spent)))
                                     (progn (log! node "our declared pledge ~a on ~a is a lottery claim's output 0 (a ledger's custody); re-arming with a fresh one"
@@ -6678,8 +6729,8 @@
                                     (dstep :pledge-check (handler-case (pledge-failure (node-pledge-fn node) (fourth ours) (height node) 0 nil)
                                                             (chain-unread () nil))))))))
                (unless (drive-replaced-p node)
-                 (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp)))
-                                        (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'equalp))))
+                 (remhash (outpoint-key (first (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'same-party-p)))
+                                        (second (fourth (find (node-pubkey node) (armers-of node id) :key #'first :test #'same-party-p))))
                           (node-pledges node)))
                (let ((p (dstep :pledge (pledge-collateral node id))))
                  (if p
@@ -6698,7 +6749,7 @@
                       ;; that never confirmed).  deposits-rust reveals at 3 confirmations.
                       (note-dispute node id "confiscation ~a broadcast (~a confirmations); revealing at ~a"
                                     (txid-hex (btx:tx-txid conf)) (confiscation-depth node conf) +reveal-depth+))
-                     ((not (assoc (node-pubkey node) (reveals-of node id) :test #'equalp))
+                     ((not (assoc (node-pubkey node) (reveals-of node id) :test #'same-party-p))
                       ;; ADVERSARY :withhold-reveal — an armer that never publishes its
                       ;; preimage: the lottery cannot be claimed, custody waits (red team:
                       ;; the last revealer holds the funds hostage; DEP-06 §Phase 4).
@@ -6728,7 +6779,7 @@
                        ((dstep :prepare (handler-case (prepare-confiscation node id)
                                           (error (e) (log! node "confiscation of ~a, ahead: ~a" (subseq id 0 8) e) nil)))
                         (note-dispute node id "armed; our spend is ready for the height at which one signature is enough"))
-                       ((or (equalp (first armers) (node-pubkey node)) (>= h (+ closes *proposer-grace-blocks*)))
+                       ((or (same-party-p (first armers) (node-pubkey node)) (>= h (+ closes *proposer-grace-blocks*)))
                         (handler-case
                             (let ((tx (dstep :confiscate (confiscate node id))))
                               (note-dispute node id "proposed confiscation ~a~@[ with ~a of ~a armed~]" (txid-hex (btx:tx-txid tx))
@@ -7672,7 +7723,10 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Disputes (DEP-06): forks, arming, confiscation, reveal, claim
 
-(defun fork-key (id-hex operator33) (format nil "~a:fork:~a" id-hex (subseq (bytes->hex operator33) 0 16)))
+(defun fork-key (id-hex operator33)
+  "The table key of OPERATOR33's fork of ID-HEX: by the key's x-coordinate, so one party has one fork here
+   whichever parity byte an update or a request names it with (DEP-02 \"Keys are compared by x\")."
+  (format nil "~a:fork:~a" id-hex (subseq (bytes->hex operator33) 2 18)))
 (defun find-fork (node id-hex operator33) (gethash (fork-key id-hex operator33) (node-ledgers node)))
 (defun forks-of (node id-hex)
   (loop for rec being the hash-values of (node-ledgers node)
@@ -7757,7 +7811,7 @@
     (when (and txid (or (eq (tx-standing node txid) :confirmed)
                         (plusp (or (getf (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid 0))) :confirmations) 0))))
       (note-confiscation node (record-fork-of fork) txid)))
-  (let* ((ours (equalp (record-fork-operator fork) (node-pubkey node)))
+  (let* ((ours (same-party-p (record-fork-operator fork) (node-pubkey node)))
          (kept (and ours superseded (note-superseded node fork))))
     (remhash (fork-key (record-fork-of fork) (record-fork-operator fork)) (node-ledgers node))
     ;; DEP-03 "When a pledge is live": retiring our fork ends its dispute's hold on our pledges.
@@ -7925,7 +7979,7 @@
    not ours: the ledger's operator from then on (DEP-06)."
   (loop for f in (forks-of node (record-id-hex rec))
         for o = (nth-value 1 (fork-op f :dispute-acquire))
-        when (and o (not (equalp (op:field o :new-custodian) (node-pubkey node)))
+        when (and o (not (same-party-p (op:field o :new-custodian) (node-pubkey node)))
                   (acquire-binds-p node f))
           return (op:field o :new-custodian)))
 
@@ -8236,7 +8290,7 @@
     (setf (lg:ledger-quorum-at-fork ledger) (lg:ledger-quorum-members ledger)
           (lg:ledger-quorum-members ledger) '() (lg:ledger-next-quorum-members ledger) '())
     (let ((fork (make-view rec last-valid-seq :fork-p t :fork-operator operator33
-                                              :owned-p (equalp operator33 (node-pubkey node)) :ledger ledger)))
+                                              :owned-p (same-party-p operator33 (node-pubkey node)) :ledger ledger)))
     (when insert (setf (gethash (fork-key (record-id-hex rec) operator33) (node-ledgers node)) fork))
     fork)))
 
@@ -8367,7 +8421,7 @@
       ;; The punitive DisputeEnter is signed first, on a fork view not yet in our table (one key,
       ;; one fork per ledger here), so the yield can name it (superseded_by); then the expiry fork
       ;; yields and is retired, and the punitive one takes its place.
-      (let* ((view (make-fork node rec last-valid-seq (node-pubkey node) :insert nil))
+      (let* ((view (make-fork node rec last-valid-seq (own-fork-key node rec last-valid-seq) :insert nil))
              (enter (new-update node view (punitive-enter-op last-valid-seq reason anchor-block-hash anchor-block-height
                                                              fraud-proof-hash fraud-proof))))
         (stand-down-for-punitive node expiry enter)
@@ -8392,7 +8446,7 @@
     (when (and live (fork-op live :dispute-enter) (> last-valid-seq (if *entering-again* (fork-starts-at live) (dispute-fork-point-of live))))
       (retire-fork node live :superseded t)))
   (let ((fork (or (find-fork node (record-id-hex rec) (node-pubkey node))
-                  (make-fork node rec last-valid-seq (node-pubkey node)))))
+                  (make-fork node rec last-valid-seq (own-fork-key node rec last-valid-seq)))))
     (commit-update node fork (new-update node fork (punitive-enter-op last-valid-seq reason anchor-block-hash anchor-block-height
                                                                       fraud-proof-hash fraud-proof)))
     (drive-dispute-now node fork)
@@ -8476,7 +8530,7 @@
    closed, with one member to enter there, would otherwise win alone by our own signatures.
    OUTRUN-UNTIL bounds it, and a restart neither ends nor renews it (SAVE-OUTRUN)."
   (when (and reading (reading-supported-p reading) (find-fork node id-hex (node-pubkey node))
-             (not (find (node-pubkey node) (reading-updates reading) :key #'up:update-operator-id :test #'equalp)))
+             (not (find (node-pubkey node) (reading-updates reading) :key #'up:update-operator-id :test #'same-party-p)))
     (let* ((h (height node))
            (key (format nil "~a:~a" id-hex (bytes->hex (reading-governing reading))))
            (before (gethash key (node-outrun node)))
@@ -8738,7 +8792,7 @@
                        :replacement-collateral-vout (second p)
                        :replacement-collateral-amount (third p)
                        :rearm-round (op:field o :rearm-round))))
-           (u (up:make-signed-update :operator-id (node-pubkey node) :ledger-id (hex->bytes id-hex)
+           (u (up:make-signed-update :operator-id (writing-key node fork) :ledger-id (hex->bytes id-hex)
                                      :seq (up:update-seq arm) :prev-hash (up:update-prev-hash arm)
                                      :message (op:encode-operation sib) :block-height h
                                      :block-hash (if (= h (up:update-block-height arm)) (up:update-block-hash arm) (block-hash-at node h)))))
@@ -10073,7 +10127,7 @@
       ;; Our signature is worth nothing in a script without our key, and a proposal of ours is one
       ;; signature short of what it counts (signet L: proposed and signed by three such).
       (let ((r (ignore-errors (disputed-reserves node (find-record node id-hex)))))
-        (and r (not (member (node-pubkey node) (rs:reserves-members r) :test #'equalp))
+        (and r (not (member (node-pubkey node) (rs:reserves-members r) :test #'same-party-p))
              "we are not a member of the vault it spends"))))
 
 (defun %disputed-reserves (node rec &key (resolve t))
@@ -10692,7 +10746,7 @@
               (unless (rung-sign-policy-allows-p (up:update-block-height qu) old-expiry *cosign-post-expiry-establishment*)
                 (fail "member policy: we do not sign the rungs of a rotation past quorum_expiry ~a" old-expiry)))
             (multiple-value-bind (cur) (named-reserves node view)
-              (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the spent vault"))
+              (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'same-party-p) (fail "not a member of the spent vault"))
               (unless (eql tier-index (rung-tier-index cur (btx:tx-locktime (first proposed)) (up:update-block-height qu)))
                 (fail "tier_index is not the rungs' tier"))
               ;; DEP-06: this QuorumBegin is the only answer to a challenge of these rungs.  Final
@@ -11569,7 +11623,7 @@
                  ;; input 1: the one our arm of THIS lottery's round declared (ROUND-ARM-OF), not
                  ;; round 1's.  Round 1's pledge may have been freed by our yield and pledged
                  ;; elsewhere since (regtest 1209, b18ea614 / c9009227).
-                 (coll (fourth (find (node-pubkey node) (armers-of node id-hex :round round) :key #'first :test #'equalp)))
+                 (coll (fourth (find (node-pubkey node) (armers-of node id-hex :round round) :key #'first :test #'same-party-p)))
                  ;; DEP-03 §Claim transaction (multi-input): input 1 MUST be the declared collateral,
                  ;; any other coin is a WinnerCollateralDeviation; one that is a lottery claim's
                  ;; output 0 is a ledger's custody, so the claim is refused (CLAIM-COLLATERAL-REFUSAL).
@@ -12088,7 +12142,7 @@
   "ADVERSARY :late-rearm: a fresh coin, else the collateral our latest arm declared (a re-arm may
    repeat it)."
   (or (pledge-collateral node id-hex)
-      (let ((mine (remove-if-not (lambda (a) (equalp (first a) (node-pubkey node))) (%all-arms node id-hex))))
+      (let ((mine (remove-if-not (lambda (a) (same-party-p (first a) (node-pubkey node))) (%all-arms node id-hex))))
         (fourth (first (sort (copy-list mine) #'> :key #'sixth))))))
 
 (defun drive-rearm (node id-hex)
@@ -12293,7 +12347,7 @@
     (and (not (record-owned-p rec)) (not (record-fork-p rec))
          ;; never the expiry a custodian inherited and has not replaced (DEP-06 §Phase 4)
          (lg:ledger-quorum-expiry ledger) (lg:ledger-expiry-ground-p ledger)
-         (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+         (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'same-party-p)
          (> h (+ (lg:ledger-quorum-expiry ledger) (or grace (expiry-dispute-wait node rec))))
          (not (live-fork node (record-id-hex rec) (node-pubkey node))))))
 
@@ -12810,7 +12864,7 @@
             (return-from report-non-conforming nil)))
         (broadcast-fraud node proof)
         (broadcast-cosigner-contagion node rec update)
-        (when (and (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'equalp)
+        (when (and (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'same-party-p)
                    (not (blocking-fork node id t)))   ; the proof may have looped back and forked us already
           ;; DEP-19 §6: our DisputeEnter cites the proof; watch co-members who ignore it.
           (watch-derelicts node id proof
@@ -12887,7 +12941,7 @@
                                   ;; the fault ledger itself is judged by its own proof, from before the fault
                                   (not (string= (record-id-hex rec) (getf (getf proof :evidence) :fault-ledger-id)))
                                   (equalp (lg:ledger-operator-key (record-ledger rec)) accused)
-                                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
+                                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p)
                                   (not (blocking-fork node (record-id-hex rec) t)))
                           collect rec)))
     (when targets
@@ -12944,7 +12998,7 @@
                              append (loop for type in '(:dispute-enter :dispute-armed) append (fork-own-updates f type))))))
     (when qb
       (dolist (mk (op:field (op:decode-operation (up:update-message qb)) :quorum-members))
-        (let* ((vis (and (not (equalp mk (node-pubkey node)))
+        (let* ((vis (and (not (same-party-p mk (node-pubkey node)))
                          ;; the earliest at or above ANCHOR: heights never fall along the chain, so walk
                          ;; back from the tip only as far as ANCHOR
                          (let ((hit nil))
@@ -13936,7 +13990,7 @@
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   (not (string= (record-id-hex rec) spent-id))
                                   (equalp (lg:ledger-operator-key (record-ledger rec)) accused)
-                                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
+                                  (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p)
                                   (not (blocking-fork node (record-id-hex rec) t)))
                           collect rec)))
     (when targets
@@ -14297,7 +14351,7 @@
             (getf proof :type) (subseq id 0 8))
       (return-from handle-operator-fraud nil))
     (when (and rec (not (record-owned-p rec))
-               (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
+               (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired))))
                ;; our own watch enters on the expiry once the wait is over: anyone can publish this
                ;; proof, and the operator has that long whoever does (DEP-05)
@@ -14712,7 +14766,7 @@
     ;; Custody may have moved since the LedgerOpen: the ledger is its current operator's.
     (unless fork-p
       (setf owned-p (and (lg:ledger-operator-key (record-ledger rec))
-                         (or (equalp (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node))
+                         (or (same-party-p (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node))
                              (and owned-p (null (record-latest rec :dispute-acquire)))))
             (record-owned-p rec) owned-p))
     (unless fork-p (compact-record rec path :force t))
@@ -14760,7 +14814,7 @@
              (handler-case
                  (let* ((first (with-open-file (in f) (read-line in)))
                         (u (up:decode-update (base64-decode (string-trim '(#\[ #\] #\" #\, #\Space #\Return) first))))   ; one update: ["…"]
-                        (owned (equalp (up:update-operator-id u) (node-pubkey node)))
+                        (owned (same-party-p (up:update-operator-id u) (node-pubkey node)))
                         (fork-op (let ((i (search "_fork_" (file-namestring f)))) (and i (subseq (file-namestring f) (+ i 6) (+ i 22)))))
                         (rec (load-record node f :owned-p owned)))
                    (bt:with-lock-held (log-lock)
