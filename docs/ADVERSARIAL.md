@@ -1576,3 +1576,33 @@ one second, a relay capped at 500: `fetch_custody_lottery_reveals` = Err, and th
 | deposits-rust `lottery_recovery` (updates at the sequences its disputes rest on, by ledger and sequences) | "not all read": the missing fork updates are not found by this read; the lottery set may lack an armer whose chain passes through them. (read) | **open**, not this line's: by the armer's name (the fork's signer is known from the arm) |
 | deposits-rust recovery CLI `ledger_events` (the whole ledger) | Err: the CLI recovery does not go on. (read) | **open**, not this line's |
 | deposits-rust by-name reads (`fetch_dispute_acts`, `update_read_by_name`, `updates_we_published`, answers by member) | only their author's own | by name |
+
+## A publisher withdraws what is on a ledger's record (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| Beacon, under the devnet relay, honours NIP-09 deletions by an event's author and NIP-40 `expiration`. An operator deletes one of its own updates after its members cosigned it; a member deletes its own DisputeEnter (or arm) after others relied on it. **Run** against the relay as it runs on merge9 (`RELAY_WITHDRAWAL_RULE=0`): the relay then holds updates 0 1 2 4 5 of 0..6, and a judge with no replica reads 3 of the 6 updates of the operator's chain. | **fixed** in the devnet relay (not deployed: the next relay restart) | `devnet/beacon-relay.lisp` *permanent-kinds*: 9100 (updates, a DisputeEnter and an arm among them), 9101 (fraud proof), 9103 (dispute notice), 9104 (recovery agreement), 9106 (lottery reveal), 9107 (rotation rung), 9111 (spend challenge), 9112 (its answer). None is taken with an expiration tag, and no kind 5 is taken that names one held. Not 9115 (a responder delegation must expire, and is never published), 20101/20102 (ephemeral), 39100/39102 (adverts, the author's to replace). Gate `relay-withdrawal`: whole, both deletions refused and logged; 5 of 6 checks fail without the rule. |
+
+Run (gate `relay-withdrawal`, second case):
+- On today's relay a deletion is permanent damage. Beacon keeps the deleted id against its author, so the operator sending the same event again is refused.
+- The rule, installed later on the same store, does not lift an old deletion.
+- Only another's event of the update (a member's fill, a re-send under another key) puts it back. A judge then reads whole.
+
+**Broken by the reviewer (2026-12-23), run; fixed.** The first rule (8a03482) refused only a deletion naming an event the store already held. Beacon keeps a deleted id against its author whether it holds it or not, and applies a deletion in its writer after the policy has passed both events.
+- A deletion sent before its update: the relay held 0 1 2 4 5.
+- Forty updates, each raced by its deletion from another connection: 16 of 41 were held, and 17 were taken with no refusal logged and then deleted.
+- The rule also ran after the fault rules (a rule matching kind 5 skipped it) and failed open on an error.
+- Missing kinds: 9103 and 9104.
+
+The fix is in devnet/beacon-relay.lisp; beacon is another project and is not edited:
+- The relay takes no deletion at all, and the import skips them. Neither program publishes one, so beacon's store never sees a kind 5.
+- 9103 and 9104 are added to the permanent kinds.
+- The check runs before the fault rules, and an error inside it refuses the event.
+
+Gate `relay-deletion` (its own file) runs eight attacks with a fault rule on kind 5 present: a deletion first, the same batch in both orders, two connections, an `a` tag, an upper-case id, a deletion first with the event from another sender, and forty updates raced from threads.
+- Fix in place: every update stays, 10 of 10 checks pass.
+- Against 8a03482's relay: 7 of 10 checks fail; in the threaded race, 1 of 41 is held.
+
+Only read, not run:
+- Members hold replicas and are not hurt by this.
+- On merge9 a member puts back nothing of another's ledger. The member fill (`member-fill`, not landed) puts it back after 30 minutes as a member's event.
