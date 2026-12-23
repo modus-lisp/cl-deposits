@@ -67,14 +67,26 @@
                  (nd::*member-fill-wait* 100) (nd::*member-fill-step* 50) (nd::*fork-fill* (not (eq mode :off)))
                  (on-fork (and (nd::record-fork-p (nd:find-fork c id (nd:node-pubkey c)))
                                (not (find (up:chain-hash enter) (nd::record-history (nd:find-record c id)) :key #'up:chain-hash :test #'equalp))))
-                 (held-before (length (funcall carries))) (sent 0))
+                 (held-before (length (funcall carries))) (sent 0) (genuine nil) (flipped-authentic nil))
             ;; the relay loses it
             (let ((gone (funcall carries))) (setf (bus:mock-bus-events bus) (remove-if (lambda (e) (member e gone)) (bus:mock-bus-events bus))))
             (remhash (nd::fork-key id (nd:node-pubkey c)) (nd::node-ledgers b))   ; B was away when C entered
+            (flet ((flipped (u) (let ((f (up::copy-signed-update u)) (k (copy-seq (up:update-operator-id u))))
+                                  (setf (aref k 0) (logxor (aref k 0) 1) (up:update-operator-id f) k)
+                                  f)))
+              (setf genuine (u:base64-encode (up:encode-update enter))
+                    flipped-authentic (and (up:authentic-p (flipped enter)) (equalp (up:chain-hash (flipped enter)) (up:chain-hash enter))))
+              (case mode
+                ;; in the act's place the relay has its copy under the other parity byte, as the idle member's re-sent copy
+                (:flipped-there (bus:bus-publish bus (w:update-event (nd::node-keypair d) (flipped enter))))
+                ;; the members hold the fork as it came to them: the flipped copy first
+                (:flipped-held (dolist (n (list a d))
+                                 (let ((held (first (nd::fork-own-updates (nd:find-fork n id (nd:node-pubkey c)) :dispute-enter))))
+                                   (setf (up:update-operator-id held) (up:update-operator-id (flipped enter))))))))
             ;; seven hours of passes (each mode in hours of its own: what a node knows of a relay is kept by its key)
-            (loop with t0 = (ecase mode (:off 100000) (:signer 1100000) (:members 2100000))
+            (loop with t0 = (ecase mode (:off 100000) (:signer 1100000) (:members 2100000) (:flipped-there 3100000) (:flipped-held 4100000))
                   for now from t0 to (+ t0 25000) by 300
-                  do (dolist (n (if (eq mode :members) (list a b d) (list a b c d)))
+                  do (dolist (n (if (member mode '(:members :flipped-held)) (list a b d) (list a b c d)))
                        (incf sent (loop for p in (nd::fill-relay-gaps n :now now) sum (length (getf (cddr p) :sent))))))
             (let* ((after (funcall carries))
                    (before (length (bus:bus-fetch bus (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))))
@@ -94,6 +106,8 @@
                 (declare (ignorable hex))
                 (list :on-fork on-fork :held-before held-before :sent sent :held-after (length after)
                       :by (sort (mapcar who after) #'string<)
+                      :flipped-authentic flipped-authentic
+                      :genuine (count genuine after :key #'cl-nostr.event:event-content :test #'equal)
                       :labels (sort (mapcar (lambda (e) (cl-nostr.event:first-tag-value e "t")) after) #'string<)
                       :reported reported :verdict verdict :found found)))))))))
 
@@ -114,4 +128,15 @@
     (check "a member that holds the fork sends its copy, labelled re-sent"
            (and (getf w :by) (subsetp (getf w :by) '("A" "D") :test #'string=) (every (lambda (l) (string= l "r54")) (getf w :labels))))
     (check-equal "a judge's read finds it by the filler's name, whole" (getf w :found) '(t t))
-    (check-equal "only the idle member is reported" (getf w :reported) '("D"))))
+    (check-equal "only the idle member is reported" (getf w :reported) '("D")))
+  ;; A copy of the entry under the other parity byte is another encoding of the same sequence and chain hash, and
+  ;; authentic: on the relay in the act's place it is not the act, and held in its place it is not what is sent.
+  (let ((w (live-fork-world :flipped-there)))
+    (format t "~&LIVE a flipped copy on the relay in the act's place: ~s~%" w)
+    (check "the copy under the other parity byte is authentic, with the act's chain hash" (getf w :flipped-authentic))
+    (check-equal "the act is missing still: its signer sends it, in its seated form" (list (getf w :genuine) (and (member "C" (getf w :by) :test #'string=) t)) '(1 t))
+    (check-equal "only the idle member is reported" (getf w :reported) '("D")))
+  (let ((w (live-fork-world :flipped-held)))
+    (format t "~&LIVE the members hold the flipped copy, the signer is gone: ~s~%" w)
+    (check-equal "what a member sends is the act as the ledger seats its signer, not the copy it holds" (list (getf w :genuine) (getf w :held-after)) '(1 1))
+    (check-equal "a judge's read finds it, whole; only the idle member is reported" (list (getf w :found) (getf w :reported)) '((t t) ("D")))))

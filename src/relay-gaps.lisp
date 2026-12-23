@@ -289,15 +289,37 @@
 
 (defparameter *fork-fill* t "NIL: no fork's acts are looked at, as until 2026-12-23 (to compare).")
 
-(defun fork-acts (fork)
-  "FORK's own DisputeEnters and DisputeArmeds, signed by its disputant, authentic, oldest first."
-  (let ((by (record-fork-operator fork)))
-    (sort (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) by) (authentic-memo-p u)))
-                         (append (copy-list (fork-own-updates fork :dispute-enter)) (copy-list (fork-own-updates fork :dispute-armed))))
+(defun in-seated-form (u ledger)
+  "U as LEDGER seats its signer: under the key, among those LEDGER seats now and next and its operator's, that
+   has its signer's x-coordinate, if it is then authentic; U itself when LEDGER seats no such key.  A copy of
+   an act under the other parity byte is another encoding with the same sequence and chain hash, and
+   authentic too: sent in the act's place it is one that a judge comparing 33 bytes does not count (review
+   2026-12-23).  NIL: not authentic in its seated form.
+   To be reconciled with ND::SAME-PARTY-P / RESTORED-IN (branch judge-undecodable) when the lines meet."
+  (let* ((x (up:x-only (up:update-operator-id u)))
+         (form (find x (cons (lg:ledger-operator-key ledger)
+                             (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger))))
+                     :test #'equalp :key (lambda (k) (if (= (length k) 33) (subseq k 1) k)))))
+    (cond ((or (null form) (/= (length form) 33) (equalp form (up:update-operator-id u))) (and (authentic-memo-p u) u))
+          (t (let ((seated (up::copy-signed-update u)))
+               (setf (up:update-operator-id seated) form)
+               (and (equalp (up:chain-hash seated) (up:chain-hash u)) (authentic-memo-p seated) seated))))))
+
+(defun fork-acts (fork ledger)
+  "FORK's own DisputeEnters and DisputeArmeds, signed by its disputant (by x), authentic, each in the form
+   LEDGER seats its signer in and once (by sequence and chain hash), oldest first."
+  (let ((by (up:x-only (record-fork-operator fork))))
+    (sort (remove-duplicates
+           (loop for u in (append (fork-own-updates fork :dispute-enter) (fork-own-updates fork :dispute-armed))
+                 for seated = (and (equalp (up:x-only (up:update-operator-id u)) by) (in-seated-form u ledger))
+                 when seated collect seated)
+           :test (lambda (a b) (and (= (up:update-seq a) (up:update-seq b)) (equalp (up:chain-hash a) (up:chain-hash b)))))
           #'< :key #'up:update-seq)))
 
 (defun check-fork-acts (bus relay acts now known publish &key (wait 0) parties)
-  "KNOWN is this fork's and this relay's (its OWED and ACTS).  => (:sent seqs :refused n :why why :cut t)"
+  "KNOWN is this fork's and this relay's (its OWED and ACTS).  Owed by sequence; acts that share one (two forks
+   of their signer) are both its signatures, and each is asked for and sent.
+   => (:sent seqs :refused n :why why :cut t)"
   (let ((owed (remove-if-not (lambda (e) (find (first e) acts :key #'up:update-seq)) (checked-owed known)))
         (sent '()) (refused 0) (why nil) (cut nil))
     (flet ((reads (u) (judge-reads-there bus relay u parties)))
@@ -311,16 +333,20 @@
       (unless cut
         (dolist (e (copy-list owed))
           (when (and (not cut) (<= (third e) now))
-            (let ((u (find (first e) acts :key #'up:update-seq)))
-              (case (reads u)
-                (:cut (setf cut t))
-                ((nil)
-                 (handler-case (if (funcall publish u) (push (first e) sent) (progn (incf refused) (setf why "not taken")))
-                   (error (c) (incf refused) (setf why (princ-to-string c))))
-                 (setf owed (substitute (list (first e) (1+ (second e))
-                                              (+ now (min (cdr *gap-again*) (* (car *gap-again*) (expt 2 (min 16 (second e)))))))
-                                        e owed)))
-                (t (setf owed (remove e owed)))))))))
+            (let ((lacking nil))
+              (dolist (u (remove (first e) acts :key #'up:update-seq :test-not #'eql))
+                (unless cut
+                  (case (reads u)
+                    (:cut (setf cut t))
+                    ((nil)
+                     (setf lacking t)
+                     (handler-case (if (funcall publish u) (push (first e) sent) (progn (incf refused) (setf why "not taken")))
+                       (error (c) (incf refused) (setf why (princ-to-string c))))))))
+              (cond (cut)
+                    (lacking (setf owed (substitute (list (first e) (1+ (second e))
+                                                          (+ now (min (cdr *gap-again*) (* (car *gap-again*) (expt 2 (min 16 (second e)))))))
+                                                    e owed)))
+                    (t (setf owed (remove e owed)))))))))
     (setf (checked-owed known) (sort owed #'< :key #'first))
     (append (and sent (list :sent (nreverse sent))) (and (plusp refused) (list :refused refused :why why)) (and cut (list :cut t)))))
 
@@ -329,10 +355,10 @@
   (let ((did '()))
     (loop for fork in (loop for r being the hash-values of (node-ledgers node) when (record-fork-p r) collect r)
           for base = (and (record-fork-of fork) (find-record node (record-fork-of fork)))
-          for acts = (and base (record-fork-operator fork) (fork-acts fork))
           for l = (and base (record-ledger base))
+          for acts = (and base (record-fork-operator fork) (fork-acts fork l))
           for wait = (and acts
-                          (cond ((equalp (record-fork-operator fork) (node-pubkey node)) 0)
+                          (cond ((equalp (up:x-only (record-fork-operator fork)) (up:x-only (node-pubkey node))) 0)
                                 ((equalp (lg:ledger-operator-key l) (node-pubkey node))
                                  ;; after every member: the rank past the last of them
                                  (+ *member-fill-wait*
@@ -349,7 +375,8 @@
           when wait
             do (dolist (relay (bus:bus-relays (node-bus node)))
                  (let* ((url (bus:bus-relay-url (node-bus node) relay))
-                        (key (cons (fork-key (record-fork-of fork) (record-fork-operator fork)) url))
+                        ;; (by the signer as it is seated: a fork held under its other parity byte is the same fork)
+                        (key (cons (fork-key (record-fork-of fork) (up:update-operator-id (first acts))) url))
                         (known (or (cdr (assoc key (relay-checks-known checks) :test #'equal))
                                    (let ((c (make-checked))) (push (cons key c) (relay-checks-known checks)) c)))
                         (before (list (copy-tree (checked-owed known)) (checked-acts known)))
