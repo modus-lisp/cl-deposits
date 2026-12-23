@@ -8246,7 +8246,7 @@
                                    (member (getf d :by) members :test #'equalp))
                            collect (getf d :by))
                    :test #'equalp)))
-    (cond ((member own freezing :test #'same-party-p) "we disputed it; not extending the operator's chain")   ; in either parity
+    (cond ((member own freezing :test (lambda (a b) (or (equalp a b) (same-party-p a b)))) "we disputed it; not extending the operator's chain")   ; in either parity
           ((> (* 2 (length freezing)) (length members))
            (format nil "~a of ~a members disputed it" (length freezing) (length members)))))))
 
