@@ -336,7 +336,8 @@
 (defun one-per-update (updates)
   "UPDATES with each set of parity copies of one update kept once (the same x-only operator and chain hash: what
    differs is only a parity byte, which no hash covers), in the order given.  Of a set the one kept names its keys
-   as the ledger's records do (NAMED-KEY-FORMS), else the first.  Every judge's set goes through it
+   as the ledger's records do (NAMED-KEY-FORMS); between copies the records name alike, the least encoding; where
+   the records name none of them (no LedgerOpen in the set), all are kept.  The choice never turns on the order.  Every judge's set goes through it
    (JUDGED-UPDATES), and the relay read (LEDGER-UPDATES-FROM-RELAYS)."
   (let ((groups (make-hash-table :test #'equalp)) (n 0))
     (dolist (u updates) (push u (gethash (cons (up:x-only (up:update-operator-id u)) (up:chain-hash u)) groups)) (incf n))
@@ -347,7 +348,15 @@
                                (count-if (lambda (c) (gethash (up:cosig-pubkey c) named)) (up:update-cosignatures u)))))
             (loop for g being the hash-values of groups
                   for all = (reverse g)
-                  do (setf (gethash (reduce (lambda (a b) (if (> (score b) (score a)) b a)) all) keep) t)))
+                  ;; nothing the records name tells them apart: all are kept, as before, for whoever knows the
+                  ;; seated keys to judge, and the choice turns on no order
+                  if (every (lambda (u) (zerop (score u))) all)
+                    do (dolist (u all) (setf (gethash u keep) t))
+                  else do (setf (gethash (reduce (lambda (a b) (let ((sa (score a)) (sb (score b)))
+                                                            (if (or (> sb sa) (and (= sb sa) (bytes< (up:encode-update b) (up:encode-update a)))) b a)))
+                                            all)
+                           keep)
+                     t)))
           (remove-if-not (lambda (u) (gethash u keep)) updates)))))
 
 (defun authentic-memo-p (u)
