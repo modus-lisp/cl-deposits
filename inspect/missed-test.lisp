@@ -120,6 +120,23 @@
           (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
         (check-equal "every member's arm is in it" (armers m w) 3)))))
 
+;;; The same of reveals (review 2026-12-23, run in deposits-rust: 600 of a stranger's kind-9106 events dated into
+;;; one second left the reveals "not read to the end" for good, and the lottery without an answer).
+(with-gate ("missed: a stranger's reveal-kind events, 600 dated into one second, do not hold the dispute's read")
+  (deaf-world "reveal-crowd"
+    (lambda (w m o)
+      (declare (ignore o))
+      (let ((stranger (w-node w 424242424244)))
+        (loop for i below 600
+              do (bus:bus-publish (w-bus w)
+                                  (cl-nostr.event:build-event (nd::node-keypair stranger) w:+kind-lottery-reveal+ (format nil "{\"junk\":~a}" i)
+                                                              :tags (list (list "l" (w-id w))) :created-at 1000000)))
+        (let ((*page* 500))
+          (check-equal "read of everyone, the reveals' read says what it did not see"
+                       (nd::read-pages (w-bus w) #'identity (list w:+kind-lottery-reveal+) (list (cons "l" (list (w-id w))))) :crowded)
+          (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
+        (check-equal "every member's arm is in it" (armers m w) 3)))))
+
 (with-gate ("missed: a member that floods the dispute before anybody read its arm stops nobody")
   (deaf-world "member-flood"
     (lambda (w m o)

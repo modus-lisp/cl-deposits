@@ -290,30 +290,37 @@
 (defparameter *fork-fill* t "NIL: no fork's acts are looked at, as until 2026-12-23 (to compare).")
 
 (defun in-seated-form (u ledger)
-  "U as LEDGER seats its signer: under the key, among those LEDGER seats now and next and its operator's, that
-   has its signer's x-coordinate, if it is then authentic; U itself when LEDGER seats no such key.  A copy of
-   an act under the other parity byte is another encoding with the same sequence and chain hash, and
+  "U as LEDGER seats its signer: under each key, among those LEDGER seats now and next and its operator's, that
+   has its signer's x-coordinate, if it is then authentic; U itself when LEDGER seats no such key.  A list.
+   A copy of an act under the other parity byte is another encoding with the same sequence and chain hash, and
    authentic too: sent in the act's place it is one that a judge comparing 33 bytes does not count (review
-   2026-12-23).  NIL: not authentic in its seated form.
+   2026-12-23).  A ledger may seat one party under both parity bytes (one in a quorum, the other as operator
+   or in the next): then the act goes in each, since a judge counts it in the form the quorum it judges by
+   seats the accused in, and which that is cannot be told here; so the fill and the judge cannot disagree.
    To be reconciled with ND::SAME-PARTY-P / RESTORED-IN (branch judge-undecodable) when the lines meet."
   (let* ((x (up:x-only (up:update-operator-id u)))
-         (form (find x (cons (lg:ledger-operator-key ledger)
-                             (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger))))
-                     :test #'equalp :key (lambda (k) (if (= (length k) 33) (subseq k 1) k)))))
-    (cond ((or (null form) (/= (length form) 33) (equalp form (up:update-operator-id u))) (and (authentic-memo-p u) u))
-          (t (let ((seated (up::copy-signed-update u)))
-               (setf (up:update-operator-id seated) form)
-               (and (equalp (up:chain-hash seated) (up:chain-hash u)) (authentic-memo-p seated) seated))))))
+         (forms (remove-duplicates
+                 (remove-if-not (lambda (k) (and (= (length k) 33) (equalp (subseq k 1) x)))
+                                (cons (lg:ledger-operator-key ledger)
+                                      (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger)))))
+                 :test #'equalp)))
+    (if (null forms)
+        (and (authentic-memo-p u) (list u))
+        (loop for form in (sort forms (lambda (a b) (minusp (compare-octets a b))))
+              for seated = (if (equalp form (up:update-operator-id u))
+                               u
+                               (let ((c (up::copy-signed-update u))) (setf (up:update-operator-id c) form) c))
+              when (and (equalp (up:chain-hash seated) (up:chain-hash u)) (authentic-memo-p seated)) collect seated))))
 
 (defun fork-acts (fork ledger)
-  "FORK's own DisputeEnters and DisputeArmeds, signed by its disputant (by x), authentic, each in the form
-   LEDGER seats its signer in and once (by sequence and chain hash), oldest first."
+  "FORK's own DisputeEnters and DisputeArmeds, signed by its disputant (by x), authentic, each in the form(s)
+   LEDGER seats its signer in and once (by form, sequence and chain hash), oldest first."
   (let ((by (up:x-only (record-fork-operator fork))))
     (sort (remove-duplicates
            (loop for u in (append (fork-own-updates fork :dispute-enter) (fork-own-updates fork :dispute-armed))
-                 for seated = (and (equalp (up:x-only (up:update-operator-id u)) by) (in-seated-form u ledger))
-                 when seated collect seated)
-           :test (lambda (a b) (and (= (up:update-seq a) (up:update-seq b)) (equalp (up:chain-hash a) (up:chain-hash b)))))
+                 when (equalp (up:x-only (up:update-operator-id u)) by) append (in-seated-form u ledger))
+           :test (lambda (a b) (and (= (up:update-seq a) (up:update-seq b)) (equalp (up:chain-hash a) (up:chain-hash b))
+                                    (equalp (up:update-operator-id a) (up:update-operator-id b)))))
           #'< :key #'up:update-seq)))
 
 (defun check-fork-acts (bus relay acts now known publish &key (wait 0) parties)

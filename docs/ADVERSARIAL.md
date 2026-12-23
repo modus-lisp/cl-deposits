@@ -1552,3 +1552,27 @@ hang229.fds. Kernel 6.14.11-9-bpo12-pve. The node falls to `uiop:run-program` fo
 endpoint fails (src/daemon.lisp, four places, ten kinds of thread, no lock, no deadline): one such stuck call would
 stop every later chain call. A guard with a deadline is being built on its own branch (`run-program-guard`).
 
+
+## One second holding more than a relay gives at once: every whole read of everyone's (2026-12-23)
+
+A relay gives its newest events, a bounded number at once (beacon: 500 by default, 5,000 at most; public relays
+commonly 500), and a reader goes on by `until`. NIP-01 has no cursor within a second (filters are ids, authors,
+kinds, tags, since, until, limit; ties are ordered by id but cannot be asked from an id on). So when one second
+holds more events of a filter than the relay gives, the reader cannot get past it: both programs then say so
+(cl `read-pages` :crowded, deposits-rust `read_whole` not finished) and go on below. Anyone can date 501 events
+into one second, with no key of the ledger's. Whatever takes "not whole" for "no answer" is then held for as long
+as the relay keeps them. **Run** by the reviewer (deposits-rust 17fe9e0): 600 kind-9106 events of a stranger's in
+one second, a relay capped at 500: `fetch_custody_lottery_reveals` = Err, and the lottery's reveals have no answer.
+
+| The read (of everyone's, under a tag) | What an unfinished one holds | Now |
+|---|---|---|
+| deposits-rust `fetch_custody_lottery_reveals` (9106, by ledger) | `revealed_lottery_preimages` = None: the lottery context, so the claim and recovery | **fixed**: each disputant (signers of the dispute's entries and arms) read by name, and those decide; everyone's is best effort. `one_second_of_a_strangers_events_does_not_hold_the_reveals`: nobody named, Err; the disputant named, its reveal read. |
+| cl `read-dispute` (updates by kind, the rest of the dispute's kinds, 9106 by ledger) | proposing and signing a confiscation ("the relays have not finished giving us the dispute") | **held already**: when everyone's read is :more or :crowded each party of the ledger is read by name, and a party's own crowd hides only its own. **Run**: gate `missed`, "a stranger's events dated into the second of a member's arm" (updates) and, new, "a stranger's reveal-kind events, 600 dated into one second": the dispute is read whole. 140 checks. |
+| cl `read-missed` (every ten minutes: updates and the rest of our ledgers since the last whole read) | the mark it reads from does not advance: each pass reads the same span again. What it reads is taken in. Cost, no verdict. (read) | **best effort**, declared |
+| cl `mend-manifests` (9112) | nothing of a stranger's: read by our own name | by name |
+| deposits-rust `fetch_ledger_updates_at_seq` / `updates_at_seq` (9100 by ledger and sequence) | Err to: the yield backfill's "did anyone sign at tip+1" (a stand-down decision waits), the cosign catch-up from the relay (not caught up by that path), an early update's fetch (`inbound.rs`), the recovery CLI's `not_signed_on_relay` (refuses to sign). `expiry_watch` warns and uses what it read. (read; none run) | **open**, not this line's. 501 events tagged with the ledger and one sequence, in one second, stall each. By name where the question is about one signer (the operator's, ours); the rest best effort with its consequence said. |
+| deposits-rust `fetch_spend_challenges` (9111 by ledger) | the mark it reads from does not advance; what was read is acted on. Anyone may challenge, so nobody can be named. (read) | **best effort**, as written there |
+| deposits-rust `fetch_challenge_answers` when no member of the ledger is known | Err: no verdict on that spend. With members known each is read by name. (read) | by name wherever a member is known; **open** for a ledger whose members we cannot name |
+| deposits-rust `lottery_recovery` (updates at the sequences its disputes rest on, by ledger and sequences) | "not all read": the missing fork updates are not found by this read; the lottery set may lack an armer whose chain passes through them. (read) | **open**, not this line's: by the armer's name (the fork's signer is known from the arm) |
+| deposits-rust recovery CLI `ledger_events` (the whole ledger) | Err: the CLI recovery does not go on. (read) | **open**, not this line's |
+| deposits-rust by-name reads (`fetch_dispute_acts`, `update_read_by_name`, `updates_we_published`, answers by member) | only their author's own | by name |
