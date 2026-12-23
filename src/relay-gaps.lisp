@@ -80,16 +80,47 @@
                                       (and lacks (or (< n *gap-relay-cap*) (holds (list u) author))))
                                  collect u)))))))
 
-(defun check-relay (bus relay id-hex chain tip now known author publish &key (wait 0))
+(defun judge-reads-there (bus relay u parties)
+  "Whether RELAY gives U to the read a judge makes of who acted: by its signer's name with its own label, or by
+   one of PARTIES' names (x-only hex) labelled re-sent, each read not full (*ANSWERS-PER-MEMBER*).  :CUT when
+   none gave it and a read did not finish.  A copy under a key heaped with junk is held there and read by
+   nobody (review 2026-12-23: a hostile first filler fills, then heaps its own key over the fill)."
+  (let* ((d (op:discriminant (op:operation-type (op:decode-operation (up:update-message u)))))
+         (enc (base64-encode (up:encode-update u))) (tag (cons "d" (list (w:ledger-tag (up:update-ledger-id u))))) (cut nil))
+    (flet ((by (author label)
+             (multiple-value-bind (events c)
+                 (bus:bus-held bus relay (flt:make-filter :kinds (list w:+kind-update+) :authors (list author) :limit *answers-per-member*
+                                                          :tags (list tag (cons "t" (list label)))))
+               (cond (c (setf cut t) nil)
+                     ((>= (length events) *answers-per-member*) nil)
+                     (t (some (lambda (e) (equal (ev:event-content e) enc)) events))))))
+      (cond ((by (bytes->hex (up:x-only (up:update-operator-id u))) (princ-to-string d)) t)
+            ((some (lambda (p) (by p (w:resent-label d))) parties) t)
+            (cut :cut)
+            (t nil)))))
+
+(defun check-relay (bus relay id-hex chain tip now known author publish &key (wait 0) parties)
   "Check RELAY for a ledger of ours, whose updates FROM..TO are (CHAIN from to) (NIL: not to be had
    now), through sequence TIP, and send it what it lacks by PUBLISH (update -> T, or NIL and why).
    KNOWN, what earlier passes found, is brought up to date.  What is first found missing is sent WAIT
-   seconds later, if it is missing still (0: the operator's, now).
+   seconds later, if it is missing still (0: the operator's, now).  PARTIES (a member's pass): an update there
+   only as a copy no judge reads (JUDGE-READS-THERE) is missing still: so a member whose turn comes sends its own
+   when a hostile one before it heaped junk over its copy.
    => (:sent seqs :refused n :why why :cut t)"
   (let ((sent '()) (refused 0) (why nil) (cut nil) (to-send '())
         (end (+ (get-internal-real-time) (* *gap-reads-for* internal-time-units-per-second))))
     (symbol-macrolet ((next (checked-next known)) (last-hash (checked-last known)) (owed (checked-owed known)))
-      (flet ((done () (return-from check-relay
+      (labels ((lacking (ours)
+                 (let ((lacks (missing-there bus relay id-hex ours author)))
+                   (if (or (eq lacks :cut) (null parties))
+                       lacks
+                       (let ((unread '()))
+                         (dolist (u (set-difference ours lacks) (append lacks (nreverse unread)))
+                           (case (judge-reads-there bus relay u parties)
+                             ((t))
+                             (:cut (return :cut))
+                             (t (push u unread))))))))
+               (done () (return-from check-relay
                         (append (and sent (list :sent (reverse sent)))
                                 (and (plusp refused) (list :refused refused :why why))
                                 (and cut (list :cut t)))))
@@ -99,7 +130,7 @@
             (unless (equal (hash u) last-hash)
               (setf next 0 last-hash nil owed '() (checked-first known) 0))))
         (when (and (> next *gap-window*) (>= now (+ (checked-first known) *gap-first-again*)))
-          (let ((lacks (missing-there bus relay id-hex (or (funcall chain 0 (1- *gap-window*)) (done)) author)))
+          (let ((lacks (lacking (or (funcall chain 0 (1- *gap-window*)) (done)))))
             (if (eq lacks :cut)
                 (setf cut t)
                 (progn (setf (checked-first known) now)
@@ -110,7 +141,7 @@
                          while (< (length d) *gap-send-most*) finally (return d))))
           (when (and due (not cut))
             (let* ((ours (loop for s in due collect (first (or (funcall chain s s) (done)))))
-                   (lacks (missing-there bus relay id-hex ours author)))
+                   (lacks (lacking ours)))
               (if (eq lacks :cut)
                   (setf cut t)
                   (setf to-send lacks
@@ -120,7 +151,7 @@
         (loop until (or cut (> next tip) (>= (length owed) *gap-owed-most*) (>= (get-internal-real-time) end))
               do (let* ((to (min tip (+ next *gap-window* -1)))
                         (ours (or (funcall chain next to) (return)))
-                        (lacks (missing-there bus relay id-hex ours author)))
+                        (lacks (lacking ours)))
                    (when (eq lacks :cut) (setf cut t) (return))
                    (when (zerop next) (setf (checked-first known) now))
                    (let ((new (remove-if (lambda (u) (assoc (up:update-seq u) owed)) lacks)))   ; (one owed already has its time)
@@ -197,6 +228,17 @@
                   :test #'equalp)))
       (position (x pubkey) (sort keys (lambda (a b) (minusp (compare-octets a b)))) :test #'equalp))))
 
+(defun seated-parties (node rec)
+  "The x-only keys (hex) whose copies of REC's updates a judge reads by name: those MEMBER-RANK ranks (seated now
+   and next), its operator, and every key its chain has seated or been operated by (LEDGER-PARTIES)."
+  (let ((l (record-ledger rec)))
+    (flet ((x (k) (string-downcase (bytes->hex (if (= (length k) 33) (subseq k 1) k)))))
+      (remove-duplicates
+       (append (list (x (lg:ledger-operator-key l)))
+               (mapcar (lambda (m) (x (lg:member-pubkey m))) (append (lg:ledger-quorum-members l) (lg:ledger-next-quorum-members l)))
+               (mapcar #'string-downcase (ignore-errors (ledger-parties node (record-id-hex rec)))))
+       :test #'string=))))
+
 (defun compare-octets (a b)
   (loop for x across a for y across b unless (= x y) do (return (- x y)) finally (return (- (length a) (length b)))))
 
@@ -230,7 +272,7 @@
                                              (lambda (u)
                                                ;; (another's labelled re-sent: w:update-event)
                                                (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u)))
-                                             :wait wait)))
+                                             :wait wait :parties (and (plusp wait) (seated-parties node rec)))))
                      (when (getf pass :sent)
                        (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a~a" url (subseq id 0 8)
                              (length (getf pass :sent)) (first (getf pass :sent))
