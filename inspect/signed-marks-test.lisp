@@ -172,9 +172,17 @@
           (check "at its mark the operator signs" (null refusal))
           (check "at the next sequence" (= (lg:ledger-sequence (nd:record-ledger (nd:find-record a2 id))) (1+ tip)))
           (check "and says why it could" (sm-log a2 "the signed mark is our tip"))
-          (ignore-errors (nd::fill-relay-gaps a2))
-          (format t "~&  the relay holds again: ~a~%" (sm-relay-seqs w id))
-          (check "the relay is given the ledger again" (member 0 (sm-relay-seqs w id)))))))
+          ;; a ledger longer than what memory keeps: its start is on disk only, and judges need it whole
+          (let* ((r (nd:find-record a2 id)) (top (lg:ledger-sequence (nd:record-ledger r))))
+            (let ((nd::*history-retain* 2) (nd::*compact-threshold* 0))
+              (nd::compact-record r (merge-pathnames (nd::record-file-name r) (sm-dir w (gen-priv w 0))) :force t))
+            (format t "~&  memory holds ~a of ~a updates~%" (length (nd::record-hot r)) (1+ top))
+            (check "memory holds only the newest two updates" (= (length (nd::record-hot r)) 2))
+            (ignore-errors (nd::fill-relay-gaps a2))
+            (format t "~&  the relay holds again: ~a~%" (sm-relay-seqs w id))
+            (check "the relay is given the ledger again" (member 0 (sm-relay-seqs w id)))
+            (check "whole, from its start, the part held only on disk too"
+                   (equal (sm-relay-seqs w id) (loop for s from 0 to top collect s))))))))
   ;; the data dir whole, but no marks file in use: nothing says it is whole
   (multiple-value-bind (w a ms la) (sm-world (format nil "sm-wiped-nomark-~a" (scratch-id)))
     (declare (ignorable la))
