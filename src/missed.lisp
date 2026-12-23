@@ -227,6 +227,24 @@
       (stable-sort (sort out #'< :key (lambda (g) (up:update-seq (find (car (first g)) updates :key #'up:chain-hash :test #'equalp))))
                    #'< :key #'cdar))))
 
+(defun arms-unreached (updates)
+  "The DisputeArmed updates, off the chain, of the members that entered (CHAIN-LACKS's ENTRANTS) that do not chain
+   back through UPDATES to a DisputeEnter of their own author's, lowest first.  A read that is whole has none."
+  (let ((custody (custody-of updates)) (by (make-hash-table :test #'equalp)))
+    (when custody
+      (dolist (u updates) (setf (gethash (up:chain-hash u) by) u))
+      (let ((entrants (nth-value 5 (chain-lacks updates))))
+        (sort (loop for u in updates
+                    when (and (eq (%op-type u) :dispute-armed) (not (custody-on-chain-p custody u))
+                              (member (up:update-operator-id u) entrants :test #'equalp)
+                              (loop repeat (1+ (length updates))
+                                    for p = (gethash (up:update-prev-hash u) by) then (gethash (up:update-prev-hash p) by)
+                                    do (cond ((or (null p) (not (equalp (up:update-operator-id p) (up:update-operator-id u)))) (return t))
+                                             ((eq (%op-type p) :dispute-enter) (return nil)))
+                                    finally (return t)))
+                      collect u)
+              #'< :key #'up:update-seq)))))
+
 (defun updates-for-judge (node id-hex &key (budget *judge-budget*))
   "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no
    verdict (a match still excuses), and the next call reads on."
@@ -313,10 +331,18 @@
                                ;; The relays finished, and do not have these.  One below what we have is lost.  So is one
                                ;; below what a member entered on: but a judge with a replica takes the chain to end there,
                                ;; or any member could hold its verdict off for good by naming a number.
-                               (let ((lost (remove-if-not (lambda (s) (or (< s last) (and (null rec) (<= s needed)))) lacks)))
+                               (let ((lost (remove-if-not (lambda (s) (or (< s last) (and (null rec) (<= s needed)))) lacks))
+                                     ;; DEP-06: whole means every arm of a member that entered chains back to its entry
+                                     ;; through what was read; a branch the relays withheld leaves no verdict, never a
+                                     ;; rebuild without that arm
+                                     (unreached (arms-unreached all)))
                                  (when lost
                                    (log! node "no verdict on ~a: no relay has its update ~a (~a more missing)" (subseq id-hex 0 16) (first lost) (length (rest lost))))
-                                 (return (null lost))))))))))))
+                                 (when (and unreached (not lost))
+                                   (log! node "no verdict on ~a: the arm at ~a of ~a reaches no entry of its author's in what the relays have"
+                                         (subseq id-hex 0 16) (up:update-seq (first unreached))
+                                         (subseq (bytes->hex (up:update-operator-id (first unreached))) 0 16)))
+                                 (return (and (null lost) (null unreached)))))))))))))
       (multiple-value-bind (us ok) (from-relays :judged t) (take us) (setf whole ok))
       (take (second kept))
       (progn
