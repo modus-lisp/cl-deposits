@@ -67,6 +67,24 @@
                (when u (let ((id (u:bytes->hex (up:update-ledger-id u)))) (when (uiop:string-prefix-p short id) (return id))))))))
 
 (defvar *began* (get-internal-real-time))
+
+;;; SAMPLE=secs: the statistical profiler (sb-sprof, by signal: it changes nothing the run does) from the start,
+;;; its flat report written to SAMPLE_TO every SAMPLE seconds, to see where a long verdict goes.
+(let ((every (let ((v (uiop:getenv "SAMPLE"))) (and v (parse-integer v :junk-allowed t)))))
+  (when every
+    (require :sb-sprof)
+    (funcall (intern "START-PROFILING" "SB-SPROF") :mode :cpu :sample-interval 0.05 :max-samples 2000000 :threads :all)
+    (sb-thread:make-thread
+     (lambda ()
+       (flet ((sprof (name &rest args) (apply (intern name "SB-SPROF") args)))
+         (loop (sleep every)
+               (sprof "STOP-PROFILING")
+               (with-open-file (o (uiop:getenv "SAMPLE_TO") :direction :output :if-exists :append :if-does-not-exist :create)
+                 (format o "~&== the ~a s to ~,1f s~%" every (/ (- (get-internal-real-time) *began*) internal-time-units-per-second))
+                 (ignore-errors (sprof "REPORT" :type :flat :max 30 :stream o) (sprof "REPORT" :type :graph :max 12 :stream o)))
+               (sprof "RESET")
+               (sprof "START-PROFILING" :mode :cpu :sample-interval 0.05 :max-samples 2000000 :threads :all))))
+     :name "sampler")))
 (defun said (fmt &rest args)
   "MEMBER: how long since the start, and the heap after a collection."
   (sb-ext:gc :full t)
@@ -78,6 +96,14 @@
   "MEMBER=1: NODE follows ID, keeps it in DIR, and holds it as a restarted member does: from its file."
   (ensure-directories-exist dir)
   (setf (nd::node-data-dir node) dir)
+  ;; MEMBER=again: a restarted member, holding the file (and its mark) an earlier run left in DIR
+  (when (string= (uiop:getenv "MEMBER") "again")
+    (let* ((path (merge-pathnames (format nil "ledger_~a.json" (subseq id 0 16)) dir))
+           (rec (nd::load-record node path)))
+      (setf (gethash id (nd::node-ledgers node)) rec)
+      (said "started again from its file, ~a of them in memory; mark ~a" (length (nd::record-hot rec))
+            (let ((m (probe-file (nd::mark-path node rec)))) (and m (uiop:read-file-string m))))
+      (return-from as-member rec)))
   (said "following ~a" (subseq id 0 16))
   (let ((rec (nd:follow-ledger node id)))
     (said "followed")
