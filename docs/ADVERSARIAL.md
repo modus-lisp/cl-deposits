@@ -1337,6 +1337,14 @@ and by `apply_updates_to_ledger`) and the node disputes what it sends (`Node::di
 in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*` and `a_header_fault_is_disputed`, five of them fail without the change;
 cl's `dispute-on-fault` gate (its header case needs `:cosign-blind` to sign a header too, which it now does).
 
-Still open: a fault that Rust's restart sweep finds is disputed only if the update at the noted sequence is in the
-replica's history and cosigned; the proof is verified from the history before anything is published, as for a live
-one.
+Review of the first version (2026-12-22), Rust only (cl never applies a fault, so it keeps no notes):
+
+| Attack | Before | Now |
+|---|---|---|
+| One note per ledger, the lowest ever, never cleared: a wrong note at an honest sequence hid a real fault above it from the start sweep, and the member refused every cosign above it for good (`cosign.rs`, run by the reviewer) | **open** | **fixed**: every fault is noted with its update's hash, judged from the history before anything is done; a note the history does not prove is dropped and logged, the replica repaired, its other notes judged again. `a_wrong_note_below_a_real_fault_hides_nothing` |
+| A replica with holes notes faults (`apply_updates_to_ledger` noted before its damage check) | **open** | **fixed**: a damaged replica notes nothing |
+| The start's skips read the replica as it is now: colluders cosign a theft, then a rotation that leaves the member out (or confirm it, spending the vault), and a member that restarts in between never disputes | **open** | **fixed**: membership is that of the QuorumBegin the fault was signed under (`a_member_left_out_after_the_fault_still_disputes_it_at_start`); a spent vault, a lottery over or custody changed since stop only the arming and pledging, never the proof and the contagion (`stale_faults_noted_before_a_restart_are_proven_and_not_armed`) |
+| `.rulebreak` files of builds that only noted (one sequence, no hash) | | judged on the first start like any other note; the file's old form still loads (`a_flagged_rule_break_survives_a_restart`) |
+
+Still open: a note whose update is no longer in the replica's history (pruned, or a ledger gone) is kept and not
+judged; it still stops cosigning above it on that ledger.
