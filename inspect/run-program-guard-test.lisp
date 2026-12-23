@@ -81,3 +81,36 @@
     (check "a program and what it started are stopped together"
            (and (consp r) (eq (first r) :signalled) (typep (second r) 'u:program-unanswered)
                 (progn (sleep 1) (null (stub-children)))))))
+
+;;; The hang itself, as the reviewer mimicked it (2026-12-23): SBCL's wait-for-exec reads the exec-status
+;;; pipe inside (with-system-mutex (*spawn-lock*)), where interrupts are off.  A deadline delivered by
+;;; interrupting that thread (sb-ext:with-timeout) is deferred until the mutex is released: never.  And every
+;;; later sb-ext:run-program waits for the same lock, interrupts off too.  So nothing here may go through
+;;; that lock, or wait in the thread that holds it.
+(defun hang-in-spawn-lock ()
+  "As SBCL's wait-for-exec: read(2) on a pipe nobody writes, inside WITH-SYSTEM-MUTEX (*SPAWN-LOCK*)."
+  (multiple-value-bind (r w) (sb-unix:unix-pipe)
+    (declare (ignorable w))
+    (sb-alien:with-alien ((buf (array (sb-alien:unsigned 8) 4)))
+      (sb-thread::with-system-mutex (sb-impl::*spawn-lock*)
+        (sb-unix:unix-read r (sb-alien:alien-sap buf) 1)))))
+
+(with-gate ("a spawn stuck for good under SBCL's spawn lock holds up no program we run, and no chain query")
+  (let ((stuck (sb-thread:make-thread #'hang-in-spawn-lock :name "stuck in spawn")))
+    (sleep 0.5)
+    (check "the mimic holds the spawn lock" (and (sb-thread:thread-alive-p stuck) (sb-thread:mutex-owner sb-impl::*spawn-lock*)))
+    (let ((r (within 12 (lambda () (u:run-program-guarded '("echo" "through") :output :string :deadline 3)))))
+      (check-equal "a guarded run answers while it is stuck" r (list :value (format nil "through~%") nil 0)))
+    (let ((r (within 12 (lambda () (u:run-program-guarded '("sleep" "86399") :deadline 2)))))
+      (check "a guarded run that does not answer still ends at its deadline"
+             (and (consp r) (eq (first r) :signalled) (typep (second r) 'u:program-unanswered))))
+    (let* ((dir (format nil "/tmp/cl-deposits-stub-~a/" (sb-posix:getpid))) (cli (format nil "~acount.sh" dir)))
+      (ensure-directories-exist dir)
+      (with-open-file (out cli :direction :output :if-exists :supersede) (format out "#!/bin/sh~%echo 4242~%"))
+      (sb-posix:chmod cli #o755)
+      (let ((r (within 12 (lambda () (let ((u:*program-deadline* 3)) (cl-deposits.daemon:run-cli cli "getblockcount"))))))
+        (check-equal "run-cli's fallback answers while it is stuck" r '(:value "4242"))))
+    (let ((r (within 12 (lambda () (u:launch-program-guarded '("true") :deadline 2)))))
+      (check "a launch, which must go through that lock, says so at its deadline: it does not wait for good"
+             (and (consp r) (eq (first r) :signalled) (typep (second r) 'u:program-unanswered))))
+    (check "(the mimic is still stuck: nothing here released it)" (sb-thread:thread-alive-p stuck))))
