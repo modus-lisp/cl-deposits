@@ -814,6 +814,8 @@
   rec)
 
 (declaim (inline %hash-key))
+;; The wallet's custody reading (custody-read.lisp, loaded after this file) defines these; called here as functions.
+(declaim (notinline sent-u cr-ledger cr-rows cr-newest cv-now))
 (defun %hash-key (hash)
   "A chain hash's first 7 bytes, as a fixnum."
   (let ((k 0)) (dotimes (i 7 k) (setf k (logior (ash k 8) (aref hash i))))))

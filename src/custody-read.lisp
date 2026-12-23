@@ -282,7 +282,6 @@
 (defparameter *custody-page* 1000 "Events asked for at a time.")
 (defparameter *custody-senders* 5 "How many of the keys that send an operator's updates are asked for its newest.")
 
-(defun unix-now () (- (get-universal-time) 2208988800))
 
 (define-condition relays-unread (error) ((why :initarg :why)) (:report (lambda (c s) (write-string (slot-value c 'why) s))))
 (define-condition relays-flooded (relays-unread) ((got :initarg :got :initform '())))
