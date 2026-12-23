@@ -163,7 +163,11 @@
         ;;  error was swallowed here, and this look found nothing, ever: 10 s after a copy was taken the next was a
         ;;  "first" again.  A record that does not parse is said aloud, and counts as a copy held: never as none.)
         (let ((e (handler-case (multiple-value-bind (buf start end) (beacon::read-event-json store serial)
-                                 (beacon:parse-event-json (subseq buf start end)))
+                                 (when (beacon::serial-deleted-p (beacon::index-columns (beacon::store-index store)) serial)
+                                   (format *error-output* "~&~a relay: COPY RULE: the store gave a deleted event at ~a/~a; not counted~%" (utc-stamp) d n)
+                                   (finish-output *error-output*)
+                                   (setf buf nil))
+                                 (and buf (beacon:parse-event-json (subseq buf start end))))
                    (error (c)
                      (format *error-output* "~&~a relay: COPY RULE: stored event ~a at ~a/~a was not read (~a)~%" (utc-stamp) serial d n (type-of c))
                      (finish-output *error-output*)
