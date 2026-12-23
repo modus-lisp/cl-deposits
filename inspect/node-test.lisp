@@ -3732,7 +3732,18 @@
       (check-equal "it answers" (and (fr:rotation-answer (list a3) anchor txid sres ti) t) (gethash "answer3_answers" se))
       (check-equal "with 2" (fr:tier-cosignatures a2 smembers) (gethash "answer2_member_cosignatures" se))
       (check-equal "one cosignature below the recorded threshold, it answers nothing"
-                   (and (fr:rotation-answer (list a2) anchor txid sres ti) t) (gethash "answer2_answers" se)))
+                   (and (fr:rotation-answer (list a2) anchor txid sres ti) t) (gethash "answer2_answers" se))
+      ;; The operator adds the flipped twin of one member's cosignature to that answer and signs it again: three
+      ;; entries, two parties.  Counted by the whole key, the one signature answered a spend challenge the tier
+      ;; floor refuses (review 2026-12-23; fixed: one per x).
+      (let* ((a2x (up:decode-update (up:encode-update a2)))
+             (c (first (up:update-cosignatures a2x))) (twin (up::copy-cosignature c)))
+        (setf (up:cosig-pubkey twin) (let ((k (copy-seq (up:cosig-pubkey c)))) (setf (aref k 0) (logxor 1 (aref k 0))) k)
+              (up:update-cosignatures a2x) (cons twin (up:update-cosignatures a2x)))
+        (up:sign-operator a2x (tk 9001))
+        (check "the operator's answer with a cosignature's twin carries a valid operator signature" (up:verify-operator-signature a2x))
+        (check-equal "and still counts 2 member cosignatures" (fr:tier-cosignatures a2x smembers) 2)
+        (check-equal "so it answers nothing" (and (fr:rotation-answer (list a2x) anchor txid sres ti) t) nil)))
     (check "the rule is strict-lottery-v8's alone"
            (and (lg:ruleset-rule-p "strict-lottery-v8" :recorded-threshold-answer)
                 (not (lg:ruleset-rule-p "grounded-arms-v7" :recorded-threshold-answer))))))
