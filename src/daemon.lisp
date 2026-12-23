@@ -286,9 +286,10 @@
            ;; Broadcast here, not through the node's fire-and-forget broadcast-fn: a rejected
            ;; theft (non-final, bad witness) must fail the command, not report a txid.
            (multiple-value-bind (out err code)
-               (uiop:run-program (append (uiop:split-string (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") :separator " ")
-                                         (list "sendrawtransaction" (bytes->hex (cl-consensus.tx:serialize-tx tx))))
-                                 :output :string :error-output :string :ignore-error-status t)
+               ;; (a bitcoin-cli that does not answer signals: the command fails, it does not report a txid)
+               (run-program-guarded (append (uiop:split-string (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") :separator " ")
+                                              (list "sendrawtransaction" (bytes->hex (cl-consensus.tx:serialize-tx tx))))
+                                      :output :string :error-output :string :ignore-error-status t)
              (declare (ignore out))
              (unless (zerop code) (error "sendrawtransaction rejected the theft: ~a" (substitute #\Space #\Newline (string-trim '(#\Newline #\Space) err)))))
            (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :sigs n :warning "unauthorised vault spend broadcast")))
@@ -519,11 +520,15 @@
                        (string-trim '(#\Newline #\Space) (subseq text start end)))))))))))
 
 (defun run-cli (cli &rest args)
+  "Bitcoind's answer to ARGS as text, \"\" when it failed.  A bitcoin-cli that does not answer in time
+   (*PROGRAM-DEADLINE*) is no failure of bitcoind's and no empty answer: ND::CHAIN-UNREAD is signalled."
   (let ((e (rpc-endpoint-of cli)))
     (or (and e (handler-case (rpc-call-text e (first args) (rest args))
                  (error () nil)))
         (string-trim '(#\Newline #\Space)
-                     (uiop:run-program (append (uiop:split-string cli :separator " ") args) :output :string :ignore-error-status t)))))
+                     (handler-case (run-program-guarded (append (uiop:split-string cli :separator " ") args)
+                                                          :output :string :ignore-error-status t)
+                       (program-unanswered (c) (nd::chain-unread "~a: ~a" (first args) c)))))))
 
 (defun run-cli-detailed (cli &rest args)
   "RUN-CLI, and as a second value bitcoind's error text when the call failed (an RPC error's
@@ -534,8 +539,10 @@
                                             (error () nil)))
       (if out
           (values out err)
-          (multiple-value-bind (o er) (uiop:run-program (append (uiop:split-string cli :separator " ") args)
-                                                        :output :string :error-output :string :ignore-error-status t)
+          (multiple-value-bind (o er) (handler-case (run-program-guarded (append (uiop:split-string cli :separator " ") args)
+                                                                           :output :string :error-output :string :ignore-error-status t)
+                                        ;; as an error of bitcoind's that is no "no such thing": its callers do not read it as one
+                                        (program-unanswered (c) (values "" (princ-to-string c))))
             (let ((er (string-trim '(#\Newline #\Space) (or er ""))))
               (values (string-trim '(#\Newline #\Space) o) (and (plusp (length er)) er))))))))
 
@@ -648,8 +655,9 @@
   "sendrawtransaction; signals with bitcoind's reason when it refuses (callers log it)."
   (lambda (bytes)
     (multiple-value-bind (out err code)
-        (uiop:run-program (append (uiop:split-string cli :separator " ") (list "sendrawtransaction" (bytes->hex bytes)))
-                          :output :string :error-output :string :ignore-error-status t)
+        ;; (a bitcoin-cli that does not answer signals PROGRAM-UNANSWERED: whether it was sent is not known)
+        (run-program-guarded (append (uiop:split-string cli :separator " ") (list "sendrawtransaction" (bytes->hex bytes)))
+                               :output :string :error-output :string :ignore-error-status t)
       (unless (or (zerop code) (search "already" err))   ; known/in the chain: nothing to do
         (error "sendrawtransaction refused: ~a" (string-trim '(#\Newline #\Space) err)))
       (string-trim '(#\Newline #\Space) out))))

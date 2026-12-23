@@ -4,7 +4,8 @@
   (:use #:cl)
   (:export #:octets #:cat #:hex->bytes #:bytes->hex #:sha256 #:tagged-hash
            #:be->int #:le->int #:int->be #:int->le #:bytes< #:zero-bytes-p
-           #:ascii->bytes #:bytes->ascii #:base64-decode #:base64-encode #:txid-bytes #:txid-hex))
+           #:ascii->bytes #:bytes->ascii #:base64-decode #:base64-encode #:txid-bytes #:txid-hex
+           #:run-program-guarded #:launch-program-guarded #:program-unanswered #:*program-deadline*))
 (in-package #:cl-deposits.util)
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
@@ -129,3 +130,65 @@
 ;;; mainnet transaction.
 (defun txid-bytes (display-hex) (reverse (hex->bytes display-hex)))
 (defun txid-hex (bytes) (bytes->hex (reverse bytes)))
+
+;;; ---- programs we run, with a deadline -------------------------------------------------------
+;;;
+;;; SB-EXT:RUN-PROGRAM can stay in its start for good: the thread sleeps in read(2) on the pipe by which the
+;;; child reports that it could not exec, the child has exec'ed and runs, and nothing visible holds the
+;;; pipe's other end (seen four times of four in a gate, SBCL 2.6.8 and 2.2.9, kernel 6.14; not explained;
+;;; docs/ADVERSARIAL.md).  RUN-PROGRAM is serialised, so every later call from any thread then waits behind
+;;; it.  A node falls to bitcoin-cli when its RPC endpoint fails, from many threads: one such call would end
+;;; all its reading of the chain, silently.  And a bitcoin-cli that never exits did the same to its caller.
+;;; So every program is run through here: a deadline covers its start and its run, and when it passes the
+;;; child is killed and PROGRAM-UNANSWERED signalled.  Never an empty answer: the caller has not been told
+;;; "nothing", it has not been told.
+
+(define-condition program-unanswered (error)
+  ((command :initarg :command :reader program-unanswered-command)
+   (seconds :initarg :seconds :reader program-unanswered-seconds))
+  (:report (lambda (c s) (format s "~a did not answer within ~a s (stopped; nothing is known of what it would have said)"
+                                 (first (program-unanswered-command c)) (program-unanswered-seconds c)))))
+
+(defparameter *program-deadline* 120
+  "Seconds a program run through RUN-PROGRAM-GUARDED may take, start to finish.  bitcoin-cli's own
+   -rpcclienttimeout is 900; a getblock at verbosity 2 or a scantxoutset on signet answers in seconds.")
+(defparameter *program-start-deadline* 30 "Seconds LAUNCH-PROGRAM-GUARDED's start may take.")
+
+(defvar *program-count* (list 0))
+(defun program-mark ()
+  "A name no other run has: it goes into the child's environment, and so marks it and whatever it starts."
+  (format nil "CLD_RUN=~a-~a-~36r" (sb-posix:getpid) (sb-ext:atomic-incf (car *program-count*)) (random (expt 36 8) (sb-ext:seed-random-state t))))
+
+(defun stop-marked (mark)
+  "Kill every process whose environment carries MARK (ours: only our own are readable).  => how many."
+  (let ((n 0) (mark (map '(vector (unsigned-byte 8)) #'char-code mark)))
+    (dolist (dir (directory "/proc/*/") n)
+      (let ((pid (ignore-errors (parse-integer (car (last (pathname-directory dir)))))))
+        (when (and pid (/= pid (sb-posix:getpid)))
+          (ignore-errors
+           (with-open-file (in (format nil "/proc/~a/environ" pid) :element-type '(unsigned-byte 8))
+             (let* ((buf (make-array 65536 :element-type '(unsigned-byte 8))) (end (read-sequence buf in)))
+               (when (search mark buf :end2 end)
+                 (sb-posix:kill pid 9) (incf n))))))))))
+
+(defun call-guarded (command seconds run)
+  (let ((mark (program-mark)))
+    ;; The child is stopped where the deadline is signalled, before anything unwinds: UIOP:RUN-PROGRAM waits
+    ;; for its child on the way out, and waited for good for one still running.
+    (handler-case (handler-bind ((sb-ext:timeout (lambda (c) (declare (ignore c)) (ignore-errors (stop-marked mark)))))
+                    (sb-ext:with-timeout seconds (funcall run (list* "env" mark command))))
+      (sb-ext:timeout ()
+        (ignore-errors (stop-marked mark))
+        (error 'program-unanswered :command command :seconds seconds)))))
+
+(defun remove-key (key plist) (loop for (k v) on plist by #'cddr unless (eq k key) append (list k v)))
+
+(defun run-program-guarded (command &rest keys &key (deadline *program-deadline*) &allow-other-keys)
+  "UIOP:RUN-PROGRAM of COMMAND (a list of strings) with KEYS, to be over within DEADLINE seconds: else the
+   child is killed and PROGRAM-UNANSWERED signalled."
+  (call-guarded command deadline (lambda (c) (apply #'uiop:run-program c (remove-key :deadline keys)))))
+
+(defun launch-program-guarded (command &rest keys &key (deadline *program-start-deadline*) &allow-other-keys)
+  "UIOP:LAUNCH-PROGRAM of COMMAND with KEYS; the start, not the run, is to be over within DEADLINE seconds."
+  (call-guarded command deadline (lambda (c) (apply #'uiop:launch-program c (remove-key :deadline keys)))))
+
