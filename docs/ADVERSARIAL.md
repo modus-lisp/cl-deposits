@@ -1337,6 +1337,45 @@ malformed test proofs. So (b) changes no recorded verdict among them. Proofs car
 TLV, never published as an event, were not read. *For v10:* (f), or (e) if a counter on the wire is wanted; (d) and (e) protect
 honest members no better than (b) does. Nothing is built.
 
+*(b) against (f) for this release (2026-12-22, after the reviewer read the (b) branch).* *What (b) gives colluders:*
+with no cosigner convicted by any equivocation, an operator and a colluding majority that cosigned the honest
+update at a sequence can cosign a second one there, a branch that drops a victim's credits. DEP-03 "Two branches
+its quorum cosigned" has builders take the higher entry and owe nothing that is only on the other branch, and
+every colluder stays a participant and a voter and can win custody owing the victim nothing. That reopens, for an
+equivocation, what `strict-lottery-v8` closed: a guilty majority confiscating into a lottery of its own. Its cost is
+more than one member's draw.
+*(f) against the reviewer's objections.* (1) The same message at two heights can mean different things. Where the
+height enters the fold it is either a check (a TransferFail before its timeout, the cosign tier by quorum_expiry, an
+`after()` descriptor), and an update that fails it at its own height is non-conforming and convicts its signers by
+its own proof whatever (f) says, or bookkeeping that moves no balance (a DepositOpen's `opened_at_block`, a
+MigrationCredit's fee date). No balance reads the header height: commitments are on deposit operations only; a
+FeeCollect carries its own height in the operation; expired exits are released only in a QuorumBegin, which carries
+no commitment; a Batch holds only DepositOpen and invoice operations. So the two branches hold the same deposits at
+that sequence, and to differ later they must differ in a later message. With a threshold above half the quorum, any
+two branches that each carry it share a cosigner at the first sequence where their messages differ, and (f)
+convicts it there. The pair gives a colluding quorum nothing one update would not. (2) An honest re-stage whose
+commitments moved: by the reading above none moves, in either program (cl and deposits-rust both re-fill the same
+operation at the new height). Re-stages are frequent (in the logs: 24,313 by deposits-rust on signet, 828 on
+regtest, 2 by cl), but a dead draft is never published, so the record cannot show its message. Should one change,
+the member policy below refuses it (liveness), never cosigns it twice. Filling the commitments at the first draft's
+height would change nothing where nothing moves, and where something moved, members recomputing at the new height
+would refuse it.
+*(f)'s own cost: the member policy it needs.* Without it (f) leaves 57 open wherever the operator drops a draft and
+asks for another operation at that sequence: the members cosign two messages and are convicted. With it, a member
+that cosigned a draft its operator then dropped refuses any other update at that sequence, and with fewer than the
+threshold left the sequence stalls until the operator re-stages that draft (deposits-signer already behaves so).
+In the logs, 4,898 deposits-rust rounds on signet and 820 on regtest timed out with some but not all cosignatures;
+deposits-rust returns that failure to its caller, and the next operation may take the sequence, so some of these
+would have stalled; the logs do not say which. With it the operator must re-stage a partly cosigned draft until it
+commits, never drop it (both programs; not built).
+*Recommendation:* (f) in this release, with the member policy and the operator rule; (b) only if a stalled sequence
+is judged worse than a colluding majority cosigning two branches unconvicted. Built beside each other, each landing
+only on the user's ruling: (b) on `equivocation-accused` (cl 1666f7e, deposits-rust 410d6d2, spec d8bcb2b), (f) on
+`equivocation-same-message` (cl dbfd37c, deposits-rust 8f7e6cd, spec 6bbcb42). The operator rule is not built.
+deposits-signer under either: it signs a sequence again only for a re-stage of the draft it cosigned there, the
+re-stage digest computed by the signer from the cosign_data it signs (never the daemon's claim), and it fsyncs its
+policy's directory.
+
 **Decision 58 (for the user): a dispute that cannot confiscate leaves the vault to its operator after five days.**
 *Run on merge9 (cl 85a3b7e, 2026-12-22), through decision 57's equivocation:* every member disputes, the dispute's
 grounds accuse every armer, the cut is empty (DEP-03: "nobody is eligible and the window reopens"), and it stays
