@@ -1511,3 +1511,32 @@ winner does the same (RUN 4b; corrected 2026-12-23, an earlier line here said it
 quorum (every seat the attacker's) is not reached by the unmodified Rust winner: it fills only the seats its
 former members leave short of three.  A Rust winner whose consent collection is replaced, as cl's RUN 5, is not
 built (it needs a hook in acquire_rotation.rs).
+
+### Seat consent as node behaviour (2026-12-23; lands with decision 62)
+
+*Proved:* both programs' winners took a staged seat's `membership_until` as its consent. cl's
+`live-consents` did this as Rust's `live_consents` / `without_consent` did. So a stranger with collateral,
+staged on the winner's chain with a zero consent and never asked, was seated: RUN 4b (cl) and
+`run_a_winner_that_staged_its_own_keys` (Rust). Neither program's cosigner checked the seated parties.
+*Fixed, in both, as node behaviour (SHOULD, DEP-05 §Joining and DEP-06 §Phase 4 "Whom it seats"):*
+- A winner counts as consent only a stage whose consent signature verifies. This is the answer it took,
+  kept on the chain with its `QuorumAddMember`, so a consent from an earlier pass still counts and is not
+  asked again (cl `seat-consented-p` / `stage-consented-p`; Rust `deposits_core::seat_consent::seat_consented`,
+  `acquisition_checks::stage_consented`).
+- Asked to cosign a custodian's first `QuorumBegin`, a member refuses, before reading the vault, unless each
+  seated party meets one of two conditions:
+  - it is of the quorum at the fork point: the `QuorumBegin` in force below the acquire, compared by x-only key;
+  - its latest stage since the acquire carries a consent and a member-response that verify for this operator
+    and this ledger.
+  (cl `acquisition-seat-refusal` / `acquired-begin-seat-refusal` in `check-reserves-outpoint`; Rust
+  `acquisition_seat_refusal` / `acquired_begin_seat_refusal` in `check_new_vault`.)
+*Tests* (each fails without its fix, checked by stubbing the consent check to true):
+- cl `inspect/seat-consent-node-test.lisp`, 8 checks: no unconsented seat; an honest rotation over several
+  passes still seats three; the member's refusal.
+- Rust `run_a_winner_that_staged_its_own_keys`, now an assertion test.
+- The shared vector `seat_consent_check.json` (11 consent cases, 6 refusal cases), byte-identical in cl, Rust
+  and the spec, with `deposits-core/tests/seat_consent_check.rs`.
+*Still open:*
+- This does not stop RUN 5. A winner's own second key (the 03 twin) and keys it holds can each sign a valid
+  consent and member-response, and the vector records the twin as consented. That is decisions 60 and 62.
+- Nothing here changes validity. A reader still accepts such a `QuorumBegin`.
