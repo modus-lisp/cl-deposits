@@ -2,7 +2,7 @@
 
 (defpackage #:cl-deposits.util
   (:use #:cl)
-  (:export #:octets #:cat #:hex->bytes #:bytes->hex #:sha256 #:tagged-hash
+  (:export #:octets #:cat #:hex->bytes #:bytes->hex #:canonical-hex-p #:sha256 #:tagged-hash
            #:be->int #:le->int #:int->be #:int->le #:bytes< #:zero-bytes-p
            #:ascii->bytes #:bytes->ascii #:base64-decode #:base64-encode #:txid-bytes #:txid-hex))
 (in-package #:cl-deposits.util)
@@ -23,6 +23,16 @@
   (let ((out (make-array (floor (length hex) 2) :element-type '(unsigned-byte 8))))
     (dotimes (i (length out) out)
       (setf (aref out i) (parse-integer hex :start (* 2 i) :end (+ 2 (* 2 i)) :radix 16)))))
+
+(defun canonical-hex-p (text bytes)
+  "Whether TEXT is the one spelling of BYTES bytes as hex: a string of twice as many digits, each 0-9 or a-f.
+   What BYTES->HEX writes, and the only hex an id, a key or a hash from outside is kept, keyed or looked up by:
+   HEX->BYTES reads either case (and a sign or a space within a pair, and drops an odd last digit), so a text
+   that is checked by its bytes and then kept as it came is a second name for one thing (review 2026-12-23,
+   docs/ADVERSARIAL.md \"Hex in another case\").  deposits-rust compares such text with its own lower-case
+   encoding, or looks it up in maps keyed by that: the same refusal."
+  (and (stringp text) (= (length text) (* 2 bytes))
+       (every (lambda (c) (or (char<= #\0 c #\9) (char<= #\a c #\f))) text)))
 
 (defun bytes->hex (bytes)
   (with-output-to-string (s)
