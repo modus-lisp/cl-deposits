@@ -2,6 +2,23 @@
 
 Decisions by the protocol's owner, newest first. The DEP text is the rule; this is the record of what was decided and where it lands. A change marked "proposed" in a DEP or in ADVERSARIAL.md that is listed here is confirmed.
 
+## 2026-12-22: decision 57, option (f)
+
+The owner's words: "57: let's skip right to (f) if that's where we want to be."
+
+**Two drafts at one sequence that say the same thing.** An `Equivocation` whose two updates carry the same ledger,
+sequence, `previous_hash` and message (only `block_height` and `block_hash` differ: a draft and its re-stage)
+convicts its accused, the operator, and no cosigner. Two updates that say different things still convict every key
+that signed both. Members keep a cosign memory on disk, written before their signature goes out: at a sequence they
+cosigned they cosign only a re-stage of that draft. Operators re-stage a partly cosigned draft until it commits and
+never drop it for another operation at that sequence.
+
+It replaces, in DEP-03 §"Keys a ground convicts", the `Equivocation` row "its accused, and every key that signed
+both updates (its cosignature verifies on both)" with no exception for a re-stage, and adds the paragraph "Why a
+re-stage convicts no cosigner" with the member and operator rules. Option (b), an `Equivocation` convicts its
+operator alone (branch `equivocation-accused`), does not land; that branch is kept as a record, and its
+deposits-signer commit (the cosign memory) is what (f) is built on. Branch `equivocation-same-message`.
+
 ## 2026-12-16 (sixteen decisions, all as recommended)
 
 **This release (under the current ruleset):**

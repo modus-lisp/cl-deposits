@@ -1798,6 +1798,63 @@
 
 (defvar *crediting-offers* nil "True while this thread is crediting what our offers were paid.")
 
+;;; The operator rule of DEP-03 decision 57 (f): a draft some members cosigned holds its sequence.  They cosign
+;;; nothing else there but its re-stage (COSIGN-MEMORY-REFUSAL), so an operator that let the next operation take
+;;; the sequence would never get it cosigned.  Kept on disk, beside the record, until an update is recorded there.
+
+(defvar *committing-held* nil "True while APPEND-OPERATION re-stages a held draft.")
+
+(defun held-path (node rec)
+  (and (node-data-dir node)
+       (merge-pathnames (format nil "held_~a.txt" (pathname-name (record-file-name rec))) (node-data-dir node))))
+
+(defun held-draft (node rec)
+  "(seq message tier-floor) of REC's held draft, or NIL."
+  (let ((path (held-path node rec)))
+    (when (and path (probe-file path))
+      (with-open-file (in path :external-format :latin-1)
+        (let* ((seq (parse-integer (read-line in)))
+               (message (hex->bytes (read-line in)))
+               (floor (let ((l (read-line in nil)))
+                        (when (and l (plusp (length l)))
+                          (let ((parts (uiop:split-string l :separator " ")))
+                            (cons (mapcar #'hex->bytes (rest parts)) (parse-integer (first parts))))))))
+          (list seq message floor))))))
+
+(defun hold-draft (node rec update tier-floor)
+  (let ((path (held-path node rec)))
+    (when path
+      (ensure-directories-exist path)
+      (with-open-file (out path :direction :output :if-exists :supersede :external-format :latin-1)
+        (format out "~a~%~a~%~@[~a~]~%" (up:update-seq update) (bytes->hex (up:update-message update))
+                (and tier-floor (format nil "~a~{ ~a~}" (cdr tier-floor) (mapcar #'bytes->hex (car tier-floor)))))
+        (when *durable* (fsync-stream out)))
+      (when *durable* (fsync-dir (node-data-dir node)))
+      (log! node "seq ~a of ~a is held for a partly cosigned draft (~a cosignatures), re-staged until it commits"
+            (up:update-seq update) (subseq (record-id-hex rec) 0 8) (length (up:update-cosignatures update))))))
+
+(defun release-held (node rec)
+  (let ((path (held-path node rec)))
+    (when (and path (probe-file path)) (delete-file path) (when *durable* (fsync-dir (node-data-dir node))))))
+
+(defun commit-held-draft (node rec)
+  "Before anything else is staged on REC, re-stage its held draft at our tip and commit it; until it commits,
+   nothing else is."
+  (let ((held (held-draft node rec)))
+    (when held
+      (destructuring-bind (seq message floor) held
+        (if (< seq (1+ (lg:ledger-sequence (record-ledger rec))))
+            (release-held node rec)     ; an update is recorded at its sequence
+            (progn
+              (log! node "seq ~a of ~a is held by a partly cosigned draft: re-staging it at ~a before anything else"
+                    seq (subseq (record-id-hex rec) 0 8) (height node))
+              (handler-case (let ((*committing-held* t))
+                              (append-operation node rec (op:decode-operation message) :tier-floor floor))
+                (error (e)
+                  (fail "seq ~a is held by a partly cosigned draft until it commits (members that cosigned it cosign nothing else there): ~a"
+                        seq e)))
+              (release-held node rec)))))))
+
 (defun append-operation (node rec op &key (height nil height-p) op-fn tier-floor staged-floor)
   "The operator's one entry point: chain OP onto REC's ledger with whatever
    cosignatures DEP-05 requires at HEIGHT.  With OP-FN, OP is (funcall OP-FN tip-chain-hash),
@@ -1810,6 +1867,7 @@
    HEIGHT defaults to our tip read under the append lock; a defaulted draft whose height falls out
    of the cosigners' window before its cosignatures are in is re-stamped (DRAFT-STALE-P)."
   (unless (record-owned-p rec) (fail "not our ledger"))
+  (unless *committing-held* (commit-held-draft node rec))
   (credit-before-signing node rec)      ; before the append lock: each credit takes it
   ;; Serialised per ledger, cosign round included: the control socket (a
   ;; rotation's QuorumAddMember) and the worker (a wallet's transfer) both
@@ -1894,7 +1952,12 @@
             (when (> required (count-if-not (lambda (m) (member (lg:member-pubkey m) disputing :test #'equalp)) signers))
               (fail "ledger disputed: ~a of ~a members forked it; ~a cosignatures are out of reach (custody follows the dispute)"
                     (length disputing) (length signers) required)))
-          (when (eq (solicit-cosignatures node rec update signers required :stale-p (and may-restamp #'stale-p)) :stale)
+          (when (eq (handler-bind ((node-error (lambda (e) (declare (ignore e))
+                                                 ;; some members cosigned it: they cosign nothing else here
+                                                 (when (and (up:update-cosignatures update) (not *forging*))
+                                                   (hold-draft node rec update tier-floor)))))
+                      (solicit-cosignatures node rec update signers required :stale-p (and may-restamp #'stale-p)))
+                    :stale)
             (restamp update)))
         (when (and staged-floor signers (null tier-floor))
           (setf tier-floor (cons (mapcar (lambda (m) (up:x-only (lg:member-pubkey m))) signers)

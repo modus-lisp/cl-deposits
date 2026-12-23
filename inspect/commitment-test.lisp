@@ -168,3 +168,67 @@
     (check-equal "balance_commitments: steps, filled, judges" (list steps filled judges) (list 27 25 29))
     (check-equal "a deposit opened without transfer_fees keeps the default fixed 2 msat on a TransferFail"
                  (lg:deposit-balance (lg:find-deposit l (commitment-did "pk(commit-d)"))) 199998)))
+
+(with-gate ("DEP-03 decision 57 (f): the vector's steps folded at another height differ only where named")
+  ;; A re-stage folds the same message at a later header height.  Each step's declared operation is
+  ;; folded on the ledger before it at its own height and at the other heights a re-stage pair could
+  ;; carry (from the update before it up, either side of every edge the ledger holds), and the
+  ;; operator's refill of its commitments there is compared with its refill at its own.  Mirrors
+  ;; deposits-rust's height_refold_vector.rs; inspect/height-refold.lisp does it over recorded ledgers.
+  (let ((l (lg:make-ledger)) (seq 0) (prev 0) (seen '()))
+    (with-open-file (in (vector-path "balance_commitments.txt"))
+      (loop for line = (read-line in nil) while line
+            for w = (uiop:split-string line :separator " ")
+            when (string= (first w) "step")
+              do (let* ((h (parse-integer (second w)))
+                        (first-op (op:decode-operation (u:hex->bytes (third w))))
+                        (declared (op:decode-operation (u:hex->bytes (fourth w))))
+                        (k (symbol-name (op:operation-type declared))))
+;; the fold alone, as deposits-rust's LedgerState::apply: the declared commitments are judged
+                   ;; apart (conformance), or a draft at 159 would be refused for the commitment its re-stage declares
+                   (flet ((fold (p) (handler-case (let ((c (lg:copy-ledger l)) (lg::*check-balance-commitments* nil))
+                                                    (commitment-apply-at c declared p seq) c)
+                                      (lg:ledger-error () nil)))
+                          (refill (p) (u:bytes->hex (op:encode-operation (lg:fill-balance-commitments l first-op p seq))))
+                          (note (s) (pushnew s seen :test #'string=))
+                          (pairs (x) (let ((out '()))
+                                       (maphash (lambda (id d) (push (list id (lg:deposit-balance d) (lg:deposit-locked-balance d)) out))
+                                                (lg::ledger-deposits x))
+                                       (sort out #'string< :key (lambda (e) (u:bytes->hex (first e)))))))
+                     (let ((here (fold h))
+                           (edges (list prev (1+ h) (+ h 6) (+ h 144))))
+                       (maphash (lambda (k v) (declare (ignore k)) (when (getf v :timeout-height) (push (getf v :timeout-height) edges)))
+                                (lg::ledger-pending-transfers l))
+                       (maphash (lambda (k v) (declare (ignore k)) (when (getf v :timeout-height) (push (getf v :timeout-height) edges)))
+                                (lg::ledger-open-invoice-locks l))
+                       (maphash (lambda (k v) (declare (ignore k)) (when (getf v :expires-at) (push (getf v :expires-at) edges)))
+                                (lg::ledger-pending-exits l))
+                       (dolist (p (remove-duplicates (loop for e in edges append (list (max 0 (1- e)) e (1+ e)))))
+                         (when (and (plusp p) (>= p prev) (/= p h))
+                           (let ((s (fold p)))
+                             (if (null s)
+                                 (note (format nil "~a refused" k))
+                                 (progn
+                                   (loop for (name get) in (list (list "pending-exits" #'lg::ledger-pending-exits)
+                                                                 (list "pending-transfers" #'lg::ledger-pending-transfers)
+                                                                 (list "open-invoice-locks" #'lg::ledger-open-invoice-locks)
+                                                                 (list "pending-withdrawals" #'lg::ledger-pending-withdrawals)
+                                                                 (list "fees-accumulated" #'lg::ledger-fees-accumulated))
+                                         unless (equalp (funcall get s) (funcall get here))
+                                           do (note (format nil "~a ~a" k name)))
+                                   (unless (equalp (pairs s) (pairs here)) (note (format nil "~a deposit balance or locked" k)))
+                                   (unless (string= (refill p) (refill h)) (note (format nil "~a remessaged" k)))))))))
+                     (setf l (fold h) prev h)
+                     (incf seq)))))
+    (check-equal "the differences a later height makes"
+                 (sort seen #'string<)
+                 (sort (list ;; the request's own height is recorded with it (DEP-20 §3: which cut-off settles it)
+                             "EXIT-REQUEST pending-exits"
+                             ;; a draft at 159 and its re-stage at 160 straddle the exit's expiry: the lock is
+                             ;; released before the re-stage's operation, so the locked balance and the
+                             ;; declared commitment differ -- the re-stage is another message
+                             "INVOICE-CREDIT deposit balance or locked" "INVOICE-CREDIT pending-exits"
+                             "INVOICE-CREDIT remessaged"
+                             ;; dated below its lock's timeout
+                             "TRANSFER-FAIL refused")
+                       #'string<))))

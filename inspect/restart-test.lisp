@@ -299,6 +299,56 @@
                                              (length (funcall in-archive)) 2))
                               (nd:stop-node l2)))))))))))))))))
 
+;; DEP-03 decision 57 (f), the operator rule: a draft some members cosigned holds its sequence until it commits.
+(with-gate ("restart: a partly cosigned draft holds its sequence until it commits; its cosigner refuses another message there")
+  ;; Two of three members are down for the first round: one cosignature of the two needed, and the round ends.
+  ;; The operator restarts; the next operation first re-stages and commits the held draft at its sequence, then
+  ;; takes the next.  Without the rule the next operation took the sequence, and the member that cosigned the
+  ;; dropped draft (which cosigns nothing else there, COSIGN-MEMORY-REFUSAL) refused it.
+  (let* ((bus (bus:make-mock-bus)) (*height* 7000) (hf (lambda () *height*))
+         (pa 21212121212121212121) (pb 22222222222222222223) (pc 23232323232323232323) (pd 24242424242424242424)
+         (a (boot pa bus hf)) (b (boot pb bus hf)) (c (boot pc bus hf)) (d (boot pd bus hf))
+         (la (nd:open-ledger a :reserves-id "genesis:held" :reserves 15600000 :collateral 23400000))
+         (id (nd:record-id-hex la)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d8")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (let* ((w1 (nd:make-wallet :priv (tk 25252525252525252525) :bus bus))
+           (d1 (nd:wallet-open-deposit w1 id))
+           (seq (1+ (lg:ledger-sequence (nd:record-ledger la)))))
+      (nd:stop-node c) (nd:stop-node d)
+      (let ((r (let ((nd:*cosign-response-seconds* 2))
+                 (handler-case (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "c0ffee8")))
+                   (error (e) (format nil "~a" e))))))
+        (check "one cosignature of two: nothing is recorded" (stringp r) r)
+        (check "the sequence is held, on disk" (nd::held-draft a la)))
+      ;; a restart of the operator; the members come back
+      (nd:stop-node a)
+      (setf a (boot pa bus hf) c (boot pc bus hf) d (boot pd bus hf) la (nd:find-record a id))
+      (check "the hold survives the restart" (nd::held-draft a la))
+      (incf *height* 3)
+      (let* ((held-message (second (nd::held-draft a la)))
+             (at (lambda (s) (nd::record-update-at la s)))
+             (rb (nd:find-record b id))
+             (first-round (handler-case (progn (nd::commit-held-draft a la) t) (error (e) (format nil "~a" e)))))
+        ;; what the next operation does first (APPEND-OPERATION), on its own here, so that the member's
+        ;; memory can be asked before it cosigns the next sequence
+        (check "the held draft is re-staged and committed" (eq first-round t) first-round)
+        (check-equal "the held draft's message is recorded at its sequence"
+                     (and (funcall at seq) (up:update-message (funcall at seq))) held-message)
+        (check "dated at our tip, not the first round's" (and (funcall at seq) (= (up:update-block-height (funcall at seq)) *height*)))
+        (check "released once it committed" (null (nd::held-draft a la)))
+        ;; the member that cosigned the first round: only the re-stage at that sequence
+        (let ((twin (up::copy-signed-update (funcall at seq))))
+          (setf (up:update-message twin) (up:update-message (nd::new-update a la (list :type :dispute-yield))))
+          (check "its cosigner refuses another message at that sequence"
+                 (search "another update" (or (nd::cosign-memory-refusal b rb seq (nd::restage-digest twin)) "")))
+          (check "and allows the re-stage" (null (nd::cosign-memory-refusal b rb seq (nd::restage-digest (funcall at seq))))))
+        (let ((r (handler-case (nd:credit-onchain a la d1 200000 :txid (u:sha256 (hx "c0ffee9")))
+                   (error (e) (format nil "~a" e)))))
+          (check "then ours, at the next" (and r (not (stringp r)) (funcall at (1+ seq))) r))))
+    (mapc #'nd:stop-node (list a b c d))))
+
 ;; A draft dated outside the cosigners' window is re-stamped, never resent; and never once signed.
 (with-gate ("restart: a cosign draft that falls behind the window is re-stamped on retry (write-ahead holds)")
   ;; Regtest 1121-101522: an operator on a loaded box drafted seq 5 of fbe37fad at 35890; by its
