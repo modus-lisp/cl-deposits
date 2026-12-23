@@ -13631,7 +13631,10 @@
           (loop for u being the hash-values of mine do (push u out)))))
     (let ((signers (mapcar #'string-downcase members)) (resent (cons "t" (list (w:resent-label 54) (w:resent-label 57)))))
       (dolist (f (remove-duplicates (mapcar #'string-downcase fillers) :test #'string=))
-        (progn
+        ;; Its copies hold others' acts, never its own (the label follows the signer): asked of nobody but
+        ;; itself, what it heaps under its own key would hold the verdict on itself off, and that is at its own
+        ;; loss (ruling 2026-12-22; run 2026-12-23, member_fill_read.json)
+        (unless (every (lambda (m) (string= m f)) signers)
           (flet ((filled (e)
                    (let ((u (ignore-errors (w:event->update e))))
                      (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex)

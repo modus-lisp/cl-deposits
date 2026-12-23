@@ -18,6 +18,18 @@
     (let* ((first-qb (nd::record-latest (base win w) :quorum-begin)) (qb (rotate-again w win)) (ms (members-of w win)) (second-winner nil))
       (check-equal "the second rotation spent the first vault" (gethash (okey (first (vault-of first-qb)) 0) (w-spent w)) (first (vault-of qb)))
       (check "every node follows" (followers-agree-p w))
+      ;; the watch stack, 2026-12-23: deposits-rust read one QuorumBegin per sequence from a log that held the
+      ;; deposed operator's beside the custodian's, and watched the wrong vault.  Here the deposed operator's
+      ;; later updates are set aside at PROMOTE-FORK, and every QuorumBegin of the chain that is left is watched.
+      (dolist (m ms)
+        (let ((targets (remove-if-not (lambda (x) (string= (nd:record-id-hex (first x)) id)) (nd::vault-watch-targets m))))
+          (check "a member watches the custodian's vaults, the first and the second"
+                 (and (member (first (vault-of first-qb)) targets :key #'third :test #'equalp)
+                      (member (first (vault-of qb)) targets :key #'third :test #'equalp) t))
+          (check-equal "by the chain's QuorumBegins, each signed by who held it there"
+                       (sort (remove-duplicates (mapcar #'second targets)) #'<)
+                       (sort (mapcar #'up:update-seq (nd::record-updates-of (base m w) :quorum-begin)) #'<))
+          (check "no fork of it is left to hold one unwatched" (null (winner-fork w m)))))
       (dolist (m ms)
         (check-equal "a member's vault to dispute: the second, under the custodian's key"
                      (multiple-value-bind (r txid vout sats operator) (nd::disputed-reserves m (base m w))

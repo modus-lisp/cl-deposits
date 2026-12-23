@@ -19,7 +19,8 @@
   ((events :initform '() :accessor gr-events) (reads :initform 0 :accessor gr-reads)
    (cut-after :initform nil :accessor gr-cut-after)    ; of its reads, those after this many are cut short
    (refuses :initform nil :accessor gr-refuses)
-   (loses :initform nil :accessor gr-loses)))          ; says it took an update, and did not keep it
+   (loses :initform nil :accessor gr-loses)            ; says it took an update, and did not keep it
+   (heaped :initform '() :accessor gr-heaped)))        ; sequences no read by name gives, unless we sent ours
 
 (defun gap-content (u) (u:base64-encode (up:encode-update u)))
 (defun gap-store (relay updates &optional ours)
@@ -269,3 +270,61 @@
                                                   (length (funcall copies)))
                          2)))))
     (mapc #'nd:stop-node (cons judge ms))))
+
+;;; A heap made over a dispute act's copy after every filler found it there (the watch stack, 2026-12-23).
+(with-gate ("gaps: a heap made after every filler has settled an act is noticed, and the act sent again")
+  (let* ((us (gap-chain 700)) (r (gap-relay-with us)) (known (nd::make-checked)) (v (coerce us 'vector))
+         (wait (+ nd::*member-fill-wait* (* 2 nd::*member-fill-step*))) (act (list (elt v 650))))
+    (flet ((pass (now &key (acts (lambda () act)) (wait wait) (parties '("aa")))
+             (nd::check-relay r r "0011223344556677" (lambda (a b) (and (< b (length v)) (coerce (subseq v a (1+ b)) 'list)))
+                              (1- (length v)) now known "us" (lambda (u) (gap-store r (list u) t) t)
+                              :wait wait :parties parties :acts acts)))
+      ;; (nobody's operation decodes here: whether a read by name gives the act is the relay's own word: ours if
+      ;;  we sent one, else unless it is heaped over)
+      (sb-int:encapsulate 'nd::judge-reads-there 'gap
+                          (lambda (f bus relay u parties) (declare (ignore f bus parties))
+                            (and (or (find-if (lambda (e) (and (= (first e) (up:update-seq u)) (third e))) (gr-events relay))
+                                     (not (member (up:update-seq u) (gr-heaped relay))))
+                                 t)))
+      (unwind-protect
+           (progn
+             (check-equal "settled: all of it is there, and read" (list (pass *day*) (nd::checked-next known) (nd::checked-owed known)) '(nil 700 nil))
+             (check-equal "asked for again, and read" (pass (+ *day* 300)) '())
+             (push 650 (gr-heaped r))          ; the heap, just after
+             (let ((old nd::*gap-acts-again*))
+               (setf nd::*gap-acts-again* most-positive-fixnum)
+               (check "asked for once only, as until 2026-12-23: never sent again"
+                      (loop for now from (+ *day* 600) below (+ *day* (* 4 3600)) by 300 never (pass now)))
+               (setf nd::*gap-acts-again* old))
+             (let ((sent (loop for now from (+ *day* (* 4 3600)) below (+ *day* (* 8 3600)) by 300
+                               when (equal (pass now) '(:sent (650))) return (- now *day* (* 4 3600) -300))))
+               ;; (the acts were last asked for at *day*+300; the loop starts a recheck period and more after it)
+               (check (format nil "sent again, ~a s after the first pass that could notice" sent) (and sent (<= sent (+ 300 wait 300)))))
+             (check-equal "one copy" (gap-copies r) 1)
+             (check "read again, it is owed no longer, and nothing more goes out"
+                    (and (loop for now from (+ *day* (* 8 3600)) below (+ *day* (* 16 3600)) by 300 never (pass now))
+                         (null (nd::checked-owed known))))
+             (check-equal "what was noted down is read back" (let ((c (nd::make-checked :acts 77))) (nd::checked-acts c)) 77))
+        (sb-int:unencapsulate 'nd::judge-reads-there 'gap)))))
+
+;;; A relay holds a ledger whole, 70 updates of one kind among them: its members send nothing.  (A member took an
+;;; update for missing unless a read by name gave it, a read of 64 by its signer and label: of the 65th of one kind
+;;; on, every one was "missing", and each member in turn sent the ledger again; deposits-rust sent 140 copies of 70
+;;; updates, run 2026-12-23.)
+(with-gate ("gaps: the members send nothing of a ledger the relay holds whole")
+  (let* ((bus (bus:make-mock-bus)) (hf (constantly 1000))
+         (n (nd:make-node :priv (tk 434345) :bus bus :height-fn hf))
+         (rec (nd:open-ledger n :reserves-id "genesis:fill-whole")) (id (nd:record-id-hex rec))
+         (ms (loop for i from 1 to 3 collect (nd:make-node :priv (tk (+ 712000 i)) :bus bus :height-fn hf))))
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:fill-~a" (nd:node-pubkey-hex m))))
+    (dolist (m ms) (nd:add-member n rec (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (dotimes (i 70)
+      (nd:append-operation n rec (list :type :quorum-join :operator-id (nd:node-pubkey n)
+                                       :ledger-id (format nil "~64,'0x" (+ 300 i)) :membership-expires (+ 1100 i))))
+    (nd:stop-node n)
+    (check "the members hold the ledger, all of it"
+           (every (lambda (m) (let ((r (nd:find-record m id))) (and r (= (lg:ledger-sequence (nd:record-ledger r)) (lg:ledger-sequence (nd:record-ledger rec)))))) ms))
+    (let ((nd::*member-fill-wait* 100) (nd::*member-fill-step* 50) (held (length (bus:mock-bus-events bus))))
+      (dolist (now '(10000 10100 10200 10300 10400 12000 14000)) (dolist (m ms) (nd::fill-relay-gaps m :now now)))
+      (check-equal "no copy is sent" (- (length (bus:mock-bus-events bus)) held) 0))
+    (mapc #'nd:stop-node ms)))

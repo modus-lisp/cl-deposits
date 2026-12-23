@@ -42,11 +42,20 @@
 (defparameter *member-fill-step* 600
   "And to each member seated before it: more than a pass apart, so the one before has looked.")
 
-(defstruct (checked (:constructor make-checked (&key (next 0) last owed (first 0))))
+(defparameter *gap-acts-again* 3600
+  "How often a member asks again whether a judge reads the ledger's dispute acts by name.  A copy heaped over
+   after every filler had found it there was looked at by nobody again: its verdict waited for good.  With this,
+   one is found unread at most *GAP-ACTS-AGAIN* and a pass (300 s) after the heap, and the first honest member
+   sends its own *MEMBER-FILL-WAIT* + *MEMBER-FILL-STEP* x its rank and a pass later: 6,000 s + 600 s x rank in
+   all.  Of the chain's newest *GAP-ACTS-MOST* acts.")
+(defparameter *gap-acts-most* 64 "The dispute acts of a chain asked for again: its newest so many.")
+
+(defstruct (checked (:constructor make-checked (&key (next 0) last owed (first 0) (acts 0))))
   next     ; the relay has every update below this one, but for those owed
   last     ; the chain hash (hex) of the update before NEXT: of another chain nothing was checked
   owed     ; (seq times-sent when-to-look-again) ...: missing, or sent and not seen there since
-  first)   ; when the first window was last asked for
+  first    ; when the first window was last asked for
+  acts)    ; when the chain's dispute acts were last asked for by name (a member's pass)
 
 (defun relay-holds (bus relay id-hex seqs &optional author)
   "What RELAY has of the ledger at SEQS: the encodings, as a set, and how many events; NIL when it
@@ -80,17 +89,26 @@
                                       (and lacks (or (< n *gap-relay-cap*) (holds (list u) author))))
                                  collect u)))))))
 
+(defun dispute-act-p (u)
+  "U is a DisputeEnter or a DisputeArmed: what a judge reads by name (DISPUTE-ACTS-ON-RELAYS)."
+  (member (ignore-errors (op:operation-type (op:decode-operation (up:update-message u)))) '(:dispute-enter :dispute-armed)))
+
 (defun judge-reads-there (bus relay u parties)
-  "Whether RELAY gives U to the read a judge makes of who acted: by its signer's name with its own label, or by
-   one of PARTIES' names (x-only hex) labelled re-sent, each read not full (*ANSWERS-PER-MEMBER*).  :CUT when
+  "Whether RELAY gives U to a read by name: by its signer's name with its own label, or by one of PARTIES' names
+   (x-only hex) labelled re-sent, each read not full (*ANSWERS-PER-MEMBER*); a dispute act as a judge of who acted
+   asks, anything else at its sequence.  :CUT when
    none gave it and a read did not finish.  A copy under a key heaped with junk is held there and read by
    nobody (review 2026-12-23: a hostile first filler fills, then heaps its own key over the fill)."
   (let* ((d (op:discriminant (op:operation-type (op:decode-operation (up:update-message u)))))
-         (enc (base64-encode (up:encode-update u))) (tag (cons "d" (list (w:ledger-tag (up:update-ledger-id u))))) (cut nil))
+         (enc (base64-encode (up:encode-update u))) (tag (cons "d" (list (w:ledger-tag (up:update-ledger-id u))))) (cut nil)
+         ;; A dispute act as a judge reads it: by name and label, whatever its sequence.  Anything else as a reader
+         ;; asks for a sequence it lacks: at its own.  (Asked without the sequence, the 65th update of one kind on was
+         ;; never "read", and each member in turn sent the ledger again: run 2026-12-23.)
+         (at (unless (dispute-act-p u) (list (cons "n" (list (princ-to-string (up:update-seq u))))))))
     (flet ((by (author label)
              (multiple-value-bind (events c)
                  (bus:bus-held bus relay (flt:make-filter :kinds (list w:+kind-update+) :authors (list author) :limit *answers-per-member*
-                                                          :tags (list tag (cons "t" (list label)))))
+                                                          :tags (list* tag (cons "t" (list label)) at)))
                (cond (c (setf cut t) nil)
                      ((>= (length events) *answers-per-member*) nil)
                      (t (some (lambda (e) (equal (ev:event-content e) enc)) events))))))
@@ -99,13 +117,14 @@
             (cut :cut)
             (t nil)))))
 
-(defun check-relay (bus relay id-hex chain tip now known author publish &key (wait 0) parties)
+(defun check-relay (bus relay id-hex chain tip now known author publish &key (wait 0) parties acts)
   "Check RELAY for a ledger of ours, whose updates FROM..TO are (CHAIN from to) (NIL: not to be had
    now), through sequence TIP, and send it what it lacks by PUBLISH (update -> T, or NIL and why).
    KNOWN, what earlier passes found, is brought up to date.  What is first found missing is sent WAIT
    seconds later, if it is missing still (0: the operator's, now).  PARTIES (a member's pass): an update there
    only as a copy no judge reads (JUDGE-READS-THERE) is missing still: so a member whose turn comes sends its own
-   when a hostile one before it heaped junk over its copy.
+   when a hostile one before it heaped junk over its copy.  ACTS (a member's pass): a function giving the chain's
+   newest dispute acts, asked for again every *GAP-ACTS-AGAIN*.
    => (:sent seqs :refused n :why why :cut t)"
   (let ((sent '()) (refused 0) (why nil) (cut nil) (to-send '())
         (end (+ (get-internal-real-time) (* *gap-reads-for* internal-time-units-per-second))))
@@ -136,6 +155,13 @@
                 (progn (setf (checked-first known) now)
                        (when (some (lambda (u) (not (assoc (up:update-seq u) owed))) lacks)
                          (setf next 0 last-hash nil))))))
+        ;; A member: the dispute acts found there before, still read by name?  (*GAP-ACTS-AGAIN*)
+        (when (and parties acts (not cut) (plusp next) (>= now (+ (checked-acts known) *gap-acts-again*)))
+          (let ((lacks (lacking (remove-if (lambda (u) (or (>= (up:update-seq u) next) (assoc (up:update-seq u) owed))) (funcall acts)))))
+            (if (eq lacks :cut)
+                (setf cut t)
+                (setf (checked-acts known) now
+                      owed (sort (append owed (mapcar (lambda (u) (list (up:update-seq u) 0 (+ now wait))) lacks)) #'< :key #'first)))))
         ;; Those sent before: there by now?
         (let ((due (loop for (seq nil when) in owed when (>= now when) collect seq into d
                          while (< (length d) *gap-send-most*) finally (return d))))
@@ -192,9 +218,10 @@
          (ignore-errors
           (with-open-file (in path)
             (let ((*read-eval* nil) (*package* (find-package '#:keyword)))
-              (loop for (id url next last owed first) in (read in)
+              (loop for (id url next last owed first acts) in (read in)
                     do (check-type id string) (check-type next (integer 0)) (check-type first (integer 0))
-                    collect (cons (cons id url) (make-checked :next next :last last :first first
+                       (check-type acts (or null (integer 0)))
+                    collect (cons (cons id url) (make-checked :next next :last last :first first :acts (or acts 0)
                                                               :owed (mapcar #'copy-list owed))))))))))
 
 (defun write-relay-checks (node known)
@@ -204,7 +231,7 @@
         (with-open-file (out part :direction :output :if-exists :supersede)
           (with-standard-io-syntax
             (prin1 (loop for ((id . url) . c) in known
-                         collect (list id url (checked-next c) (checked-last c) (checked-owed c) (checked-first c)))
+                         collect (list id url (checked-next c) (checked-last c) (checked-owed c) (checked-first c) (checked-acts c)))
                    out)))
         (sb-posix:rename (namestring part) (namestring path))))))
 
@@ -216,6 +243,13 @@
         for u = (record-update-at rec seq)
         do (unless u (return nil))
         when (authentic-memo-p u) collect u))
+
+(defun chain-acts (rec)
+  "The DisputeEnters and DisputeArmeds of REC's chain, its newest *GAP-ACTS-MOST*, those that are authentic."
+  (let ((acts (sort (remove-if-not #'authentic-memo-p
+                                   (append (copy-list (record-updates-of rec :dispute-enter)) (copy-list (record-updates-of rec :dispute-armed))))
+                    #'> :key #'up:update-seq)))
+    (reverse (subseq acts 0 (min *gap-acts-most* (length acts))))))
 
 (defun member-rank (ledger pubkey)
   "Our place among the members LEDGER seats, lowest key first; NIL: we are not one of them."
@@ -267,19 +301,22 @@
                    (let* ((url (bus:bus-relay-url (node-bus node) relay)) (key (cons id url))
                           (known (or (cdr (assoc key (relay-checks-known checks) :test #'equal))
                                      (let ((c (make-checked))) (push (cons key c) (relay-checks-known checks)) c)))
-                          (before (list (checked-next known) (checked-last known) (copy-tree (checked-owed known)) (checked-first known)))
+                          (before (list (checked-next known) (checked-last known) (copy-tree (checked-owed known)) (checked-first known)
+                                        (checked-acts known)))
                           (pass (check-relay (node-bus node) relay id (lambda (a b) (chain-range rec a b)) through now known (node-author node)
                                              (lambda (u)
                                                ;; (another's labelled re-sent: w:update-event)
                                                (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u)))
-                                             :wait wait :parties (and (plusp wait) (seated-parties node rec)))))
+                                             :wait wait :parties (and (plusp wait) (seated-parties node rec))
+                                             :acts (and (plusp wait) (lambda () (chain-acts rec))))))
                      (when (getf pass :sent)
                        (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a~a" url (subseq id 0 8)
                              (length (getf pass :sent)) (first (getf pass :sent))
                              (if (plusp wait) " (as a member: nobody else did)" "")))
                      (when (getf pass :refused)
                        (log! node "~a lacks updates of ledger ~a, and did not take ~a: ~a" url (subseq id 0 8) (getf pass :refused) (getf pass :why)))
-                     (unless (equal before (list (checked-next known) (checked-last known) (checked-owed known) (checked-first known)))
+                     (unless (equal before (list (checked-next known) (checked-last known) (checked-owed known) (checked-first known)
+                                                 (checked-acts known)))
                        (handler-case (write-relay-checks node (relay-checks-known checks))
                          (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
                      (when pass (push (list* id url pass) did)))))))
