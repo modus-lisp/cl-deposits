@@ -1303,8 +1303,11 @@
     (handler-case
         (let* ((want (asked-sequence params)))
           (when (and want (> want (lg:ledger-sequence (record-ledger rec)))) (cosign-catch-up node rec (1+ want)))
+          ;; Judged and signed between two folds, as a cosign or a rotation_sign is: the custodian's
+          ;; QuorumBegin folded (on the catch-up thread) between the check and the reads below is what
+          ;; the check refuses, and the signature would still go out.
+          (sb-thread:with-recursive-lock ((record-apply-lock rec))
           (unless (custody-acquired-p rec) (fail "its custody did not change, or its custodian has begun a quorum"))
-          ;; the replica as it stands now: a fold swaps a new ledger in (ACCEPT-UPDATE)
           (let* ((ledger (record-ledger rec)) (operator (lg:ledger-operator-key ledger)) (acq (record-latest rec :dispute-acquire)) (h (height node))
                  (tx (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))
                  (tier-index (w:jget params "tier_index"))
@@ -1341,7 +1344,7 @@
             (respond node event t
                      :result (w:json-object "signer" (node-pubkey-hex node)
                                             "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node)
-                                                                                          (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))) (random-aux)))))))
+                                                                                          (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))) (random-aux))))))))
       (error (e) (log! node "refused acquisition_sign for ~a: ~a" (subseq id 0 8) e)
         (respond node event nil :error (princ-to-string e))))))
 

@@ -3968,17 +3968,22 @@
           (let ((want asked))
             (when (and want (> want (lg:ledger-sequence (record-ledger rec))))
               (funcall may-fetch) (catch-up-to node rec want))
-            (unless (equalp (lg:ledger-operator-key (record-ledger rec)) operator)
-              (if (and want (< (lg:ledger-sequence (record-ledger rec)) want))
-                  (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
-                        (subseq their-id 0 8) (lg:ledger-sequence (record-ledger rec)) want)
-                  (fail "history is not this operator's"))))
-          (check-fork-custody node rec)
-          (unless (record-fork-p rec) (setf (gethash their-id (node-ledgers node)) rec))
-          ;; Member policy: a seat on a quorum past its expiry is offered, never owed.
-          (let ((e (lg:ledger-quorum-expiry (record-ledger rec))))
-            (unless (member-cosigns-post-expiry-p (known-height node) e t *cosign-post-expiry-establishment*)
-              (fail "member policy: we do not join a rotation past quorum_expiry ~a" e)))
+            ;; Judged on one replica, between two folds (a fold on the catch-up thread or the replica
+            ;; lane swaps a new ledger in): the operator from one, the expiry from the next, was a
+            ;; consent neither alone gives.
+            (sb-thread:with-recursive-lock ((record-apply-lock rec))
+              (let ((l (record-ledger rec)))
+                (unless (equalp (lg:ledger-operator-key l) operator)
+                  (if (and want (< (lg:ledger-sequence l) want))
+                      (fail "not yet: our replica of ~a is at seq ~a, behind the operator's ~a; retry"
+                            (subseq their-id 0 8) (lg:ledger-sequence l) want)
+                      (fail "history is not this operator's")))
+                (check-fork-custody node rec)
+                (unless (record-fork-p rec) (setf (gethash their-id (node-ledgers node)) rec))
+                ;; Member policy: a seat on a quorum past its expiry is offered, never owed.
+                (let ((e (lg:ledger-quorum-expiry l)))
+                  (unless (member-cosigns-post-expiry-p (known-height node) e t *cosign-post-expiry-establishment*)
+                    (fail "member policy: we do not join a rotation past quorum_expiry ~a" e))))))
           (let* ((until (let ((u (w:jget params "membership_until")) (most (+ (known-height node) 4320)))
                           (if (integerp u) (min u most) most)))
                  (verdict (multiple-value-bind (v held) (consent-asked node operator their-id until nil)
@@ -5120,7 +5125,7 @@
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-cosign-offer nil))
     (handler-case
-        (progn
+        (sb-thread:with-recursive-lock ((record-apply-lock rec))   ; judged and signed between two folds
           (check-not-deposed node rec)
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'equalp)
             (fail "not a quorum member"))
@@ -5584,6 +5589,7 @@
   (let ((rec (find-record node (w:event-ledger-id event))))
     (when (and rec (not (record-owned-p rec)))
       (handler-case
+          (sb-thread:with-recursive-lock ((record-apply-lock rec))   ; judged and signed between two folds
           (let* ((hash (progn
                          ;; as for an offer: a member of an operator in good standing
                          (check-not-deposed node rec)
@@ -5603,7 +5609,7 @@
                                               (random-aux))))
               (respond node event t :result (w:json-object "cosign_signature" (bytes->hex sig)
                                                            "cosigner_pubkey" (node-pubkey-hex node)
-                                                           "cosigner_ledger_hash" (bytes->hex mlh)))))
+                                                           "cosigner_ledger_hash" (bytes->hex mlh))))))
         (error (e) (respond node event nil :error (princ-to-string e)))))))
 
 (defun invoices-file (node)
@@ -12334,13 +12340,18 @@
    an expiry would open (ENTER-DISPUTE refuses one then)."
   (let ((h (or height (height node))) (disputed '()))
     (loop for rec being the hash-values of (node-ledgers node)
-          for ledger = (record-ledger rec)
-          when (and (expired-quorum-p node rec h grace) (not (member (record-id-hex rec) skip :test #'equal))
-                    (not (expiry-disputed-p node rec))
-                    (not (reserves-confiscated-p node rec))
-                    (let ((why (expiry-wait node rec)))
-                      (when why (note-dispute node (record-id-hex rec) "quorum expired; waiting: ~a" why))
-                      (not why)))
+          ;; Judged on one replica, between two folds: the ledger the proof names and the history the
+          ;; judgement reads (the quorum's dispute, its QuorumBegin's wait) from the same state.  A
+          ;; QuorumBegin folded between them was an expiry neither state shows.
+          for ledger = (sb-thread:with-recursive-lock ((record-apply-lock rec))
+                         (and (expired-quorum-p node rec h grace) (not (member (record-id-hex rec) skip :test #'equal))
+                              (not (expiry-disputed-p node rec))
+                              (not (reserves-confiscated-p node rec))
+                              (let ((why (expiry-wait node rec)))
+                                (when why (note-dispute node (record-id-hex rec) "quorum expired; waiting: ~a" why))
+                                (not why))
+                              (record-ledger rec)))
+          when ledger
             do (let ((proof (fr:make-quorum-expired-proof (lg:ledger-operator-key ledger) (hex->bytes (record-id-hex rec))
                                                           (or anchor-block-hash (make-array 32 :element-type '(unsigned-byte 8)))
                                                           (lg:ledger-quorum-expiry ledger))))

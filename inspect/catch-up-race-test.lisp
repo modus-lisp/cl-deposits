@@ -33,4 +33,119 @@
                   (push (list r start (length seqs) (lg:ledger-sequence (nd:record-ledger rec))) bad))))))
         (check-equal (format nil "~a rounds: every update once, in order, to the operator's tip and state" rounds) bad '())))))
 
+;;; A handler that judges a replica and signs reads it between two folds (the catch-up thread or the
+;;; replica lane swaps a new ledger in): one replica, never the operator from one and the expiry from the next.
+(with-gate ("start-serving: a consent is judged on one replica though a fold lands in the middle")
+  (let* ((bus (bus:make-mock-bus)) (*height* 1000) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 61111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 62222222222222222222) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:fold" :reserves 15600000 :collateral 23400000))
+         (nd::*cosign-post-expiry-establishment* nil)
+         (folder nil) (before nil) (swapped nil))
+    (nd:open-ledger b :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex b)))
+    ;; after the operator is judged, before the expiry is: a fold whose ledger has a quorum long lapsed
+    (sb-int:encapsulate 'nd::check-fork-custody 'fold
+                        (lambda (f node rec)
+                          (prog1 (funcall f node rec)
+                            (when (and (eq node b) (null folder))
+                              (setf before (nd:record-ledger rec)
+                                    folder (sb-thread:make-thread
+                                            (lambda ()
+                                              (sb-thread:with-recursive-lock ((nd::record-apply-lock rec))
+                                                (let ((next (lg:copy-ledger (nd:record-ledger rec))))
+                                                  (setf (lg::ledger-quorum-expiry next) 1
+                                                        (nd:record-ledger rec) next
+                                                        swapped rec))))))
+                              (sb-thread:join-thread folder :timeout 0.5 :default nil)))))
+    (let ((err (unwind-protect (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) nil)
+                                 (error (e) (princ-to-string e)))
+                 (sb-int:unencapsulate 'nd::check-fork-custody 'fold)
+                 (when folder (sb-thread:join-thread folder :default nil)))))
+      (check "the fold came in the middle" (and folder swapped))
+      (check "the member consents: judged on the replica before the fold" (null err) err)
+      (check "and the member is staged" (find (nd:node-pubkey b) (lg:ledger-next-quorum-members (nd:record-ledger la)) :key #'lg:member-pubkey :test #'equalp))
+      (when swapped (setf (nd:record-ledger swapped) before)))))
+
+(with-gate ("start-serving: an offer is cosigned on one replica though a fold lands in the middle")
+  (multiple-value-bind (w a ms la) (offer-world "offer-fold")
+    (declare (ignore a la))
+    (let ((folds '()))
+      ;; after the operator's standing is judged, before our seat is: a fold whose ledger seats nobody
+      (sb-int:encapsulate 'nd::check-not-deposed 'fold
+                          (lambda (f node rec)
+                            (prog1 (funcall f node rec)
+                              (when (member node ms)
+                                (let* ((before (nd:record-ledger rec))
+                                       (th (sb-thread:make-thread
+                                            (lambda ()
+                                              (sb-thread:with-recursive-lock ((nd::record-apply-lock rec))
+                                                (let ((next (lg:copy-ledger (nd:record-ledger rec))))
+                                                  (setf (lg::ledger-quorum-members next) '() (nd:record-ledger rec) next)))))))
+                                  (push (list th rec before) folds)
+                                  (sb-thread:join-thread th :timeout 0.5 :default nil))))))
+      (let ((got (unwind-protect (handler-case (nd:wallet-make-offer (w-wallet w) (w-id w) 1000) (error (e) (princ-to-string e)))
+                   (sb-int:unencapsulate 'nd::check-not-deposed 'fold)
+                   (loop for (th) in folds do (sb-thread:join-thread th :default nil)))))
+        (check "a fold came in the middle" folds)
+        (check "a member cosigns it: judged on the replica before the fold" (and (not (stringp got)) (w:jget got "cosigner_pubkey")) got)
+        (loop for (nil rec before) in (reverse folds) do (setf (nd:record-ledger rec) before))))))
+
+(with-gate ("start-serving: an invoice is cosigned on one replica though a fold lands in the middle")
+  (multiple-value-bind (w a ms la) (offer-world "invoice-fold")
+    (declare (ignore la))
+    (let* ((m (first ms)) (rec (nd:find-record m (w-id w))) (before (nd:record-ledger rec)) (th nil) (got nil)
+           (dep (w-dep w)) (dep (if (stringp dep) (u:hex->bytes dep) dep)))
+      ;; after our seat is judged, before the reserves are: a fold whose ledger holds no reserves
+      (sb-int:encapsulate 'nd::check-not-deposed 'fold
+                          (lambda (f node r)
+                            (prog1 (funcall f node r)
+                              (when (and (eq node m) (null th))
+                                (setf th (sb-thread:make-thread
+                                          (lambda ()
+                                            (sb-thread:with-recursive-lock ((nd::record-apply-lock r))
+                                              (let ((next (lg:copy-ledger (nd:record-ledger r))))
+                                                (setf (lg::ledger-reserves-amount next) 0 (nd:record-ledger r) next))))))
+                                (sb-thread:join-thread th :timeout 0.5 :default nil)))))
+      (sb-int:encapsulate 'nd::respond 'capture
+                          (lambda (f n request success &rest kw)
+                            (when (eq n m) (setf got (list success (getf kw :error))))
+                            (apply f n request success kw)))
+      (unwind-protect
+           (nd::handle-cosign-invoice m (w:request-event (nd::node-keypair a) (w-id w) "cosign_invoice" (w:json-object))
+                                      (w:json-object "payment_hash" (make-string 64 :initial-element #\3) "deposit_id" (u:bytes->hex dep)
+                                                     "amount_msat" 1000 "invoice" "lnbc1"))
+        (sb-int:unencapsulate 'nd::check-not-deposed 'fold)
+        (sb-int:unencapsulate 'nd::respond 'capture)
+        (when th (sb-thread:join-thread th :default nil)))
+      (check "a fold came in the middle" th)
+      (check "the member cosigns it: judged on the replica before the fold" (first got) got)
+      (setf (nd:record-ledger rec) before))))
+
+(with-gate ("start-serving: an expired quorum is judged and proven on one replica though a fold lands in the middle")
+  (multiple-value-bind (w a ms la) (offer-world "expiry-fold")
+    (declare (ignore w a))
+    (let* ((m (first ms)) (expiry (lg:ledger-quorum-expiry (nd:record-ledger la))) (th nil) (judged nil) (proven nil))
+      (setf *height* (+ expiry 4))
+      ;; as the judgement begins: a fold whose quorum expired a block earlier (still expired)
+      (sb-int:encapsulate 'nd::expired-quorum-p 'fold
+                          (lambda (f node rec h grace)
+                            (when (and (eq node m) (null th) (string= (nd:record-id-hex rec) (nd:record-id-hex la)))
+                              (setf th (sb-thread:make-thread
+                                        (lambda ()
+                                          (sb-thread:with-recursive-lock ((nd::record-apply-lock rec))
+                                            (let ((next (lg:copy-ledger (nd:record-ledger rec))))
+                                              (setf (lg::ledger-quorum-expiry next) (1- expiry) (nd:record-ledger rec) next))))))
+                              (sb-thread:join-thread th :timeout 0.5 :default nil))
+                            (prog1 (funcall f node rec h grace)
+                              (when (and (eq node m) (null judged) (string= (nd:record-id-hex rec) (nd:record-id-hex la)))
+                                (setf judged (lg:ledger-quorum-expiry (nd:record-ledger rec)))))))
+      (sb-int:encapsulate 'fr:make-quorum-expired-proof 'seen
+                          (lambda (f op id anchor e) (unless proven (setf proven e)) (funcall f op id anchor e)))
+      (unwind-protect (nd:check-expired-quorums m :grace 3)
+        (sb-int:unencapsulate 'nd::expired-quorum-p 'fold)
+        (sb-int:unencapsulate 'fr:make-quorum-expired-proof 'seen)
+        (when th (sb-thread:join-thread th :default nil)))
+      (check "a fold came in the middle, and a proof was made" (and th proven))
+      (check-equal "the proof names the expiry the judgement read" proven judged))))
+
 (report)

@@ -546,6 +546,27 @@
         (nd::unstage-except win f '()) (nd::ask-consents win f (mapcar #'u:hex->bytes (getf plan :members)))
         (setf next (list* :expiry (+ *height* 900) next))
         (check-equal "the move itself is signed" (ask) :signed)
+        ;; A fold between the custody check and the reads (the custodian's QuorumBegin, on the catch-up
+        ;; thread): what it swaps in seats the staged members.  Judged between two folds, the move is
+        ;; signed on the replica the check passed on; off the apply lock it was judged on the one after.
+        (let ((folder nil) (before nil))
+          (sb-int:encapsulate 'nd::custody-acquired-p 'fold
+                              (lambda (f rec)
+                                (prog1 (funcall f rec)
+                                  (unless folder
+                                    (setf before (nd:record-ledger rec)
+                                          folder (sb-thread:make-thread
+                                                  (lambda ()
+                                                    (sb-thread:with-recursive-lock ((nd::record-apply-lock rec))
+                                                      (let ((next (lg:copy-ledger (nd:record-ledger rec))))
+                                                        (setf (lg::ledger-next-quorum-members next) '())
+                                                        (setf (nd:record-ledger rec) next))))))
+                                    (sb-thread:join-thread folder :timeout 0.5 :default nil)))))
+          (unwind-protect (check-equal "a fold between the custody check and the reads: signed on one replica" (ask) :signed)
+            (sb-int:unencapsulate 'nd::custody-acquired-p 'fold)
+            (when folder (sb-thread:join-thread folder :default nil))
+            (let ((rec (or (nd::acquired-fork m (w-id w)) (nd:find-record m (w-id w)))))
+              (when before (setf (nd:record-ledger rec) before)))))
         (check "not to the winner's own key" (search "output 0 is not" (ask :spk (lot:key-path-spk (up:x-only (nd:node-pubkey win))))))
         (check "not short" (search "less than the vault" (ask :sats (floor (second vault) 2))))
         (check "not for members nobody staged" (search "not the ones staged" (ask :names (list* :members (cons (nd:node-pubkey-hex (first (w-nodes w))) (rest (getf plan :members))) next)
