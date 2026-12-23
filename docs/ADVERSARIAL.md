@@ -1333,7 +1333,8 @@ judge's question about our own vault out, so that it was asked anew on what came
 
 Tests: Rust `outcome_queue_tests.rs` (three, each fails with its part of the change taken out) and
 `a_member_is_seated_on_the_vault_spent_and_a_reader_is_not`; cl `outcome-queue` gate (the same three, each fails so
-too).
+too, and who is seated on a confiscated vault: a member, not a reader, not the operator that holds the ledger; the
+last fails without the membership test).
 
 Still open: strangers' spends still wait behind each other, so 64 of them each needing 256 slow rebuilds hold one
 stranger's real theft for that long. Only our own vaults have priority.
