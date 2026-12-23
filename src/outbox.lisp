@@ -35,7 +35,8 @@
   (let ((kind (ev:event-kind event)))
     (cond ((member kind (list w:+kind-spend-challenge+ w:+kind-challenge-answer+ w:+kind-lottery-reveal+)) 0)
           ((eql kind w:+kind-update+)
-           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) '("54" "57") :test #'equal))) (ev:event-tags event)) 0 2))
+           ;; a re-sent entry or arm too (W:LABELS-WITH-RESENT), as deposits-rust's urgency
+           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) (w:labels-with-resent '(54 57)) :test #'equal))) (ev:event-tags event)) 0 2))
           (t 1))))
 
 (defstruct waiting event of (times 1) due number urgency)

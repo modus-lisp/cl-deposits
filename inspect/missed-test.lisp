@@ -491,5 +491,10 @@
         (flet ((tags (resent) (mapcar (lambda (tg) (coerce tg 'list)) (cl-nostr.event:event-tags (w:update-event kp u :resent resent))))
                (want (k) (mapcar (lambda (tg) (coerce tg 'list)) (coerce (gethash k c) 'list))))
           (check-equal "as its signer publishes it" (tags nil) (want "own"))
-          (check-equal "re-sent under another's key" (tags t) (want "resent")))))
+          (check-equal "re-sent under another's key" (tags t) (want "resent"))
+          ;; a re-sent entry or arm goes first in an outbox, as its signer's own does
+          (check-equal "its place in an outbox, as its signer publishes it"
+                       (cl-deposits.outbox::urgency (w:update-event kp u)) (gethash "own" (gethash "urgency" c)))
+          (check-equal "its place in an outbox, re-sent"
+                       (cl-deposits.outbox::urgency (w:update-event kp u :resent t)) (gethash "resent" (gethash "urgency" c))))))
     (check-equal "what a judge reads of everyone" (w:labels-with-resent '(54 57)) (coerce (gethash "everyone" (gethash "reads" v)) 'list))))
