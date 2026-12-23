@@ -1523,6 +1523,17 @@ Rust (from the sweep above, READ): `proof_hash` over the text as in cl; refuses 
 
 None of this is fixed here. The answer that covers the family is one rule at the door, "hex from outside is decoded, and what is kept, keyed and hashed is its lower-case encoding, or it is refused", and which of the two is the user's to rule for fields under `proof_hash`.
 
+### Closed (decision 67, ruled 2026-12-23): hex in a proof is lower-case, or it is no proof
+
+deposits-rust verified a proof with one hex field in capitals (accused, `ledger_id`, a carried update, a member's key, an `original_fraud_hash`), each under another `proof_hash`, and for `ledger_id`, `member_pubkey` and `original_fraud_hash` under another `same_fault` (RUN, its table). cl's reader took such a field by its bytes: **all 56 variants of the vector were admitted as the lower-case proof** (RUN, gate `proof-hex-case`, 57 checks failing first). One rule now, on the proof's JSON before anything is read from it (`fr::json->proof`): a string that is hex digits only with a digit in upper case, anywhere in the proof or in a proof it carries, and it is no proof. Vector `proof_hex_case.json`, shared. `same_fault`'s definition is unchanged.
+
+## One payment recorded in two texts (2026-12-23; RUN, gate `winner-residue`)
+
+Each member keeps the text of a proof it heard first, and one proof has many texts (its accused in the other form, a carried update's copy, the same JSON written again). **Two members that lost, each with another text of one uncredited payment's proof on record: nothing is lost.** A judge's records hold both texts (only the several arms of one key are intersected; the counted armers' records are taken together), the winner owes the payment once, by its outpoint, credits it once, and a winner that withholds it is convicted on either text. What stays by text, as ruled, until v10:
+
+- **A third text.** An accuser that brings a text of the proof that is on nobody's record gets no conviction until it brings a recorded one, which it can read off the relay: a delay, not a loss.
+- **One member, two texts under one commitment.** A member that signs two forks under one arm's commitment with two texts of one proof has cancelled its own record: its own loss (ruling of 2026-12-22 on what only the signer can bring about).
+
 ## A fault the member never disputed (2026-12-22)
 
 Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
