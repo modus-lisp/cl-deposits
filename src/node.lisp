@@ -189,6 +189,7 @@
   (adversary '())                              ; red team (docs/REDTEAM.md): plist of misbehaviours this node performs on purpose
   (hooks '())                                  ; (lambda (rec update op)) called after every accepted/committed update
   (invoices (make-hash-table :test #'equalp :synchronized t))  ; payment hash -> plist (:rec :deposit-id :amount :bolt11)
+  (receive-nonces nil)                         ; no data dir: (ledger-hex deposit-hex nonce) -> expiry (SPEND-RECEIVE-NONCE)
   ;; Payment ids a pay_invoice handler is polling right now; SETTLE-PENDING-PAYMENTS
   ;; leaves those to the handler so a lock is never settled twice.
   (ln-polling (make-hash-table :test #'equalp :synchronized t))
@@ -237,6 +238,8 @@
   (rung-requests (make-hash-table :test 'equal :synchronized t))
   (rung-answers (make-hash-table :test 'equal :synchronized t))
   (expiry-proofs (make-hash-table :test (quote equal) :synchronized t))
+  ;; while a ledger's quorum has expired: ledger id hex -> how far OPERATOR-NEXT has read; -> (our tip . the height we first saw it at)
+  (next-reads (make-hash-table :test 'equal :synchronized t)) (lapse-tips (make-hash-table :test 'equal :synchronized t))
   (dispute-reads (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> READ-DISPUTE's state
   (missed-mark nil) (missed-whole-p nil)       ; READ-MISSED: read through then; whether its last pass finished
   (ingest-lock (bt:make-recursive-lock "ingest"))   ; members' forks are taken in by the replica lane and by what reads what it missed
@@ -3061,12 +3064,13 @@
     (handler-case (let ((v (or (up:header-violation (tip rec) update
                                                     (lg:signed-header-applies-p ledger update))
                                (cf:violation ledger op (up:update-block-height update)))))
-                    (when v (lg::fail :non-conforming v))
+                    (when v (lg::fail (if (cf:unjudged-p v) :unjudged :non-conforming) v))
                     (lg:apply-update-atomically ledger update))
       (lg:ledger-error (e)
         ;; Signed by the operator, cosigned by the threshold, the next sequence —
-        ;; and the rules reject it.  That is provable fraud, not a glitch to retry.
-        (report-non-conforming node rec update e)
+        ;; and the rules reject it.  That is provable fraud, not a glitch to retry.  What we cannot
+        ;; evaluate we do not apply, and convict nobody on (DEP-16 §Errors).
+        (unless (eq (lg::ledger-error-kind e) :unjudged) (report-non-conforming node rec update e))
         (error e)))
     (record-push rec update)
     (save-record node rec)
@@ -5201,7 +5205,8 @@
                                             :fees (op:make-fees :annualized-msats (or (w:jget params "annualized_msats") 0)
                                                                 :annualized-bps (or (w:jget params "annualized_bps") 0)
                                                                 :frequency-blocks (or (w:jget params "frequency_blocks") 2016))
-                                            :receive-requires-sig nil))
+                                            ;; the owner's choice (DEP-08), which was dropped here
+                                            :receive-requires-sig (eq (w:jget params "receive_requires_sig") t)))
            (respond node event t :result (w:json-object "deposit_id" (bytes->hex id)))))
         ((string= action "balance_query")
          (let ((d (lg:find-deposit (record-ledger rec) (deposit-id-param params))))
@@ -5217,7 +5222,10 @@
                 (src (lg:find-deposit (record-ledger rec) (op:field o :source-deposit-id))))
            (unless (eq (op:operation-type o) :transfer-lock) (fail "not a TransferLock"))
            (unless (authorized-p node rec o src (op:field o :witness)) (fail "witness does not authorize this operation"))
-           (unless (check-nonce node rec o) (append-operation node rec o))
+           ;; a lock we hold already is that lock sent again: its witness was taken with it
+           (unless (check-nonce node rec o)
+             (check-receive node rec (op:field o :destination-deposit-id) params (list :transfer (op:field o :transfer-id)))
+             (append-operation node rec o))
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((member action '("exit_request" "exit_cancel") :test #'string=)
          ;; DEP-20 §3: a depositor-signed ExitRequest / ExitCancel, appended as signed.
@@ -5244,10 +5252,12 @@
            (append-operation node rec o)
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
-         (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required"))))
-           (respond node event t :result (make-offer node rec descriptor
-                                                     (or (w:jget params "max_sats") (fail "max_sats required"))
-                                                     (or (w:jget params "min_sats") 1) (or (w:jget params "blocks_valid") 144)
+         (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required")))
+               (max-sats (cf:json-term params "max_sats")) (min-sats (cf:json-term params "min_sats"))
+               (blocks-valid (cf:json-term params "blocks_valid")))
+           (let ((why (cf:offer-terms-refusal max-sats min-sats blocks-valid))) (when why (fail "~a" why)))
+           (check-receive node rec (op:deposit-id descriptor) params (list :offer max-sats min-sats blocks-valid descriptor))
+           (respond node event t :result (make-offer node rec descriptor max-sats min-sats blocks-valid
                                                      :by-owner (requester-owns-p event descriptor)))))
         ((string= action "complete_offer")
          (let* ((tx (w:jget params "txid"))
@@ -5268,13 +5278,7 @@
 
 (defun deposit-snapshot (node ledger d)
   (declare (ignore ledger))
-  (let ((h (height node)))
-    (d16:make-snapshot :balance (lg:deposit-balance d)
-                       :blocks-since-activity (max 0 (- h (lg:deposit-last-activity-block d)))
-                       :blocks-since-open (max 0 (- h (lg:deposit-opened-at-block d)))
-                       :blocks-since-received (max 0 (- h (lg:deposit-last-received-block d)))
-                       :height h)
-    ))
+  (cf::snapshot d (height node)))
 
 (defun authorized-p (node rec o d witness)
   "Does deposit D's descriptor authorize operation O with WITNESS (a stack)?
@@ -5555,6 +5559,156 @@
 (defun tip-content-hash (rec)
   (if (tip rec) (up:content-hash (tip rec)) (make-array 32 :element-type '(unsigned-byte 8))))
 
+(defun check-receive (node rec deposit-id params request)
+  "DEP-08 §Receive authorization: a deposit that asked for it takes no offer, invoice or incoming transfer
+   without a receive_witness of its descriptor for this ledger, this network and REQUEST (CF:RECEIVE-ARGS),
+   judged at our tip, its expiry within the quorum's window, and its nonce not spent: one witness, one
+   request.  The nonce is spent here, on disk, before the request is acted on."
+  (let* ((ledger (record-ledger rec)) (d (ignore-errors (lg:find-deposit ledger deposit-id))))
+    (when (and d (lg::deposit-receive-requires-sig d))
+      (let* ((witness (w:jget params "receive_witness"))
+             (why (cf:receive-refusal d witness (height node) :ledger-id (hex->bytes (record-id-hex rec)) :network (node-network node)
+                                      :request request
+                                      :window (or (lg:ledger-max-op-expiry-blocks ledger) cf:+default-max-op-expiry-blocks+))))
+        (when why (fail "~a" why))
+        (spend-receive-nonce node (record-id-hex rec) (bytes->hex deposit-id) (w:jget witness "nonce") (w:jget witness "expiry"))))))
+
+(defun receive-nonces-file (node)
+  (and (node-data-dir node) (merge-pathnames "receive-nonces.sexp" (node-data-dir node))))
+
+(defconstant +flock-ex+ 2)
+(defconstant +flock-nb+ 4)
+
+(defun flock-fd (fd how)
+  (sb-alien:alien-funcall (sb-alien:extern-alien "flock" (function sb-alien:int sb-alien:int sb-alien:int)) fd how))
+
+(defun call-with-file-lock (path fn)
+  "FN called holding an exclusive flock(2) on PATH (created): one process at a time, and one node of
+   this process at a time, since each call opens it anew."
+  (ensure-directories-exist path)
+  (let ((fd (sb-posix:open (namestring path) (logior sb-posix:o-rdwr sb-posix:o-creat) #o600)))
+    (unwind-protect (progn (when (minusp (flock-fd fd +flock-ex+)) (error "could not lock ~a" path))
+                           (funcall fn))
+      (sb-posix:close fd))))
+
+(defvar *data-dir-locks* (make-hash-table :test #'equal) "data dir -> the fd whose flock holds it, for this process's life")
+
+(defun lock-data-dir (dir)
+  "Hold DIR for this process, or fail: two operator processes on one data dir would each act on what
+   the other wrote (a receive witness taken twice, invoices, routes, records overwritten).  A daemon
+   takes it before it reads anything there; it is held until the process ends."
+  (let* ((path (merge-pathnames "cld.lock" (uiop:ensure-directory-pathname dir))) (key (namestring path)))
+    (or (gethash key *data-dir-locks*)
+        (progn
+          (ensure-directories-exist path)
+          (let ((fd (sb-posix:open key (logior sb-posix:o-rdwr sb-posix:o-creat) #o600)))
+            (when (minusp (flock-fd fd (logior +flock-ex+ +flock-nb+)))
+              (sb-posix:close fd)
+              (error "another process holds the data dir ~a (~a): one operator process per data dir" dir key))
+            (setf (gethash key *data-dir-locks*) fd))))))
+
+(defvar *receive-nonce-lock* (sb-thread:make-mutex :name "receive nonces"))
+
+(defparameter *receive-nonce-compact-after* 256
+  "Rewrite the nonce file, keeping the live entries only, when more than this many are dead.")
+
+(defun read-receive-nonces (f)
+  "The entries (ledger-hex deposit-hex nonce expiry) of nonce file F, one a line, oldest first.  A last
+   line with no newline is an append a crash interrupted before it was synced, so before its request was
+   acted on: it is dropped (and SPEND-RECEIVE-NONCE cuts it off the file before it appends).  Any other
+   line that does not read as exactly one entry, nothing after it, is an error, not a fresh start, which
+   would take every witness again."
+  (if (probe-file f)
+      (let* ((text (uiop:read-file-string f))
+             (lines (uiop:split-string text :separator '(#\Newline)))
+             (torn (and (plusp (length text)) (char/= (char text (1- (length text))) #\Newline))))
+        (loop for (line . more) on lines
+              for e = (and (plusp (length line))
+                           (ignore-errors
+                            (with-standard-io-syntax
+                              (let ((*read-eval* nil))
+                                (multiple-value-bind (form end) (read-from-string line)
+                                  (and (every (lambda (c) (member c '(#\Space #\Tab #\Return))) (subseq line end)) form))))))
+              when (plusp (length line))
+                if (and (consp e) (= 4 (length e)) (stringp (first e)) (stringp (second e))
+                        (integerp (third e)) (integerp (fourth e)))
+                  collect e
+                else do (unless (and torn (null more)) (error "~a: not a nonce entry: ~a" f line))))
+      '()))
+
+(defun cut-torn-tail (f)
+  "Truncate nonce file F back to its last complete line, synced, when a crash left it ending without a
+   newline: else the next append is written onto the fragment, a line that never reads again (or, after a
+   whole entry, two entries on one line).  Returns the bytes cut."
+  (with-open-file (in f :element-type '(unsigned-byte 8) :if-does-not-exist nil)
+    (when in
+      (let* ((n (file-length in)) (buf (make-array n :element-type '(unsigned-byte 8))))
+        (read-sequence buf in)
+        (when (and (plusp n) (/= (aref buf (1- n)) 10))
+          (let ((keep (let ((p (position 10 buf :from-end t))) (if p (1+ p) 0))))
+            (let ((fd (sb-posix:open (namestring f) sb-posix:o-rdwr)))
+              (unwind-protect (progn (sb-posix:ftruncate fd keep) (sb-posix:fsync fd)) (sb-posix:close fd)))
+            (- n keep)))))))
+
+(defvar *receive-nonce-tips* (make-hash-table :test #'equal)
+  "nonce file -> the tip of the last spend this process made on it: compaction drops an entry only when it
+   is dead at both that reading and this one.")
+
+(defun spend-receive-nonce (node ledger-hex deposit-hex nonce expiry)
+  "Spend NONCE of a receive_witness to the deposit DEPOSIT-HEX on LEDGER-HEX, kept until EXPIRY +
+   +RECEIVE-REORG-MARGIN+: fail when it was spent already.  With a data dir the store is the file, read
+   under its lock before the check and appended (synced) before we return, so another node or process on
+   the dir, or this one after a restart, refuses it too; when the write fails it is not spent.  A file that
+   does not read refuses every receive, with why, and the node stays up: never a fresh start.  Any entry
+   on file refuses its nonce, live or not (a dead one's witness has expired anyway); compaction drops one
+   only when it is dead at the lower of this spend's tip and the last one's, so one reading of a tip too
+   high purges nothing.  Without a data dir, this node's memory."
+  (let ((key (list (string-downcase ledger-hex) (string-downcase deposit-hex) nonce)) (tip (height node))
+        (f (receive-nonces-file node)))
+    (flet ((live (e at) (>= (+ (fourth e) cf:+receive-reorg-margin+) at))
+           (spent () (fail "the receive_witness nonce ~a was used already" nonce)))
+      (if (null f)
+          (sb-thread:with-recursive-lock (*receive-nonce-lock*)
+            (let ((h (or (node-receive-nonces node) (setf (node-receive-nonces node) (make-hash-table :test #'equal)))))
+              (when (gethash key h) (spent))
+              (loop for k in (loop for k being the hash-keys of h using (hash-value e)
+                                   when (< (+ e cf:+receive-reorg-margin+) tip) collect k)
+                    do (remhash k h))
+              (setf (gethash key h) expiry)))
+          (sb-thread:with-recursive-lock (*receive-nonce-lock*)
+            (call-with-file-lock (make-pathname :type "lock" :defaults f)
+              (lambda ()
+                (cut-torn-tail f)
+                (let* ((all (handler-case (read-receive-nonces f)
+                              (error (e) (fail "the receive nonce file does not read (~a): receives are refused until it is repaired" e))))
+                       (prev (gethash (namestring f) *receive-nonce-tips*))
+                       (at (if prev (min prev tip) 0))
+                       (live (remove-if-not (lambda (e) (live e at)) all)))
+                  (when (find key all :key (lambda (e) (subseq e 0 3)) :test #'equal) (spent))
+                  (if (> (- (length all) (length live)) *receive-nonce-compact-after*)
+                      ;; mostly dead: write the live ones and ours anew
+                      (let ((tmp (make-pathname :type "tmp" :defaults f)))
+                        (with-open-file (out tmp :direction :output :if-exists :supersede)
+                          (with-standard-io-syntax
+                            (dolist (e (append live (list (append key (list expiry))))) (prin1 e out) (terpri out)))
+                          (fsync-stream out))
+                        (uiop:rename-file-overwriting-target tmp f))
+                      (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
+                        (with-standard-io-syntax (prin1 (append key (list expiry)) out) (terpri out))
+                        (fsync-stream out)))
+                  (fsync-dir (node-data-dir node))
+                  (setf (gethash (namestring f) *receive-nonce-tips*) tip)))))))))
+
+(defun receive-witness (deposit-id priv &key ledger-id network request expiry (nonce (be->int (subseq (random-aux) 0 8))))
+  "What a wallet sends as receive_witness: PRIV's signature of the receive by DEPOSIT-ID of REQUEST on the
+   ledger LEDGER-ID (bytes or hex) of NETWORK (DEP-08), good until EXPIRY, which has no default: a wallet
+   signs its tip + 144 (CF:OP-EXPIRY-FOR).  NONCE: fresh by default; an operator takes it once."
+  (check-type expiry (integer 0 #xffffffff))
+  (let* ((ledger-id (if (stringp ledger-id) (hex->bytes ledger-id) ledger-id))
+         (pre (cf:receive-preimage deposit-id ledger-id network request nonce expiry)))
+    (w:json-object "nonce" nonce "expiry" expiry
+                   "signatures" (w:json-object (bytes->hex (up:compressed-pubkey priv)) (bytes->hex (first (d17::%sign-preimage priv pre)))))))
+
 (defun deposit-id-param (params)
   "Wallets name a deposit by id or by descriptor (the reference wallet sends the descriptor)."
   (cond ((w:jget params "deposit_id") (hex->bytes (w:jget params "deposit_id")))
@@ -5569,6 +5723,7 @@
          (ledger (record-ledger rec))
          (by-owner (requester-owns-p event (lg:deposit-descriptor (lg:find-deposit ledger deposit-id)))))
     (unless (and (integerp amount) (plusp amount)) (fail "amount_msats must be a positive number"))
+    (check-receive node rec deposit-id params (list :invoice amount))
     (check-promise-room node rec deposit-id amount "invoice" :owner by-owner)
     (multiple-value-bind (bolt11 hash) (ln:ln-make-invoice (node-ln node) amount (w:jget params "description"))
       (setf (gethash hash (node-invoices node))
@@ -5748,13 +5903,27 @@
    time for an operator that is late, not gone, to rotate.  EXPIRY-DISPUTE-WAIT bounds it for each
    quorum.  3 until 2026-12, when deposits-rust waited 720.")
 
+(defun one-signature-after (ruleset members)
+  "Blocks from the expiry of the quorum MEMBERS to the first tier at which one of them or the operator
+   spends the vault alone."
+  (rs:tier-locktime (find-if (lambda (tier) (and (= (rs:tier-threshold tier) 1) (not (rs:tier-tie-breaker-p tier))))
+                             (rs:tiers-for (or ruleset "cltv-offset-v2") (1+ (length members)) 0))))
+
 (defun expiry-dispute-bound (ruleset members)
   "The longest a member of the quorum MEMBERS can wait past its expiry so that the arm window of a
    dispute entered at once after it closes before one signature opens the vault.  Vector:
    expiry_dispute_wait.json."
-  (let ((alone (find-if (lambda (tier) (and (= (rs:tier-threshold tier) 1) (not (rs:tier-tie-breaker-p tier))))
-                        (rs:tiers-for (or ruleset "cltv-offset-v2") (1+ (length members)) 0))))
-    (max 0 (- (rs:tier-locktime alone) (arm-window-of members) 2))))
+  (max 0 (- (one-signature-after ruleset members) (arm-window-of members) 2)))
+
+(defparameter *behind-grace-blocks* 144
+  "Blocks past our wait before an expiry dispute that a replica the relays do not show current is left to
+   catch up.  Past that the chain decides (JUDGE-LAPSE).")
+(defun late-after (wait ruleset members)
+  "Blocks past its expiry from which the chain alone decides about a quorum the relays do not show us
+   current on: *BEHIND-GRACE-BLOCKS* after WAIT, but as WAIT never past EXPIRY-DISPUTE-BOUND.  Vector:
+   expired_replica.json, waits."
+  (let ((late (+ wait *behind-grace-blocks*)) (bound (ignore-errors (expiry-dispute-bound ruleset members))))
+    (if bound (max wait (min late bound)) late)))
 
 (defvar *expiry-wait-warned* (make-hash-table :test #'equalp :synchronized t))
 (defun expiry-dispute-wait (node rec)
@@ -5817,6 +5986,94 @@
               (t :unknown)))
     (error () :unknown)))
 
+(defparameter *advancing-blocks* 6
+  "Blocks an update that follows our tip still puts an expiry dispute off while our tip does not move: past that
+   it is one we refuse, and an operator could sign it for that.")
+(defparameter *next-read-max* 2000 "Events OPERATOR-NEXT reads at one sequence before it judges on what it read.")
+(defparameter *next-read-seconds* 10 "Seconds OPERATOR-NEXT reads in one pass; the next pass goes on from there.")
+
+(defun judge-lapse (shown-current next late advancing vault)
+  "DEP-05 §\"A replica that is behind\": what a member does about an expired quorum on the replica it holds:
+   :DISPUTE, :CATCH-UP, :RELAYS-UNREAD or :CHAIN-UNREAD.  SHOWN-CURRENT: the relays hold our tip and nothing of
+   the operator's past it.  NEXT (OPERATOR-NEXT): whether an update of its FOLLOWS our tip.  LATE:
+   *BEHIND-GRACE-BLOCKS* have passed as well.  ADVANCING: our tip moved within *ADVANCING-BLOCKS*.  VAULT, a
+   function: VAULT-SAYS.  A sequence nothing leads up to proves nothing: the operator of a lapsed quorum signed
+   one far ahead, and no member disputed it, ever (found 2026-12-17).  And the chain is asked whatever the
+   relays show: they may not hold yet, or may hide, that we are behind.  Vector expired_replica.json."
+  (cond ((eq next :unread) :relays-unread)
+        ((and (not late) (or (eq next :follows) (not shown-current))) :catch-up)
+        ((and (eq next :follows) advancing) :catch-up)
+        (t (ecase (funcall vault) (:unspent :dispute) (:spent :catch-up) (:unread :chain-unread)))))
+
+(defun operator-next (node rec)
+  "Whether the relays hold an update of the operator's that follows REC's tip: :FOLLOWS, :NONE, or :UNREAD while
+   we cannot tell.  One at that sequence that follows something else is nothing.  All of those there are read,
+   newest first, over as many passes as it takes: a stranger's, or its own, may be many and large."
+  (let* ((id (record-id-hex rec)) (seq (1+ (lg:ledger-sequence (record-ledger rec)))) (tip (tip rec))
+         (operator (lg:ledger-operator-key (record-ledger rec)))
+         (at (gethash id (node-next-reads node)))        ; (seq until count seen)
+         (end (+ (get-internal-real-time) (* *next-read-seconds* internal-time-units-per-second))))
+    (destructuring-bind (until count seen) (if (and at (= (first at) seq)) (rest at) (list nil 0 (make-hash-table :test 'equal)))
+      (flet ((done (says) (remhash id (node-next-reads node)) (return-from operator-next says)))
+        (loop with limit = 64
+              do (when (> (get-internal-real-time) end)
+                   (setf (gethash id (node-next-reads node)) (list seq until count seen))
+                   (return :unread))
+                 (let* ((*cut-read* nil)
+                        (es (handler-case
+                                (relay-read node id (flt:make-filter :kinds (list w:+kind-update+) :limit limit :until until
+                                                                     :tags (list (cons "d" (list (subseq id 0 16)))
+                                                                                 (cons "n" (list (princ-to-string seq))))))
+                              (error () (return :unread))))
+                        (new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) es)))
+                   (dolist (e new)
+                     (let ((u (ignore-errors (w:event->update e))))
+                       (when (and u (= (up:update-seq u) seq) (string= (bytes->hex (up:update-ledger-id u)) id)
+                                  (equalp (up:update-operator-id u) operator) (equalp (up:update-prev-hash u) (up:chain-hash tip))
+                                  (authentic-memo-p u))
+                         (done :follows))))
+                   (cond (*cut-read* (when (= limit 1) (return :unread)) (setf limit (max 1 (floor limit 8))))
+                         ((< (length es) limit) (done :none))
+                         (t (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
+                            (when (>= (incf count (length new)) *next-read-max*)
+                              (log! node "~a: more at seq ~a than we read" (subseq id 0 8) seq)
+                              (done :none))
+                            (let ((oldest (reduce #'min es :key #'ev:event-created-at)))
+                              ;; the same second again, for the rest of it; a page of nothing new goes past it
+                              (cond (new (setf until oldest))
+                                    ((< limit 256) (setf limit (* limit 4)))
+                                    (t (setf until (1- oldest)))))))))))))
+
+(defparameter *vault-walk-max* 4
+  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
+
+(defun vault-says (node rec)
+  "What our chain says of the quorum our replica REC holds: :UNSPENT, no rotation of it confirmed (a rotation
+   spends the vault); :SPENT; or :UNREAD.  Not the newest QuorumBegin's vault alone: one that was recorded and
+   never broadcast has none at all."
+  (if (null (node-chain-fn node))
+      :unspent     ; no chain view to ask, as LIVE-VAULT-QUORUM-BEGIN takes it: a node in a test
+      (handler-case
+          (let ((*vault-walk-max* most-positive-fixnum))
+            (multiple-value-bind (qbu status) (live-vault-quorum-begin node rec)
+              (cond ((null qbu) :unread) ((eq status :spent) :spent) (t :unspent))))
+        (error () :unread))))
+
+(defun replica-advancing-p (node rec h)
+  "Whether REC's tip moved within the last *ADVANCING-BLOCKS* before H, as far as we have watched it."
+  (let ((seq (lg:ledger-sequence (record-ledger rec))) (at (gethash (record-id-hex rec) (node-lapse-tips node))))
+    (unless (and at (= (car at) seq))
+      (setf at (cons seq h) (gethash (record-id-hex rec) (node-lapse-tips node)) at))
+    (< h (+ (cdr at) *advancing-blocks*))))
+
+(defun lapse-call (node rec h grace)
+  "JUDGE-LAPSE for REC, a ledger whose quorum expired more than GRACE blocks (NIL: our wait) before H."
+  (let* ((current (eq :current (replica-currency node rec)))
+         (next (if current :none (operator-next node rec))) (ledger (record-ledger rec))
+         (late (late-after (or grace (expiry-dispute-wait node rec)) (lg:ledger-active-ruleset ledger) (lg:ledger-quorum-members ledger))))
+    (judge-lapse current next (> h (+ (lg:ledger-quorum-expiry ledger) late))
+                 (replica-advancing-p node rec h) (lambda () (vault-says node rec)))))
+
 (defun dispute-expired-quorums (node &key grace)
   "Dispute every quorum we sit on that is past expiry by GRACE blocks (EXPIRY-DISPUTE-WAIT, unless
    given) — judged only on a replica
@@ -5825,7 +6082,8 @@
    ledger D at 127572 of 138728, a rotation at 128928 never reached, and
    disputed it.  A replica behind the relay is left alone (the replica lane
    catches it up; catching up here raced that lane), and so is one the relays cannot show current
-   either way (REPLICA-CURRENCY: unknown is not current).  Returns the ids disputed."
+   either way (REPLICA-CURRENCY: unknown is not current), for *BEHIND-GRACE-BLOCKS*: then the chain
+   decides (JUDGE-LAPSE).  Returns the ids disputed."
   ;; ADVERSARY :ignore-fraud — a derelict member also lets an expired quorum lie.
   (when (getf (node-adversary node) :ignore-fraud) (return-from dispute-expired-quorums nil))
   (when (chain-fault node) (return-from dispute-expired-quorums nil))
@@ -5834,15 +6092,19 @@
       (let* ((stale (loop for rec being the hash-values of (node-ledgers node)
                           ;; judged only on a replica the relays show current: one behind, or one
                           ;; we cannot show either way, is not
-                          for currency = (and (expired-quorum-p node rec h grace) (replica-currency node rec))
-                          when (and currency (not (eq currency :current)))
-                            collect (cons (record-id-hex rec) currency)))
+                          for call = (and (expired-quorum-p node rec h grace) (lapse-call node rec h grace))
+                          when (and call (not (eq call :dispute)))
+                            collect (list (record-id-hex rec) call (ignore-errors (let ((l (record-ledger rec)))
+                                                                                 (+ (lg:ledger-quorum-expiry l) (one-signature-after (lg:ledger-active-ruleset l) (lg:ledger-quorum-members l))))))))
              (disputed (check-expired-quorums node :grace grace :skip (mapcar #'car stale)
                                                    :anchor-block-hash (and (node-block-hash-fn node) (funcall (node-block-hash-fn node) h)))))
-        (loop for (id . currency) in stale
-              do (note-dispute node id (if (eq currency :behind)
-                                           "quorum looks expired but our replica is behind the relay: not judging"
-                                           "quorum looks expired but the relays do not show our replica current: not judging")))
+        (loop for (id call alone) in stale
+              do (if (eq call :catch-up)
+                     (note-dispute node id "quorum looks expired but our replica is behind the relay, or the relays do not show it current: not judging yet")
+                     (note-dispute node id "WARNING: its quorum expired and we enter no dispute: ~a.  From block ~a one signature alone, its operator's too, takes the vault"
+                                   (if (eq call :chain-unread) "our chain view does not say whether its vault was spent"
+                                       "the relays have not finished saying what follows our copy")
+                                   alone)))
         (dolist (id disputed) (log! node "quorum expired on ~a at height ~a: disputed" (subseq id 0 8) h))
         disputed))))
 
@@ -7194,7 +7456,7 @@
             (values (or (cs-ledger (first (last chain))) (lg:replay us)) us)
             (values nil nil "its LedgerOpen does not apply"))))))
 
-(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
+(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (network "signet") (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
   (ledgers (make-hash-table :test #'equal))
   ;; chain hashes of updates whose signatures this wallet has checked
@@ -7202,9 +7464,11 @@
   ;; ledger id -> (newest-created-at . updates): what it has read under the ledger's tag
   (read (make-hash-table :test #'equal)))
 
-(defun make-wallet (&key priv bus)
+(defun make-wallet (&key priv bus (network "signet"))
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this wallet owns
-         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus) priv)))
+         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus
+                                          :network network)
+                            priv)))
     (bus:bus-subscribe bus (flt:make-filter :kinds (list w:+kind-response+))
                        (lambda (event)
                          (let ((wt (gethash (w:event-request-id event) (wallet-pending wal))))
@@ -7400,8 +7664,9 @@
     (unless ok (fail "balance_query: ~a" err))
     (values (w:jget res "balance_msats") (w:jget res "locked_msats"))))
 
-(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0))
-  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage)."
+(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0) receive-key)
+  "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE).  Returns (values transfer-id preimage).
+   RECEIVE-KEY: the destination owner's key, to sign the receive of this transfer (DEP-08)."
   (let* ((preimage (or preimage (random-aux)))
          (transfer-nonce (random-aux))
          (transfer-id (sha256 (cat transfer-nonce from to)))
@@ -7410,7 +7675,9 @@
                   :timeout-height (+ height timeout-blocks) :transfer-id transfer-id
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
-    (wallet-send-lock wal ledger-id-hex o)
+    (wallet-send-lock wal ledger-id-hex o
+                      :receive-witness (and receive-key (receive-witness to receive-key :ledger-id ledger-id-hex :network (wallet-network wal)
+                                                                         :request (list :transfer transfer-id) :expiry (+ height 144))))
     (values transfer-id preimage)))
 
 (defun address->spk (address)
@@ -7624,13 +7891,15 @@
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
     o))
 
-(defun wallet-send-lock (wal ledger-id-hex o)
+(defun wallet-send-lock (wal ledger-id-hex o &key receive-witness)
   "Send the signed TransferLock O; its transfer id, or an error if it was refused or not answered.
    Both shapes: our operator takes the encoded operation; the reference operator wants the fields
-   (and a 64-byte \"signature\" for the witness)."
+   (and a 64-byte \"signature\" for the witness).  RECEIVE-WITNESS: the destination's, when it asks
+   for one (DEP-08)."
   (multiple-value-bind (ok res err)
       (wallet-request wal ledger-id-hex "transfer_lock"
-                      (w:json-object "operation" (base64-encode (op:encode-operation o))
+                      (w:json-object "receive_witness" receive-witness
+                                     "operation" (base64-encode (op:encode-operation o))
                                      "transfer_nonce" (bytes->hex (getf o :transfer-nonce))
                                      "source_deposit_id" (bytes->hex (getf o :source-deposit-id))
                                      "destination_deposit_id" (bytes->hex (getf o :destination-deposit-id))
@@ -9981,8 +10250,6 @@
    when a rotating QuorumBegin's rungs never confirm is open, P1 in docs/REPLICA-GAPS.md)."
   (%disputed-reserves node rec :resolve nil))
 
-(defparameter *vault-walk-max* 4
-  "QuorumBegins LIVE-VAULT-QUORUM-BEGIN looks back over for an unspent vault.")
 
 (defun vault-unspent-p (node txid vout)
   "TXID:VOUT is in our chain view's UTXO set (mempool included: a rung in the mempool spends it).  Signals
@@ -14418,10 +14685,9 @@
     (when (and rec (not (record-owned-p rec))
                (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired))))
-               ;; our own watch enters on the expiry once the wait is over: anyone can publish this
-               ;; proof, and the operator has that long whoever does (DEP-05)
-               (not (and (eq (getf proof :type) :quorum-expired)
-                         (or (not (expired-quorum-p node rec (height node) nil)) (expiry-wait node rec)))))
+               ;; an expiry our own watch enters on, once the wait is over and our copy is judged
+               ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
+               (not (eq (getf proof :type) :quorum-expired)))
       (multiple-value-bind (ok why unknown)
           (let ((hob (or (node-height-of-block node)
                          ;; no chain view: trust our own tip for the anchor

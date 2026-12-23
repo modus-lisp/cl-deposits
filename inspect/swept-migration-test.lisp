@@ -98,3 +98,24 @@
               (check "the rotation spent the output" (spender-of w txid2 vout2))
               (check "and closed the accept" (null (lg:ledger-dormancy-accept (nd:record-ledger rec))))
               (check "every replica follows" (followers-agree-p w (cons win (members-of w win))))))))))))
+;; DEP-08 §Receive Authorization: a migration opens a deposit new on the receiver without
+;; receive_requires_sig; one its depositor opened there first, flagged, keeps the flag (the fold keeps a
+;; deposit that exists).  What the spec advises a depositor who relies on the flag, run.
+(with-gate ("a migration keeps the flag of a deposit opened on the receiver first, and opens a new one without it")
+  (dolist (first-open '(t nil))
+    (multiple-value-bind (w a ms la) (offer-world (format nil "flag-~a" first-open))
+      (multiple-value-bind (s sl) (add-source w ms)
+        (setf (w-nodes w) (append (w-nodes w) (list s)))
+        (let* ((dep (migrate w s sl ms a la))
+               (desc (lg:deposit-descriptor (lg:find-deposit (nd:record-ledger sl) dep))))
+          (when first-open
+            (nd:append-operation a la (list :type :deposit-open :deposit-id dep :descriptor desc :receive-requires-sig t))
+            (check "opened flagged on the receiver" (lg::deposit-receive-requires-sig (lg:find-deposit (nd:record-ledger la) dep))))
+          (nd::dormancy-credit a la (nd:record-id-hex sl))
+          (let ((d (lg:find-deposit (nd:record-ledger la) dep)))
+            (check-equal (format nil "credited (opened first: ~a)" first-open) (lg:deposit-balance d) 400000)
+            (check-equal (format nil "the flag after the credit (opened first: ~a)" first-open)
+                         (and (lg::deposit-receive-requires-sig d) t) first-open)
+            (check (format nil "a member's replica agrees (opened first: ~a)" first-open)
+                   (eq (and (lg::deposit-receive-requires-sig (lg:find-deposit (nd:record-ledger (nd:find-record (first ms) (w-id w))) dep)) t)
+                       first-open))))))))
