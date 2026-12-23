@@ -1883,3 +1883,34 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A verdict on a long ledger costs the whole ledger, every time (2026-12-23)
+
+This is about cost, not safety: a judge that cannot finish inside the shortest window it serves (36 blocks) has
+no verdict. Signet's ledger D has 794,553 updates. A cl member restarted from its file with the mark (MEMBER=again
+in `recorded-spends`) took, for its first verdict, on CPUs 16-31 at load 66-95 (upper bounds):
+
+| build | verdict |
+|---|---|
+| e87f317 | 5,600 s |
+| 12dfb1c | 736 s, then 897 s |
+| 2f0d204 | about 460 s each |
+
+The 2f0d204 runs shared their CPUs with up to three other D runs, so the true times may be lower.
+
+- **The cause, measured with sb-sprof's call graph, not read.** 84.5% of the samples were in `cosigned-updates`:
+  for each update it took the chain hash of every QuorumBegin again. **Fixed.** The begins go into a table once;
+  the chain hash is kept for the same bytes; the cold file is kept while it is unchanged; the mark goes on from
+  where it stopped; the QuorumBegins are worked out once per verdict.
+  - Gates for the kept hash and the kept file: one fails when the kept hash is not bound to the bytes, the other
+    when the kept file is not bound to its stamp.
+  - The merged branch must change no verdict. The recorded comparison must stay byte-identical.
+- **Open, after the release (ruling 2026-12-23).** What is left is about a dozen passes over the whole ledger per
+  verdict, inside the judge: `custody-of`, `cosigned-updates`, `dispute-view`, `%follows-p`, the
+  authentic-memo lookups, single cold reads. Rust pays the same in kind (D: 829 to 2,780 s a spend, before the
+  mark). Fewer passes would gain perhaps 2x, not seconds.
+  - The design that would: the judge is given the dispute's span (from the governing QuorumBegin, or the mark, up
+    to the tip, and what is new), not the whole ledger, in both programs.
+  - It needs a shared vector: a long ledger judged from its span gives the same verdict, and the same reasons,
+    as judged from the whole.
+  - Not before the rehearsal: the parity fix is changing those same inputs now.
