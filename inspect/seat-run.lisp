@@ -1,60 +1,8 @@
 ;;;; inspect/seat-run.lisp -- RUNS for decisions 59/60 (not a gate, not in run-all): seats without consent,
 ;;;; one party seated twice.  sbcl --load bin/load.lisp --load inspect/harness.lisp --load inspect/seat-run.lisp
 ;;;; BASE-WORLD + the QAM of a flipped key in RUN 1 is a doubled seat through a first QuorumBegin.
-(load (merge-pathnames "inspect/acquire-world.lisp" (uiop:getcwd)))
+(load (merge-pathnames "inspect/seat-world.lisp" (uiop:getcwd)))
 (in-package #:cl-deposits.test)
-(defun zero64 () (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0))
-(defun flip (k) (let ((c (copy-seq k))) (setf (aref c 0) (logxor 1 (aref c 0))) c))
-(defun h8 (k) (subseq (u:bytes->hex k) 0 10))
-(defun try (what thunk) (handler-case (let ((v (funcall thunk))) (format t "~&  ~a: ok~%" what) v) (error (e) (format t "~&  ~a: REFUSED ~a~%" what e) nil)))
-
-(defun forged-blob (m a la)
-  "A member-response blob the member never signed (it is carried with a zero signature)."
-  (nd::member-response-blob m (nd:node-pubkey a) (nd:record-id-hex la) nil 2000 (w:json-object) (nd::node-member-ledger-hex m)))
-(defun base-world (name &key (members 3))
-  (let* ((w (make-world :name name :bus (bus:make-mock-bus)))
-         (nodes (loop for i to members collect (w-node w (gen-priv w i)))) (a (first nodes)) (ms (rest nodes)))
-    (setf (w-nodes w) nodes *height* 1000)
-    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
-      (w-fund w (nd:node-pubkey m) *pledge* (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
-    (let ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves *res* :collateral *col*)))
-      (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
-      (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 1000))
-      (values w a ms la))))
-
-(defun begin (w a la)
-  (let* ((r (nd:prepare-quorum a la :expiry-blocks 1000)) (txid (w-fund w (hx "aa") (floor (+ *res* *col*) 1000) (rs:reserves-spk r))))
-    (format t "~&  vault: members ~a voters ~a; tiers ~{~a~^, ~}~%" (mapcar #'h8 (rs::reserves-members r)) (length (rs::reserves-voters r))
-            (mapcar (lambda (tr) (format nil "~a of ~a keys" (rs::tier-threshold tr) (length (rs::tier-keys tr)))) (rs::reserves-tiers r)))
-    (format t "~&  vault tier-0 keys, distinct by x: ~a of ~a~%"
-            (length (remove-duplicates (mapcar (lambda (k) (if (= (length k) 33) (subseq k 1) k)) (rs::tier-keys (first (rs::reserves-tiers r)))) :test #'equalp))
-            (length (rs::tier-keys (first (rs::reserves-tiers r)))))
-    (try "QuorumBegin" (lambda () (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats *res* :collateral-msats *col*)))))
-
-(defun show-qb (la ms)
-  (let* ((l (nd:record-ledger la)) (qb (nd::record-latest la :quorum-begin)))
-    (format t "~&  active quorum ~a keys (distinct x ~a): ~a~%" (length (lg:ledger-quorum-members l))
-            (length (remove-duplicates (mapcar (lambda (m) (subseq (lg:member-pubkey m) 1)) (lg:ledger-quorum-members l)) :test #'equalp))
-            (mapcar (lambda (m) (h8 (lg:member-pubkey m))) (lg:ledger-quorum-members l)))
-    (when qb (format t "~&  QuorumBegin seq ~a cosigned by ~a~%" (up:update-seq qb) (mapcar (lambda (c) (h8 (up:cosig-pubkey c))) (up:update-cosignatures qb))))
-    (dolist (m ms)
-      (let ((r (ignore-errors (nd:find-record m (nd:record-id-hex la)))))
-        (format t "~&  member ~a holds the ledger: ~a~@[ at seq ~a~]~%" (h8 (nd:node-pubkey m)) (and r t) (and r (up:update-seq (first (nd:record-history r)))))))))
-
-
-(defun lapse (w la ms)
-  "The quorum lapses; every member node is driven to dispute and arm; what each did, and the armers."
-  (setf *height* (+ (lg:ledger-quorum-expiry (nd:record-ledger la)) 4))
-  (dolist (m ms) (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
-  (dolist (m ms) (ignore-errors (nd:dispute-expired-quorums m :grace 3)))
-  (dolist (m ms) (ignore-errors (nd:drive-disputes m)))
-  (mine w 1)
-  (dolist (m ms)
-    (let ((f (ignore-errors (nd:find-fork m (w-id w) (nd:node-pubkey m)))))
-      (format t "~&  member ~a: fork ~a, entered ~a, armed ~a~%" (h8 (nd:node-pubkey m)) (and f t)
-              (and f (nd::fork-op f :dispute-enter) t) (and f (nd::fork-op f :dispute-armed) t))))
-  (let ((m (first ms)))
-    (format t "~&  armers seen by ~a: ~a~%" (h8 (nd:node-pubkey m)) (mapcar (lambda (a) (h8 (first a))) (ignore-errors (nd::armers-of m (w-id w)))))))
 
 (with-gate ("RUN 1: one party seated twice, 02x and 03x, through the first QuorumBegin")
   (multiple-value-bind (w a ms la) (base-world "seat-twice" :members 4)
