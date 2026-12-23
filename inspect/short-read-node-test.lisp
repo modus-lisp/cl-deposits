@@ -318,8 +318,10 @@
     (loop for c across (coerce (gethash "cases" v) 'vector)
           for have = (map 'list (lambda (i) (aref updates i)) (gethash "has" c))
           do (check-equal (gethash "name" c)
-                          (sort (mapcar (lambda (g) (list (first (second g)) (car (last (second g))))) (nd::fork-gaps have))
-                                #'< :key (lambda (g) (+ (* 1000000 (first g)) (second g))))
-                          (map 'list (lambda (p) (coerce p 'list)) (gethash "gaps" c))))))
+                          (list (sort (mapcar (lambda (g) (list (first (second g)) (car (last (second g))))) (nd::fork-gaps have))
+                                      #'< :key (lambda (g) (+ (* 1000000 (first g)) (second g))))
+                                (mapcar #'up:update-seq (nd::arms-unreached have)))
+                          (list (map 'list (lambda (p) (coerce p 'list)) (gethash "gaps" c))
+                                (coerce (gethash "unreached" c) 'list))))))
 
 (report)

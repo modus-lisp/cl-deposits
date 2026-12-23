@@ -254,7 +254,10 @@
           (values fork lvs)
           (let ((enter (find-if #'%enter-lvs mine)))
             (when enter
-              (values (append (reverse (remove-if (lambda (u) (< (up:update-seq u) (up:update-seq enter))) mine)) (list a)) (%enter-lvs enter))))))))
+              ;; the entry first, then what its author signed above it: another update of its at the entry's
+              ;; number is another branch's, and which came first in UPDATES decides nothing (regtest 0f8ead80)
+              (values (cons enter (append (reverse (remove-if (lambda (u) (<= (up:update-seq u) (up:update-seq enter))) mine)) (list a)))
+                      (%enter-lvs enter))))))))
 
 (defun %completes-p (updates a u)
   "U completes the custody change of the acquire A: its author's QuorumBegin past it, or another's
