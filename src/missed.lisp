@@ -199,22 +199,33 @@
                   needed last (custodians custody) bases entrants)))))
 
 (defun fork-gaps (updates)
-  "Where a fork read by operation lacks an update its signer made between two we have: ((later . first lacking) numbers
+  "Where a fork read by operation lacks an update its signer made below one we have: ((later . first lacking) numbers
    signer) of each, lowest first.  A fork holds whatever its disputant did meanwhile (it seats a quorum of its
-   own before it arms), and an arm chains back through all of it."
-  (let ((custody (custody-of updates)) (by (make-hash-table :test #'equalp)) (last 0) (out '()))
+   own before it arms), and an arm chains back through all of it.  It is the parent that is lacking, not a number: a
+   disputant that yielded and entered again has two branches, two updates at the same sequences (regtest 023f5078: a
+   DisputeYield and a QuorumAddMember at 23, the arm at 28 on the second), so the numbers asked for start at the
+   highest of its own below that we have, which may hold another update too."
+  (let ((custody (custody-of updates)) (by (make-hash-table :test #'equalp)) (held (make-hash-table :test #'equalp))
+        (last 0) (out '()))
     (when custody
       (dolist (u updates)
+        (setf (gethash (up:chain-hash u) held) t)
         (if (custody-on-chain-p custody u) (setf last (max last (up:update-seq u))) (push u (gethash (up:update-operator-id u) by))))
       (loop for us being the hash-values of by
-            do (loop for (u v) on (sort us #'< :key #'up:update-seq) while v
-                     for a = (up:update-seq u) for b = (up:update-seq v)
-                     ;; an entry starts a fork; and no fork goes far past the chain
-                     when (and (> b (1+ a)) (<= a (+ last 1000)) (not (eq (%op-type v) :dispute-enter)))
-                       do (push (list (cons (up:chain-hash v) (1+ a)) (loop for s from (1+ a) below (min b (+ 1 a *judge-window*)) collect s)
-                                      (up:update-operator-id v))
-                                out)))
-      (sort out #'< :key #'cdar))))
+            for sorted = (sort (copy-list us) #'< :key #'up:update-seq)
+            do (loop for (u . below) on (reverse sorted)
+                     for s = (up:update-seq u)
+                     ;; an entry starts a fork; one whose parent we have lacks nothing below
+                     unless (or (zerop s) (eq (%op-type u) :dispute-enter) (gethash (up:update-prev-hash u) held))
+                       do (let* ((under (find-if (lambda (x) (< (up:update-seq x) s)) below))
+                                 (from (max (if under (up:update-seq under) 0) (- s *judge-window*))))
+                            ;; no fork goes far past the chain
+                            (when (<= from (+ last 1000))
+                              (push (list (cons (up:chain-hash u) from) (loop for n from from below s collect n)
+                                          (up:update-operator-id u))
+                                    out)))))
+      (stable-sort (sort out #'< :key (lambda (g) (up:update-seq (find (car (first g)) updates :key #'up:chain-hash :test #'equalp))))
+                   #'< :key #'cdar))))
 
 (defun updates-for-judge (node id-hex &key (budget *judge-budget*))
   "The updates of ID-HEX a judge of its confiscation needs, ours and those the relays hold.  Not all there: *CUT-READ*, no

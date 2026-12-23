@@ -1445,6 +1445,7 @@ failed for the same reason as merge9's.
 | **Large events hide an honest signer's challenge answer, and it is accused of theft** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | 32 answers of a stranger's, or the thief's own flood, outlast the time a read has. deposits-rust asked for everyone's answers in one request and took what came in 10 s for all there is. Here the strangers' were read first and a cut read of a member's was passed over: the watch pass then accused; a judge of someone else's proof reached no verdict, so a stranger could hold off every one. Now each party's are read by themselves and to the end, or there is no verdict; a party's own flood is its own loss |
 | **32 answers by anybody leave a judge without a replica with no verdict on a theft, for good** | **fixed, both; found 2026-12-17 on regtest's recorded spend 3f0e3cf8 (its ground rests on b19e890e, 412 answers); vector `answer_parties.json`, gate `confiscation-vote`** | Our own fix of the row above made it: whom a judge asks for by name was read from its replica of the spent ledger only. A judge with none (a member of the thief's other ledgers, or one that judges a proof another entry rests on) knew nobody, and then more answers than the 32 it reads of everyone are "cannot tell". The thief, or anyone, can publish 32. Who sat on the ledger is read from the chain the relays give as well. deposits-rust had the same read in its proof path; it mostly fetches the spent ledger first, so its recorded run did not show it (read, not run) |
 | **A judge takes the part of a ledger it has read for all of it, and honest signers are accused** | **fixed, both (`short-reads-node`); a condition for the release; found 2026-12-17 by reading regtest's record 500 events at a time; DEP-06 "A judge reads the ledger below the dispute to the end", vector `judge_lacks.json`, gate `short-read-node`, deposits-rust `judge_read_tests`** | See "A judge that stopped reading", below |
+| **A judge reads a fork by sequence numbers and misses a second branch: 59 recorded honest confiscations found to be none** | **fixed, both (`embed-limits`); found 2026-12-22 by the recorded comparison of the line before it landed; DEP-06 "A judge reads the ledger below the dispute to the end", vector `fork_branches.json`, gates `short-read-node`, deposits-rust `judge_read_tests::fork_branches_vector`** | See "A fork read by numbers", below |
 | An update of ours hidden the same way, and we sign another at its sequence | **fixed, both (gate, tests)** | Before a yield both nodes ask the relays what we signed there, and took a cut read for "nothing there"; so did deposits-rust's ten recovery commands that sign, which ask the first configured relay alone |
 | **An honest signer's own answers bury the one that matters** | **fixed, both; DEP-06 "A read cut short found nothing out"; gate `confiscation-vote`, deposits-rust `whole_read_tests`** | A judge read the newest 64 answers of each signer, about whatever spend. A stranger challenges it over 70 old spends (deposits-rust answers each once), or over one 65 times (here every repeat was answered): an event each. An answer now carries its spend in a tag `x`, a judge reads those to its spend apart, and a repeat with nothing new to say is answered once an hour here |
 | A stranger publishes a signer's own old updates as "answers" | **fixed, both (gate, test)** | What was kept was counted by who signed the updates, so these pushed the signer's real answer out of the bound. Counted by who published them now. On the old cl code the order a judge read in saved it, but not one that heard them live. Vector `challenge_answer_tags.json`: a tag missing, wrong, and on an answer in parts |
@@ -1457,6 +1458,25 @@ failed for the same reason as merge9's.
 | Relay spam / DoS (flood of valid-looking events) | idea | |
 | Eclipsing one node's bitcoind (feed it a stale or forked chain) | idea | |
 | Differential fuzzing of encodings between cl and Rust (TLVs, descriptors, commitments) | idea | Every cross-impl divergence so far was found by hand or by a soak |
+
+### A fork read by numbers (2026-12-22; branch `embed-limits`; run)
+
+The recorded comparison of `embed-limits` (cl 277bf90, Rust 9e05b85) on regtest: 1,138 spends, 694 excused where the
+accepted file (merge9) has 752; 59 honest confiscations "no confiscation", the same in both programs. Bisected in
+deposits-rust to 48ff50f, the judge's read of "A judge that stopped reading": it reads the dispute's own operations,
+then, of each disputant, the sequences missing between two of its updates. Ledger 023f5078's disputant 02a41759
+entered at 5 and yielded at 23, then entered again at 9 and armed at 28: two branches, two updates at each of 9..23.
+The read had the `DisputeYield` at 23, so no number was missing there, and never asked for the `QuorumAddMember` at 23
+the arm chains through. The arm manifest then named "no dispute we hold" (the arm "reaches no DisputeEnter of its
+author's"), and the rebuild from public state found another lottery: "no confiscation" where the read said it was
+whole. So what is lacking is a parent, not a number: for each update of a fork, not an entry, whose parent the judge
+does not have, it asks for the sequences from the highest of the same signer's below it that it has (another update
+may stand there) up to the one below. Fixed in both (`fork-gaps`, `fork_gaps`); vector `fork_branches.json` from the
+recorded ledger, its gaps stated by hand (each case fails with the old rule), and `judge_lacks.json`'s gaps now start
+at the sequence below. The 4 recorded ledgers of the first three and the one that went the other way: all as accepted,
+except ad3a565e's 3734d641 at 94844, excused now and "no confiscation" in the accepted file. That one is right now and
+was wrong then: each of its disputants' arms (seq 12) chains through an `ObligationRecord` at 11, which the read before
+48ff50f (operations 12, 54, 55, 56, 57) never asked for; 48ff50f added 1 and 106, and the arm manifest (5 arms) rebuilds.
 
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
 
