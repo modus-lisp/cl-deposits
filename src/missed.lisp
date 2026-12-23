@@ -39,7 +39,11 @@
    again, after one that did not finish.  A page of 500 events of a megabyte each never does, and whoever published them kept a quorum from
    confiscating.  Small first, since a relay goes on sending a page we gave up on.")
 (defparameter *largest-page* 500)
-(defparameter *least-cap* 100 "No relay gives fewer than this of what it has.")
+(defparameter *least-cap* 20
+  "The fewest events a relay a node reads MUST give in one answer to any filter (DEP-04, \"A read that must be
+   whole is by name\"; decision 72; deposits-rust RELAY_GIVES_AT_LEAST): a page shorter than asked and than
+   this is all the relay holds there, and a second of this many or more that it gives no more of is :CROWDED.
+   A relay seen giving fewer where more existed cannot be read whole (vectors/relay_gives_at_least.json).")
 
 (defun worse-read (a b) "The worse of two ends of READ-PAGES."
   (let ((order '(t :crowded :more nil))) (if (> (position a order) (position b order)) a b)))
@@ -57,7 +61,10 @@
       (unless end (return nil)))))
 
 (defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes)
-  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0))
+  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0)
+        ;; the last page was shorter than asked and than *LEAST-CAP*: all the relay holds there, if it gives
+        ;; what it must; a page after it with anything new shows it did not
+        (short nil))
     (loop repeat pages
           do (let ((asked page) (start (get-internal-real-time)))
                (multiple-value-bind (events cut)
@@ -71,6 +78,9 @@
                      (let* ((new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)) (n (length events))
                             (one-second (and until (plusp n) (every (lambda (e) (= (ev:event-created-at e) until)) events))))
                        (setf growing nil)
+                       (when (and short new)  ; a relay that gave fewer than it must where more existed
+                         (setf end (worse-read end :crowded)))
+                       (setf short (and new (< n asked) (< n *least-cap*) n))
                        (when (< (* 8 (- (get-internal-real-time) start)) (* bus:*fetch-timeout* internal-time-units-per-second))
                          (setf page (min ceiling (* 4 asked))))
                        (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
