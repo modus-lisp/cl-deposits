@@ -1259,6 +1259,21 @@ names. Each case was run on whole nodes in both implementations unless it says "
 | Uncredited on-chain payment; expired quorum | **read, not open.** The payment is on the chain; the operator knows its own expiry | |
 | Uncredited migration | **held** by decision 16: judges wait one response window from when they first saw the accusation | |
 
+### A judge's first sight, and a judge that reads history (2026-12-23)
+
+The window a lapsed challenge leaves its signers runs from when this judge published it (decisions 45, 46).
+So a judge that reads a settled confiscation for the first time, with a lapsed challenge among its grounds, has
+no verdict on it for one window (the spend's `w`, 72 blocks on signet) and then judges it as before. The
+recorded comparison showed it: signet spend 4d62b527 of 5da94ea0's vault, excused by merge9, was "no verdict"
+for hidden-challenge in both programs, the replay's judge reading it all at the recorded tip.
+
+| What | Status | Run |
+|---|---|---|
+| **cl: a window noted on a view.** A confiscation's grounds are judged in views of the judge (`reading-view`, a node of its own). `may-still-answer` noted the window on the view, which keeps nothing and has no bus or challenge ledger, so every pass began a new window from its tip: in cl that confiscation never had a verdict (73 blocks past the first window it was "until 20726"). Rust keeps it on the node | **fixed (cl, 2026-12-23)**: `may-still-answer` and 51's `winner-time-verdict` act as the judge (`root-node`) | cl gate "a judge's views keep its window, not one of their own", failing before (the window 1154, then 1194) |
+| **Eventual verdict.** With the judge's clock past every window it noted, the spend is excused again, by the same path in both (all five entries' lapsed grounds verify) | **read, both** | `RECORDED_AT=settled` in both recorded-spends harnesses: `WINDOWED 5da94ea055b24522 4d62b527… at 12520: first no verdict settled excused until 20653`, the same line from both |
+| **A proof that arrives before its ledger can be read** is parked, and no window is noted while the judge cannot judge it; the run loop's gap-fill fetches the ledger (a failed fetch is tried again) and judges the parked proof again unasked; the window runs from then. Sending a proof early burns no window | **read (Rust, run)** | Rust `a_proof_seen_before_its_ledger_counts_its_window_from_when_it_can_be_judged`: first sight 1091, readable 1111, window 1183 |
+| **What a judge that starts from nothing pays.** Each past spend whose confiscation rests on a lapsed challenge is no verdict for one window from its first reading, one window per spend (keyed by spent ledger and txid), persisted across restarts in both. It publishes one challenge (9111) per such spend; one with a ledger of its own whose quorum has begun records a `QuorumChallenge` there instead, cosigned, per spend. Nobody can hold it at no verdict past that: a second challenge of the same spend starts nothing, and each spend is a real spend of a vault on the chain | **open, to the owner** (a consequence of decisions 45/46, not a fault) | counts from the recorded signet and regtest runs, `WINDOWED` lines |
+
 ### The answer after the confiscation: (c) and (c′) (2026-12-22; decision 48, ruled (c′) the same day)
 
 **The hole in (c) as ruled.** (c) excuses a signer of a confiscation that recorded the challenge on its own

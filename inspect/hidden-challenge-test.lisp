@@ -239,6 +239,23 @@
                  (check "nor enters against its ledger" (not (nd:find-fork (third js) jid (nd:node-pubkey (third js)))))))))
       (sb-int:unencapsulate 'nd::handle-spend-challenge 'deaf))))
 
+;; A confiscation's grounds are judged in views of the judge (READING-VIEW: a node of its own, :PARENT the judge).
+;; The window a lapsed ground leaves its signers was noted on the view, which keeps nothing: every pass began a
+;; new one from its tip, and no judge ever had a verdict on a confiscation over a lapsed ground (recorded signet,
+;; spend 4d62b527 of 5da94ea0, 2026-12-23).  It is the judge's, kept, whichever view asks.
+(with-gate ("DEP-06 spend challenge: a judge's views keep its window, not one of their own")
+  (let* ((h (hc-world "hc-view")) (w (hc-w h)) (j (first (hc-judges h))))
+    (mine w 80)
+    (flet ((view () (nd::%make-node :pubkey (nd:node-pubkey j) :network (nd::node-network j) :height-fn (nd::node-height-fn j) :parent j)))
+      (let* ((p (hc-proof h (hc-at h))) (tx (hc-tx h)) (from *height*)
+             (until (nd::may-still-answer (view) p tx 72)))
+        (check-equal "asked by a view, the window runs from now" until (+ from 72))
+        (check-equal "and is the judge's" (hc-until j) until)
+        (mine w 40)
+        (check-equal "a later view finds the same window" (nd::may-still-answer (view) p tx 72) until)
+        (mine w 40)
+        (check "and once it has passed, none" (null (nd::may-still-answer (view) p tx 72)))))))
+
 ;; Decision 45 as ruled: a judge with a ledger of its own whose quorum has begun records the challenge there,
 ;; cosigned, and counts the window from that update; each cosigner publishes the challenge as it signs (48).
 (with-gate ("DEP-06 spend challenge: a judge records the challenge on its own ledger, and its cosigners publish it")

@@ -9693,8 +9693,9 @@
    record only beneath an arm the claim counted, not on the winner's own chain, gives the winner its
    service_response_blocks from our first sight of it (FR:WINNER-TIME), one T for a winner and a payment, kept;
    we publish the record and the updates from it to the arm when we first see it, and have no verdict before
-   T, nor on an update the winner signed before T."
-  (let* ((json (fr::e proof :uncredited-proof)))
+   T, nor on an update the winner signed before T.  The judge's T, publishing and bus, whichever view asks
+   (ROOT-NODE, as MAY-STILL-ANSWER)."
+  (let* ((node (root-node node)) (json (fr::e proof :uncredited-proof)))
     (if (or (null json) (zerop (length json)))
         (values t nil)
         (let* ((au (up:decode-update (hex->bytes (fr::e proof :acquire-update)))) (aseq (up:update-seq au))
@@ -14300,8 +14301,10 @@
   "The height until which the signers of TX, whom the lapsed PROOF accuses, may still answer, W blocks their
    window; NIL once it has passed.  It runs from our own challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else,
    the first time, from the one we record now on our own ledger, cosigned (decision 45); a judge with no such
-   ledger publishes the one PROOF carries, and counts from then."
-  (let* ((ev (getf proof :evidence)) (key (answer-key (getf ev :spent-ledger-id) tx))
+   ledger publishes the one PROOF carries, and counts from then.  All of it is the judge's (ROOT-NODE): a view
+   that asks, as a confiscation's grounds are judged in, keeps no window of its own, has no ledger to record on
+   and no bus, and every pass began a new window from its tip (recorded signet, 5da94ea0, 2026-12-23)."
+  (let* ((node (root-node node)) (ev (getf proof :evidence)) (key (answer-key (getf ev :spent-ledger-id) tx))
          (until (or (gethash key (answer-by node))
                     (let ((u (and (own-challenge-ledger node)
                                   (handler-case (open-spend-challenge node (list :tx (getf ev :spend-tx-hex) :id (getf ev :spent-ledger-id)))

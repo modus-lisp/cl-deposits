@@ -5,12 +5,19 @@
 ;;;; gates-next/drivers/recorded-verdicts.sh prepares them; ONLY=prefix,prefix of ledger ids; PART=i/n, every
 ;;;; n-th ledger from the i-th.  Prints what deposits-rust's recorded_spends.rs does: a spend that was
 ;;;; excused and is not any more is an honest signer convicted.  Run after harness.lisp.
+;;;; RECORDED_AT=first (the default) judges as a judge that reads it all now, at the recorded tip: a lapsed
+;;;; challenge among a confiscation's grounds leaves its signers their window from this judge's first sight, so
+;;;; that confiscation is no verdict yet.  RECORDED_AT=settled judges again, the same judge, once those windows
+;;;; have passed: at the recorded tip + SETTLE blocks (default 1008), everything else as it was.  Either way a
+;;;; spend whose judge noted such a window prints "WINDOWED <ledger> <txid> at <h>: first <verdict> [settled
+;;;; <verdict>] until <block>".  As deposits-rust's recorded_spends.rs.
 (in-package #:cl-deposits.test)
 
 (defvar *txs* (make-hash-table :test #'equalp) "txid (internal order) -> (tx . height)")
 (defvar *spent* (make-hash-table :test #'equalp) "(txid vout) -> (tx . height)")
 (defvar *block-at* (make-hash-table) "height -> hash, internal order")
 (defvar *at-block* (make-hash-table :test #'equalp))
+(defvar *settled* 0 "Blocks past the recorded tip the judges' clock reads: SETTLE, in settled mode's second pass.")
 
 (defun recorded-chain (path)
   "Read PATH; the tip's height."
@@ -29,7 +36,7 @@
   (let ((bus (bus:make-mock-bus)))
     (dolist (e events) (bus:bus-publish bus e))
     (flet ((out (txid vout) (let ((it (gethash txid *txs*))) (and it (values (nth vout (coerce (btx:tx-outputs (car it)) 'list)) (cdr it))))))
-      (nd:make-node :priv (tk 424242) :bus bus :network (or (uiop:getenv "CHAIN") "regtest") :height-fn (lambda () tip)
+      (nd:make-node :priv (tk 424242) :bus bus :network (or (uiop:getenv "CHAIN") "regtest") :height-fn (lambda () (+ tip *settled*))
                     :height-of-block (lambda (hash) (gethash hash *at-block*)) :block-hash-fn (lambda (h) (gethash h *block-at*))
                     :tx-fn (lambda (txid) (let ((it (gethash txid *txs*))) (and it (values (car it) (1+ (- tip (cdr it)))))))
                     :tx-height-fn (lambda (txid) (cdr (gethash txid *txs*)))
@@ -62,7 +69,9 @@
 (let* ((relay (uiop:ensure-directory-pathname (uiop:getenv "RELAY"))) (tip (recorded-chain (uiop:getenv "TXS")))
        (only (let ((o (uiop:getenv "ONLY"))) (and o (plusp (length o)) (uiop:split-string o :separator ","))))
        (part (let ((p (uiop:getenv "PART"))) (if p (mapcar #'parse-integer (uiop:split-string p :separator "/")) '(0 1))))
-       (n 0) (judged 0) (excused 0))
+       (n 0) (judged 0) (excused 0) (judged-ledgers '())
+       (settled (equal (uiop:getenv "RECORDED_AT") "settled"))
+       (settle (let ((s (uiop:getenv "SETTLE"))) (if (and s (plusp (length s))) (parse-integer s) 1008))))
   (setf nd::*require-chain-view* t)
   (loop for line in (uiop:read-file-lines (merge-pathnames "needs.txt" relay)) for i from 0
         do (let ((ids (uiop:split-string line :separator " ")))
@@ -74,18 +83,47 @@
                       (spends (sort (remove-duplicates (loop for v in vaults for s = (gethash v *spent*) when s collect s) :test #'eq)
                                     (lambda (a b) (or (< (cdr a) (cdr b)) (and (= (cdr a) (cdr b)) (string< (u:bytes->hex (reverse (btx:tx-txid (car a)))) (u:bytes->hex (reverse (btx:tx-txid (car b)))))))))))
                  (incf n)
-                 (loop for (tx . h) in spends
-                       do (flet ((verdict ()
-                                   (handler-case (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p node id tx :spend-height h)
-                                                   (cond (ok "excused") (unknown "no verdict") (t "no confiscation")))
-                                     (error (e) (format t "~&ERROR ~a ~a~%" (subseq id 0 16) (substitute #\Space #\Newline (princ-to-string e))) "no confiscation"))))
-                            (let ((said (verdict)))
-                              ;; no verdict while the outcomes of unjudged grounds are being tried: ask again after
-                              (loop repeat 3 while (string= said "no verdict")
-                                    do (loop while nd::*outcome-jobs* do (sleep 0.1))
-                                       (clrhash nd::*rebuilt-misses*)
-                                       (setf said (verdict)))
-                              (incf judged) (when (string= said "excused") (incf excused))
-                              (format t "~&SPEND ~a ~a at ~a: ~a~%" (subseq id 0 16) (u:bytes->hex (reverse (btx:tx-txid tx))) h said))
-                            (finish-output)))))))
+                 (flet ((verdict (tx h)
+                          (handler-case (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p node id tx :spend-height h)
+                                          (cond (ok "excused") (unknown "no verdict") (t "no confiscation")))
+                            (error (e) (format t "~&ERROR ~a ~a~%" (subseq id 0 16) (substitute #\Space #\Newline (princ-to-string e))) "no confiscation"))))
+                   (let ((first (loop for (tx . h) in spends
+                                      collect (let ((said (verdict tx h)))
+                                                ;; no verdict while the outcomes of unjudged grounds are being tried: ask again after
+                                                (loop repeat 3 while (string= said "no verdict")
+                                                      do (loop while nd::*outcome-jobs* do (sleep 0.1))
+                                                         (clrhash nd::*rebuilt-misses*)
+                                                         (setf said (verdict tx h)))
+                                                said)))
+                         ;; the windows this judge's first sight opened (decision 45's "from when the judge published it")
+                         (until (loop for v being the hash-values of (nd::answer-by node) maximize v)))
+                     (push (list id spends first (and (plusp until) until)
+                                 ;; only a judge settled mode judges again is kept
+                                 (and settled (plusp until) #'verdict))
+                           judged-ledgers)))))))
+  ;; settled: the same judges again, their clock past every window they noted
+  (when (and settled (some #'fourth judged-ledgers))
+    (let ((open (loop for l in judged-ledgers for u = (fourth l) when (and u (>= u (+ tip settle))) maximize u)))
+      (when (plusp open) (format t "~&UNSETTLED a window runs to ~a, past the recorded tip ~a + SETTLE ~a~%" open tip settle)))
+    (setf *settled* settle
+          ;; and the wall clock a ground not judged yet waits on before it is read for again
+          nd::*view-read-clock* (let ((later (* 30 24 3600))) (lambda () (+ (get-universal-time) later))))
+    (clrhash nd::*rebuilt-misses*))
+  (dolist (l (reverse judged-ledgers))
+    (destructuring-bind (id spends first until verdict) l
+      (loop for (tx . h) in spends for f in first
+            do (let ((said (if (and settled until)
+                               (let ((said (funcall verdict tx h)))
+                                 (loop repeat 3 while (string= said "no verdict")
+                                       do (loop while nd::*outcome-jobs* do (sleep 0.1))
+                                          (clrhash nd::*rebuilt-misses*)
+                                          (setf said (funcall verdict tx h)))
+                                 said)
+                               f))
+                     (txid (u:bytes->hex (reverse (btx:tx-txid tx)))))
+                 (incf judged) (when (string= said "excused") (incf excused))
+                 (format t "~&SPEND ~a ~a at ~a: ~a~%" (subseq id 0 16) txid h said)
+                 (when until
+                   (format t "~&WINDOWED ~a ~a at ~a: first ~a~:[~*~; settled ~a~] until ~a~%" (subseq id 0 16) txid h f settled said until))
+                 (finish-output)))))
   (format t "~&~a disputed ledgers, ~a spends of their vaults, ~a confiscations excused~%" n judged excused))
