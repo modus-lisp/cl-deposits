@@ -136,7 +136,7 @@
   priv pubkey pubkey-hex keypair bus network
   ;; USE-SIGNED-MARKS: the file of the highest sequence we signed as each ledger's operator, and its content
   ;; (ledger id hex -> (seq . operator digest)), or (:unreadable . why)
-  (marks-file nil) (marks nil)
+  (marks-file nil) (marks nil) (marks-begun '())   ; MARKS-BEGUN: ids whose mark was taken from the data dir, not made by a signature
   (ledgers (make-hash-table :test #'equal :synchronized t))    ; ledger id hex -> record (both lanes add records)
   (pending (make-hash-table :test #'equal :synchronized t))    ; request event id -> waiter
   ;; DEP-05 §Cosign Rounds: cosign_data -> cosign-round, kept past the deadline, and the
@@ -1456,35 +1456,39 @@
 ;;; never a sequence below the mark, and at the mark only the statement recorded there (a retry after a
 ;;; crash).  As deposits-signer's anti_equivocation.json.  It is written and synced before the update leaves
 ;;; the process.  A file we cannot read is never "no marks": we then sign nothing as an operator.
-(defun signed-marks-text (table)
+(defun signed-marks-text (table &optional begun)
+  "BEGUN: the ids whose mark was begun from the data dir (a fourth word on their line; a file without reads as before)."
   (let ((body (with-output-to-string (o)
                 (dolist (id (sort (loop for k being the hash-keys of table collect k) #'string<))
-                  (let ((m (gethash id table))) (format o "~a ~d ~a~%" id (car m) (bytes->hex (cdr m))))))))
+                  (let ((m (gethash id table)))
+                    (format o "~a ~d ~a~:[~; begun~]~%" id (car m) (bytes->hex (cdr m)) (member id begun :test #'string=)))))))
     (format nil "~aend ~d ~a~%" body (hash-table-count table) (bytes->hex (sha256 (ascii->bytes body))))))
 
 (defun parse-signed-marks (text)
-  "TEXT of a marks file as its table; an error when it is not whole (its last line counts and hashes the rest)."
+  "TEXT of a marks file as its table, and the ids whose mark was only begun from a data dir; an error when it
+   is not whole (its last line counts and hashes the rest)."
   (let* ((end (or (search (format nil "~%end ") text :from-end t) (and (eql 0 (search "end " text)) -1)
                   (error "no end line: the file is torn or is not a marks file")))
          (body (subseq text 0 (1+ end)))
          (tail (uiop:split-string (string-trim '(#\Newline #\Return #\Space) (subseq text (1+ end))) :separator " "))
-         (table (make-hash-table :test #'equal :synchronized t)))
+         (table (make-hash-table :test #'equal :synchronized t)) (begun '()))
     (unless (and (= (length tail) 3) (string= (first tail) "end")
                  (string= (third tail) (bytes->hex (sha256 (ascii->bytes body)))))
       (error "its end line does not match its content: the file is torn"))
     (dolist (line (remove "" (uiop:split-string body :separator '(#\Newline)) :test #'string=))
-      (destructuring-bind (id seq digest) (uiop:split-string line :separator " ")
-        (unless (and (= (length id) 64) (= (length digest) 64)) (error "a line that is no mark"))
+      (destructuring-bind (id seq digest &optional word) (uiop:split-string line :separator " ")
+        (unless (and (= (length id) 64) (= (length digest) 64) (or (null word) (string= word "begun"))) (error "a line that is no mark"))
+        (when word (push id begun))
         (setf (gethash id table) (cons (parse-integer seq) (hex->bytes digest)))))
     (unless (= (hash-table-count table) (parse-integer (second tail))) (error "its end line counts another number of marks"))
-    table))
+    (values table begun)))
 
 (defun write-signed-marks (node)
   "The whole table to the marks file: a new file, synced, moved over the old, the directory synced."
   (let* ((path (node-marks-file node)) (tmp (format nil "~a.new" path)))
     (ensure-directories-exist path)
     (with-open-file (out tmp :direction :output :if-exists :supersede)
-      (write-string (signed-marks-text (node-marks node)) out)
+      (write-string (signed-marks-text (node-marks node) (node-marks-begun node)) out)
       (fsync-stream out))
     (rename-file tmp path)
     (fsync-dir (uiop:pathname-directory-pathname path))))
@@ -1514,7 +1518,8 @@
 (defun note-signed-mark (node rec update)
   "UPDATE, which we signed as operator on REC, into the marks file, before it leaves the process."
   (when (and (node-marks-file node) (marked-record-p rec) (hash-table-p (node-marks node)))
-    (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq update) (up:operator-digest update)))
+    (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq update) (up:operator-digest update))
+          (node-marks-begun node) (remove (record-id-hex rec) (node-marks-begun node) :test #'string=))   ; a mark made by a signature
     (handler-case (write-signed-marks node)
       (error (e)
         ;; An update without its mark must not leave this process, and this one is applied in memory already:
@@ -1538,7 +1543,9 @@
              (present (probe-file path)))
         (setf (node-marks node)
               (if present
-                  (handler-case (parse-signed-marks (uiop:read-file-string path))
+                  (handler-case (multiple-value-bind (table begun) (parse-signed-marks (uiop:read-file-string path))
+                                  (setf (node-marks-begun node) begun)
+                                  table)
                     (error (e)
                       (say "SIGNED-MARKS FILE ~a cannot be read (~a): this node signs nothing as an operator until it is repaired, or removed by hand" path e)
                       (cons :unreadable (princ-to-string e))))
@@ -1564,6 +1571,9 @@
                 (when (or (null m) (> (up:update-seq u) (car m)))
                   (when (and present (null m))
                     (say "signed-marks: ~a, which we operate, had no mark: begun at seq ~a from the data dir" (subseq (record-id-hex rec) 0 8) (up:update-seq u)))
+                  ;; taken from the data dir, not made by a signature: at the tip by construction, so it must
+                  ;; never count as proof that the data dir is whole (READ-OWN-LEDGER-BACK)
+                  (pushnew (record-id-hex rec) (node-marks-begun node) :test #'string=)
                   (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq u) (up:operator-digest u)) changed t))))
             (when (or changed (not present)) (write-signed-marks node))))))
     (nreverse lines)))
@@ -2023,7 +2033,10 @@
           ;; ever signed.  With no mark, or the data dir behind it, nothing vouches for the data dir.
           (when (zerop there)
             (let ((m (signed-mark node (record-id-hex rec))) (held (tip rec)))
-              (cond ((and m held (= (car m) (up:update-seq held)) (equalp (cdr m) (up:operator-digest held)))
+              (cond ((and m (member (record-id-hex rec) (node-marks-begun node) :test #'string=))
+                     (fail "the relays hold nothing of our ledger ~a and its signed mark (seq ~a) was begun from the data dir, not made by a signature: nothing says this data dir is whole, not signing; give the node relays that hold the ledger"
+                           (subseq (record-id-hex rec) 0 8) (car m)))
+                    ((and m held (= (car m) (up:update-seq held)) (equalp (cdr m) (up:operator-digest held)))
                      (log! node "the relays hold nothing of our ledger ~a; the signed mark is our tip (seq ~a), so nothing newer was signed: signing, and sending the ledger to the relays again"
                            (subseq (record-id-hex rec) 0 8) (car m))
                      (ignore-errors (fill-relay-gaps node)))
