@@ -1512,6 +1512,115 @@ quorum (every seat the attacker's) is not reached by the unmodified Rust winner:
 former members leave short of three.  A Rust winner whose consent collection is replaced, as cl's RUN 5, is not
 built (it needs a hook in acquire_rotation.rs).
 
+**Decision 62, continued (2026-12-23): fresh keys the winner holds, with valid consents.**  Under (a) a seat
+needs a consent that verifies, and a key the winner generated signs one as readily as a stranger does.  What
+(a) leaves, from code read and from the record (cl scan `qb62f`, every winner's first QuorumBegin after its
+DisputeAcquire, on the recorded relays, read-only):
+
+1. *What an outsider must have today.*
+   - The floor: `outsider-collateral-floor` (cl) / `outsider_collateral_floor` (Rust) =
+     `min_member_collateral` if the operator set one, else ceil(claim_sats x 1000 / 3) msat.
+     The vault is the claim output whole but for the fees, so the floor is about V/3 per outsider.
+   - Where it is measured: on the outsider's own ledgers. For the newest QuorumBegin of each, it is what that
+     vault's output holds beyond the declared reserves, at most the declared collateral.
+   - A former member was seated earlier, under the deposed operator's `min_member_collateral`. Nothing
+     relates its stake to this vault.
+   - Who checks the floor: only the winner. In cl, `operator-collateral` has one caller, `stage-quorum`'s
+     `worth`. In Rust, `operator_collateral` is called only in `stage_acquisition`.
+   - Who does not check it (read):
+     - the cosigners, in `check-reserves-outpoint` / `check_new_vault`, read no seat's collateral;
+     - the fold, the reader (`verified-ledger`, `may_follow`) and the judge read none either.
+   - So a hostile winner skips the floor, and socks cost nothing. RUN 5 seated three keys that operate no
+     ledger at all; it was cosigned by them and taken by every reader.
+2. *Socks that do hold the floor's collateral* (read, not run). Nobody else needs them to; this is the
+   case where the winner pays anyway.
+   - The size of the attack:
+     - a quorum of 3 is 4 voters (the operator and 3 members), and tier 0 is 3 of them;
+     - so one former member and two socks, with the winner, take tier 0. That is the shape the honest
+       algorithm itself produces when only one former member consents;
+     - three socks take every tier.
+   - What is at stake: about 2V/3 with two socks, about V with three.
+   - The UnauthorizedVaultSpend proof verifies against every key in the witness (RUN 5). It is presented on
+     each accused's own ledger, and only a member of that ledger's quorum may enter it (DEP-06 "Only a
+     member enters").
+   - It is punitive: the whole of that ledger's vault goes to its lottery among its own members, the accused
+     excluded (strict lottery). The lottery winner takes over that ledger and its depositors.
+   - So the depositors of the vault taken recover nothing, in every case.
+   - If the socks' ledgers have quorums of the attacker's keys, nobody honest can enter. Collateral reached
+     is 0 (the attacker's keys hold tier 0 of those vaults and can move them any time). The thief nets V.
+   - If their quorums are honest and all of it is confiscated, the thief nets V − 2V/3 = V/3 with two socks.
+     With three socks it nets about 0, less the winner's own collateral on its own ledgers, if their quorums
+     are honest.
+   - V includes the winner's own pledge (the claim spends it as input 1). What the depositors lose is
+     V − pledge.
+   - Cheaper than any seat (read, DEP-03 "Output 0 of a lottery claim pays the winner's own address"):
+     - until its QuorumBegin, the winner holds the claim output under its one key, and can spend it
+       anywhere without seating anyone;
+     - spending it is no vault spend, so UnauthorizedVaultSpend does not apply, and DEP-06 says no ground
+       yet covers a custodian that never rotates;
+     - only an exit it then fails to honour is provable (UnhonouredObligation, proof 11). That proof reaches
+       the winner's collateral on its own ledgers, by the same route as above.
+   - Every seat rule below therefore closes the theft only together with a rule on the claim output.
+     Examples: the claim output must go to a script the former members hold, or the winner's own stake must
+     cover V.
+3. *Can the winner seat more outsiders than former members, or replace willing ones?*
+   - Under (a), yes. RUN 5 seated no former member at all.
+   - A former member that is not seated is not asked to cosign. It has no proof type for "not seated", and
+     the record shows neither whom the winner asked nor who answered (a consent not given leaves nothing).
+   - DEP-06 "Whom it seats" sets out the winner's own procedure:
+     - former members first;
+     - outsiders "fill exactly the seats missing to the smallest valid quorum (3), never more";
+     - "Outsiders alone MUST NOT reach the new vault's tier-0 threshold".
+   - It gives a former member no right anyone else can enforce.
+   - Its threshold counts outsiders without the winner. With one former member, the winner and its two
+     outsiders are 3 of 4: tier 0.
+
+Options beyond (a)-(c), measured on the record. The record counts:
+- Regtest: 140 winner first QuorumBegins.
+  - 86 dated before 2026-12-15, the date of the rule "it never seats itself". All 86 seat the winner itself,
+    the same 33 bytes, as do signet's 8 (all before that date). Any validity rule against self-seating
+    needs the ruleset to date it.
+  - 54 since; 60 outsider seats, all in these 54.
+- Signet: 8, all earlier, with no outsider.
+Options:
+- (d) *The text as written, made checkable:*
+  - the rule: a winner's first QuorumBegin seats at least one member of the quorum at the fork point
+    (x-only, the winner excluded), and outsiders only up to 3 less the former members seated (none when
+    three or more are seated);
+  - what breaks: 4 of the 54. They hold 13 of the 60 outsider seats, all on 2026-12-16 04:24-05:34
+    (07048e9f seq 17: 1 former + 4 outsiders; 75395b59 seq 16 and b0ce9871 seq 11: no former, 3 outsiders;
+    fcdff9a3 seq 21: 2 former + 3 outsiders). The time fits a Rust winner seating its arm-fork stages
+    before ba2f785's consent check (read, not proven per ledger);
+  - what it does not stop: one former member and two of the winner's keys take tier 0, because the winner
+    says the others did not answer, and nobody can show otherwise.
+- (d') *(d), and the winner's keys never reach tier 0:*
+  - the rule: the winner plus its outsiders stay below the new vault's tier-0 threshold, which needs two
+    former members in a quorum of 3;
+  - what breaks: 16 of the 54, holding 37 of the 60 outsider seats. That includes the 12 honest rotations
+    in which one former member was completed by two outsiders;
+  - what it costs: a ledger with one consenting former member cannot rotate, so its claim output stays
+    under the winner's one key (the freeze, and the cheaper theft above);
+  - what it does: the winner's own keys alone no longer spend at tier 0. They still reach the later tiers
+    from expiry+720 (DEP-03).
+- (e) *Outsiders' collateral covers the vault:* the outsiders' verified collateral together is at least V,
+  so a theft through them costs at least what it takes.
+  - It is checkable only by a node with a chain view, the way the winner checks the floor today: cosigners
+    could check it; the fold and a wallet could not.
+  - It still returns nothing to the depositors. The collateral is confiscated on the socks' ledgers, by
+    their own members, to their own lottery, and is reached only if those quorums are honest.
+  - On the record, the default floor is V/3 per outsider, so every first QuorumBegin with one or two
+    outsiders (23 + 12 = 35 of 54, by shape) falls short unless those outsiders happened to stake more.
+    Their actual stakes are on chain and were not read, so this count is by the default only.
+- (f) *What the user's line suggests:* keep every former member that consents, and never let the winner's
+  keys be a majority. The first half cannot be checked, because a consent not given leaves no trace. The
+  second half is (d'). Closest to the text is (d). The only option that changes the thief's arithmetic
+  is (e). None closes the theft while the claim output is the winner's alone.
+Recommendation (the ruling is the user's):
+- (d') as a cosigner's SHOULD now, with (e) checked by cosigners as a SHOULD, so honest members refuse the
+  cheap forms.
+- The claim output put under the former members' tier before the seat rules are made validity, since
+  until then the winner needs no seat to steal.
+
 ### Seat consent as node behaviour (2026-12-23; lands with decision 62)
 
 *Proved:* both programs' winners took a staged seat's `membership_until` as its consent. cl's
