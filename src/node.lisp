@@ -968,17 +968,31 @@
             (setf (gethash seq tbl) u))
           u))))
 
+(defvar *cold-read* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Of each record, what COLD-RANGE last read of its file, while the file is as it was then: (path length date from
+   . weak pointer to the updates, oldest first).  A judge reads a ledger's whole history at every call, and of
+   signet's ledger D that was 744,000 lines read and decoded again each time.  The garbage collector may take the
+   updates back; then they are read again.")
+
 (defun cold-range (root from)
-  "ROOT's cold updates FROM down to 0, newest first: one pass over the file."
-  (let ((out '()))
-    (with-open-file (in (cold-path (record-cold root)) :external-format :latin-1)
-      (file-position in (aref (record-line-offsets root) 0))
-      (loop for s from 0 to from
-            for u = (%line-update (read-line in))
-            do (unless (and u (= (up:update-seq u) s))
-                 (error "ledger ~a: its file holds no update ~a where its index says" (subseq (record-id-hex root) 0 8) s))
-               (push u out)))
-    out))
+  "ROOT's cold updates FROM down to 0, newest first: one pass over the file, or what that pass read last time,
+   if the file is unchanged since (its length and its date).  A fresh list each time; the updates are shared."
+  (let ((path (cold-path (record-cold root))))
+    (with-open-file (in path :external-format :latin-1)
+      (let* ((stamp (list (namestring path) (file-length in) (file-write-date path) from))
+             (kept (gethash root *cold-read*)))
+        (let ((v (and kept (equal (ldiff kept (nthcdr 4 kept)) stamp) (sb-ext:weak-pointer-value (nthcdr 4 kept)))))
+          (if v
+              (let ((out '())) (loop for u across v do (push u out)) out)
+              (let ((v (make-array (1+ from))))
+                (file-position in (aref (record-line-offsets root) 0))
+                (loop for s from 0 to from
+                      for u = (%line-update (read-line in))
+                      do (unless (and u (= (up:update-seq u) s))
+                           (error "ledger ~a: its file holds no update ~a where its index says" (subseq (record-id-hex root) 0 8) s))
+                         (setf (aref v s) u))
+                (setf (gethash root *cold-read*) (append stamp (sb-ext:make-weak-pointer v)))
+                (let ((out '())) (loop for u across v do (push u out)) out))))))))
 
 (defun %cold-start (rec)
   "(values root start): REC's history continues in ROOT's cold store from START down, or NIL."

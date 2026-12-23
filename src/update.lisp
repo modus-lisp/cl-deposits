@@ -217,19 +217,30 @@ when checking a disclosed PTLC secret against its point)."
 
 (defun chain-hash (u)
   "What the NEXT update's prev_hash must equal."
-  (let* ((bytes (encode-update u)) (print (sxhash-octets bytes)) (kept (gethash u *chain-hashes*)))
-    (if (and kept (= (car kept) print) (= (cadr kept) (length bytes)))
-        (cddr kept)
+  (let ((print (update-fingerprint u)) (kept (gethash u *chain-hashes*)))
+    (if (and kept (= (car kept) print))
+        (cdr kept)
         (let ((h (sha256 (cat (content-hash u) (update-operator-sig u)))))
-          (setf (gethash u *chain-hashes*) (list* print (length bytes) h))
+          (setf (gethash u *chain-hashes*) (cons print h))
           h))))
 
-(defun sxhash-octets (v)
-  "FNV-1a (32 bits) of all of V's bytes: to notice that they changed, not against anyone."
-  (declare (type (simple-array (unsigned-byte 8) (*)) v) (optimize speed))
-  (let ((h 2166136261))
-    (declare (type (unsigned-byte 32) h))
-    (loop for b across v do (setf h (logand #xffffffff (* (logxor h b) 16777619))))
+(defun update-fingerprint (u)
+  "FNV-1a (62 bits) of every field the chain hash is made of, each byte and each length: to notice that an update
+   changed, not against anyone (it is never kept anywhere but beside the update in memory).  No encoding is made:
+   that cost about as much as the hash it saves."
+  (let ((h 14695981039346656037))
+    (declare (type (unsigned-byte 64) h) (optimize speed))
+    (labels ((mix (b) (declare (type (unsigned-byte 8) b))
+               (setf h (logand #xffffffffffffffff (* (logxor h b) 1099511628211))))
+             (int (n) (dotimes (i 8) (mix (ldb (byte 8 (* 8 i)) n))))
+             (bytes (v) (if (typep v '(simple-array (unsigned-byte 8) (*)))
+                            (progn (int (length v)) (loop for b across v do (mix b)))
+                            (progn (int (if v 1 0)) (when v (loop for b across v do (mix (logand 255 b))))))))
+      (bytes (update-operator-id u)) (bytes (update-ledger-id u)) (int (update-seq u)) (bytes (update-prev-hash u))
+      (bytes (update-message u)) (int (update-block-height u)) (bytes (update-block-hash u)) (bytes (update-operator-sig u))
+      (int (length (update-cosignatures u)))
+      (dolist (c (update-cosignatures u))
+        (bytes (cosig-pubkey c)) (bytes (cosig-signature c)) (bytes (cosig-member-ledger-hash c))))
     h))
 
 (defun cosign-digest (u member-ledger-hash)

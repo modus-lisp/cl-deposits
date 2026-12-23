@@ -140,7 +140,23 @@
           (when (and (gethash (up:update-prev-hash u) gone) (not (custody-on-chain-p custody u))) (setf (gethash (up:chain-hash u) gone) t)))
         (remove-if (lambda (u) (gethash (up:chain-hash u) gone)) updates))))
 
+(defvar *span-begins* nil
+  "While bound to a table, %SPAN-QUORUM-BEGINS's answers, by (span tip) for one list of updates: a caller that asks
+   for the QuorumBegin of many sequences of one list (CHAIN-LACKS: for each DisputeEnter) walked the whole list for
+   each, every one of signet's ledger D's 794,553 updates.  Bound around such a loop only, where the list does not
+   change.")
+
 (defun %span-quorum-begins (span updates &optional tip)
+  (if *span-begins*
+      (let* ((key (list span tip)) (kept (gethash key *span-begins*)))
+        (if (and kept (eq (first kept) updates))
+            (values-list (rest kept))
+            (let ((answer (multiple-value-list (%span-quorum-begins-1 span updates tip))))
+              (setf (gethash key *span-begins*) (cons updates answer))
+              (values-list answer))))
+      (%span-quorum-begins-1 span updates tip)))
+
+(defun %span-quorum-begins-1 (span updates &optional tip)
   "The QuorumBegins of SPAN's chain among UPDATES, oldest first, and T.  With none that its quorum cosigned
    (a list made by hand), every one its custodian signed, and NIL.  One that more members of the quorum in
    force entered beside than on is not of the chain in dispute, whoever cosigned it.  An operator can sign two whole chains before its first
@@ -312,8 +328,10 @@
   "Room in *AUTHENTIC-MEMO* for UPDATES, a history read again and again."
   (let ((n (* 2 (length updates)))) (when (> n *authentic-room*) (setf *authentic-room* n))))
 
+(defvar *authentic-clears* 0 "How often *AUTHENTIC-MEMO* was emptied: what VOUCH-FOR-REPLICA remembered of it may be gone.")
+
 (defun remember-authentic (k &optional (memo *authentic-memo*))
-  (when (>= (hash-table-count memo) *authentic-room*) (clrhash memo))
+  (when (>= (hash-table-count memo) *authentic-room*) (clrhash memo) (incf *authentic-clears*))
   (setf (gethash k memo) t))
 
 (defvar *verifications* nil

@@ -181,6 +181,7 @@
             (let ((ours (custody-on-chain-p custody u)))
               (setf (gethash (up:chain-hash u) on) (if ours :chain :fork))
               (when ours (setf (gethash (up:update-seq u) have) t last (max last (up:update-seq u))))))
+          (let ((*span-begins* (make-hash-table :test #'equal)))
           (dolist (u updates)
             (let ((lvs (%enter-lvs u)))
               (when (and lvs (or (not (custody-changed-p custody)) (and (custody-disputant-p custody u) (>= lvs (custody-start custody)))))
@@ -190,7 +191,7 @@
                       (unless base (push lvs bases))
                       ;; one entered on a fork that the ledger did not follow is no need of ours (regtest 2fea4c6b)
                       (unless (eq base :fork) (setf needed (max needed lvs))))
-                    (setf others (max others lvs))))))
+                    (setf others (max others lvs)))))))
           (values (loop for s from 0
                           ;; Anyone may enter and name any number, and nobody is made to wait for one that is not there.
                           ;; A member may name any number too: the part asked for grows with what there is.
@@ -539,28 +540,47 @@
 (defvar *authentic-memo*)   ; custody.lisp's, loaded after this file
 (defvar *authentic-room*)
 
+(defvar *authentic-clears* 0)
+(defvar *vouched* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Of each record, how far VOUCH-FOR-REPLICA last found its history authentic: (chain count digest), CHAIN the
+   updates it read, oldest first (held weakly: the garbage collector may take them, and then it starts again).  The next call goes on from there while the history is still those very updates
+   (a file read again from disk is new updates, and is vouched for again from its start).  Each call had encoded
+   and hashed all of signet's ledger D, 794,553 updates.")
+
 (defun vouch-for-replica (node rec)
   "What of REC's history, as read back, needs no verifying again: remembered as authentic; the rest verified now,
-   and the mark moved to the last of an unbroken run of authentic ones."
+   and the mark moved to the last of an unbroken run of authentic ones.  From where the last call stopped, while
+   the history up to there is what it was (*VOUCHED*)."
   (when (and (node-data-dir node) (not (record-fork-p rec)))
     (let* ((chain (coerce (reverse (record-history rec)) 'vector))
-           (n (length chain)))
+           (n (length chain))
+           (was (gethash rec *vouched*))
+           (old (and was (sb-ext:weak-pointer-value (first was))))
+           (k (if (and old (<= (second was) n) (= (fourth was) *authentic-clears*)
+                       (loop for i below (second was) always (eq (aref old i) (aref chain i)))
+                       ;; and what it found is remembered still
+                       (gethash (up:encode-update (aref chain (1- (second was)))) *authentic-memo*))
+                  (second was)
+                  0)))
       (when (and (plusp n) (zerop (up:update-seq (aref chain 0))))
-        (let* ((keys (map 'vector #'up:encode-update chain))
+        (let* ((keys (make-array n :initial-element nil))
                (digests (make-array n))
-               (mark (read-mark (mark-path node rec)))
-               (through 0))
-          (let ((d (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))
-            (dotimes (i n)
-              (setf d (sha256 (cat d (sha256 (aref keys i)))) (aref digests i) d)
-              (when (and mark (= (up:update-seq (aref chain i)) (car mark)) (equalp d (cdr mark)))
-                (setf through (1+ i)))))
+               (mark (and (< k n) (read-mark (mark-path node rec))))
+               (through k))
+          (loop for i from k below n do (setf (aref keys i) (up:encode-update (aref chain i))))
+          (let ((d (if (plusp k) (third was) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))))
+            (loop for i from k below n
+                  do (setf d (sha256 (cat d (sha256 (aref keys i)))) (aref digests i) d)
+                     (when (and mark (= (up:update-seq (aref chain i)) (car mark)) (equalp d (cdr mark)))
+                       (setf through (1+ i)))))
           (let ((room (* 2 n))) (when (> room *authentic-room*) (setf *authentic-room* room)))
-          (when (> (+ (hash-table-count *authentic-memo*) through) *authentic-room*) (clrhash *authentic-memo*))
-          (dotimes (i through) (setf (gethash (aref keys i) *authentic-memo*) t))
+          (when (> (+ (hash-table-count *authentic-memo*) (- through k)) *authentic-room*) (clrhash *authentic-memo*) (incf *authentic-clears*))
+          (loop for i from k below through do (setf (gethash (aref keys i) *authentic-memo*) t))
           (let ((unbroken (or (loop for i from through below n
                                     unless (authentic-memo-p (aref chain i) (aref keys i)) return i)
                               n)))
+            (when (> unbroken k)
+              (setf (gethash rec *vouched*) (list (sb-ext:make-weak-pointer chain) unbroken (aref digests (1- unbroken)) *authentic-clears*)))
             (when (> unbroken through)
               (let ((path (mark-path node rec)) (new (merge-pathnames (format nil "verified_~a.tmp" (subseq (record-id-hex rec) 0 16)) (node-data-dir node))))
                 (with-open-file (s new :direction :output :if-exists :supersede)

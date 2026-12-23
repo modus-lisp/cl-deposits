@@ -71,6 +71,24 @@
           (check-equal "compacted: the cold store holds all but the newest 40" (nd::cold-top (nd::record-cold la)) 260)
           (check-equal "and memory holds 40" (length (nd::record-hot la)) 40)
           (same-as-snapshot "compacted" la snap)
+          ;; the file read once is not read again while it is as it was, and is read again once it is not:
+          ;; what was kept cannot stand in for what the file now says (*COLD-READ*)
+          (let* ((path (nd::cold-path (nd::record-cold la)))
+                 (first-read (car (last (nd:record-history la)))))
+            (check "read again unchanged: the same updates, not read again" (eq (car (last (nd:record-history la))) first-read))
+            (let* ((text (uiop:read-file-string path :external-format :latin-1))
+                   (at (position-if (lambda (c) (find c "0123456789abcdef")) text :from-end t :end (position #\Newline text))))
+              (setf (char text at) (if (char= (char text at) #\0) #\1 #\0))
+              (sleep 1.1)                ; (a file's date is in seconds)
+              (with-open-file (o path :direction :output :if-exists :supersede :external-format :latin-1) (write-string text o))
+              (check "the file changed on disk: read again, never the kept updates"
+                     (handler-case (let ((u (car (last (nd:record-history la)))))
+                                     (and (not (eq u first-read)) (not (equalp (enc u) (enc first-read)))))
+                       (error () t)))
+              (setf (char text at) (if (char= (char text at) #\0) #\1 #\0))
+              (sleep 1.1)
+              (with-open-file (o path :direction :output :if-exists :supersede :external-format :latin-1) (write-string text o))
+              (check "and put back, as it was" (equalp (enc (car (last (nd:record-history la)))) (enc first-read)))))
           (check "LEDGER-AT from the cold store is the state it was"
                  (loop for (s . e) in states always (string= (lg:encode-state (nd::ledger-at la s)) e)))
           ;; a view of a cold sequence reads its base's cold store

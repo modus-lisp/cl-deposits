@@ -33,6 +33,14 @@
       (nd::vouch-for-replica node rec)
       (check-equal "after a start the mark vouches for it" (funcall times mid) 1)
       (check "and it is remembered" (gethash mid nd::*authentic-memo*))
+      ;; a call after that, the history unchanged, goes on from where it stopped: nothing is hashed again
+      (let ((calls 0) (encode (fdefinition 'up:encode-update)))
+        (unwind-protect
+             (progn (setf (fdefinition 'up:encode-update) (lambda (u) (incf calls) (funcall encode u)))
+                    (nd::vouch-for-replica node rec))
+          (setf (fdefinition 'up:encode-update) encode))
+        (check-equal "called again, the history as it was: it goes on from where it stopped" (list calls (funcall times mid)) '(1 1))
+        (check-equal "having found all of it" (second (gethash rec nd::*vouched*)) (length keys)))
       ;; one cosignature changed in the file, which the content hash does not cover
       (let* ((target (find-if (lambda (u) (and (plusp (up:update-seq u)) (up:update-cosignatures u))) (reverse (nd:record-history rec))))
              (altered (up:decode-update (up:encode-update target)))
