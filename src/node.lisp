@@ -4512,11 +4512,45 @@
         (fail "offer refused: a descriptor of ~a bytes, the most is ~a" long *max-promised-descriptor-bytes*))
       (when why (fail "offer refused: ~a" why)))))
 
+;;; DEP-10 §Offers: an offer cosigned by a member of a quorum whose term is over commits nobody, and one given
+;;; while the ledger is in dispute may be owed by whoever comes out of it.  So none is given, cosigned or taken
+;;; then (vector offer_term.json; wallet-seat-check RUN, 2026-12-23: an honest operator gave one after its
+;;; quorum ended, cosigned by a member of that quorum, and the wallet took it).
+
+(defun offer-term-refusal (quorum-state members expiry height in-dispute)
+  "Why no offer is given on a ledger whose QUORUM-STATE is :PRE-QUORUM or :ACTIVE, with MEMBERS seated (a count),
+   its QuorumBegin's EXPIRY (NIL or 0 when none is recorded), at HEIGHT; IN-DISPUTE when a DisputeEnter on it is
+   not settled by a custody change.  :IN-DISPUTE, :NO-QUORUM (a custodian that has seated none since its
+   acquire), :TERM-OVER, or NIL (before any quorum an offer is given that nobody cosigns, as before)."
+  (cond (in-dispute :in-dispute)
+        ((eq quorum-state :pre-quorum) nil)
+        ((zerop members) :no-quorum)
+        ((and expiry (plusp expiry) height (>= height expiry)) :term-over)))
+
+(defun offer-term-sentence (why expiry height)
+  (ecase why
+    (:in-dispute "the ledger is in dispute")
+    (:no-quorum "its custodian has seated no quorum since it took custody")
+    (:term-over (format nil "its quorum's term ended at block ~d, and it is block ~d" expiry height))))
+
+(defun ledger-in-dispute-p (node rec)
+  "Whether a fork of REC's ledger that NODE holds carries a DisputeEnter no custody change has settled."
+  (loop for f in (forks-of node (record-id-hex rec))
+        thereis (multiple-value-bind (u o) (fork-op f :dispute-enter) (and o (not (settled-by-custody-change-p rec u))))))
+
+(defun check-offer-term (node rec)
+  "Fail when no offer is given or cosigned on REC's ledger now (OFFER-TERM-REFUSAL)."
+  (let* ((l (record-ledger rec)) (height (known-height node)) (expiry (lg:ledger-quorum-expiry l))
+         (why (offer-term-refusal (lg:ledger-quorum-state l) (length (lg:ledger-quorum-members l)) expiry height
+                                  (ledger-in-dispute-p node rec))))
+    (when why (fail "no offer: ~a" (offer-term-sentence why expiry height)))))
+
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid &key by-owner)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
    active.  BY-OWNER: the deposit's own key asked.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
   (unless (and (integerp blocks-valid) (plusp blocks-valid)) (fail "blocks_valid must be a positive number of blocks"))
+  (check-offer-term node rec)
   (check-promised-descriptor rec descriptor)
   (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
   (let* ((offer-id (random-aux)) (deadline (+ (known-height node) blocks-valid)))
@@ -5124,6 +5158,7 @@
           (check-not-deposed node rec)
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'equalp)
             (fail "not a quorum member"))
+          (check-offer-term node rec)
           (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node)))
             (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
             (unless (equalp (hex->bytes (w:jget params "operator_id")) operator) (fail "not this ledger's operator"))
@@ -7908,7 +7943,7 @@
       (wallet-check-offer wal ledger-id-hex offer :min-sats min-sats :max-sats max-sats :deposit-id deposit-id)
       offer)))
 
-(defun wallet-check-offer (wal ledger-id-hex offer &key min-sats max-sats deposit-id)
+(defun wallet-check-offer (wal ledger-id-hex offer &key min-sats max-sats deposit-id height)
   "DEP-10: an offer's funding address is taken only if the operator the ledger's verified chain ends
    with signed exactly this offer, for our deposit and for payments of MIN-SATS to MAX-SATS, and a
    seated member cosigned it.  The answer alone is the word of whoever holds the operator's messaging
@@ -7927,6 +7962,17 @@
           (refuse (format nil "it credits ~a to ~a sats, not what was asked" (w:jget offer "min_sats") (w:jget offer "max_sats"))))
         (when (<= (w:jget offer "deadline_block") (reduce #'max chain :key #'up:update-block-height :initial-value 0))
           (refuse "its deadline has passed"))
+        ;; The height: the chain's floor, or what the operator tells (its answer, a fresh advertisement), whichever
+        ;; is higher; HEIGHT when the caller gives one.  A dispute the wallet cannot see: the custody reading leaves
+        ;; out a dispute that has not ended in an acquire, so only the operator and its members refuse for one.
+        (let* ((floor (reduce #'max chain :key #'up:update-block-height :initial-value 0))
+               (tip (max floor (or height
+                                   (ignore-errors (wallet-told-height wal ledger-id-hex (bytes->hex (up:x-only operator))
+                                                                      (op:deposit-id (if deposit-id (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) (wallet-descriptor wal ledger-id-hex)))))
+                                   0)))
+               (expiry (lg:ledger-quorum-expiry ledger))
+               (why (offer-term-refusal (lg:ledger-quorum-state ledger) (length (lg:ledger-quorum-members ledger)) expiry tip nil)))
+          (when why (refuse (offer-term-sentence why expiry tip))))
         (if (null (lg:ledger-quorum-members ledger))
             :unvouched
             (let ((pk (bytes "cosigner_pubkey" 33)) (sig (bytes "cosign_signature" 64)) (hash (bytes "cosigner_ledger_hash" 32)))

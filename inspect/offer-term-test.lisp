@@ -8,7 +8,7 @@
 
 (with-gate ("offer_term.json: when an offer is refused for its quorum")
   (loop for c across (gethash "cases" (json-simple:parse (uiop:read-file-string (vector-path "offer_term.json"))))
-        do (flet ((g (k) (let ((x (gethash k c))) (if (eq x :null) nil x))))
+        do (flet ((g (k) (let ((x (gethash k c))) (if (and x (symbolp x) (string= (symbol-name x) "NULL")) nil x))))
              (check-equal (g "name")
                           (let ((r (nd::offer-term-refusal (if (string= (g "quorum_state") "pre-quorum") :pre-quorum :active)
                                                            (g "members") (g "quorum_expiry") (g "height") (eq (g "in_dispute") t))))
