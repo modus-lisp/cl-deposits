@@ -5,6 +5,8 @@
 ;;;;   CLD_NETWORK       signet | testnet | regtest | mainnet   (default signet)
 ;;;;   CLD_BITCOIN_CLI   e.g. "bitcoin-cli -signet -datadir=/x"  (chain height + outpoint checks)
 ;;;;   CLD_MIN_CONFS     confirmations a cosigner requires on a QuorumBegin outpoint (default 1)
+;;;;   CLD_SIGNED_MARKS  the file of the highest sequence signed as each ledger's operator (default: node.key.signed
+;;;;                     beside the key).  Put it on storage that does not fail with the data dir.
 ;;;;   CLD_LN_CONTROL    host:port of a cl-payments daemon's control socket (the Lightning rail)
 (require :sb-posix)
 (load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
@@ -48,6 +50,9 @@
     (with-open-file (s (merge-pathnames "cld.pid" dir) :direction :output :if-exists :supersede)
       (format s "~d~%" (sb-posix:getpid)))
     (cl-deposits.node:load-data-dir node :log-fn (lambda (fmt &rest args) (format t "~&~?~%" fmt args)))
+    ;; the highest sequence this key signed as each ledger's operator: beside the key, or where CLD_SIGNED_MARKS says
+    (dolist (line (cl-deposits.node::use-signed-marks node (or (env "CLD_SIGNED_MARKS") (format nil "~a.signed" (namestring keyfile)))))
+      (format t "~&*** ~a~%" line))
     ;; catch-up needs the relay: the pool connects asynchronously, and a catch-up that
     ;; ran first silently did nothing (cld2 sat at seq 11605 of 84k).
     (unless (cl-deposits.nostr-bus:wait-for-bus bus :seconds 20) (format t "~&relay not connected after 20 s; catching up later on demand~%"))

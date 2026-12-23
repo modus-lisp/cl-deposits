@@ -134,6 +134,9 @@
 
 (defstruct (node (:constructor %make-node))
   priv pubkey pubkey-hex keypair bus network
+  ;; USE-SIGNED-MARKS: the file of the highest sequence we signed as each ledger's operator, and its content
+  ;; (ledger id hex -> (seq . operator digest)), or (:unreadable . why)
+  (marks-file nil) (marks nil)
   (ledgers (make-hash-table :test #'equal :synchronized t))    ; ledger id hex -> record (both lanes add records)
   (pending (make-hash-table :test #'equal :synchronized t))    ; request event id -> waiter
   ;; DEP-05 §Cosign Rounds: cosign_data -> cosign-round, kept past the deadline, and the
@@ -1445,9 +1448,120 @@
 ;; that operation through and no other (:SIGN-INVALID lets everything through while it is set).
 (defvar *forging* nil)
 
+;;; The highest sequence our key signed as a ledger's operator, in a file that is not with the ledgers
+;;; (beside the key by default; CLD_SIGNED_MARKS puts it on other storage).  The data dir is our memory of
+;;; what we signed, and a restored one is older than the ledger: where no quorum cosigns and the relays lost
+;;; our last update too, nothing we can read shows its sequence used, and a second signature there is an
+;;; Equivocation anyone proves (inspect/operator-restore-test.lisp, its last gate).  This file refuses it:
+;;; never a sequence below the mark, and at the mark only the statement recorded there (a retry after a
+;;; crash).  As deposits-signer's anti_equivocation.json.  It is written and synced before the update leaves
+;;; the process.  A file we cannot read is never "no marks": we then sign nothing as an operator.
+(defun signed-marks-text (table)
+  (let ((body (with-output-to-string (o)
+                (dolist (id (sort (loop for k being the hash-keys of table collect k) #'string<))
+                  (let ((m (gethash id table))) (format o "~a ~d ~a~%" id (car m) (bytes->hex (cdr m))))))))
+    (format nil "~aend ~d ~a~%" body (hash-table-count table) (bytes->hex (sha256 (ascii->bytes body))))))
+
+(defun parse-signed-marks (text)
+  "TEXT of a marks file as its table; an error when it is not whole (its last line counts and hashes the rest)."
+  (let* ((end (or (search (format nil "~%end ") text :from-end t) (and (eql 0 (search "end " text)) -1)
+                  (error "no end line: the file is torn or is not a marks file")))
+         (body (subseq text 0 (1+ end)))
+         (tail (uiop:split-string (string-trim '(#\Newline #\Return #\Space) (subseq text (1+ end))) :separator " "))
+         (table (make-hash-table :test #'equal :synchronized t)))
+    (unless (and (= (length tail) 3) (string= (first tail) "end")
+                 (string= (third tail) (bytes->hex (sha256 (ascii->bytes body)))))
+      (error "its end line does not match its content: the file is torn"))
+    (dolist (line (remove "" (uiop:split-string body :separator '(#\Newline)) :test #'string=))
+      (destructuring-bind (id seq digest) (uiop:split-string line :separator " ")
+        (unless (and (= (length id) 64) (= (length digest) 64)) (error "a line that is no mark"))
+        (setf (gethash id table) (cons (parse-integer seq) (hex->bytes digest)))))
+    (unless (= (hash-table-count table) (parse-integer (second tail))) (error "its end line counts another number of marks"))
+    table))
+
+(defun write-signed-marks (node)
+  "The whole table to the marks file: a new file, synced, moved over the old, the directory synced."
+  (let* ((path (node-marks-file node)) (tmp (format nil "~a.new" path)))
+    (ensure-directories-exist path)
+    (with-open-file (out tmp :direction :output :if-exists :supersede)
+      (write-string (signed-marks-text (node-marks node)) out)
+      (fsync-stream out))
+    (rename-file tmp path)
+    (fsync-dir (uiop:pathname-directory-pathname path))))
+
+(defun marked-record-p (rec)
+  "Whether what we sign on REC we sign as its ledger's operator: a ledger we operate, or our fork from our own
+   DisputeAcquire on (custody is ours).  Not a dispute fork before that: a second entry there is lawful."
+  (and (record-owned-p rec) (or (not (record-fork-p rec)) (and (fork-op rec :dispute-acquire) t))))
+
+(defun signed-mark (node id-hex)
+  "(sequence . operator digest) of the highest update we signed as ID-HEX's operator, by the marks file; NIL
+   when it has none (or there is no marks file)."
+  (let ((m (node-marks node))) (and (hash-table-p m) (gethash id-hex m))))
+
+(defun check-signed-mark (node rec update)
+  "Fail unless UPDATE may be signed on REC by the marks file: above the mark, or the very statement at it."
+  (when (and (node-marks-file node) (marked-record-p rec))
+    (let ((marks (node-marks node)))
+      (when (and (consp marks) (eq (car marks) :unreadable))
+        (fail "the signed-marks file ~a cannot be read (~a): not signing as an operator until it is repaired, or removed by hand by whoever knows what this key has signed"
+              (node-marks-file node) (cdr marks)))
+      (let ((m (signed-mark node (record-id-hex rec))) (seq (up:update-seq update)))
+        (when (and m (or (< seq (car m)) (and (= seq (car m)) (not (equalp (cdr m) (up:operator-digest update))))))
+          (fail "this key has already signed seq ~a of ~a as its operator (signed-marks file ~a): not signing another update at seq ~a; this data dir is behind the ledger"
+                (car m) (subseq (record-id-hex rec) 0 8) (node-marks-file node) seq))))))
+
+(defun note-signed-mark (node rec update)
+  "UPDATE, which we signed as operator on REC, into the marks file, before it leaves the process."
+  (when (and (node-marks-file node) (marked-record-p rec) (hash-table-p (node-marks node)))
+    (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq update) (up:operator-digest update)))
+    (write-signed-marks node)))
+
+(defun use-signed-marks (node path)
+  "Keep NODE's marks in the file PATH from now on.  Called once its data dir is loaded: what the file and the
+   data dir say of each other is logged, loudly where an operator must look.  Returns those lines."
+  (let ((lines '()))
+    (flet ((say (fmt &rest args) (let ((l (apply #'format nil fmt args))) (push l lines) (log! node "~a" l))))
+      (setf (node-marks-file node) (namestring path))
+      (let* ((operated (loop for rec being the hash-values of (node-ledgers node)
+                             when (and (marked-record-p rec) (tip rec)) collect rec))
+             (present (probe-file path)))
+        (setf (node-marks node)
+              (if present
+                  (handler-case (parse-signed-marks (uiop:read-file-string path))
+                    (error (e)
+                      (say "SIGNED-MARKS FILE ~a cannot be read (~a): this node signs nothing as an operator until it is repaired, or removed by hand" path e)
+                      (cons :unreadable (princ-to-string e))))
+                  (make-hash-table :test #'equal :synchronized t)))
+        (when (hash-table-p (node-marks node))
+          (when (and (not present) operated)
+            (say "NO SIGNED-MARKS FILE at ~a, and the data dir holds ~a ledger~:p we operate: a first start with marks, or the file is lost.  Begun from the data dir; if that is a backup, it does not know what this key signed after it was taken"
+                 path (length operated)))
+          ;; what the file knows and the data dir does not
+          (loop for id being the hash-keys of (node-marks node) using (hash-value m)
+                do (let* ((rec (or (find-if (lambda (r) (string= (record-id-hex r) id)) operated)))
+                          (held (and rec (up:update-seq (tip rec)))))
+                     (cond ((null rec)
+                            (say "signed-marks: this key signed ~a up to seq ~a and the data dir holds no ledger of it that we operate: restoring.  It is read back from the relays and signed only above seq ~a"
+                                 (subseq id 0 8) (car m) (car m)))
+                           ((< held (car m))
+                            (say "signed-marks: the data dir is behind what this key has signed on ~a (it holds seq ~a, signed seq ~a): it is read back from the relays and nothing is signed at or below seq ~a"
+                                 (subseq id 0 8) held (car m) (car m))))))
+          ;; what the data dir holds and the file does not, or holds further: the file follows
+          (let ((changed nil))
+            (dolist (rec operated)
+              (let ((m (gethash (record-id-hex rec) (node-marks node))) (u (tip rec)))
+                (when (or (null m) (> (up:update-seq u) (car m)))
+                  (when (and present (null m))
+                    (say "signed-marks: ~a, which we operate, had no mark: begun at seq ~a from the data dir" (subseq (record-id-hex rec) 0 8) (up:update-seq u)))
+                  (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq u) (up:operator-digest u)) changed t))))
+            (when (or changed (not present)) (write-signed-marks node))))))
+    (nreverse lines)))
+
 (defun commit-update (node rec update)
   "Operator-sign, apply, record, persist, publish (WRITE-AHEAD: saved before any relay sees it).
    The update's cosignatures must already be in place."
+  (check-signed-mark node rec update)
   (up:sign-operator update (node-priv node))
   (handler-case (lg:apply-update-atomically (record-ledger rec) update)       ; signals ledger-error if invalid
     (lg:ledger-error (e)
@@ -1460,6 +1574,9 @@
             (up:update-seq update) (subseq (record-id-hex rec) 0 8) e)
       (setf (lg:ledger-sequence (record-ledger rec)) (up:update-seq update)
             (lg:ledger-chain-tip (record-ledger rec)) (up:chain-hash update))))
+  ;; before anything of it is kept or sent.  (Should this write fail, the update is applied in memory and
+  ;; nowhere else: the error ends the operation, and the process is to be started again from its disk.)
+  (note-signed-mark node rec update)
   (record-push rec update)
   (let ((pending (let ((*durable* (durable-update-p rec update))) (write-ahead node rec update))))
     (when *before-publish-hook* (funcall *before-publish-hook* node rec update))

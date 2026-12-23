@@ -123,13 +123,15 @@
 
 ;;; A custodian: the winner of a dispute signs as the ledger's operator through the same place.
 (with-gate ("signed marks: a custodian of a ledger it won")
-  (let* ((w (acquired-world (format nil "sm-won-~a" (scratch-id)))) (win (winner w)) (id (w-id w)) (path (sm-marks w)))
+  (let* ((w (acquired-world (format nil "sm-won-~a" (scratch-id)) :members 5)) (win (winner w)) (id (w-id w)) (path (sm-marks w)))
     (sm-call "USE-SIGNED-MARKS" win path)
     (let ((at-acquire (sm-call "SIGNED-MARK" win id)))
       (format t "~&  the winner's mark once it holds its DisputeAcquire: ~a~%" (and at-acquire (car at-acquire)))
       (check "begun from the acquire it had signed" (and at-acquire (= (car at-acquire) (up:update-seq (nd::fork-op (winner-fork w win) :dispute-acquire)))))
       (drive-all w 14)
       (let* ((b (base win w)) (tip (first (nd:record-history b))) (mark (sm-call "SIGNED-MARK" win id)))
+        (unless (ignore-errors (settled-p w win))
+          (format t "~&  the winner's log: ~{~%    ~a~}~%" (reverse (subseq (nd::node-log win) 0 (min 12 (length (nd::node-log win)))))))
         (check "the winner operates the ledger under a new quorum" (and (nd:record-owned-p b) (ignore-errors (settled-p w win))))
         (check "its mark followed every update it signed as custodian" (and mark (= (car mark) (up:update-seq tip)) (equalp (cdr mark) (up:operator-digest tip))))
         (let ((other (up::copy-signed-update tip)))
