@@ -4809,7 +4809,21 @@
                  (handler-case (progn (lg:apply-update l (nth 7 chain)) :applied)
                    (lg::ledger-error (e) (lg::ledger-error-kind e)))
                  :over-obligation)
-    (check "and the state is as it was" (equalp (lg:encode-state l) before))))
+    (check "and the state is as it was" (equalp (lg:encode-state l) before))
+    ;; the credit at 6, as recorded, with its declaration one msat off, and with none (strict-lottery-v8 asks for it)
+    (let* ((l5 (lg:replay (subseq chain 0 6)))
+           (six (nth 6 chain))
+           (op (op:decode-operation (up:update-message six)))
+           (with (lambda (o) (let ((u (up::copy-signed-update six))) (setf (up:update-message u) (op:encode-operation o)) u)))
+           (kind (lambda (u) (handler-case (progn (lg:apply-update (lg:copy-ledger l5) u) :applied)
+                               (lg::ledger-error (e) (lg::ledger-error-kind e))))))
+      (check-equal "the credit at 6 as recorded folds" (funcall kind six) :applied)
+      (check-equal "declared one msat off: no successor state"
+                   (funcall kind (funcall with (lg::op-with op :balance-after (1+ (op:field op :balance-after)))))
+                   :balance-commitment-mismatch)
+      (check-equal "declared none: no successor state"
+                   (funcall kind (funcall with (list* (first op) (second op) (loop for (k v) on (cddr op) by #'cddr unless (member k '(:balance-after :locked-after)) append (list k v)))))
+                   :missing-balance-commitment))))
 
 ;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
 ;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.
