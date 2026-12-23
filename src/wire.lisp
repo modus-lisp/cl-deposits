@@ -16,7 +16,7 @@
            #:+kind-fraud-proof+ #:+kind-lottery-reveal+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event #:reveal-event #:reveal-message
            #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event #:manifest-json #:manifest-arms-of
            #:event-member #:event-d-tag
-           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag #:+resent+ #:resent-label #:labels-with-resent
+           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:resent-under #:event->update #:ledger-tag #:+resent+ #:resent-label #:labels-with-resent
            #:request-event #:response-event #:advertisement-event
            #:event-action #:event-ledger-id #:event-request-id #:parse-json #:json
            #:jget #:json-object #:affected-deposit-ids #:hex-of #:even-y-privkey))
@@ -110,8 +110,17 @@ string is the key file's content)."
   (let ((own (mapcar (lambda (d) (if (stringp d) d (princ-to-string d))) discriminants)))
     (append own (mapcar (lambda (d) (concatenate 'string +resent+ d)) own))))
 
-(defun update-event (keypair update &key created-at resent)
-  "The Kind 9100 event of UPDATE signed by KEYPAIR; RESENT: it is another's update, re-sent under ours."
+(defun resent-under (author signer)
+  "Whether an update SIGNER signed (its operator key) is re-sent when it goes out under AUTHOR (an x-only key, 32
+   bytes): unless they are one key.  By the x-only key: a copy whose operator key has the other parity (02 or 03)
+   is still the signer's own, and it verifies.  Vector resent_update_tags.json (paths)."
+  (not (equalp (if (= (length signer) 33) (subseq signer 1) signer) author)))
+
+(defun update-event (keypair update &key created-at (resent (resent-under (hex->bytes (cl-nostr.keys:public-hex keypair))
+                                                                          (up:update-operator-id update))))
+  "The Kind 9100 event of UPDATE signed by KEYPAIR; RESENT: it is another's update, re-sent under ours, labelled
+   apart (DEP-03).  By who signed it, on every path (RESENT-UNDER): the relay repair and a member's filling in
+   send others' updates too."
   (let* ((o (op:decode-operation (up:update-message update)))
          (d (op:discriminant (op:operation-type o)))
          (tags (append (list (list "d" (ledger-tag (up:update-ledger-id update)))

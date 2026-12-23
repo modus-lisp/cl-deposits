@@ -228,9 +228,8 @@
                           (before (list (checked-next known) (checked-last known) (copy-tree (checked-owed known)) (checked-first known)))
                           (pass (check-relay (node-bus node) relay id (lambda (a b) (chain-range rec a b)) through now known (node-author node)
                                              (lambda (u)
-                                               ;; a member's copy of another's update is labelled re-sent
-                                               (let ((resent (and (plusp wait) (not (equalp (up:update-operator-id u) (node-pubkey node))))))
-                                                 (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u :resent resent))))
+                                               ;; (another's labelled re-sent: w:update-event)
+                                               (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u)))
                                              :wait wait)))
                      (when (getf pass :sent)
                        (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a~a" url (subseq id 0 8)

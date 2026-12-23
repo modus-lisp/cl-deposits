@@ -171,6 +171,10 @@
       (let* ((n2 (funcall boot)) (did (nd::fill-relay-gaps n2 :now 10000)))
         (check-equal "a pass after the start sends those" (length (getf (cddr (first did)) :sent)) lost)
         (check-equal "each update is there once" (funcall there id) (list all all))
+        (check "its own, sent again, as its own: none labelled re-sent"
+               (notany (lambda (e) (let ((tg (find "t" (cl-nostr.event:event-tags e) :key #'first :test #'equal)))
+                                     (and tg (eql 0 (search w:+resent+ (second tg))))))
+                       (remove w:+kind-update+ (bus:mock-bus-events bus) :key #'cl-nostr.event:event-kind :test-not #'=)))
         (check-equal "the next has nothing to do" (nd::fill-relay-gaps n2 :now 10300) '())
         (nd:stop-node n2)
         ;; a member's own copy of that ledger is none of its business

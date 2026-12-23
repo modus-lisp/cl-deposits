@@ -322,27 +322,28 @@
                  (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))
         ;; a hostile member's copies tagged as its own acts, more than a judge reads of it and of everyone: they
         ;; hide only its own, the judge answers, and none of them is counted as O's
-        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1100 i))))
+        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :resent nil :created-at (+ now 1100 i))))
         (multiple-value-bind (acts whole) (let ((*page* 64)) (nd::dispute-acts-on-relays m id (list ok)))
           (check "its own heap: an answer all the same" whole)
           (check "without its entry, and none of the copies as its"
                  (notany (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))))))
 
-;;; Landed code publishes others' updates under our operator key with the plain label: the relay repair
+;;; Landed code published others' updates under our operator key with the plain label: the relay repair
 ;;; (relay-gaps.lisp) and REPUBLISH-MISSED send the whole chain of a ledger we operate, the members' entries
-;;; and arms among them.  A judge reading a member's own acts stopped at 64 of them (review 2026-12-22).
+;;; and arms among them.  This build labels them (w:resent-under); an older one, or a hostile member, does not
+;;; (:resent nil below).  A judge reading a member's own acts stopped at 64 of them (review 2026-12-22).
 (with-gate ("missed: another's updates republished under a member's key hide none of its own acts")
   (deaf-world "republished-acts"
     (lambda (w m o)
       (let* ((b (third-member w m o)) (id (w-id w)) (ok (cl-nostr.keys:public-hex (nd::node-keypair o)))
              (entry (find :dispute-enter (mapcar #'w:event->update (updates-of-by w b b)) :key #'op:update-type))
              (now (nd::unix-now)))
-        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 100 i))))
+        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :resent nil :created-at (+ now 100 i))))
         (multiple-value-bind (acts whole) (let ((*page* :limit)) (nd::dispute-acts-on-relays m id (list ok)))
           (check "the judge reads O's acts to their end" whole)
           (check "and finds O's own entry below 600 of another's"
                  (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))
-        (dotimes (i 2100) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1000 i))))
+        (dotimes (i 2100) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :resent nil :created-at (+ now 1000 i))))
         (multiple-value-bind (acts whole) (let ((*page* :limit)) (nd::dispute-acts-on-relays m id (list ok)))
           (check "past what a judge reads: an answer all the same" whole)
           (check "without its entry, at its own loss"
@@ -497,4 +498,12 @@
                        (cl-deposits.outbox::urgency (w:update-event kp u)) (gethash "own" (gethash "urgency" c)))
           (check-equal "its place in an outbox, re-sent"
                        (cl-deposits.outbox::urgency (w:update-event kp u :resent t)) (gethash "resent" (gethash "urgency" c))))))
-    (check-equal "what a judge reads of everyone" (w:labels-with-resent '(54 57)) (coerce (gethash "everyone" (gethash "reads" v)) 'list))))
+    (check-equal "what a judge reads of everyone" (w:labels-with-resent '(54 57)) (coerce (gethash "everyone" (gethash "reads" v)) 'list))
+    ;; by who signed it, on every path: under the key of anyone but its signer, re-sent
+    (dolist (p (coerce (gethash "paths" v) 'list))
+      (check-equal (gethash "path" p) (w:resent-under (u:hex->bytes (gethash "author" p)) (u:hex->bytes (gethash "signer" p)))
+                   (let ((x (gethash "resent" p))) (and x (not (eq x :false)) (not (eq x :null)) t))))
+    (let ((u (up:decode-update (u:hex->bytes (gethash "update" (first (coerce (gethash "cases" v) 'list)))))))
+      (check-equal "another's, published by whatever path, is labelled re-sent"
+                   (second (find "t" (cl-nostr.event:event-tags (w:update-event kp u)) :key (lambda (tg) (elt tg 0)) :test #'equal))
+                   "r60"))))
