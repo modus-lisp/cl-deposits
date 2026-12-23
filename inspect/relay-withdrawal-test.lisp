@@ -132,10 +132,8 @@
                  (format t "~&TOMBSTONE with the rule installed after: ~a~%" seqs)
                  (check "the rule installed after does not lift the old deletion" (not (member 3 seqs))))
                ;; a member's event of the update (its fill) puts it back, and a judge reads whole
-               ;; (with the copy rule: the operator's refused re-send just above is remembered as this update's first
-               ;;  event for 10 s, until the store is asked, and a copy by another is refused meanwhile; a publisher
-               ;;  sends it again later.  This gate failed on c34f695 for coming 2 s after.)
-               (sleep 11)
+               ;; (2 s after the operator's refused re-send: the copy rule remembered that refused event as this
+               ;;  update's first for 10 s, and refused this copy; a refused event now leaves no memory)
                (let* ((member (w:nostr-keypair (tk 535353))) (pub (bus)))
                  (bus:bus-publish pub (w:update-event member (nth 3 us)))
                  (sleep 2)

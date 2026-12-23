@@ -139,6 +139,18 @@
 (defvar *copies-lock* (sb-thread:make-mutex :name "copies"))
 (defvar *relay* nil)
 (defvar *copies-refused* 0)
+(defvar *copies-pending* (make-hash-table :test #'equal :synchronized t)
+  "event id (hex) -> update key, of events the rule let through and beacon has not answered for yet.  One beacon
+   then refuses (a deleted id, a bad event, a full store) was never held: what the rule remembered of its update
+   is forgotten, and the store says (FORGET-REFUSED).  Before, such an event stood as its update's first for 10 s
+   and every other copy was refused meanwhile (relay-withdrawal, c34f695).")
+
+(defun forget-refused (id-hex)
+  "Beacon refused the event ID-HEX: if the copy rule let it through, what it remembered of that update goes."
+  (let ((key (gethash id-hex *copies-pending*)))
+    (when key
+      (remhash id-hex *copies-pending*)
+      (sb-thread:with-mutex (*copies-lock*) (remhash key *copies*)))))
 
 (defun update-key (e)
   "The update kind 9100 event E carries, as a key, and whether E is labelled re-sent; NIL: no update in it, or
@@ -200,6 +212,8 @@
                                     (remhash key *copies*))
                                 (and s (gethash key *copies*)))))))
               (flet ((keep (h)
+                       (when (> (hash-table-count *copies-pending*) 100000) (clrhash *copies-pending*))
+                       (setf (gethash (string-downcase (beacon:event-id-hex e)) *copies-pending*) key)
                        (unless (gethash key *copies*) (vector-push-extend key *copies-order*))
                        (setf (gethash key *copies*) h)
                        (when (> (hash-table-count *copies*) *copies-kept*)
@@ -286,6 +300,9 @@
 (setf (fdefinition 'beacon::send-ok)
       (lambda (c id-hex ok message)
         (unless ok (ignore-errors (log-refusal id-hex message)))
+        ;; (an answer ends the wait either way; a refusal also takes back what the copy rule remembered)
+        (handler-case (if ok (remhash (string-downcase id-hex) *copies-pending*) (forget-refused (string-downcase id-hex)))
+          (error (c) (format *error-output* "~&~a relay: COPY RULE: a refusal was not taken back (~a)~%" (utc-stamp) (type-of c))))
         (funcall *beacon-send-ok* c id-hex ok message)))
 
 ;;; beacon's REQ handler, wrapped here so beacon itself (shared with the signet relay) is untouched.
