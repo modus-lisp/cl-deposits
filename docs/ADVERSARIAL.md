@@ -1278,13 +1278,14 @@ quorum had cosigned, and that is what dereliction convicts.
 | Read off the relay (`deliver_update`: catch-up, a cosign request's history) | **not disputed** | disputed | disputed |
 | A catch-up (`apply_updates_to_ledger`, the re-import) | **not disputed, not even noted** | disputed | disputed (`catch-up-all` after missing it) |
 | A gap before it that closes | disputed (the update came again through `handle_ledger_update`) | disputed | disputed |
+| A header that breaks DEP-02 §Block height and hash (a height below its predecessor's) | **noted, not disputed** | disputed | disputed |
 | Noted, then a restart before the dispute | **not disputed**: the replica is past it and nothing applies it again | disputed when the node starts (`faults_not_disputed`, from `<id>.rulebreak`) | disputed: cl never applies the update, so the catch-up after the restart refuses it again and reports it |
 
 Rust now judges where the replica applies an update (`DepositsHandler::found_cosigned_fault`, called by the actor
 and by `apply_updates_to_ledger`) and the node disputes what it sends (`Node::dispute_cosigned_fault`); the check
-in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*`, four of them fail without the change;
-cl's `dispute-on-fault` gate.
+in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*` and `a_header_fault_is_disputed`, five of them fail without the change;
+cl's `dispute-on-fault` gate (its header case needs `:cosign-blind` to sign a header too, which it now does).
 
 Still open: a fault that Rust's restart sweep finds is disputed only if the update at the noted sequence is in the
-replica's history and cosigned. A `.rulebreak` left by a header violation goes the same way, and the proof is verified
-from the history before anything is published, as for a live one.
+replica's history and cosigned; the proof is verified from the history before anything is published, as for a live
+one.
