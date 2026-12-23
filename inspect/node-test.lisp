@@ -3236,6 +3236,45 @@
   (check "a member that joined after the vault was stolen, and never saw it unspent"
          (member 950 (outpoint-world "joined" :theft-at 950 :joined-late t))))
 
+;;; The reviewer's second attack (/mnt/lisp/wt/scratch-review/wal/vo-attack.lisp): a node with no marks at all (a new
+;;; replica, a lost watch file) first holds a ledger whose only vault, confirmed at 900, was stolen at THEFT-AT, tip 1000.
+(defun first-look (name &key (theft-at 950) scanned lie-unspent fail-other)
+  (let* ((v1 (u:sha256 (hx (format nil "~(~x~)" (sxhash name))))) (v9 (u:sha256 (hx "9e9e"))) (height 1000) (judged '())
+         (spends (list (list v1 theft-at (spend-of v1))))
+         (hash-at (lambda (h) (and (<= h height) (u:sha256 (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h))))))
+         (n (nd:make-node :priv (tk 66666666672) :bus (bus:make-mock-bus) :height-fn (lambda () height) :block-hash-fn hash-at
+                          :chain-fn (lambda (txid vout) (declare (ignore vout))
+                                      (cond ((equalp txid v9) (if fail-other (error "no answer") (list :value-sats 1 :confirmations 10)))
+                                            ((equalp txid v1) (and (or lie-unspent (> theft-at height)) (list :value-sats 1000 :confirmations (- height 900 -1))))))
+                          :spender-fn (lambda (from to ops)
+                                        (loop for (tx h hex) in spends
+                                              when (and (<= from h to) (find tx ops :key #'car :test #'equalp) (not lie-unspent))
+                                                append (list (list :txid tx :vout 0 :tx hex :height h :block-hash (funcall hash-at h)))))))
+         (rec (nd:open-ledger n :reserves-id (format nil "genesis:fl-~a" name)))
+         (other (nd:open-ledger n :reserves-id (format nil "genesis:fl2-~a" name))))
+    (setf (nd::node-vault-scanned n) scanned)
+    (dotimes (i 6)
+      (let ((tg (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend)))
+        (setf (fdefinition 'nd::vault-watch-targets) (lambda (node) (declare (ignore node)) (list (list rec 1 v1 0) (list other 1 v9 0)))
+              (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+        (unwind-protect (handler-bind ((warning #'muffle-warning)) (let ((nd::*vault-spend-grace-blocks* 3)) (nd:drive-vault-watch n)))
+          (setf (fdefinition 'nd::vault-watch-targets) tg (fdefinition 'nd::note-vault-spend) note)))
+      (incf height))
+    (values judged (mapcar #'first (getf (nd::node-vault-scan-marks n) :seen)) (nd::vault-op-key v1 0) (nd::vault-op-key v9 0))))
+
+(with-gate ("a vault never seen unspent is read from its QuorumBegin: a node with no marks, a theft below its first scan")
+  (check "the theft at 990, inside the first scan" (member 990 (first-look "990" :theft-at 990)))
+  (check "the theft at 960, below it" (member 960 (first-look "960" :theft-at 960)))
+  (check "the theft at 950" (member 950 (first-look "950")))
+  (check "control: a saved scan height of 900" (member 950 (first-look "950s" :scanned 900)))
+  (multiple-value-bind (judged seen v1) (first-look "lie" :theft-at 1003 :lie-unspent t)
+    ;; OPEN, and the release notes say so: the outpoint check and the block scan read one backend
+    (check "a backend that always says unspent: nothing is judged, the vault is seen (the watch is as honest as its bitcoind)"
+           (and (null judged) (member v1 seen :test #'string=))))
+  (multiple-value-bind (judged seen v1 v9) (first-look "fail" :theft-at 1003 :fail-other t)
+    (declare (ignore judged))
+    (check "one ledger's unanswered vault costs only its own look" (and (member v1 seen :test #'string=) (not (member v9 seen :test #'string=))))))
+
 (with-gate ("the vault watch watches every QuorumBegin's vault, not the latest two")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))

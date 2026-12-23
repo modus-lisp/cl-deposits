@@ -13572,8 +13572,15 @@
                                            (r (find-if (lambda (r) (assoc (first r) settled :test #'string=)) before))
                                            (spender (and r (cdr (assoc (first r) by :test #'string=)))))
                                       (and spender (find spender rungs :key (lambda (x) (bytes->hex (second x))) :test #'string=) r))
-                         do (let ((alive (loop for r in rungs for info = (ignore-errors (funcall chain (second r) (third r)))
+                         do (let ((alive (loop for r in rungs
+                                               ;; one ledger's unanswered question costs that ledger's look this pass, and is
+                                               ;; never taken for "spent" or "unspent"
+                                               for info = (handler-case (funcall chain (second r) (third r))
+                                                            (error (e)
+                                                              (log! node "VAULT WATCH: vault ~a was not read (~a); asked again next pass" (first r) e)
+                                                              (return :unread)))
                                                when info return (cons r info))))
+                              (when (eq alive :unread) (return))
                               (cond (alive
                                      (let* ((c (or (getf (cdr alive) :confirmations) 0)) (conf (and (plusp c) (- tip c -1))))
                                        (when (eq tip-hash :unread) (setf tip-hash (block-hash-hex-at node tip)))   ; once a pass
@@ -13642,6 +13649,11 @@
    (re)publishes an UnauthorizedVaultSpend against each signer on each ledger that signer
    operates, until every target found has its proof and the publish window has passed.  A spend
    we could not judge holds the scan height below its block, so the next pass retries it."
+  (unless (node-spender-fn node)
+    ;; a member with no bitcoind reads no vault's spend: say so, once
+    (when (and (plusp (hash-table-count (node-ledgers node))) (not (getf (node-vault-scan-marks node) :said-blind)))
+      (setf (getf (node-vault-scan-marks node) :said-blind) t)
+      (log! node "VAULT WATCH OFF: no bitcoind (CLD_BITCOIN_CLI), so no theft of a vault we guard is seen but by another's proof")))
   (when (node-spender-fn node)
     (recheck-vault-marks node)
     (let ((back (handler-case (vault-outpoint-check node (vault-watch-targets node))
