@@ -587,6 +587,11 @@
 
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
+;;; inspect/vectors/confiscation_parity.txt (shared with deposits-rust): every parity copy of the dispute's updates,
+;;; alone and all at once, before the updates and after them.  A key is its x-coordinate (DEP-02): a copy is the
+;;; update it copies, and every case holds as written (review 2026-12-22).
+(with-gate ("vectors: a parity copy of any update, before it or after it, changes no verdict (confiscation_parity.txt)")
+  (check-equal "eighteen copies, all of them, and the stranger's entry" (authorised-confiscation-vector "confiscation_parity.txt") 20))
 
 (with-gate ("DEP-06 authorised confiscation: a QuorumBegin the accused signs beside its chain governs nothing")
   (check-equal "nineteen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 20)
