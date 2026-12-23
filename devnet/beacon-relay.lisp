@@ -109,11 +109,13 @@
 ;;; verdict at "no verdict" (deposits-rust judge_read_tests, flood_of_one_signers_copies).  An update is one update
 ;;; whoever publishes it: by its ledger and number, its signer's x-only key and its chain hash (a copy whose key
 ;;; has the other parity, 02 for 03, is the same update, and verifies).  So the relay keeps the first event that
-;;; carries it, and RELAY_COPIES_RESENT (3) more labelled re-sent (DEP-03, t = r<op>) from as many other
+;;; carries it, and RELAY_COPIES_RESENT (15) more labelled re-sent (DEP-03, t = r<op>) from as many other
 ;;; publishers; any other copy it refuses, and says so (the refusal log).  The first may be a stranger's: it is the
 ;;; update all the same, and a reader takes it as the update.  What a member fills in or the operator heals is sent
-;;; only where the relay lacks the update, so it is the first there; the re-sends kept are for those who read a
-;;; member's re-sends by its key.
+;;; where no judge's read by name finds it, so the first there, or the next when a filler before it heaped junk over
+;;; its copy: one copy more for each hostile filler ahead (review 2026-12-23).  Fillers are the seated keys, now
+;;; and next, and the operator: at most 7 + 7 + 1 = 15 (VALID_QUORUM_SIZES tops at 7), so 15 re-sends are kept,
+;;; and an honest filler's is never refused behind hostile ones.
 ;;;
 ;;; With copies refused, the first is the only one: it is never withdrawn on its publisher's say (WITHDRAWAL-POLICY,
 ;;; below: no expiring update, no deletion of one), and beacon evicts nothing but ephemeral events.
@@ -121,7 +123,7 @@
 ;;; What is remembered: of each update seen lately, the publishers kept (*COPIES*, at most RELAY_COPIES_KEPT updates,
 ;;; 200,000); one that fell out is looked up in the store again, by its d and n tags, when a copy comes.
 
-(defparameter *copies-resent* (parse-integer (env "RELAY_COPIES_RESENT" "3")))
+(defparameter *copies-resent* (parse-integer (env "RELAY_COPIES_RESENT" "15")))
 (defparameter *copies-kept* (parse-integer (env "RELAY_COPIES_KEPT" "200000")))
 (defvar *copies* (make-hash-table :test #'equal) "update key -> (first-publisher resent-publishers . when-seen)")
 (defvar *copies-order* (make-array 0 :adjustable t :fill-pointer t) "keys, oldest first, to forget the oldest")
