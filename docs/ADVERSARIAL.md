@@ -1418,3 +1418,43 @@ are another party's consent: seq 52 names member 021d9694a0 under 02cdf7a7f8's c
 no key on that ledger.  Their member-response blobs name the right operator and ledger and verify.  So an old
 Rust winner asking several members at once recorded whichever consent answered a request id: the bug ba2f785
 fixed (its consent wait now checks the signature under the asked member).  Not rerun.
+
+**Decision 62 (with the user): whom a dispute winner may seat.**  Today nothing but the winner's own code
+limits it (above, RUN 4).  Options, and what each breaks:
+
+- (a) A winner's first QuorumBegin may seat only members of the quorum at the fork point, and parties whose
+  consent verifies: the member-response blob (288/290) under the seated key, naming the winner as operator and
+  this ledger, its terms matching the QuorumAddMember.  On record (cl scan of every winner's first QuorumBegin
+  after its DisputeAcquire): regtest 140, of which 3 break, the three crossed consents above (f90972a6dd320cbf
+  seq 53, eaa5483184a686b2 seq 33, 559bb810771084b5 seq 23: the seat's blob is not under the seated key); 60
+  seats outside the fork-point quorum, 57 of them with a verifying blob.  Signet 8, none break, no outsider.
+  Rust `arm_dispute` keeps working (its fork seats are unstaged before the winner's QuorumBegin in both programs);
+  Rust's and cl's winners already collect a blob from every outsider, and the reader's check is new code in both.
+- (b) As (a), and a fork stages nobody: a QuorumAddMember between a DisputeEnter and the fork's DisputeAcquire is
+  rule-breaking; the winner seats after acquiring.  Breaks Rust `arm_dispute`'s staging (it must stop), and every
+  arm fork on record carries such seats: 11,014 seats (regtest 10,429, signet 585), plus the 17 on self-disputed
+  ledgers.  They would need the ruleset to date the rule (a new ruleset, the forks on record judged under theirs),
+  or they become non-conforming forks.  It removes the one place zero consents are written.
+- (c) As now: a winner that keeps its stages seats keys it holds and its own second key, cosigns its own first
+  QuorumBegin, and holds the vault's every tier (RUN 5 below, and `inspect/seat-spend-run.lisp` for the spend).
+
+*Run: the doubled seat's tier, spent* (`inspect/seat-spend-run.lisp`, cl-consensus's interpreter, the code that
+validates blocks; 6/6).  Operator and four members, the first seated again in its other parity: tiers 4 of 6,
+2 of 6 from expiry+720, 1 of 6 from expiry+4032.  At expiry+720 that member's one key, its signature in both of
+its slots, spends the vault alone; one block earlier CLTV refuses it; the same member alone on the vault without
+its second seat (2 of 5) is refused, and so is any other single member on the doubled vault.  Now, at tier 0,
+the operator, the twin and one member (3 of 5 parties) fill 4 of 6.  Rust builds byte-identical vault scripts for
+both quorums (deposits-rust seat-consent, `deposits-core/tests/seat_doubled_vault.rs`: the two script pubkeys
+equal cl's), so the verdict is Rust's vault's too.  Rust has no script interpreter; regtest's
+`testmempoolaccept` is off limits.
+
+*Run: a winner that keeps its stages* (`inspect/seat-run.lisp` RUN 5, 4/4).  The winner's consent collection
+is replaced for it alone: it stages its own key in the other parity and two strangers whose keys it holds, with
+zero consents and blobs signed by nobody, and signs their cosignatures itself; the rest is the honest code.  Its
+QuorumBegin (seq 13) seats exactly those three, cosigned by them.  The two former members hold that QuorumBegin
+on their replicas, log no refusal, and after a dispute pass open no new dispute (their latest DisputeEnter is
+the old one, seq 7).  The vault (47,778 sats) is spent at tier 0 (3 of 4) by the attacker's keys alone to its own
+address, accepted by the interpreter.  Rust's reader takes the same chain: every update `may_follow` (author and
+cosigners) and folds, leaving those three seated (`deposits-core/tests/seat_sock_chain.rs`, on the chain RUN 5
+writes with SEAT_CHAIN_OUT).  Not run: a wallet's view, a Rust winner doing it, and whether any judge objects to
+the vault spend afterwards (a spend by the vault's whole quorum is no confiscation to judge).
