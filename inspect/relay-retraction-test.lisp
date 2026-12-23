@@ -31,13 +31,52 @@
 
 (with-gate ("relay: an advertisement's retraction is taken; one that names anything else is refused whole")
   (let* ((dir (format nil "~a/cl-deposits-retraction-~a/" (string-right-trim "/" (or (uiop:getenv "TMPDIR") "/tmp")) (scratch-id)))
-         (port (retraction-port)) (url (format nil "ws://127.0.0.1:~a" port)) (buses '()) (relay nil))
+         (port (retraction-port)) (url (format nil "ws://127.0.0.1:~a" port)) (buses '()) (relay nil) (imported nil))
     (ensure-directories-exist dir)
     (with-open-file (o (format nil "~afaults.json" dir) :direction :output :if-exists :supersede) (write-string "[]" o))
+    ;; An import first, into the store the relay then serves (the reviewer, 2026-12-23: at import the check had no
+    ;; store to look in, signalled, and every retraction was dropped as "unparseable": a retracted advert came back).
+    (let* ((kp (w:nostr-keypair (tk 969697))) (pk (cl-nostr.keys:public-hex kp))
+           (adv (lambda (d) (cl-nostr.event:build-event kp 39100 "{}" :tags (list (list "d" d)))))
+           (a (funcall adv "imported-a")) (b (funcall adv "imported-b"))
+           (maker (nd:make-node :priv (tk 515162) :bus (bus:make-mock-bus) :height-fn (constantly 1000)))
+           (u (w:update-event kp (first (nd:record-history (nd:open-ledger maker :reserves-id "genesis:imported")))))
+           (del (lambda (ad d &rest extra)
+                  (cl-nostr.event:build-event kp 5 "retracted" :tags (append (list (list "e" (cl-nostr.event:event-id ad))) extra
+                                                                             (list (list "a" (format nil "39100:~a:~a" pk d)) (list "k" "39100"))))))
+           (file (format nil "~aimport.jsonl" dir)))
+      (with-open-file (o file :direction :output :if-exists :supersede)
+        (dolist (line (list (cl-nostr.event:event->json (funcall del a "imported-a"))    ; before its advert: skipped
+                            (cl-nostr.event:event->json a)
+                            (cl-nostr.event:event->json (funcall del a "imported-a"))    ; taken: the advert goes
+                            (cl-nostr.event:event->json u)
+                            (cl-nostr.event:event->json b)
+                            (cl-nostr.event:event->json (funcall del b "imported-b" (list "e" (cl-nostr.event:event-id u))))   ; names an update: skipped
+                            "not an event"))
+          (write-line line o)))
+      (setf imported
+            (list (uiop:run-program (list "env" "-u" "CL_SOURCE_REGISTRY" (format nil "BEACON_DIR=~adata/" dir)
+                                          "sbcl" "--dynamic-space-size" "4GB" "--noinform" "--non-interactive"
+                                          "--load" (namestring (merge-pathnames "devnet/beacon-relay.lisp" *retraction-root*))
+                                          "--end-toplevel-options" "import" file)
+                                    :output :string :error-output :output :ignore-error-status t)
+                  pk (cl-nostr.event:event-id u))))
     (unwind-protect
          (flet ((bus () (let ((b (cl-deposits.nostr-bus:make-nostr-bus (list url) :timeout 5)))
                           (push b buses) (cl-deposits.nostr-bus:wait-for-bus b) b)))
            (setf relay (retraction-relay dir port))
+           (destructuring-bind (said pk uid) imported
+             (format t "~&RETRACTION import: ~a~%" (string-trim '(#\Newline) said))
+             (check "the import says what it took, what it skipped and what it could not read"
+                    (search "imported 4 events (1 unparseable, 2 deletions skipped)" said))
+             (check-equal "imported: the advert retracted in the file is gone, the other stays"
+                          (sort (mapcar (lambda (e) (cl-nostr.event:first-tag-value e "d"))
+                                        (bus:bus-fetch (bus) (cl-nostr.filter:make-filter :kinds (list 39100) :authors (list pk))))
+                                #'string<)
+                          '("imported-b"))
+             (check "imported: the update a skipped deletion named stays"
+                    (find uid (bus:bus-fetch (bus) (cl-nostr.filter:make-filter :kinds (list w:+kind-update+) :authors (list pk)))
+                          :key #'cl-nostr.event:event-id :test #'string=)))
            (let* ((maker (nd:make-node :priv (tk 515161) :bus (bus:make-mock-bus) :height-fn (constantly 1000)))
                   (rec (nd:open-ledger maker :reserves-id "genesis:retraction")) (id (nd:record-id-hex rec))
                   (opkp (nd::node-keypair maker)) (author (cl-nostr.keys:public-hex opkp))

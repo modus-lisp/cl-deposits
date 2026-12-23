@@ -180,19 +180,27 @@
 
 ;;; ---- import relay.py's store ----------------------------------------------------------
 
+(defvar *store* nil "The store an import fills: what a deletion names is looked up there, as in a running relay's.")
+
 (defun import-jsonl (path dir)
-  (let ((store (beacon:open-store dir :sync :never)) (batch '()) (n 0) (bad 0))
+  "A deletion is checked as a running relay checks it, against what the lines before it put into the store (the
+   reviewer, 2026-12-23: with no store to look in the check signalled, every retraction was dropped, counted as
+   unparseable, and an advert retracted before the export came back).  What the rule refuses is counted as skipped."
+  (let* ((store (beacon:open-store dir :sync :never)) (*store* store) (batch '()) (n 0) (bad 0) (skipped 0) (deletions 0))
     (flet ((flush () (when batch (beacon::store-insert-batch store (nreverse batch)) (setf batch '()))))
       (with-open-file (s path :external-format :utf-8)
         (loop for line = (read-line s nil) while line do
           (let ((e (ignore-errors (beacon:parse-event-json line))))
             (cond ((null e) (incf bad))
                   ((<= 20000 (beacon:event-kind e) 29999))
-                  ((and *withdrawal-rule* (safe-withdrawal-policy e)) (incf bad))   ; no deletion but of adverts, nothing permanent that expires
+                  ((and *withdrawal-rule*
+                        (progn (when (= (beacon:event-kind e) 5) (flush))   ; what it names is in the store by now, or is not held
+                               (safe-withdrawal-policy e)))                 ; no deletion but of adverts, nothing permanent that expires
+                   (incf skipped) (when (= (beacon:event-kind e) 5) (incf deletions)))
                   (t (push e batch) (incf n) (when (>= (length batch) 4096) (flush)))))))
       (flush))
-    (format t "imported ~:d events (~:d unparseable) into ~a; store holds ~:d~%"
-            n bad dir (beacon:store-event-count store))
+    (format t "imported ~:d events (~:d unparseable, ~:d deletion~:p skipped~[~:;, ~:*~:d expiring skipped~]) into ~a; store holds ~:d~%"
+            n bad deletions (- skipped deletions) dir (beacon:store-event-count store))
     (beacon::store-fsync store)
     (beacon:close-store store)))
 
@@ -234,7 +242,7 @@
 
 (defun held-event (id-hex)
   "The event the store holds under ID-HEX, or NIL."
-  (let* ((store (beacon::relay-store *relay*))
+  (let* ((store (or *store* (beacon::relay-store *relay*)))
          (serial (first (beacon::store-query store (list (beacon::parse-filter `(("ids" . ,(vector id-hex)))))))))
     (and serial (multiple-value-bind (buf start end) (beacon::read-event-json store serial)
                   (beacon:parse-event-json (subseq buf start end))))))
