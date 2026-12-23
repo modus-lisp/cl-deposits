@@ -3,7 +3,7 @@
 ;;;; Beacon, under the devnet relay, honours NIP-09 deletions by an event's author and NIP-40 expiration.  So an
 ;;;; operator could delete one of its own updates after its members cosigned it, and a member its own DisputeEnter
 ;;;; after others relied on it; a reader with no replica (a judge) then reads a hole.  devnet/beacon-relay.lisp now
-;;;; refuses, for the kinds in *PERMANENT-KINDS*, an event that expires and a deletion that names one it holds.
+;;;; takes no deletion at all, and no event of a kind in *PERMANENT-KINDS* that expires.
 ;;;; Here, against the relay on a loopback port: the operator deletes its update at 3, a member deletes its
 ;;;; DisputeEnter, and a copy of the update at 4 that would expire is refused; both stay, and a judge reads whole.
 ;;;; RELAY_WITHDRAWAL_RULE=0 in the environment runs the relay without the rule (the gate then fails: the relay as
@@ -76,7 +76,7 @@
                  (format t "~&WITHDRAWAL rule ~a: the relay holds ~a~%" (or (uiop:getenv "RELAY_WITHDRAWAL_RULE") "1") seqs)
                  (check "the operator's update it deleted is there" (member 3 seqs))
                  (check "the member's DisputeEnter it deleted is there" (member all seqs))
-                 (check "the deletion is refused, and logged" (search "not withdrawn: it is on a ledger's record" text))
+                 (check "the deletion is refused, and logged" (search "this relay takes no deletion" text))
                  (check "an update that expires is refused, and logged" (search "a kind 9100 event does not expire here" text))
                  (let* ((judge (nd:make-node :priv (tk 616161) :bus reader :height-fn (constantly 1000)))
                         (chain (nd::relay-chain judge id)))
@@ -142,3 +142,4 @@
       (dolist (b buses) (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus b)))
       (when relay (ignore-errors (uiop:terminate-process relay :urgent t) (uiop:wait-process relay)))
       (uiop:delete-directory-tree (pathname dir) :validate t :if-does-not-exist :ignore))))
+
