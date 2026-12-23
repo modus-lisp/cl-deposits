@@ -129,15 +129,42 @@
 
 ;;; Every event refused is logged, with its id and why: a relay that refused (a fault rule, a limit, a bad event) and
 ;;; said nothing but a counter lost two of signet's ledger D updates (2026-12-12), and nobody could tell which side lost
-;;; them.  Wrapped here, as below, so beacon itself is untouched.
+;;; them.  Wrapped here, as below, so beacon itself is untouched.  A stranger can send junk as fast as it likes, so the
+;;; log is bounded: RELAY_REFUSALS_PER_MINUTE lines a minute (120), each id and reason cut to a line's worth, and what
+;;; is left out counted and said once a minute.
+(defparameter *refusals-per-minute* (parse-integer (env "RELAY_REFUSALS_PER_MINUTE" "120")))
+(defvar *refusals-lock* (sb-thread:make-mutex :name "refusals"))
+(defvar *refusals-minute* 0)
+(defvar *refusals-logged* 0)
+(defvar *refusals-unlogged* 0 "Refused and not logged since that was last said.")
+
+(defun utc-stamp ()
+  (multiple-value-bind (s m h d mo y) (decode-universal-time (get-universal-time) 0)
+    (format nil "~d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ" y mo d h m s)))
+
+(defun say-unlogged ()
+  "Say how many refusals were left out of the log, if any."
+  (let ((n (sb-thread:with-mutex (*refusals-lock*) (shiftf *refusals-unlogged* 0))))
+    (when (plusp n)
+      (format *error-output* "~&~a relay: ~d more refused, not logged (over ~d a minute)~%" (utc-stamp) n *refusals-per-minute*)
+      (force-output *error-output*))))
+
+(defun log-refusal (id-hex message)
+  (let* ((minute (floor (get-universal-time) 60))
+         (log (sb-thread:with-mutex (*refusals-lock*)
+                (unless (= minute *refusals-minute*) (setf *refusals-minute* minute *refusals-logged* 0))
+                (if (< *refusals-logged* *refusals-per-minute*)
+                    (incf *refusals-logged*)
+                    (progn (incf *refusals-unlogged*) nil)))))
+    (when log
+      (flet ((cut (x n) (let ((x (princ-to-string x))) (if (> (length x) n) (concatenate 'string (subseq x 0 n) "...") x))))
+        (format *error-output* "~&~a relay: refused ~a: ~a~%" (utc-stamp) (cut id-hex 64) (substitute #\Space #\Newline (cut message 200))))
+      (force-output *error-output*))))
+
 (defvar *beacon-send-ok* #'beacon::send-ok)
 (setf (fdefinition 'beacon::send-ok)
       (lambda (c id-hex ok message)
-        (unless ok
-          (ignore-errors
-           (multiple-value-bind (s m h d mo y) (decode-universal-time (get-universal-time) 0)
-             (format *error-output* "~&~d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ relay: refused ~a: ~a~%" y mo d h m s id-hex message)
-             (force-output *error-output*))))
+        (unless ok (ignore-errors (log-refusal id-hex message)))
         (funcall *beacon-send-ok* c id-hex ok message)))
 
 ;;; beacon's REQ handler, wrapped here so beacon itself (shared with the signet relay) is untouched.
@@ -184,7 +211,8 @@
                                     :retain-ephemeral (lambda (e) (/= (beacon:event-kind e) 20101))
                                     :ephemeral-ttl 600))))
     (faults)
-    (loop (sleep 60)
+    (loop (sleep (parse-integer (env "RELAY_STATS_EVERY" "60")))
+          (ignore-errors (say-unlogged))
           (format *error-output* "~&relay: ~a~%" (sb-ext:octets-to-string (beacon::relay-stats-json relay)))
           (finish-output *error-output*))))
 
