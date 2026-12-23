@@ -1544,7 +1544,23 @@
 
 (defparameter +hex-fields+ '(:spend-block-hash :lapse-block-hash :anchor-block-hash :confirmed-at-block-hash :claim-block-hash :deposit-id))
 
+;;; Hex in a proof is lower-case (DEP-06 "Hex in a proof", ruled 2026-12-23).  HEX->BYTES reads either case, and a
+;;; field kept as text and hashed as text is a second proof of one fault in another case: deposits-rust verified a
+;;; proof with its ledger_id, a member's key, an original_fraud_hash or a txid in capitals, under another
+;;; proof_hash and another same_fault, where this program's doors refused it or read it as the lower-case one.
+;;; One rule, on the JSON, before anything is read from it: every string of a proof that is hex digits and nothing
+;;; else (accused, ledger_id, each field of its evidence, each element of an array there, and the same of a proof
+;;; it carries) has no digit in upper case, or it is no proof.  Vector proof_hex_case.json.
+(defun %lower-hex-or-refuse (v path)
+  (cond ((stringp v)
+         (when (and (plusp (length v)) (every (lambda (c) (digit-char-p c 16)) v) (some #'upper-case-p v))
+           (error "~a is hex in upper case: no proof" path)))
+        ((hash-table-p v) (loop for k being the hash-keys of v using (hash-value x) do (%lower-hex-or-refuse x (format nil "~a/~a" path k))))
+        ((and (vectorp v) (not (stringp v))) (loop for x across v for i from 0 do (%lower-hex-or-refuse x (format nil "~a/~a" path i))))
+        ((consp v) (loop for x in v for i from 0 do (%lower-hex-or-refuse x (format nil "~a/~a" path i))))))
+
 (defun json->proof (j)
+  (%lower-hex-or-refuse j "")
   (let* ((type (car (rassoc (w:jget j "proof_type") +type-names+ :test #'string=)))
          (evj (w:jget j "evidence"))
          (variant (and (hash-table-p evj) (car (loop for k being the hash-keys of evj collect k))))
