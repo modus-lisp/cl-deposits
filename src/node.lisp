@@ -5975,7 +5975,7 @@
   (handler-case
       (let* ((*cut-read* nil) (id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger))
              (operator (lg:ledger-operator-key ledger)) (mine-tip (tip rec))
-             (near (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+             (near (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) operator))
                                   (ledger-updates-from-relays node id :from ours :to (+ ours *currency-probe-window*))))
              (newest (relay-tip-seq node id operator)))
         (cond ((or (some (lambda (u) (> (up:update-seq u) ours)) near) (and newest (> newest ours))) :behind)
@@ -6029,7 +6029,8 @@
                    (dolist (e new)
                      (let ((u (ignore-errors (w:event->update e))))
                        (when (and u (= (up:update-seq u) seq) (string= (bytes->hex (up:update-ledger-id u)) id)
-                                  (equalp (up:update-operator-id u) operator) (equalp (up:update-prev-hash u) (up:chain-hash tip))
+                                  ;; by party (DEP-02): a relay may hold only a parity copy of the operator's update
+                                  (same-party-p (up:update-operator-id u) operator) (equalp (up:update-prev-hash u) (up:chain-hash tip))
                                   (authentic-memo-p u))
                          (done :follows))))
                    (cond (*cut-read* (when (= limit 1) (return :unread)) (setf limit (max 1 (floor limit 8))))

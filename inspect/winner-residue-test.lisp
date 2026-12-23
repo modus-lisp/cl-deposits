@@ -208,7 +208,7 @@
 (defun two-texts-world (name second-text)
   "RESIDUE-WORLD whose dust the two members that did not win each have on record, the first as its proof is made
    and the other as SECOND-TEXT of the proof gives it: (values world winner dust texts)."
-  (loop for i below 12
+  (loop for i below 60   ; the winner is the third member one time in three: 12 tries ran out once in 130
         do (let ((texts nil))
              (multiple-value-bind (w win dust)
                  (residue-world (format nil "~a-~a" name i) :unproven t :other t
