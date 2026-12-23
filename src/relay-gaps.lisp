@@ -276,6 +276,90 @@
 (defun compare-octets (a b)
   (loop for x across a for y across b unless (= x y) do (return (- x y)) finally (return (- (length a) (length b)))))
 
+;;; ---- a dispute fork's acts --------------------------------------------------------------
+;;;
+;;; A fork is no chain a relay can be walked along, and CHECK-RELAY never looked at one.  A relay that lost a
+;;; member's DisputeEnter after confirming it had it from nobody again: not from its signer, whose outbox was
+;;; done, nor from the members that held the fork; and the member was reported and convicted for sitting the
+;;; dispute out (kept/watch/live-fork-fill.lisp, 2026-12-23: 84 passes by four nodes over seven hours, nothing
+;;; sent, DERELICTION-VERDICT (T NIL NIL)).  So every *GAP-ACTS-AGAIN* each DisputeEnter and DisputeArmed of a
+;;; fork we hold is asked for by name, as a judge of who acted asks; one not given is owed, sent after WAIT
+;;; (none for the fork's own signer; a member's turn for the others, whose copy goes labelled re-sent), and
+;;; asked for again, less and less often, until a read gives it.
+
+(defparameter *fork-fill* t "NIL: no fork's acts are looked at, as until 2026-12-23 (to compare).")
+
+(defun fork-acts (fork)
+  "FORK's own DisputeEnters and DisputeArmeds, signed by its disputant, authentic, oldest first."
+  (let ((by (record-fork-operator fork)))
+    (sort (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) by) (authentic-memo-p u)))
+                         (append (copy-list (fork-own-updates fork :dispute-enter)) (copy-list (fork-own-updates fork :dispute-armed))))
+          #'< :key #'up:update-seq)))
+
+(defun check-fork-acts (bus relay acts now known publish &key (wait 0) parties)
+  "KNOWN is this fork's and this relay's (its OWED and ACTS).  => (:sent seqs :refused n :why why :cut t)"
+  (let ((owed (remove-if-not (lambda (e) (find (first e) acts :key #'up:update-seq)) (checked-owed known)))
+        (sent '()) (refused 0) (why nil) (cut nil))
+    (flet ((reads (u) (judge-reads-there bus relay u parties)))
+      (when (>= now (+ (checked-acts known) *gap-acts-again*))
+        (dolist (u acts)
+          (unless (or cut (assoc (up:update-seq u) owed))
+            (case (reads u)
+              (:cut (setf cut t))
+              ((nil) (push (list (up:update-seq u) 0 (+ now wait)) owed)))))
+        (unless cut (setf (checked-acts known) now)))
+      (unless cut
+        (dolist (e (copy-list owed))
+          (when (and (not cut) (<= (third e) now))
+            (let ((u (find (first e) acts :key #'up:update-seq)))
+              (case (reads u)
+                (:cut (setf cut t))
+                ((nil)
+                 (handler-case (if (funcall publish u) (push (first e) sent) (progn (incf refused) (setf why "not taken")))
+                   (error (c) (incf refused) (setf why (princ-to-string c))))
+                 (setf owed (substitute (list (first e) (1+ (second e))
+                                              (+ now (min (cdr *gap-again*) (* (car *gap-again*) (expt 2 (min 16 (second e)))))))
+                                        e owed)))
+                (t (setf owed (remove e owed)))))))))
+    (setf (checked-owed known) (sort owed #'< :key #'first))
+    (append (and sent (list :sent (nreverse sent))) (and (plusp refused) (list :refused refused :why why)) (and cut (list :cut t)))))
+
+(defun fill-fork-acts (node checks now)
+  "The dispute forks we hold: our own, and those of ledgers we are seated in or operate.  => what was done."
+  (let ((did '()))
+    (loop for fork in (loop for r being the hash-values of (node-ledgers node) when (record-fork-p r) collect r)
+          for base = (and (record-fork-of fork) (find-record node (record-fork-of fork)))
+          for acts = (and base (record-fork-operator fork) (fork-acts fork))
+          for l = (and base (record-ledger base))
+          for wait = (and acts
+                          (cond ((equalp (record-fork-operator fork) (node-pubkey node)) 0)
+                                ((equalp (lg:ledger-operator-key l) (node-pubkey node))
+                                 (+ *member-fill-wait* (* *member-fill-step* (length (seated-parties node base)))))
+                                (t (let ((rank (member-rank l (node-pubkey node))))
+                                     (and rank (+ *member-fill-wait* (* rank *member-fill-step*)))))))
+          when wait
+            do (dolist (relay (bus:bus-relays (node-bus node)))
+                 (let* ((url (bus:bus-relay-url (node-bus node) relay))
+                        (key (cons (fork-key (record-fork-of fork) (record-fork-operator fork)) url))
+                        (known (or (cdr (assoc key (relay-checks-known checks) :test #'equal))
+                                   (let ((c (make-checked))) (push (cons key c) (relay-checks-known checks)) c)))
+                        (before (list (copy-tree (checked-owed known)) (checked-acts known)))
+                        (pass (check-fork-acts (node-bus node) relay acts now known
+                                               (lambda (u) (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u)))
+                                               :wait wait :parties (seated-parties node base))))
+                   (when (getf pass :sent)
+                     (log! node "~a gave no read by name the dispute acts ~a of ~a's fork of ledger ~a: sent again~a" url (getf pass :sent)
+                           (subseq (bytes->hex (record-fork-operator fork)) 0 10) (subseq (record-fork-of fork) 0 8)
+                           (if (plusp wait) " (as a member: its signer did not)" "")))
+                   (when (getf pass :refused)
+                     (log! node "~a lacks dispute acts of a fork of ledger ~a, and did not take ~a: ~a" url (subseq (record-fork-of fork) 0 8)
+                           (getf pass :refused) (getf pass :why)))
+                   (unless (equal before (list (checked-owed known) (checked-acts known)))
+                     (handler-case (write-relay-checks node (relay-checks-known checks))
+                       (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
+                   (when pass (push (list* (car key) url pass) did)))))
+    did))
+
 (defun fill-relay-gaps (node &key (now (get-universal-time)))
   "Check every relay for every ledger we operate or are seated in.  One pass at a time."
   (let ((checks (relay-checks-of node)) (did '()))
@@ -319,7 +403,8 @@
                                                  (checked-acts known)))
                        (handler-case (write-relay-checks node (relay-checks-known checks))
                          (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
-                     (when pass (push (list* id url pass) did)))))))
+                     (when pass (push (list* id url pass) did))))))
+             (when *fork-fill* (setf did (append (fill-fork-acts node checks now) did))))
         (bt:release-lock (relay-checks-lock checks))))
     did))
 

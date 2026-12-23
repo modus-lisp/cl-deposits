@@ -1514,3 +1514,40 @@ writes what the relay holds into its store file instead.
 | Anchored, it never comes, or only after the window | the challenge lapses and the watcher accuses the rotation's signers. This is the rule (w blocks to answer in), and a real exposure of an honest quorum to one member's relay losing the QuorumBegin for w blocks: the members' fill (DEP-04) and the answer published on a challenge are what stand against it. A judge that holds the QuorumBegin refuses the proof at any time (Rust: before it `Ok(())`, with it `Err("UnauthorizedVaultSpend: the spend is answered")`). A judge that does not hold it and cannot read it convicts. |
 | Unanchored | theft on its face, accused on sight, and a QuorumBegin naming it afterwards changes nothing (Rust: `Ok(())` before and after). An honest rotation is never unanchored, so no honest signer is exposed. |
 
+## A dispute under way: the relay loses a member's entry (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A member enters a dispute; the relay confirms its DisputeEnter and later no longer has it (a lost store, a relay that drops what it chooses). The entry is on the member's fork, and the fill walked chains only. **Run** (gate `live-fork-fill`, the vector's world on a mock bus, no copy published by hand): 84 passes of `fill-relay-gaps` by the operator and three members over seven hours send nothing, though three of them hold the fork; the discloser then reports the member that entered together with the idle one, and `dereliction-verdict` on it is "convicted". An honest member is convicted for sitting out a dispute it entered. `merge9` has no fill at all and the same read of acts (read, not run there): the same conviction. The shared vector passed only because its test publishes the copy by hand. | **fixed** in cl-deposits; **half** in deposits-rust | Every 3,600 s each DisputeEnter and DisputeArmed of a fork a node holds is asked for by name, as a judge asks. Its signer sends one that no read gives at once, under its own name and label; a node seated in or operating the ledger that holds the fork sends its copy, labelled re-sent, after its turn (the operator after the members); one the relay does not keep is sent again after 600 s, doubling to 6 h. Gate `live-fork-fill`: the signer's own ("C", t 54), or with the signer gone the operator's copy (t r54); a judge's read finds the entry, whole, and only the idle member is reported. deposits-rust `a_forks_dispute_acts_a_relay_lost_are_sent_again_by_their_signer` (with the fork walk off: "its signer never sent its entry again") and `a_forks_dispute_act_a_relay_lost_is_sent_again`. |
+| **Open** in deposits-rust: a node there keeps no replica of another member's fork (it reads forks off the relays when it judges), so with the signer gone no deposits-rust node has the entry to send. The same test pins it ("with its signer gone nobody has it to send"). | **open** | A quorum with one cl-deposits member that holds the fork is covered; one of deposits-rust nodes alone is not. |
+| Bound: the signer's copy is back at most 3,600 s and one pass (300 s) after the loss; a member's at most 3,900 s + 1,800 s + 600 s x its rank + one pass. A report is made dispute_response_blocks after the disclosure and a verdict reads the relay when it is asked, so a loss shortly before a verdict is still read as silence: the fill narrows the window, it does not close it. | **narrowed** | Told to the coordinator; whether a verdict of silence should wait out a fill period is a ruling. |
+
+## What a seated key can heap on the relay, and why a rule on the relay does not bound it (2026-12-23)
+
+**Run** against `relay-logs-refusals` c34f695 with its copy rule on (kept/watch/heap-relay.lisp): one key, kind
+9100, d=<ledger>, t=r54, 200 events each. Content that is no update: 200 held. A real update under another n: 200
+held. Distinct well-formed updates by a throwaway signer: 200 held. The same with signatures that do not verify: 200
+held. One real update re-sent 200 times: 1 held. The rule bounds copies of one update (ledger, number, signer, chain
+hash) and nothing else: it checks no update's signature and no signer's standing, and content that is no update is
+outside it. So the open question above (another seated key's heap leaves no verdict on anyone of its ledger) is not
+closed by our relay; paging the filler read to 1,024 costs at most 3 requests a heaping filler and moves the
+number only. It would be closed by a signer tag on re-sent events, asked for by the judge, and a relay that admits a
+re-sent event only when its content is an update that verifies under that signer and its publisher is another key:
+then everything a filler's read gives for an accused is the accused's own signing. A wire change; decision 66.
+
+Also **run** there: the copy rule's look in the store never found anything (it parsed beacon's whole read buffer
+and swallowed the error), so 10 s after a copy was taken the next was taken as a first: one more copy of any update
+every 10 s. Fixed on `relay-logs-refusals` (4cb97e7), with the rule failing closed on its own errors.
+
+## A hang in sb-ext:run-program, not explained (2026-12-23)
+
+The "hang in make-nostr-bus" above is in `sb-ext:run-program` (the test's launch of its next relay), reproduced 4
+of 4 when a second bus had published 600 events in the case before (SBCL 2.6.8 three times, 2.2.9 once), 0 of 1
+with one bus. The main thread sleeps in read(2) on run-program's status pipe (/proc: pipe_read); the child has
+exec'ed and runs; no process holds the pipe's write end (the sbcl's own fds: the read end only; every readable
+/proc/*/fd searched); an `interrupt-thread` makes the read return, and the case then passes. run-program is
+serialised, so a second call from another thread then waits for good. Backtraces: kept/watch/hang2.log; fds:
+hang229.fds. Kernel 6.14.11-9-bpo12-pve. The node falls to `uiop:run-program` for bitcoin-cli when its RPC
+endpoint fails (src/daemon.lisp, four places, ten kinds of thread, no lock, no deadline): one such stuck call would
+stop every later chain call. A guard with a deadline is being built on its own branch (`run-program-guard`).
+
