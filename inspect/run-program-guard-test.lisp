@@ -114,3 +114,55 @@
       (check "a launch, which must go through that lock, says so at its deadline: it does not wait for good"
              (and (consp r) (eq (first r) :signalled) (typep (second r) 'u:program-unanswered))))
     (check "(the mimic is still stuck: nothing here released it)" (sb-thread:thread-alive-p stuck))))
+
+;;; Review of 60a1a3c (2026-12-23).
+(defun stub (name body)
+  (let* ((dir (format nil "/tmp/cl-deposits-stub-~a/" (sb-posix:getpid))) (path (format nil "~a~a.sh" dir name)))
+    (ensure-directories-exist dir)
+    (with-open-file (out path :direction :output :if-exists :supersede) (format out "#!/bin/sh~%~a~%" body))
+    (sb-posix:chmod path #o755)
+    path))
+
+(with-gate ("a command that is no list of strings is an ordinary error: nothing foreign is freed that was not allocated")
+  (flet ((tried (command) (handler-case (progn (u:run-program-guarded command :output :string) :ran) (error () :error))))
+    (check-equal "a number among the arguments" (tried (list "echo" "a" "b" "c" 5 "d")) :error)
+    (check-equal "a surrogate in an argument" (tried (list "echo" (coerce (list #\a (code-char #xD800)) 'string))) :error)
+    (check-equal "a NUL in an argument" (tried (list "echo" (coerce (list #\a (code-char 0) #\b) 'string))) :error)
+    (check-equal "no list at all" (tried "echo hi") :error)
+    (check-equal "and the process goes on: the next run answers" (u:run-program-guarded '("echo" "still here") :output :string) (format nil "still here~%"))))
+
+(with-gate ("a bitcoin-cli ended by a signal, or failing in silence, has not answered: never \"spent\" or \"no such transaction\"")
+  (dolist (case (list (list "killed" (stub "killed" "kill -9 $$")) (list "silent failure" (stub "silent" "exit 1"))))
+    (destructuring-bind (name cli) case
+      (flet ((got (thunk) (handler-case (cons :value (multiple-value-list (funcall thunk)))
+                            (cl-deposits.node::chain-unread () :chain-unread) (error (c) (list :error (princ-to-string c))))))
+        (check-equal (format nil "~a: run-cli" name) (got (lambda () (cl-deposits.daemon:run-cli cli "getblockcount"))) :chain-unread)
+        (let ((r (got (lambda () (cl-deposits.daemon::run-cli-detailed cli "getrawtransaction" "00" "true")))))
+          (check (format nil "~a: run-cli-detailed gives an error text with its empty answer" name)
+                 (and (consp r) (equal (second r) "") (stringp (third r)))))
+        (check-equal (format nil "~a: ANSWER to gettxout is not NIL (\"spent\")" name)
+                     (got (lambda () (cl-deposits.daemon::answer cli '("No such") "gettxout" "00" "0"))) :chain-unread)
+        (let ((r (got (lambda () (funcall (cl-deposits.daemon:bitcoin-cli-tx-fn cli) (u:hex->bytes (format nil "~64,'0x" 7)))))))
+          (check (format nil "~a: the transaction read says why, and not \"bitcoind does not know it\"" name)
+                 (or (eq r :chain-unread) (and (consp r) (null (second r)) (stringp (fourth r)))))))))
+  (let ((cli (stub "absent" "echo 'error code: -5' >&2; echo 'No such mempool or blockchain transaction' >&2; exit 5")))
+    (check-equal "bitcoind's own \"no such\" is still an answer: NIL"
+                 (cl-deposits.daemon::answer cli '("No such mempool") "getrawtransaction" "00" "true") nil))
+  (let ((cli (stub "empty" "exit 0")))
+    (check-equal "and an empty answer with exit 0 is one (gettxout of a spent output)"
+                 (cl-deposits.daemon::answer cli '() "gettxout" "00" "0") nil)))
+
+(with-gate ("output comes by pipe, whole")
+  (let ((out (u:run-program-guarded '("sh" "-c" "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo; echo err >&2") :output :string :error-output :string)))
+    (check-equal "three megabytes, to the last byte" (length out) 3000001))
+  (check-equal "stderr with the output, where asked"
+               (u:run-program-guarded '("sh" "-c" "echo one; echo two >&2") :output :string :error-output :output) (format nil "one~%two~%"))
+  (let* ((t0 (get-internal-real-time))
+         (out (u:run-program-guarded '("sh" "-c" "(sleep 30 &) ; echo done") :output :string :deadline 20)))
+    (check-equal "a program that leaves something holding the pipe has still answered" out (format nil "done~%"))
+    (check "soon after it exited" (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 6)))
+  (check-equal "no descriptor of ours is left open by 200 runs"
+               (let ((before (length (directory "/proc/self/fd/*" :resolve-symlinks nil))))
+                 (dotimes (i 200) (u:run-program-guarded '("true") :output :string :error-output :string))
+                 (- (length (directory "/proc/self/fd/*" :resolve-symlinks nil)) before))
+               0))
