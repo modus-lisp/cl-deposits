@@ -295,6 +295,61 @@
 (defvar *authentic-memo* (make-hash-table :test #'equalp :synchronized t)
   "Whole encodings of updates found authentic (never a hash: PARITY-COPIES).")
 
+;;; A key is its x-coordinate (DEP-02 "A hash does not name one update", review 2026-12-22).  The parity byte of
+;;; an update's operator_id and of its cosigners' keys is under no hash and no signature, so anyone makes a copy
+;;; with one flipped from public data, and it verifies.  It is the update it copies, by the same party: never a
+;;; second author, a second update or a second disputant.  One such copy on the relay made the judge convict an
+;;; honest confiscation's signer (22 of 34 copies), and on the recorded regtest relay it excused a confiscation
+;;; refused rightly.  As deposits-rust, which compares parties by x.
+(defun same-party-p (a b)
+  "Whether the 33-byte keys A and B are one party's: the same x-coordinate, whatever their parity bytes."
+  (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
+
+(defun %op-keys (o)
+  "Every 33-byte key the decoded operation O names in its fields, at any depth."
+  (let ((out '()))
+    (labels ((walk (x) (cond ((and (typep x '(vector (unsigned-byte 8))) (= (length x) 33) (member (aref x 0) '(2 3))) (push x out))
+                             ((consp x) (walk (car x)) (walk (cdr x))))))
+      (walk o))
+    out))
+
+(defun named-key-forms (updates)
+  "The forms of the keys the ledger's own records give: the operator a seq-0 LedgerOpen names for itself, and every
+   key named in an operation signed by a party already known, as far as that goes.  A stranger's names count only
+   as its own: it signs for no known key."
+  (let ((named (make-hash-table :test #'equalp)) (by-x (make-hash-table :test #'equalp)) (more t))
+    (dolist (u updates)
+      (when (zerop (up:update-seq u))
+        (let ((o (ignore-errors (op:update-op u))))
+          (when (and o (eq (op:operation-type o) :ledger-open) (equalp (op:field o :operator-id) (up:update-operator-id u)))
+            (setf (gethash (up:update-operator-id u) named) t (gethash (up:x-only (up:update-operator-id u)) by-x) t)))))
+    (loop while more
+          do (setf more nil)
+             (dolist (u updates)
+               (when (gethash (up:x-only (up:update-operator-id u)) by-x)
+                 (dolist (k (%op-keys (ignore-errors (op:update-op u))))
+                   (unless (gethash k named)
+                     (setf (gethash k named) t more t)
+                     (setf (gethash (up:x-only k) by-x) t))))))
+    named))
+
+(defun one-per-update (updates)
+  "UPDATES with each set of parity copies of one update kept once (the same x-only operator and chain hash: what
+   differs is only a parity byte, which no hash covers), in the order given.  Of a set the one kept names its keys
+   as the ledger's records do (NAMED-KEY-FORMS), else the first.  Every judge's set goes through it
+   (JUDGED-UPDATES), and the relay read (LEDGER-UPDATES-FROM-RELAYS)."
+  (let ((groups (make-hash-table :test #'equalp)) (n 0))
+    (dolist (u updates) (push u (gethash (cons (up:x-only (up:update-operator-id u)) (up:chain-hash u)) groups)) (incf n))
+    (if (= n (hash-table-count groups))
+        updates
+        (let ((named (named-key-forms updates)) (keep (make-hash-table :test #'eq)))
+          (flet ((score (u) (+ (if (gethash (up:update-operator-id u) named) 2 0)
+                               (count-if (lambda (c) (gethash (up:cosig-pubkey c) named)) (up:update-cosignatures u)))))
+            (loop for g being the hash-values of groups
+                  for all = (reverse g)
+                  do (setf (gethash (reduce (lambda (a b) (if (> (score b) (score a)) b a)) all) keep) t)))
+          (remove-if-not (lambda (u) (gethash u keep)) updates)))))
+
 (defun authentic-memo-p (u)
   "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."
   (let ((k (up:encode-update u)))
