@@ -445,7 +445,11 @@
 ;;; inspect/vectors/authorised_confiscation.txt: DEP-06 "Authorised confiscation", shared with
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
-(defun authorised-confiscation-vector (file)
+(defun other-parity (key)
+  "KEY (33 bytes, compressed) in the other parity form: the same x-only party (DEP-02)."
+  (let ((k (copy-seq key))) (setf (aref k 0) (if (= (aref k 0) 2) 3 2)) k))
+
+(defun authorised-confiscation-vector (file &key armers-in-other-parity)
   (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()) (arms (make-hash-table :test #'equal)))
     (with-open-file (in (vector-path file))
       (loop for line = (read-line in nil) while line
@@ -462,7 +466,8 @@
                           (setf (gethash (second w) arms)
                                 (loop for a in (uiop:split-string (third w) :separator ",")
                                       collect (destructuring-bind (k q d) (uiop:split-string a :separator ":")
-                                                (list (u:hex->bytes k) (parse-integer q) (u:hex->bytes d))))))
+                                                (list (if armers-in-other-parity (other-parity (u:hex->bytes k)) (u:hex->bytes k))
+                                                      (parse-integer q) (u:hex->bytes d))))))
                          ;; what a member signs after the spend: the fork point of the manifest's
                          ;; dispute, the one every entry gives, and the updates
                          ;; `late`: of the dispute's shape, convicting an armer (decision 17, the middle form)
@@ -597,6 +602,15 @@
   (authorised-confiscation-vector "confiscation_newcomer.txt"))
 (with-gate ("vectors: a proof against an armer that turns up later cuts it from no draw where two sign (confiscation_late_accused.txt)")
   (authorised-confiscation-vector "confiscation_late_accused.txt"))
+
+;; The middle form's accused set turns on WHOSE entries count, the manifest's armers'.  A party is its
+;; x-only key, so a manifest naming an armer in the other parity form names the same armer and must judge
+;; the same.  Both programs compare full keys today (the parity family): WAITING for judge-undecodable's
+;; nd::same-party-p (Rust acceptance::same_party; its test is #[ignore]d the same way).  Run with CLD_WAITING=1.
+(if (equal (uiop:getenv "CLD_WAITING") "1")
+    (with-gate ("waiting (judge-undecodable): a manifest naming an armer in the other parity form judges the same (confiscation_late_accused.txt)")
+      (authorised-confiscation-vector "confiscation_late_accused.txt" :armers-in-other-parity t))
+    (format t "~&== waiting (judge-undecodable): a manifest naming an armer in the other parity form judges the same; CLD_WAITING=1 runs it ==~%"))
 (with-gate ("DEP-03 only a member's entry counts: a stranger's, on a proof nobody can judge, changes no verdict")
   (authorised-confiscation-vector "confiscation_unjudgeable.txt"))
 
