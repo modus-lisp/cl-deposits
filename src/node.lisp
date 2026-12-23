@@ -13993,12 +13993,20 @@
    unread.  The walk stops below a QuorumBegin only where its vault is the read spend of the one before (the
    rotation, authorised); a vault an operator funded otherwise leaves the one before it still to be asked
    about.  (values the lowest block to read again from, or NIL; the lowest a vault learned of this pass is read
-   from, beside the live watch: :READBACK of the marks)."
+   from, beside the live watch: :READBACK of the marks; the unheard).
+   The unheard (2026-12-23), ((vault why) ...): each vault the backend gave no answer on, and each that is
+   spent with no spend of it read.  A backend that answers its blocks (empty) and is silent on outpoints left a
+   theft unreported behind a line in the log; the caller holds these as verdicts not reached (AWAITED).  And a
+   vault that is known, was never seen unspent, and whose first read-back is over (it read blocks such a backend
+   gave empty) is asked for by its transaction: confirmed, spent and unread, its blocks are read again from its
+   confirmation."
   (let* ((chain (node-chain-fn node)) (tip (height node)) (marks (node-vault-scan-marks node))
          (settled (getf marks :settled)) (by (getf marks :spent-by)) (seen (getf marks :seen)) (known (getf marks :known))
-         (ledgers (make-hash-table :test #'eq)) (back nil) (first nil) (now-seen '()) (tip-hash :unread) (learned '()))
+         (ledgers (make-hash-table :test #'eq)) (back nil) (first nil) (now-seen '()) (tip-hash :unread) (learned '())
+         (unheard '()))
     (flet ((from (h why op)
              (log! node "VAULT WATCH: ~a ~a; reading the blocks from ~a again" op why h)
+             (push (list op "it is spent, and no spend of it was read") unheard)
              (setf back (min (or back h) h)))
            (bound (e)
              ;; just above the tip we saw it unspent at, if that block is still the chain's; else from its
@@ -14031,6 +14039,7 @@
                                                for info = (handler-case (funcall chain (second r) (third r))
                                                             (error (e)
                                                               (log! node "VAULT WATCH: vault ~a was not read (~a); asked again next pass" (first r) e)
+                                                              (push (list (first r) (format nil "the chain backend gave no answer on it (~a)" e)) unheard)
                                                               (return :unread)))
                                                when info return (cons r info))))
                               (when (eq alive :unread) (return))
@@ -14046,13 +14055,24 @@
                                     (made (from (second (assoc (first made) settled :test #'string=))
                                                 "was made by the read spend of the vault before, is spent, and no spend of it was read" (first (first rungs))))
                                     (t (let ((e (find-if (lambda (r) (assoc (first r) seen :test #'string=)) rungs)))
-                                         (when e (from (bound (assoc (first e) seen :test #'string=)) "is spent, and no spend of it was read" (first e))))))
+                                         (cond (e (from (bound (assoc (first e) seen :test #'string=)) "is spent, and no spend of it was read" (first e)))
+                                               ;; known, never seen unspent, no spend read, the read-back of its first look over
+                                               ((and (null (getf marks :readback))
+                                                     (notany (lambda (r) (member (first r) learned :test #'string=)) rungs))
+                                                (loop for r in rungs
+                                                      for h = (ignore-errors (tx-block-height node (second r)))
+                                                      when h
+                                                        do (log! node "VAULT WATCH: ~a confirmed in block ~a and is spent, and no spend of it was read; reading from there"
+                                                                 (first r) h)
+                                                           (push (list (first r) "it is spent, and no spend of it was read") unheard)
+                                                           (setf first (min (or first h) h))
+                                                           (return)))))))
                               ;; below this one only if it is the read rotation of the one before
                               (when made (return))))))))
     (setf (getf (node-vault-scan-marks node) :seen)
           (append now-seen (remove-if (lambda (e) (or (assoc (first e) now-seen :test #'string=) (assoc (first e) settled :test #'string=))) seen))
           (getf (node-vault-scan-marks node) :known) (append learned known))
-    (values back first)))
+    (values back first unheard)))
 
 (defun spends-in-blocks (node from to outpoints tip)
   "(values spends hold blind): the spends of OUTPOINTS in blocks FROM..TO; the lowest of those blocks that was
@@ -14117,9 +14137,20 @@
             why (seats-unwatched node))))
   (when (node-spender-fn node)
     (recheck-vault-marks node)
-    (multiple-value-bind (back first)
-        (handler-case (vault-outpoint-check node (vault-watch-targets node))
-          (error (e) (log! node "VAULT WATCH: the vaults' outputs were not read (~a)" e) nil))
+    (multiple-value-bind (back first unheard)
+        (handler-case (multiple-value-prog1 (vault-outpoint-check node (vault-watch-targets node))
+                        (verdict-reached node "the vaults' outputs"))
+          (error (e) (log! node "VAULT WATCH: the vaults' outputs were not read (~a)" e)
+            (await-verdict node "the vaults' outputs" e)
+            (values nil nil :unread)))
+      ;; what the outpoints did not tell is a verdict not reached, shown with the node's status
+      (unless (eq unheard :unread)
+        (flet ((name (k) (format nil "the vault ~a" k)))
+          (loop for (what) in (awaited node)
+                when (and (alexandria:starts-with-subseq "the vault " what)
+                          (notany (lambda (u) (string= (name (first u)) what)) unheard))
+                  do (verdict-reached node what))
+          (loop for (k why) in unheard do (await-verdict node (name k) why))))
       (when (and back (or (null (node-vault-scanned node)) (> (node-vault-scanned node) (1- back))))
         (setf (node-vault-scanned node) (1- back)))
       ;; a vault first learned of is read back from its QuorumBegin beside the live watch, never instead of it

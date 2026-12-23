@@ -50,6 +50,7 @@ lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
 lisp_gate member-fill-flood inspect/relay-process.lisp inspect/member-fill-flood-test.lisp
 lisp_gate member-fill-verdict inspect/relay-process.lisp inspect/member-fill-verdict-test.lisp
+lisp_gate late-quorum-begin inspect/late-quorum-begin-test.lisp
 lisp_gate gate-deadline inspect/gate-deadline-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate arms-exchange inspect/arms-exchange-test.lisp

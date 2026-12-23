@@ -1485,3 +1485,23 @@ A hang in the test harness, not explained: after 450 events were published throu
 ruled, the next `make-nostr-bus` in the same image never returned, with interrupts off (three runs). The gate
 writes what the relay holds into its store file instead.
 
+## A vault the chain backend says nothing of (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A chain backend gives its blocks, empty, and has no answer on an output (a proxy, an index half built, a hostile provider). The scan passes the theft's block, the outpoint check logs "was not read; asked again next pass" each pass, and the theft is reported by nobody, with nothing in the node's status. | **shown** in both (**run**) | The vault is unheard: a verdict not reached (`the vault <outpoint>`, why), in `:waiting` / the health status's `awaited`, from the first silent pass until the backend answers. The same for a vault that is spent with no spend of it read. It is not a fix of the backend: the theft is still unreported while the backend is silent, and the operator is told. cl gate nodes "a backend silent on our vaults leaves them unheard..."; Rust `a_backend_silent_on_our_vaults_leaves_them_unheard_and_the_theft_is_found_after`. |
+| Then the backend answers again. The vault is known, was never seen unspent (the node first held it while the backend was silent), and its first read-back is over, having read empty blocks: nothing asked for it again, and the theft stayed unreported for good. **Run**: with the new branch off the Rust test fails with "the theft is owed once the backend answers: awaited []". | **fixed** in both | Such a vault is asked for by its transaction: confirmed, spent and no spend read, its blocks are read again from its confirmation, and it is held as unheard meanwhile. |
+| **Open**: a backend that cannot place the vault's transaction (no transaction index, or the vault's rungs never confirmed: the two look alike) leaves that vault as before. cl pins it ("control: a backend that does not place the vault's transaction: not judged"). | **open** | A node with such a backend relies on the first read-back and on another's proof. |
+
+## A false theft: an honest rotation whose QuorumBegin comes late (2026-12-23)
+
+**Run** in both: cl gate `late-quorum-begin` (the ledger and spends of `vault_spend_anchor.txt`, through
+`note-vault-spend` and `publish-owed-vault-spends`), Rust `an_honest_rotation_whose_quorum_begin_comes_late`
+(`spend_answered_read` and `verify_fraud_grounds`).
+
+| Case | Outcome |
+|---|---|
+| Anchored, the QuorumBegin comes within the challenge's window | challenged on sight, nobody accused; answered when it comes; nobody is ever accused (cl: `(:challenge 0 0 t)`). |
+| Anchored, it never comes, or only after the window | the challenge lapses and the watcher accuses the rotation's signers. This is the rule (w blocks to answer in), and a real exposure of an honest quorum to one member's relay losing the QuorumBegin for w blocks: the members' fill (DEP-04) and the answer published on a challenge are what stand against it. A judge that holds the QuorumBegin refuses the proof at any time (Rust: before it `Ok(())`, with it `Err("UnauthorizedVaultSpend: the spend is answered")`). A judge that does not hold it and cannot read it convicts. |
+| Unanchored | theft on its face, accused on sight, and a QuorumBegin naming it afterwards changes nothing (Rust: `Ok(())` before and after). An honest rotation is never unanchored, so no honest signer is exposed. |
+

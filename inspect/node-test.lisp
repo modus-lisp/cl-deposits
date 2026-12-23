@@ -3275,6 +3275,51 @@
     (declare (ignore judged))
     (check "one ledger's unanswered vault costs only its own look" (and (member v1 seen :test #'string=) (not (member v9 seen :test #'string=))))))
 
+;;; A chain backend that gives its blocks, empty, and has no answer on an output (2026-12-23): a theft went
+;;; unreported behind a line in the log.  The vault is unheard: a verdict not reached, shown with the node's status
+;;; (AWAITED), for as long as that lasts.  When the backend answers again the vault is one we know, never saw
+;;; unspent, and whose blocks were read (empty): it is asked for by its transaction, and read again from there.
+(defun deaf-world (name &key (tx-height t))
+  (let* ((v1 (u:sha256 (hx (format nil "~(~x~)" (sxhash name))))) (height 1000) (judged '()) (deaf t) (theft-at 950)
+         (hash-at (lambda (h) (and (<= h height) (u:sha256 (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h))))))
+         (n (nd:make-node :priv (tk 66666666674) :bus (bus:make-mock-bus) :height-fn (lambda () height) :block-hash-fn hash-at
+                          :chain-fn (lambda (txid vout) (declare (ignore txid vout)) (when deaf (error "no answer on outputs")) nil)
+                          :tx-height-fn (and tx-height (lambda (txid) (and (equalp txid v1) 900)))
+                          :spender-fn (lambda (from to ops)
+                                        (and (not deaf) (<= from theft-at to) (find v1 ops :key #'car :test #'equalp)
+                                             (list (list :txid v1 :vout 0 :tx (spend-of v1) :height theft-at :block-hash (funcall hash-at theft-at)))))))
+         (rec (nd:open-ledger n :reserves-id (format nil "genesis:deaf-~a" name)))
+         (key (nd::vault-op-key v1 0)) (during nil))
+    (flet ((pass ()
+             (let ((tg (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend)))
+               (setf (fdefinition 'nd::vault-watch-targets) (lambda (node) (declare (ignore node)) (list (list rec 1 v1 0)))
+                     (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+               (unwind-protect (handler-bind ((warning #'muffle-warning)) (let ((nd::*vault-spend-grace-blocks* 3)) (nd:drive-vault-watch n)))
+                 (setf (fdefinition 'nd::vault-watch-targets) tg (fdefinition 'nd::note-vault-spend) note)))
+             (incf height))
+           (unheard () (remove-if-not (lambda (a) (alexandria:starts-with-subseq "the vault " (first a))) (nd:awaited n))))
+      (pass)
+      (setf during (unheard))
+      (loop repeat 400 while (getf (nd::node-vault-scan-marks n) :readback) do (pass))
+      (let ((still (unheard)) (rb (getf (nd::node-vault-scan-marks n) :readback)) (silent judged))
+        (setf deaf nil)
+        (dotimes (i 8) (pass))
+        ;; while deaf: at the first pass, at the last, the read-back over, nothing judged; after: judged, unheard
+        (list :key key :during during :still still :readback rb :silent silent :judged judged :after (unheard))))))
+
+(with-gate ("a backend silent on our vaults leaves them unheard, shown with the node's status; the theft is found once it answers")
+  (let ((w (deaf-world "deaf")))
+    (check "silent: the vault is held as unheard at the first pass"
+           (let ((a (first (getf w :during))))
+             (and a (string= (first a) (format nil "the vault ~a" (getf w :key))) (search "no answer" (third a)))))
+    (check "and for as long as it is silent" (getf w :still))
+    (check-equal "its first read-back is over, and nothing was judged" (list (getf w :readback) (getf w :silent)) '(nil nil))
+    (check "it answers: the theft at 950 is judged" (member 950 (getf w :judged)))
+    (check-equal "and nothing is unheard" (getf w :after) '()))
+  ;; what does it is the vault's own transaction: a backend that cannot place it leaves the vault as it was
+  (let ((w (deaf-world "deaf2" :tx-height nil)))
+    (check-equal "control: a backend that does not place the vault's transaction: not judged (open)" (getf w :judged) '())))
+
 ;;; Review 2026-12-22: one cursor served both, and each vault newly learned of lowered it, so an upgraded node read
 ;;; every block back to its oldest QuorumBegin before its live watch moved again.  The read-back goes beside it, a
 ;;; few hundred blocks a pass, and a theft at the tip is judged in the first pass all the same.
