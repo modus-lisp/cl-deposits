@@ -347,4 +347,39 @@
                    (sort (remove-duplicates (loop for u in us when (equalp (up:update-operator-id u) author) collect (up:update-seq u))) #'<)
                    (coerce (gethash "author_sequences" expect) 'list)))))
 
+
+;; (cl-deposits: a stranger's copies that hide an update are no read of all the relays have there)
+(with-gate ("copies that hide an update at a number mark no gap read: the next question asks again (judge_read_publishers.json)")
+  ;; A number read alone, not to the end (pages of copies), and still lacking an update of a gap's signer counted as
+  ;; read: the gap was marked, and no question in the next ten minutes asked again (2026-12-23).  As deposits-rust's
+  ;; copies_that_hide_an_update_mark_no_gap_read.
+  (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/judge_read_publishers.json"))))
+         (events (map 'list (lambda (e) (cl-nostr.event:json->event e)) (gethash "events" v)))
+         (bus (let ((b (make-instance 'part-bus))) (setf (cap-n b) 500) b))
+         (stranger (w:nostr-keypair (tk 929292929292)))
+         (ups (loop for e in events for u = (and (= (cl-nostr.event:event-kind e) 9100) (ignore-errors (w:event->update e))) when u collect (cons e u)))
+         (of (lambda (who seq) (find-if (lambda (p) (and (string= who (subseq (u:bytes->hex (up:update-operator-id (cdr p))) 0 8)) (= seq (up:update-seq (cdr p))))) ups)))
+         (hidden (funcall of "02a41759" 18)) (like (car (funcall of "02c1e295" 18)))
+         (author (up:update-operator-id (cdr hidden))) (id (u:bytes->hex (up:update-ledger-id (cdr hidden))))
+         (holding (remove-if-not (lambda (e) (and (= (cl-nostr.event:event-kind e) 9100) (string= (cl-nostr.event:event-content e) (cl-nostr.event:event-content (car hidden))))) events))
+         (node (nd:make-node :priv (tk 434345) :bus bus :network "regtest" :height-fn (lambda () 1000000))))
+    (dolist (e events) (bus:bus-publish bus e))
+    ;; a relay gives a second's events in its own order: copies after it here, so it is the one left out
+    (let ((i 0))
+      (dolist (h holding)
+        (dotimes (k 600)
+          (bus:bus-publish bus (cl-nostr.event:build-event stranger 9100 (cl-nostr.event:event-content like)
+                                                           :tags (append (cl-nostr.event:event-tags like) (list (list "r" (princ-to-string (incf i)))))
+                                                           :created-at (cl-nostr.event:event-created-at h))))))
+    (flet ((read-once () (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge node id)))
+                           (values (not nd::*cut-read*) (some (lambda (u) (and (equalp (up:update-operator-id u) author) (= 18 (up:update-seq u)))) us)))))
+      (multiple-value-bind (whole has) (read-once)
+        (check "its update at 18 hidden: no verdict" (not whole))
+        (check "and hidden it is" (not has)))
+      (let ((by (cl-nostr.event:event-pubkey (cl-nostr.event:build-event stranger 1 ""))))
+        (setf (bus:mock-bus-events bus) (remove-if (lambda (e) (equal (cl-nostr.event:event-pubkey e) by)) (bus:mock-bus-events bus))))
+      (multiple-value-bind (whole has) (read-once)
+        (check "the copies gone, the next question reads it whole" whole)
+        (check "and has it" has)))))
+
 (report)

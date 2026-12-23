@@ -1528,6 +1528,38 @@ entry" had no verdict on 10 spends the accepted file has as "no confiscation". T
    newest 10): both fail without the fix. Rust also `a_window_reads_each_signer_whoever_published`. 1445c7f2 and
    2fea4c6b are in the fixed recorded comparison. Before the arm check the same reads were taken as whole, and the
    spends judged without the arm.
+4. A number read alone, not to the end (the read stopped at pages of copies or at its page limit), and still lacking
+   an update of a gap's signer counted as read: the gap was marked, and no question in the next ten minutes asked
+   again. Now such a window says it is not all the relays have: no verdict, no mark, and the next question asks
+   again. A mark is set only on a window read whole for every signer asked. Test: copies that hide 02a417's update
+   at 18 (600 in each second it was published in, before it in the relay's order) give no verdict, and once gone
+   the next question reads it whole; without this, the mark kept it unread (cl gate, Rust
+   `copies_that_hide_an_update_mark_no_gap_read`; both fail without). Each question reads for 30 s at most.
+
+**Copies of one signer's updates in front of a judge (measured 2026-12-23, after 3 and 4; open).** A stranger
+republishes copies of 02c1e295's updates at 13..23 of 1445c7f2 (judge_read_publishers.json), all newer than the rest,
+on a relay giving a filter its newest `page`. Requests to a verdict, cl / Rust:
+
+| copies | in | page | cl | Rust |
+|---|---|---|---|---|
+| 5,000 | 5,000 seconds | 100 | whole, 144 | whole, 145 |
+| 5,000 | 5,000 seconds | 500 | whole, 100 | whole, 101 |
+| 5,000 | one second | 100 | whole, 118 | whole, 119 |
+| 5,000 | one second | 500 | whole, 109 | whole, 110 |
+| 20,000 | 20,000 seconds | 500 | whole, 141 | whole, 142 |
+| 20,000 | one second | 500 | whole, 129 | whole, 130 |
+| 100,000 | 100,000 seconds | 500 | whole, 339 | no verdict in 5 calls (261) |
+| 5,000 | 5,000 seconds | 10 | | no verdict in 5 calls (262) |
+
+The read gets past copies page by page, about copies / page requests at the numbers they fill. Each call starts again
+from the newest and reads for 30 s, so a flood that takes longer than that to page through is never read past: no
+verdict for as long as it stays on the relay (cl's in-process bus answered faster; on a real relay cl's budget is the
+same). Nothing a stranger publishes makes a verdict wrong here, but enough copies hold every verdict on the ledger.
+No relay filter excludes a publisher, and an update event carries no tag naming its signer, so a read cannot ask for
+one signer's updates past another's copies. That needs a tag naming the update's signer on every update event (a
+wire change: a ruling), or a read that keeps its place in the pages between questions (bounded, but every question
+still pays for the copies once).
+
 
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
 
