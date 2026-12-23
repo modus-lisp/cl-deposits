@@ -1313,7 +1313,7 @@
   (let ((witness (first (btx:tx-witnesses claim-tx))) (author (up:update-operator-id acquire)))
     (unless witness (fail "not yet: our chain view gives the claim without its witness"))
     (unless (and (equalp (lot:claim-claimant witness) (up:x-only author))
-                 (equalp author (op:field (op:update-op acquire) :new-custodian)))
+                 (same-party-p author (op:field (op:update-op acquire) :new-custodian)))   ; by party, as CUSTODY-OF
       (fail "the claim ~a is not the custodian's own" (txid-hex (btx:tx-txid claim-tx))))))
 
 (defun check-claim-vault (node rec acquire funding vault-sats reserves)

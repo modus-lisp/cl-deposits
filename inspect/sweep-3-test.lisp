@@ -49,7 +49,7 @@
       (declare (ignorable tip a))
       (check "its reader has no replica" (null (nd:find-record reader id)))
       (dolist (u (list enter acquire begin)) (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair *liar*) u)))
-      (check "the custodian's updates, as published, are the stranger's" (equalp me (nd::custody-operator (nd::custody-of (nd::ledger-updates-from-relays reader id)))))
+      (check "the custodian's updates, as published, are the stranger's" (nd::same-party-p me (nd::custody-operator (nd::custody-of (nd::ledger-updates-from-relays reader id)))))
       (check-equal "the chain read is the operator's" (mapcar #'up:chain-hash (nd::relay-chain reader id)) want)
       (check-equal "whichever way round" (mapcar #'up:chain-hash (nd::chain-proved-by reader id (reverse (nd::ledger-updates-from-relays reader id)))) want))))
 
