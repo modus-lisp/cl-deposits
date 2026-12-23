@@ -67,6 +67,7 @@ observed block rate (`spb=` in its attacks.tsv row), not 3600 s: on Nov 21 those
 | Recovery-tier spend outside any rotation or dispute | have | `attack-vault-recovery-tier.sh` |
 | Stale signed heights: stamping old heights to dodge windows | idea | Heights are non-decreasing, but how stale can they be? |
 | Nonsense `block_hash` values | idea | Never judged against the chain by design; confirm nothing breaks |
+| A dispute whose draw is empty (no eligible armer) holds the ledger: no member enters an expiry dispute while it holds a live fork, none may yield it, and from expiry + 720 the operator's key alone spends the vault (tier 1, 1 of the voters, the operator among them) | open, needs a ruling (decision 58) | Run on merge9 (2026-12-22) through decision 57's equivocation; any other way the draw empties does the same. Options below; nothing built. |
 | Rotating with members' stale commitments (born expired) | have (as a rule) | DEP-05 born expired; no live scenario |
 | Fee extraction just under the DEP-07 cap | idea | |
 | Withholding a rotation tx after recording its QuorumBegin | idea | |
@@ -1335,6 +1336,38 @@ by cl's `proof-accused-keys`: 12 distinct proofs, 9 decodable, all on signet (8 
 malformed test proofs. So (b) changes no recorded verdict among them. Proofs carried only inside a DisputeEnter's
 TLV, never published as an event, were not read. *For v10:* (f), or (e) if a counter on the wire is wanted; (d) and (e) protect
 honest members no better than (b) does. Nothing is built.
+
+**Decision 58 (for the user): a dispute that cannot confiscate leaves the vault to its operator after five days.**
+*Run on merge9 (cl 85a3b7e, 2026-12-22), through decision 57's equivocation:* every member disputes, the dispute's
+grounds accuse every armer, the cut is empty (DEP-03: "nobody is eligible and the window reopens"), and it stays
+empty. At quorum_expiry +4, +100, +730, +4040 and +8070 no member enters an expiry dispute (cl `expired-quorum-p` is
+false while the member holds a live fork of the ledger; deposits-rust `auto_dispute_expired_quorums` skips every
+ledger it holds a dispute fork on, by its code), and nothing spends the vault. Its tiers (3 members, 4 voters):
+majority at 0, 1 of 4 at expiry + 720, any one voter at + 4032, the operator alone at + 8064. The operator's key
+alone spends through tier 1 at expiry + 720 (cl-consensus's interpreter, run). A member could too; neither program
+has one do anything. And no member can leave the dead dispute: DEP-06 §DisputeYield has four reasons (`lost_to`,
+`reestablished`, `excluded_by`, `superseded_by`) and, on purpose, none from the tip or a timeout.
+*Other ways to an empty draw* (not run): no member arms (none holds a coin to pledge); under `grounded-arms-v7` every
+arm ungrounded; every armer's pledge refused (unconfirmed, too small). Whatever empties it, the operator wins by
+waiting five days past expiry.
+*Options, for a member in a dispute that cannot confiscate:*
+(1) *A yield reason `no_participant`.* Once the arm window has reopened (DEP-03) and closed with the cut still empty,
+which anyone can check from the fork's own updates and the grounds' verdicts, a member yields; the ledger is then
+free for the ordinary expiry dispute, whose grounds convict only the operator, so the members vote and confiscate
+through the majority tier. Cost: a new yield reason in DEP-06 and both programs, judged like the others; the expiry
+dispute must still conclude before expiry + 720 (the expiry wait, the arm window and the confiscation's
+confirmations fit in 720 blocks today, not with much room).
+(2) *The expiry check looks past a fork whose cut is empty:* a member enters the expiry dispute while the dead one
+stands. No new yield, but two live forks of one ledger by one member, which every fork-keyed path assumes away.
+(3) *A rescue at + 720:* a member spends the vault through tier 1 before the operator does. Tier 1 needs one key, so
+nothing on chain binds where it pays: it trades the operator's taking for a member's, policed only by conviction (an
+`UnauthorizedVaultSpend` unless a rule authorises the rescue's form, e.g. into a vault of the remaining members).
+(4) *The operator out of the early tiers* (v10, a vault-script change): tiers 1 and 2 over the members alone, the
+operator only at + 8064. The members then have until + 8064, not + 720, and the operator gains nothing by emptying
+the draw. Every new vault, and the confiscation and rotation code that builds them, changes.
+(5) *Nothing* (today): the operator takes the vault at expiry + 720.
+*Recommendation:* (1) for this release, with (4) weighed for v10; (3) only as a last resort with an authorised form.
+Nothing is built. With decision 57's (b) the equivocation no longer empties the draw; the other ways still do.
 
 ## A false conviction on regtest (2026-11-25, explained 2026-12-16)
 
