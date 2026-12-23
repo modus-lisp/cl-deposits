@@ -62,3 +62,28 @@
         (check "it says the balance is held by one key, since the acquire's block, and how long ago"
                (and lines (search "has not formed a quorum since block" (first lines)) (search (format nil "~d" block) (first lines))
                     (search "300 blocks ago" (first lines)) (search "your balance is held by one key" (first lines))))))))
+
+;; Decisions 1 and 2 (the user's): a wallet that refuses to pay into a quorum seating one party twice, the
+;; custodian's own key, or a seat nobody consented to, and still signs exits out of it.  Built behind the
+;; warnings as a switch, *REFUSE-FLAGGED-QUORUM* (CLD_REFUSE_FLAGGED_QUORUM=1), off until ruled.
+(with-gate ("a flagged quorum is refused to pay into only when the switch is on, and exits are never refused")
+  (let* ((v (sw-vector "seat_warnings.json")) (pub (w:nostr-keypair (tk 4242424242424242))))
+    (flet ((wallet-of (name)
+             (let* ((c (find name (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=)) (bus (bus:make-mock-bus)))
+               (loop for h across (gethash "updates" c) do (bus:bus-publish bus (w:update-event pub (up:decode-update (hx h)) :created-at 1000)))
+               (values (nd:make-wallet :priv (tk 5151515151515151) :bus bus) (gethash "ledger_id" c)))))
+      (check-equal "off unless asked" nd::*refuse-flagged-quorum* nil)
+      (multiple-value-bind (wal id) (wallet-of "a dispute winner seats its own second key and two strangers it holds")
+        (check-equal "off: nothing refused" (mapcar (lambda (what) (nd::flagged-quorum-refusal wal id what)) '(:deposit :offer :invoice :exit)) '(nil nil nil nil))
+        (let ((nd::*refuse-flagged-quorum* t))
+          (let ((why (mapcar (lambda (what) (nd::flagged-quorum-refusal wal id what)) '(:deposit :offer :invoice :exit))))
+            (check "on: no deposit, offer or invoice" (every (lambda (s) (and s (search "seq 13" s))) (subseq why 0 3)) why)
+            (check-equal "and an exit still" (fourth why) nil))
+          (let ((e (handler-case (progn (nd:wallet-open-deposit wal id) nil) (error (e) (princ-to-string e)))))
+            (check "wallet-open-deposit says so before it asks anyone" (and e (search "its own key" e)) e))))
+      (multiple-value-bind (wal id) (wallet-of "one party seated twice, 02x and 03x, the second seat never asked")
+        (let ((nd::*refuse-flagged-quorum* t)) (check "on: one party twice" (nd::flagged-quorum-refusal wal id :deposit))))
+      (multiple-value-bind (wal id) (wallet-of "a dispute winner seats a stranger its chain staged without consent, beside former members")
+        (let ((nd::*refuse-flagged-quorum* t)) (check "on: a seat nobody consented to" (nd::flagged-quorum-refusal wal id :offer))))
+      (multiple-value-bind (wal id) (wallet-of "a dispute winner seats former members and an outsider that consented")
+        (let ((nd::*refuse-flagged-quorum* t)) (check-equal "on: an honest winner's quorum is not refused" (nd::flagged-quorum-refusal wal id :deposit) nil))))))
