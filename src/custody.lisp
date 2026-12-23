@@ -40,7 +40,9 @@
    custodian's own (the disputes it lost before it won)."
   (and (not (equalp (up:update-operator-id u) (custody-operator custody))) (not (custody-on-chain-p custody u))))
 
-(defun %enter-lvs (u) (and (eq (%op-type u) :dispute-enter) (op:field (op:update-op u) :last-valid-sequence)))
+(defun %enter-lvs (u)
+  ;; one that does not decode is no entry (review 2026-12-23)
+  (and (eq (%op-type u) :dispute-enter) (let ((o (ignore-errors (op:update-op u)))) (and o (op:field o :last-valid-sequence)))))
 
 ;;; Which QuorumBegin governs.  It was the operator's latest by signer and sequence, so one the accused
 ;;; signed afterwards, cosigned by nobody and seating keys of its own, governed the dispute: a key of its own
@@ -314,14 +316,17 @@
     out))
 
 (defun named-key-forms (updates)
-  "The forms of the keys the ledger's own records give: the operator a seq-0 LedgerOpen names for itself, and every
+  "The forms of the keys the ledger's own records give: the operator of the LedgerOpen the ledger's id derives from
+   (FR:UPDATE-OPENS-LEDGER-P), and every
    key named in an operation signed by a party already known, as far as that goes.  A stranger's names count only
    as its own: it signs for no known key."
   (let ((named (make-hash-table :test #'equalp)) (by-x (make-hash-table :test #'equalp)) (more t))
     (dolist (u updates)
       (when (zerop (up:update-seq u))
         (let ((o (ignore-errors (op:update-op u))))
-          (when (and o (eq (op:operation-type o) :ledger-open) (equalp (op:field o :operator-id) (up:update-operator-id u)))
+          ;; only the LedgerOpen the ledger's id derives from: a stranger's own, under the id, names itself but
+          ;; derives nothing (review 2026-12-23: its QuorumAddMembers then named every key's flipped form)
+          (when (and o (eq (op:operation-type o) :ledger-open) (fr:update-opens-ledger-p u (up:update-ledger-id u)))
             (setf (gethash (up:update-operator-id u) named) t (gethash (up:x-only (up:update-operator-id u)) by-x) t)))))
     (loop while more
           do (setf more nil)
@@ -332,6 +337,13 @@
                      (setf (gethash k named) t more t)
                      (setf (gethash (up:x-only k) by-x) t))))))
     named))
+
+(defun decodable-updates (updates)
+  "UPDATES without those whose operation does not decode: anyone signs one, under any key of its own, and it is
+   no entry, arm, QuorumBegin or anything else (review 2026-12-23).  UPDATES itself when all decode."
+  (if (every (lambda (u) (ignore-errors (op:update-op u))) updates)
+      updates
+      (remove-if-not (lambda (u) (ignore-errors (op:update-op u))) updates)))
 
 (defun one-per-update (updates)
   "UPDATES with each set of parity copies of one update kept once (the same x-only operator and chain hash: what
