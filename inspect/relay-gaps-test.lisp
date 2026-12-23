@@ -169,13 +169,15 @@
       (check "updates were lost" (> lost 5) lost)
       (nd:stop-node n)
       (let* ((n2 (funcall boot)) (did (nd::fill-relay-gaps n2 :now 10000)))
-        (check-equal "a pass after the start sends those" (length (getf (cddr (first did)) :sent)) lost)
-        (check-equal "each update is there once" (funcall there id) (list all all))
+        ;; on a relay of copies none of its updates is there under its name: it sends them all, as it should
+        (reads-by-name (:row "BY-NAME" :unjudged 2)
+          (check-equal "a pass after the start sends those" (length (getf (cddr (first did)) :sent)) lost)
+          (check-equal "each update is there once" (funcall there id) (list all all)))
         (check-equal "the next has nothing to do" (nd::fill-relay-gaps n2 :now 10300) '())
         (nd:stop-node n2)
         ;; a member's own copy of that ledger is none of its business
         (check "a member sends nothing of it, only of its own" (not (find id (nd::fill-relay-gaps (first others)) :key #'first :test #'equal)))
-        (check-equal "still once" (funcall there id) (list all all))
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "still once" (funcall there id) (list all all)))
         (clrhash nd::*relay-checks*)
         (let ((known (nd::read-relay-checks n2)))
           (check-equal "what was found is on disk" (nd::checked-next (cdr (find id known :key #'caar :test #'equal))) all))))

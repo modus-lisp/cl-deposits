@@ -128,7 +128,7 @@
                                   (cl-nostr.event:build-event (nd::node-keypair stranger) w:+kind-update+ (format nil "junk ~a" i)
                                                               :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 100 i))))
         (let ((*page* 2)) (check "the dispute is read whole" (nd:read-dispute m (w-id w))))
-        (check-equal "every member's arm is in it" (armers m w) 3)))))
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every member's arm is in it" (armers m w) 3))))))
 
 (with-gate ("missed: a stranger's events too large for a full page to arrive in time cut no read")
   (deaf-world "large"
@@ -145,7 +145,7 @@
       (let* ((stranger (w-node w 424242424243))
              (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
                                             (let ((u (ignore-errors (w:event->update e))))
-                                              (and u (eq (op:update-type u) :dispute-armed) (equalp (up:update-operator-id u) (nd:node-pubkey o))))))
+                                              (and u (eq (op:update-type u) :dispute-armed) (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey o))))))
                            (bus:mock-bus-events (w-bus w)))))
         (loop for i below 600
               do (bus:bus-publish (w-bus w)
@@ -155,7 +155,7 @@
           (check-equal "read of everyone, it says what it did not see"
                        (nd::read-pages (w-bus w) #'identity (list w:+kind-update+) (list (cons "d" (list (subseq (w-id w) 0 16))))) :crowded)
           (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
-        (check-equal "every member's arm is in it" (armers m w) 3)))))
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every member's arm is in it" (armers m w) 3))))))
 
 (with-gate ("missed: a member that floods the dispute loses its arm there and stops nobody")
   (deaf-world "member-flood"
@@ -188,7 +188,7 @@
          (prev (up:update-prev-hash enter)) (at (+ *height* ahead)))
     (setf (bus:mock-bus-events (w-bus w))
           (remove-if (lambda (e) (let ((u (ignore-errors (w:event->update e))))
-                                   (and u (equalp (up:update-operator-id u) (nd:node-pubkey c)) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed)))))
+                                   (and u (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey c)) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed)))))
                      (bus:mock-bus-events (w-bus w))))
     (dolist (u (list enter arm))
       (let ((op (copy-list (op:update-op u))))
@@ -289,14 +289,14 @@
       (let* ((now (nd::unix-now)) (stranger (cl-nostr.keys:generate-keypair)) (nd::*most-of-one* 1200) (*page* 500)
              (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
                                             (let ((u (ignore-errors (w:event->update e))))
-                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (equalp (up:update-operator-id u) (nd:node-pubkey m)))))))
+                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey m)))))))
                            (bus:mock-bus-events (w-bus w)))))
         (check "there is another's arm to copy" arm)
         (dotimes (i 12000)
           (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (cl-nostr.event:event-content arm)
                                                                  :tags (append (cl-nostr.event:event-tags arm) (list (list "x" (princ-to-string i)))) :created-at (+ now 10 (floor i 600)))))
         (check "the read is whole" (nd:read-dispute m (w-id w)))
-        (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3))
         (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
 
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a

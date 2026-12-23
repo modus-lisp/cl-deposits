@@ -412,7 +412,7 @@
                                                                                   :tags (list (cons "n" (list (node-network node)))))))
          for o = (ev:first-tag-value e "o") for d = (ev:first-tag-value e "d")
          for k = (and (stringp o) (= (length o) 66) (ignore-errors (hex->bytes o)))
-         when (and k (stringp d) (= (length d) 64)) collect (cons k d))
+         when (and k (canonical-hex-p d 32)) collect (cons k d))   ; one spelling of a ledger, or it is no lead
    :test #'equalp))
 
 (defun vault-collateral (node operator qb)

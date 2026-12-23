@@ -23,7 +23,7 @@
   (remove-duplicates
    (loop for e in (bus:bus-fetch (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-update+)))
          for u = (ignore-errors (w:event->update e))
-         when (and u (equalp (up:update-operator-id u) (nd:node-pubkey m)) (string= (u:bytes->hex (up:update-ledger-id u)) (w-id w))
+         when (and u (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey m)) (string= (u:bytes->hex (up:update-ledger-id u)) (w-id w))
                    (eq (op:operation-type (op:decode-operation (up:update-message u))) type))
            collect u)
    :key #'up:chain-hash :test #'equalp))

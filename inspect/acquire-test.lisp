@@ -1124,7 +1124,7 @@
           (let* ((now (nd:find-fork m id me))
                  (yield (loop for e in (bus:mock-bus-events (w-bus w))
                               for u = (ignore-errors (w:event->update e))
-                              when (and u (equalp (up:update-operator-id u) me) (equalp (up:update-ledger-id u) (u:hex->bytes id))
+                              when (and u (nd::same-party-p (up:update-operator-id u) me) (equalp (up:update-ledger-id u) (u:hex->bytes id))
                                         (eq (ignore-errors (op:update-type u)) :dispute-yield))
                                 return u)))
             (multiple-value-bind (enter o) (nd::fork-op now :dispute-enter)

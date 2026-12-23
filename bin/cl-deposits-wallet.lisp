@@ -25,7 +25,10 @@
 ;; sbcl --script THIS KEYFILE ..., with or without a "--" before KEYFILE
 (let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
-       (ledger (second args)) (action (third args)) (rest (cdddr args)))
+       ;; a ledger id typed in upper case is that ledger: what is kept and asked by is its one spelling
+       (ledger (let ((l (second args)))
+                 (if (and (stringp l) (= (length l) 64) (every (lambda (c) (digit-char-p c 16)) l)) (string-downcase l) l)))
+       (action (third args)) (rest (cdddr args)))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))

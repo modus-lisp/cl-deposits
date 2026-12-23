@@ -3034,6 +3034,10 @@
   ;; ADVERSARY :mute — a member that answers nothing at all (no cosign, no rotation_sign):
   ;; a watcher that only replicates.
   (when (getf (node-adversary node) :mute) (return-from handle-request nil))
+  ;; The l tag names a ledger by its id as BYTES->HEX writes it, or it names none (CANONICAL-HEX-P): a replica
+  ;; is found, kept and remembered by that text, and one spelled otherwise was a second ledger to every table.
+  (let ((l (w:event-ledger-id event)))
+    (when (and l (not (canonical-hex-p l 32))) (return-from handle-request nil)))
   (let ((action (w:event-action event)) (params (w:parse-json (ev:event-content event))))
     (multiple-value-bind (why silent) (request-refusal node event action params)
       (when why
@@ -3516,7 +3520,7 @@
         ;; anyone publishes under the tag: one event that did not decode failed every read of the ledger
         (let* ((u (ignore-errors (w:event->update e))) (k (and u (ignore-errors (up:encode-update u)))))
           (when (and k (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
-                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
+                     (or (null only) (and (not (eq only :none)) (same-party-p (up:update-operator-id u) only)))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       ;; a parity copy is the update it copies (ONE-PER-UPDATE): no reader picks the copy
@@ -4255,6 +4259,13 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    ;; THEIR-ID is the asker's word, and what the replica, the QuorumJoin on our ledger and our consent signature
+    ;; are kept and made by: one spelling, or an id in upper case was a second replica of the ledger, left behind
+    ;; at the sequence it was built at, on which we cosigned again a sequence the ledger had settled (RUN, gate
+    ;; hex-case).  deposits-rust refuses it the same way (the id it computes, encoded, is not the text).
+    (unless (canonical-hex-p their-id 32)
+      (return-from handle-consent
+        (respond node event nil :error "operator_ledger_id is not a ledger id: 64 hex digits, lower case")))
     ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
     ;; write for askers is bounded.  Anyone's word would use that up in others' names.
     (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
@@ -13345,7 +13356,7 @@
                                                                                          (bytes->hex (other-key-form pubkey33)))))))
                  (error () (setf ok nil) '())))
       (let ((d (ev:first-tag-value e "d")) (o (ignore-errors (hex->bytes (ev:first-tag-value e "o")))))
-        (when (and d (= (length d) 64))
+        (when (canonical-hex-p d 32)   ; one spelling of a ledger: an id in another case is a target named twice
           (pushnew d ids :test #'string=)
           (when (and (same-party-p o pubkey33) (not (assoc d forms :test #'string=))) (push (cons d o) forms)))))
     (loop for rec being the hash-values of (node-ledgers node)
@@ -13936,12 +13947,14 @@
    those our replica names."
   (ignore-errors
    (let* ((c (w:parse-json (ev:event-content event)))
-          (id (w:jget c "challenged_ledger_id"))
+          ;; one spelling of the ledger and of the spend, or the answer is filed where no judge looks and
+          ;; every spelling has a bound of its own (CANONICAL-HEX-P)
+          (id (let ((id (w:jget c "challenged_ledger_id"))) (and (canonical-hex-p id 32) id)))
           (parties (and (stringp id) (union parties (ledger-parties node id) :test #'string=)))
           (arms (w:manifest-arms-of (w:jget c "arms"))))
-     (when (and arms (stringp id))
+     (when (and arms (stringp id) (canonical-hex-p (w:jget c "txid") 32))
        (note-arm-manifest node id (or (w:jget c "round") 1) (w:jget c "txid") arms (string-downcase (ev:event-pubkey event)) parties))
-     (let* ((c c) (id id)
+     (let* ((c c) (id (or id (return-from handle-challenge-answer nil)))
           (updates (loop for b in (coerce (or (w:jget c "updates") #()) 'list)
                          for u = (ignore-errors (up:decode-update (base64-decode b)))
                          when (and u (equalp (up:update-ledger-id u) (hex->bytes id)) (authentic-memo-p u)) collect (restored-in node id u))))
@@ -14456,7 +14469,7 @@
          (spent-id (getf ev :spent-ledger-id))
          (targets (loop for rec being the hash-values of (node-ledgers node)
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
-                                  (not (string= (record-id-hex rec) spent-id))
+                                  (not (string-equal (record-id-hex rec) spent-id))   ; the spent ledger, however the proof spells it
                                   (same-party-p (lg:ledger-operator-key (record-ledger rec)) accused)
                                   (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p)
                                   (not (blocking-fork node (record-id-hex rec) t)))
@@ -14555,7 +14568,8 @@
              (kin (h) (remove h set :key (lambda (p) (getf p :fault)) :test-not #'equalp))
              ;; by the copy that reaches least far, or a copy that reaches further would put the kind out
              (reach (h) (reduce #'min (kin h) :key (lambda (p) (proof-shortfall node (getf p :needs))))))
-      (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) :already-parked)
+      (cond ((not (canonical-hex-p id 32)) :full)   ; no ledger's id: no verifier accepts it, and it waits nowhere
+            ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) :already-parked)
             ((kin fault) (if (< (length (kin fault)) *parked-proof-variants*) (done (cons entry set) :parked) :full))
             ((< (length kinds) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
             (t (let ((worst (reduce (lambda (a b) (if (>= (reach a) (reach b)) a b)) kinds)))
