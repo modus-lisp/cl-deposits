@@ -37,7 +37,7 @@
            #:cosignature #:make-cosignature #:cosig-pubkey #:cosig-signature
            #:cosig-member-ledger-hash
            #:decode-update #:encode-update #:sorted-cosignatures
-           #:content-hash #:chain-hash #:header-violation
+           #:content-hash #:chain-hash #:*chain-hashes* #:header-violation
            #:cosign-digest #:operator-digest
            #:verify-operator-signature #:verify-cosignature #:cosignature-checker #:cosigned-by-p #:+max-cosignatures+ #:compressed-point-p #:verify-cosignatures #:authentic-p
            #:x-only #:compressed-pubkey #:scalar-point #:public-scalar-point #:sign-cosignature #:sign-operator
@@ -208,9 +208,29 @@ when checking a disclosed PTLC secret against its point)."
     (apply #'tagged-hash +update-tag+ (cosign-data u) (int->le (length cs) 2)
            (loop for c in cs collect (cat (cosig-member-ledger-hash c) (cosig-signature c))))))
 
+(defvar *chain-hashes* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Each update's chain hash, kept with a fingerprint of the bytes it was computed from.  The hashes are four
+   SHA-256s and more of an update's bytes, and a reading of a long ledger asked for them again and again: of
+   signet's ledger D, 794,553 updates, a verdict spent most of 5,600 s on them.  Kept in memory only, never
+   written anywhere, and given back only for the same bytes: an update changed in place (a test's flipped bit, a
+   signature added) is hashed again.")
+
 (defun chain-hash (u)
   "What the NEXT update's prev_hash must equal."
-  (sha256 (cat (content-hash u) (update-operator-sig u))))
+  (let* ((bytes (encode-update u)) (print (sxhash-octets bytes)) (kept (gethash u *chain-hashes*)))
+    (if (and kept (= (car kept) print) (= (cadr kept) (length bytes)))
+        (cddr kept)
+        (let ((h (sha256 (cat (content-hash u) (update-operator-sig u)))))
+          (setf (gethash u *chain-hashes*) (list* print (length bytes) h))
+          h))))
+
+(defun sxhash-octets (v)
+  "FNV-1a (32 bits) of all of V's bytes: to notice that they changed, not against anyone."
+  (declare (type (simple-array (unsigned-byte 8) (*)) v) (optimize speed))
+  (let ((h 2166136261))
+    (declare (type (unsigned-byte 32) h))
+    (loop for b across v do (setf h (logand #xffffffff (* (logxor h b) 16777619))))
+    h))
 
 (defun cosign-digest (u member-ledger-hash)
   (tagged-hash +cosign-tag+ (cosign-data u) member-ledger-hash))

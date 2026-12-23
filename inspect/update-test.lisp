@@ -222,3 +222,28 @@
                                t)
                           (and (gethash "equivocation" c) t)))
     (check-equal "equivocation_detect: every case read" n 13)))
+
+;;; The chain hash is kept (up:*chain-hashes*: of signet's ledger D a verdict spent most of 5,600 s hashing the
+;;; same updates again), and given back only for the bytes it was computed from.  An update changed in place, or
+;;; read again from bytes that differ (a row altered on disk), is hashed anew: a kept hash cannot be planted.
+(with-gate ("update: a kept chain hash is the hash of the update's bytes as they are")
+  (flet ((fresh (u) (let ((up:*chain-hashes* (make-hash-table :test #'eq))) (up:chain-hash (up:decode-update (up:encode-update u))))))
+    (let* ((u (vector-update)) (before (up:chain-hash u)))
+      (check-bytes "kept, and the same" (up:chain-hash u) before)
+      (check "it is kept" (gethash u up:*chain-hashes*))
+      (setf (aref (up:update-operator-sig u) 0) (logxor 1 (aref (up:update-operator-sig u) 0)))
+      (check "a bit of the signature flipped in place: hashed anew" (not (equalp (up:chain-hash u) before)))
+      (check-bytes "as its bytes say" (up:chain-hash u) (fresh u))
+      (setf (aref (up:update-operator-sig u) 0) (logxor 1 (aref (up:update-operator-sig u) 0)))
+      (check-bytes "flipped back: the first again" (up:chain-hash u) before)
+      (setf (up:update-cosignatures u) (butlast (up:update-cosignatures u)))
+      (check "a cosignature taken off: hashed anew" (not (equalp (up:chain-hash u) before)))
+      (check-bytes "as its bytes say, again" (up:chain-hash u) (fresh u))
+      (setf (aref (up:cosig-signature (first (up:update-cosignatures u))) 5) (logxor 4 (aref (up:cosig-signature (first (up:update-cosignatures u))) 5)))
+      (check-bytes "a cosignature's byte flipped in place" (up:chain-hash u) (fresh u)))
+    ;; from disk: what is read is decoded afresh, and a row altered there has its own hash
+    (let* ((u (vector-update)) (bytes (up:encode-update u)) (kept (up:chain-hash u)))
+      (setf (aref bytes (- (length bytes) 1)) (logxor 1 (aref bytes (- (length bytes) 1))))
+      (let ((read (up:decode-update bytes)))
+        (check "a row altered on disk does not take the kept hash" (not (equalp (up:chain-hash read) kept)))
+        (check-bytes "it takes its own" (up:chain-hash read) (fresh read))))))

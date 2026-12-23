@@ -193,11 +193,15 @@
     (dolist (span custody)
       (multiple-value-bind (begins cosigned) (%span-quorum-begins span updates tip)
         (when cosigned
+          ;; (by a table: a MEMBER over the begins hashed each of them again for each update, the most of a
+          ;;  verdict on signet's ledger D)
+          (let ((begun (make-hash-table :test #'equalp)))
+            (dolist (b begins) (setf (gethash (up:chain-hash b) begun) t))
           (dolist (u updates)
-            (when (and (span-holds-p span u) (> (up:update-seq u) (span-start span)) (not (member (up:chain-hash u) begins :key #'up:chain-hash :test #'equalp)))
+            (when (and (span-holds-p span u) (> (up:update-seq u) (span-start span)) (not (gethash (up:chain-hash u) begun)))
               (let ((in (find-if (lambda (b) (< (up:update-seq b) (up:update-seq u))) begins :from-end t)))
                 (when (or (eq (%op-type u) :quorum-begin) (and in (not (%follows-p u in tip))))
-                  (setf (gethash (up:chain-hash u) gone) t))))))))
+                  (setf (gethash (up:chain-hash u) gone) t)))))))))
     (%without updates gone custody)))
 
 (defun custody-seated-p (custody updates u seq)
