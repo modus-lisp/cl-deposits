@@ -9,15 +9,23 @@ set -u
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"; SBCL="${SBCL:-sbcl}"
 T="$(mktemp -d "${TMPDIR:-/tmp}/relay-refusals-XXXXXX")"; trap 'kill $R 2>/dev/null; [ -n "${KEEP:-}" ] && cp "$T/relay.log" "$KEEP"; rm -rf "$T"' EXIT
-PORT=$(( 20000 + RANDOM % 20000 ))
+# A port the OS gives as free now, not a random one (a run-all's relay "did not start" once, 2026-12-23, with only
+# the tail of its backtrace kept: a port already taken was the guess, and nothing showed it).
+PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 echo '[{"src":"test","kind":9100,"drop":true}]' > "$T/faults.json"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"
 # as devnet/_common.sh starts it; not with run-all's source registry, whose natrium (deps/) is older than beacon needs
 env -u CL_SOURCE_REGISTRY RELAY_REFUSALS_PER_MINUTE=5 RELAY_STATS_EVERY=3 RELAY_PORT=$PORT BEACON_DIR="$T/data/" RELAY_FAULTS="$T/faults.json" "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive \
   --load devnet/beacon-relay.lisp --end-toplevel-options >"$T/relay.log" 2>&1 & R=$!
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\") (:tree \"$QL\") :inherit-configuration)" XDG_CACHE_HOME="$T/cache"
-for i in $(seq 120); do grep -q "listening" "$T/relay.log" && break; sleep 1; done
-grep -q "listening" "$T/relay.log" || { echo "FAIL: the relay did not start"; tail -5 "$T/relay.log"; exit 1; }
+for i in $(seq 120); do grep -q "listening" "$T/relay.log" && break; kill -0 $R 2>/dev/null || break; sleep 1; done
+grep -q "listening" "$T/relay.log" || {
+  # everything that can say why: whether the relay still runs or how it ended, who has the port, its whole output
+  if kill -0 $R 2>/dev/null; then state="still running after ${i} s"; else wait $R; state="exited with status $?"; fi
+  echo "FAIL: the relay did not start (port $PORT; the relay's process $state)"
+  echo "who listens on $PORT: $(ss -ltnp 2>/dev/null | grep ":$PORT " || echo nobody)"
+  echo "---- the relay's whole output ($(wc -l < "$T/relay.log") lines) ----"; cat "$T/relay.log"; echo "---- end ----"
+  exit 1; }
 "$SBCL" --noinform --non-interactive --eval '(require :asdf)' \
   --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "cl-nostr"))' \
   --eval "(let* ((k (cl-nostr.keys:make-keypair)) (r (cl-nostr.relay:connect-relay \"ws://127.0.0.1:$PORT\")) (said '()))
