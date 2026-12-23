@@ -242,6 +242,60 @@
         (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
         (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
 
+;;; arms-attached x flood-stalls (review 2026-12-22): a member re-sends others' arms under its own key
+;;; (PUBLISH-NAMED-CHAINS), and a read past everyone's pages reads each party by its key.
+(defun third-member (w m o) (find-if-not (lambda (n) (or (eq n m) (eq n o))) (rest (w-nodes w))))
+(defun updates-of-by (w signer author)
+  "The events AUTHOR published of SIGNER's entry and arms."
+  (remove-if-not (lambda (e) (and (string= (cl-nostr.event:event-pubkey e) (cl-nostr.keys:public-hex (nd::node-keypair author)))
+                                  (let ((u (ignore-errors (w:event->update e))))
+                                    (and u (equalp (up:update-operator-id u) (nd:node-pubkey signer))
+                                         (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed))))))
+                 (bus:mock-bus-events (w-bus w))))
+(defun junk-flood (w n &optional (by (cl-nostr.keys:generate-keypair)))
+  (let ((now (nd::unix-now)))
+    (dotimes (i n)
+      (bus:bus-publish (w-bus w) (cl-nostr.event:build-event by w:+kind-update+ (format nil "junk ~a" i)
+                                                             :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 10 (floor i 600)))))))
+
+(with-gate ("missed: an arm re-sent under another member's key is its author's, and its sender's read only")
+  (deaf-world "resent"
+    (lambda (w m o)
+      (let* ((b (third-member w m o)) (nd::*most-of-one* 1200) (*page* 500)
+             (theirs (mapcar #'w:event->update (updates-of-by w b b))))
+        (check "the third member entered and armed" (find :dispute-armed theirs :key #'op:update-type))
+        ;; 1: O re-sends B's entry and arm under its own key, and B's own events are gone
+        (dolist (u theirs) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) u)))
+        (check-equal "O's copies are on the relay" (length (updates-of-by w b o)) (length theirs))
+        (let ((own (updates-of-by w b b))) (setf (bus:mock-bus-events (w-bus w)) (set-difference (bus:mock-bus-events (w-bus w)) own)))
+        (junk-flood w 12000)
+        (check "1: the read is whole" (nd:read-dispute m (w-id w)))
+        (check "1: B's arm, read under O's key, is B's" (find (nd:node-pubkey b) (nd::proposed-cut m m (w-id w)) :key #'first :test #'equalp))
+        (check-equal "1: nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)
+        ;; 2: what O re-sends counts against O's read: copies past *MOST-OF-ONE* and O's own arm goes, B's stays
+        (let ((copy (first (updates-of-by w b o))) (now (nd::unix-now)))
+          (dotimes (i 1300)
+            (bus:bus-publish (w-bus w) (cl-nostr.event:build-event (nd::node-keypair o) w:+kind-update+ (cl-nostr.event:event-content copy)
+                                                                   :tags (append (cl-nostr.event:event-tags copy) (list (list "x" (princ-to-string i))))
+                                                                   :created-at (+ now 20 (floor i 600))))))
+        (check "2/3: the read is whole" (nd:read-dispute m (w-id w)))
+        (format t "~&    (flooders after O's copies: ~a)~%" (mapcar (lambda (p) (subseq p 0 8)) (getf (nd::dispute-read-state m (w-id w)) :flooders)))
+        ;; the limit ends the reading and takes no arm away (arms-attached): whatever O re-sends, its own arm stands
+        (check "2: O's own arm stands, whatever it re-sent" (find (nd:node-pubkey o) (nd::proposed-cut m m (w-id w)) :key #'first :test #'equalp))
+        (check "3: B's arm, of which O sent the copies, stands" (find (nd:node-pubkey b) (nd::proposed-cut m m (w-id w)) :key #'first :test #'equalp))))))
+
+(with-gate ("missed: a member re-sends each of another's updates once, however often it is asked")
+  (deaf-world "resent-once"
+    (lambda (w m o)
+      (let* ((b (third-member w m o)) (id (w-id w)) (held (nd::dispute-updates-held o id))
+             (manifest (nth-value 1 (nd::dispute-to-confiscate o id)))
+             (named (find (nd:node-pubkey b) manifest :key #'first :test #'equalp)))
+        (check "O's cut names B's arm" named)
+        (let ((before (length (updates-of-by w b o))))
+          (dotimes (i 20) (nd::publish-named-chains o id held manifest (list named)))
+          (let ((sent (- (length (updates-of-by w b o)) before)))
+            (check (format nil "twenty asks, B's chain sent once (~a)" sent) (and (plusp sent) (<= sent (length (nd::named-chain held named)))))))))))
+
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
 ;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
 ;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
