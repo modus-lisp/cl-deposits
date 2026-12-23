@@ -1626,3 +1626,70 @@ Review of the first version (2026-12-22):
 Still open, and to go in the release notes: strangers' spends still wait behind each other, so 64 junk ledgers, each
 spend needing 256 slow rebuilds, refuse an honest stranger's spend a place and hold its theft without a verdict for
 that long. Only our own vaults have priority.
+
+## A read that ended without its EOSE, and a reader one fetch behind for half an hour (2026-12-23)
+
+Two Rust tests failed once each in a loaded workspace run on receive-bound 5f67625 (merge9 db9849e
+merged in). A clean rerun passed both. Both were read rather than called load.
+
+`what_we_signed_is_found_below_a_flood_or_nothing_is_signed`: `not_signed_on_relay`, the check
+that we have not already signed at a sequence, said Ok just after `client.disconnect()`, where the
+test wants "cannot tell". The cause is the test. In nostr-relay-pool 0.37, `disconnect` only sends
+the relay's task a Terminate; the relay stays Connected until the task acts on it. A read made in
+that window reaches the relay and gets its EOSE, so it is a real answer. Reproduced with the new
+code: 24 loaded copies of 40 reads each straight after `disconnect` gave 1 Ok in 960, every Ok
+EOSE-backed. The test now waits until no relay is connected.
+
+New test `a_dropped_read_is_no_answer_wherever_it_drops`, against a scripted relay. The relay
+drops the connection on connect, at the request, mid-stream, after the last event before EOSE,
+and never sends EOSE at all. Every case gives "cannot tell". A control that does send EOSE gives
+"we already signed".
+
+These cases passed on the old code too. Reading the pool's code turned up a hole they do not
+reach. `Relay::fetch_events` (nostr-relay-pool 0.37.0, src/relay/inner.rs:1438) reads its
+notifications with `while let Ok(n) = rx.recv()`. A lagged or closed broadcast channel (2048 per
+relay; each event is two notifications) therefore ends the loop with `Ok(())`. The fetch then
+returns whatever had come, as if the relay had sent EOSE. `read_whole` takes an empty such page
+as "no more", and a partial one as the page. So a reader that fell behind, on a busy host or
+beside other reads over the same fetch client, could conclude "we have not signed this" from
+part of a read. That is the path to signing twice.
+
+Fixed in Rust: `read_whole` now reads its pages with its own `fetch_page` and `read_page`. These
+return Ok only after the subscription's own EOSE, and Err on lag, a closed channel, a disconnect,
+Shutdown, the relay's CLOSED, or a timeout. Unit tests `read_page_tests` cover each case. With
+the lag arm changed back to the pool's behaviour (Ok with what came), they fail.
+
+Only read, not made to fail: lag through the real pool. It needs the fetch task to be held off
+for 2048 notifications, and the pool gives no hook for that. Explored with 8-16 concurrent reads
+of a 300-1500-event relay that ignores limits: they only timed out, and gave no Ok.
+
+cl needs no change. `bus-held` counts a read whole only on `on-eose`, with the relay still
+connected and the subscription still held (`relay-has-sub-p`, which tells EOSE from CLOSED).
+Its events come from the relay's own reader, with no broadcast channel between that can lag.
+
+`an_event_dated_ahead_does_not_deafen_a_reader`, wallet side: the view stayed at seq 5 when the
+test wanted 6. Stressed at 48 runs, 16 at a time: 6 stayed at 5 for a full 60 s of refreshes,
+with no error from the relay. The cause is the test again. Each broadcast came from a `publisher`
+that was dropped as soon as `broadcast_ledger_update` returned. That call returns before the relay
+confirms; the transport's outbox resends until it does, and a dropped transport resends nothing.
+The event never reached the relay. The test now waits until the relay holds each event, then
+refreshes until the view catches up, with a 60 s deadline in place of the 500 ms sleep. 48 runs:
+48 pass, none needing a second refresh. `a_relay_that_is_away_is_not_one_with_nothing_new` dropped
+its publisher the same way, and failed once in the next lib run ("never read again"). It now waits
+the same way; 32 loaded runs of the two tests passed. `a_forged_lock_releases_no_preimage` also
+drops a publisher, but losing its forged locks can only make it pass for nothing; left as is,
+only read.
+
+The wallet's reader is not deafened: `newest` is capped at now (view.rs).
+
+The node is: `LotteryUpdates` (armers.rs), the cache of a disputed ledger's updates, set
+`newest_ts` to the largest `created_at` fetched, with no cap. Its next incremental fetch asks
+from `newest_ts - 600`. Anyone can republish an authentic update of the ledger dated next year.
+The overlap check passes, because that update is already held, so no whole refetch follows.
+After that, every incremental fetch asks from next year and reads nothing new. Only the armer
+operations' sweep, every 30 minutes, and the missing-link fetch it triggers still reach the
+ledger. Fixed: `newest_ts` is capped at now in `new` and `merge_checked`. Test
+`an_event_dated_ahead_does_not_move_the_next_fetch_past_now` fails without the fix.
+
+Only read: the other `since` cursors in the node (missed proofs, rung harvests, spend
+challenges) all start from our own clock.
