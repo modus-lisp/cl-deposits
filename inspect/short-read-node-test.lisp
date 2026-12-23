@@ -516,4 +516,79 @@
             (check "and said: more than a judge keeps" (search "more than a judge keeps of all ledgers together" log))
             (check "and said: let go for room" (search "is let go for room" log))))))))
 
+
+;; (both: the rule places keep, a resumed reading reads and judges as a fresh one)
+(with-gate ("a reading that goes on from where others stopped reads and judges as a fresh one")
+  ;; Kept only of the chain and of who disputes it, the next reading, going on from the places, never read the rest again
+  ;; (deposits-rust on the recorded regtest: 111 confiscations no longer excused, 2026-12-23).  Here readings stop after
+  ;; a few pages (no time to spare, 20, 50 or 100 events a page), on a ledger with a stray arm off the chain and a
+  ;; stranger's entry naming a far number, both older than the rest, and copies of its last updates newer.
+  ;; As deposits-rust's a_resumed_reading_reads_and_judges_as_a_fresh_one.
+  (multiple-value-bind (w conf prevouts) (spent-world "resumed-fresh")
+    (declare (ignore prevouts))
+    (let* ((id (w-id w)) (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (other (first (gethash (claim-txid w) (w-txs w))))
+           (bus (w-bus w)) (stranger (w:nostr-keypair (tk 848484848484))) (n 100) (liar (w-node w (gen-priv w 99)))
+           (chain (nd::updates-for-judge (w-node w (gen-priv w 98)) id)) (tip (car (last chain))))
+      (labels ((judge () (w-node w (gen-priv w (incf n))))
+               (verdict (j tx)
+                 (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                 (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p j id tx :spend-height h) (cond (ok :yes) (unknown :unknown) (t :no))))
+               (both (j) (list (verdict j conf) (verdict j other)))
+               (stray (liar seq message)
+                 (let ((u (up:make-signed-update :operator-id (nd:node-pubkey liar) :ledger-id (u:hex->bytes id) :seq seq :prev-hash (u:sha256 (hx "7e"))
+                                                 :block-height (up:update-block-height tip) :block-hash (up:update-block-hash tip) :message message)))
+                   (up:sign-operator u (nd::node-priv liar)) u))
+               (hashes (us) (sort (mapcar (lambda (u) (u:bytes->hex (up:chain-hash u))) us) #'string<)))
+        (setf (cap-n bus) 500)
+        ;; by two keys: the arm's author entered no dispute
+        (dolist (u (list (stray liar (1+ (up:update-seq tip))
+                                (op:encode-operation (list :type :dispute-armed :armed-block 200 :commitment-hash (make-array 20 :element-type '(unsigned-byte 8) :initial-element 1)
+                                                           :target-reserves "bcrt1qown")))
+                         (stray (w-node w (gen-priv w 97)) 9999 (op:encode-operation (list :type :dispute-enter :last-valid-sequence 9999 :reason "quorum_expired")))))
+          (bus:bus-publish bus (w:update-event stranger u :created-at (- (nd::unix-now) 86400))))
+        (let ((again (last chain 3)))
+          (dotimes (i 300) (bus:bus-publish bus (w:update-event stranger (elt again (mod i 3)) :created-at (+ (nd::unix-now) 60 i)))))
+        (let* ((fresh (judge)) (want (let ((nd::*cut-read* nil)) (prog1 (hashes (nd::updates-for-judge fresh id)) (check "a fresh reading whole" (not nd::*cut-read*)))))
+               (said (both fresh)))
+          (check "and judges" (not (member :unknown said)))
+          (dolist (page '(20 50 100))
+            (setf (cap-n bus) page)
+            (let ((j (judge)))
+              (multiple-value-bind (got calls)
+                  (let ((nd::*judge-budget* 0))
+                    (loop for calls from 1
+                          do (let* ((nd::*cut-read* nil) (us (nd::updates-for-judge j id)))
+                               (when (or (not nd::*cut-read*) (= calls 200)) (return (values (and (not nd::*cut-read*) (hashes us)) calls))))))
+                (check-equal (format nil "page ~a: read as a fresh reading does, after ~a readings" page calls) got want)
+                (setf (cap-n bus) 500)
+                (check-equal (format nil "page ~a: and judged as it does" page) (both j) said)))))))))
+
+
+;; (cl: a judge reads a 03 opener's ledger by number as it reads any; deposits-rust's windows were as given)
+(with-gate ("a ledger whose opener signs as 03, read by number without its LedgerOpen, is judged")
+  ;; Windows by number restored one by one, with nothing seating the opener, took the even form, and the chain chained
+  ;; to nothing: "no relay has its update 1" and no verdict on regtest 2fea4c6b, whose opener is 03 (2026-12-23).
+  ;; Every other cl world had 02 openers, where the even fallback is the genuine form.
+  (let* ((w::*odd-y-keys* t)
+         (found (loop for i from 0 below 8
+                      do (multiple-value-bind (w conf) (spent-world (format nil "odd-opener-~a" i))
+                           (let ((open (find 0 (nd::ledger-updates-from-relays (w-node w (gen-priv w 79)) (w-id w)) :key #'up:update-seq)))
+                             (when (and open (= 3 (aref (up:update-operator-id open) 0))) (return (list w conf))))))))
+    (check "a world whose opener is 03" found)
+    (when found
+      (destructuring-bind (w conf) found
+        (let* ((id (w-id w)) (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (other (first (gethash (claim-txid w) (w-txs w))))
+               (j (w-node w (gen-priv w 91))))
+          (flet ((verdict (tx)
+                   (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*)
+                   (multiple-value-bind (ok unknown) (nd::rebuilt-confiscation-p j id tx :spend-height h) (cond (ok :yes) (unknown :unknown) (t :no)))))
+            ;; windows of 3 numbers: all but the first without the LedgerOpen (regtest 2fea4c6b's of 200 were split by
+            ;; strangers' copies into parts)
+            (setf (cap-n (w-bus w)) 500)
+            (let ((nd::*cut-read* nil) (nd::*judge-window* 3))
+              (nd::updates-for-judge j id)
+              (check "read whole" (not nd::*cut-read*))
+              (check-equal "and judged, read 3 numbers at a time" (list (verdict conf) (verdict other)) '(:yes :no)))
+            (check-equal "and judged: the confiscation, and what is none" (list (verdict conf) (verdict other)) '(:yes :no))))))))
+
 (report)

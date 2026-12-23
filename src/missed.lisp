@@ -339,7 +339,9 @@
                      unless (gethash h seen) do (setf (gethash h seen) t) (push u relay) (push u all)))
              (from-relays (&rest keys)
                "What came, and whether the relays finished."
-               (let* ((*cut-read* nil) (*crowded-read* nil) (us (apply #'ledger-updates-from-relays node id-hex keys)))
+               (let* ((*cut-read* nil) (*crowded-read* nil)
+                      ;; windows by number as given: the reading is restored whole (JUDGED-UPDATES), as deposits-rust's
+                      (us (apply #'ledger-updates-from-relays node id-hex :as-given (and (getf keys :numbers) t) keys)))
                  (values us (not *cut-read*) *crowded-read*)))
              (late () (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second)))
              (window (some who &optional need)
@@ -352,12 +354,13 @@
                  ;; there, whoever published either (regtest 1445c7f2: neither disputant publishes under its own key, the pages of the read by number were
                  ;; all copies of one's, and the other's QuorumAddMembers at 14..22 were never asked for)
                  (flet ((note (us) (setf got (append us got))
+                          ;; by party, whatever the parity a key is written in (regtest 2fea4c6b's opener signs as 03)
                           (dolist (u us)
-                            (when (member (up:update-operator-id u) who :test #'equalp)
-                              (pushnew (up:update-operator-id u) (gethash (up:update-seq u) there) :test #'equalp)))))
+                            (when (member (up:update-operator-id u) who :test #'same-party-p)
+                              (pushnew (up:update-operator-id u) (gethash (up:update-seq u) there) :test #'same-party-p)))))
                    (setf lacking (lambda (numbers)
                                    (remove-if (lambda (s) (let ((have (gethash s there)) (need (and need (gethash s need))))
-                                                            (if need (subsetp need have :test #'equalp) have)))
+                                                            (if need (subsetp need have :test #'same-party-p) have)))
                                               numbers)))
                    (when who
                      (multiple-value-bind (us ok) (from-relays :numbers some :authors (mapcar (lambda (k) (bytes->hex (up:x-only k))) who))
@@ -399,12 +402,15 @@
                               (multiple-value-prog1 (window some custodians)
                                 (setf quick (/ (- (get-internal-real-time) from) internal-time-units-per-second))))
                           (take got)
-                          ;; after one window at the least, or a slow relay would have us start over for good
-                          (when (or (not ok) (late)) (return nil))
+                          (unless ok (return nil))
                           (dolist (s some) (setf (gethash s read) t))
                           (when (and (> (first some) last) (notany (lambda (u) (member (up:update-operator-id u) custodians :test #'equalp)) got))
                             (setf nothing-from (first some))
-                            (return t)))
+                            (return t))
+                          ;; after one window at the least, or a slow relay would have us start over for good; and not on
+                          ;; one that found the end: a stranger's entry naming a far number had every reading with no time
+                          ;; to spare ask that window again, and none came whole as a fresh one did (2026-12-23)
+                          (when (late) (return nil)))
                      finally (return t)))
              (forks (open)
                (let ((numbers (sort (remove-duplicates (mapcan (lambda (g) (copy-list (second g))) open)) #'<)))
@@ -463,19 +469,10 @@
           (do-history (u rec) (unless (gethash (up:chain-hash u) seen) (push u all))))
         ;; not all of the dispute, and the rest is read all the same: it can still excuse
         (setf whole (and (fill-in) whole))
-        (let ((custody (custody-of relay)) (disputes (make-hash-table :test #'equalp)))
-          (progn
-            ;; what is off the chain is kept only of who disputes it; with no chain known yet (a reading that ran out
-            ;; of time before its LedgerOpen), all of it: where its walks got to is kept, never without what they read
-            (dolist (u relay) (when (eq (%op-type u) :dispute-enter) (setf (gethash (up:update-operator-id u) disputes) t)))
-            (keep-judge-chain node key
-                              (list (get-internal-real-time)
-                                    (if custody
-                                        (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
-                                        relay)
-                                    gaps
-                                    *page-cursors*)
-                              whole))))
+        ;; All of it: where its walks got to is kept, and never without what they read.  Kept only of the chain and of who
+        ;; disputes it, the next reading, going on from the places, never read the rest again, and judged without it
+        ;; (deposits-rust on the recorded regtest: 111 confiscations no longer excused, 2026-12-23).
+        (keep-judge-chain node key (list (get-internal-real-time) relay gaps *page-cursors*) whole))
       (unless whole
         (setf *cut-read* t)
         (maphash (lambda (k most)

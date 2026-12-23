@@ -1620,6 +1620,38 @@ readings with no time to spare, five small complete ledgers between): read throu
 copies of its last updates in 5 / 7; both fail, the ledger let go, with the oldest let go first; and at half the ledger
 kept, no verdict and both reasons said.
 
+What places broke, found by the recorded regtest count (2026-12-23; Rust bd147f0 / cl 6db0fa2, struck): Rust excused
+641 of 1,138 (accepted 752), cl 753; 2fea4c6b8c2082dc gave no verdict where the accepted file has no confiscation
+(cl 18 spends, Rust 14). Every cl and Rust test passed on those heads. Three causes:
+
+1. The kept chain kept only the chain and who disputes it, and the next reading, going on from the places, never read
+   the rest again (a place kept without what was read before it: the rule above, broken). Rust judged 111 spends
+   without updates the relays had (a confiscation's key rebuilt from less: 5120a25d for 5120a758), and on 2fea4c6b
+   "no relay has its update 229". Bisected: Rust b90fd2d excuses all 11 spends of 2d8ee420/05bcb7d3/0421b836/07048e9f,
+   4b38bc9 (places) none. Now a reading keeps all it read. cl had the same filter; its count did not show it.
+2. cl only: since judge-undecodable's merge (ea98ce0; d29cb5d and 25417e7 alone are right), a judge's windows by
+   number went through ONE-PER-UPDATE one by one, and one without the LedgerOpen, nothing seating the opener, took the
+   even form: 2fea4c6b's opener signs as 03, its updates 1.. came as 0274..., were on no span of 0374's custody, and
+   "no relay has its update 1 (195 more missing)". deposits-rust's judge windows (walk_updates) were as given. Now
+   cl's are too (LEDGER-UPDATES-FROM-RELAYS :AS-GIVEN), and the whole reading is restored once (JUDGED-UPDATES); the
+   window's who-has-what is by party (x) in both. A synthetic 03-opener world (gate `a ledger whose opener signs as
+   03 ...`, read 3 numbers at a time) passes with and without this: what made 2fea4c6b's custody miss the restored
+   updates is not reproduced there yet, so this one is held by the recorded comparison (open).
+3. Both: a reading with no time to spare stopped on the window past the chain's end that found nothing, so every such
+   reading asked it again and none came whole as a fresh one did (a stranger's entry naming a far number). Now the
+   window that finds the end does not stop it.
+
+The rule all three broke, now a test in both suites: a reading that goes on from where others stopped reads and judges
+as a fresh one, wherever they stopped (cl gate `a reading that goes on from where others stopped reads and judges as a
+fresh one`, Rust `a_resumed_reading_reads_and_judges_as_a_fresh_one`: readings with no time to spare on relays giving
+20, 50 or 100 events a page; a stray arm off the chain by one who entered nothing, a stranger's entry naming 9999, both
+older than the rest, and 300 copies of the last updates newer; the set read, and both verdicts, equal the fresh
+reading's). Both fail without 1 (cl 10 readings to a set short of the fresh one, Rust 4) and without 3 (no verdict in
+200 readings); Rust `a_reading_has_all_the_last_one_read` too. Memory: what is kept is now every distinct encoding read;
+the measured 897 / 585 bytes an update were already over every distinct update on the recorded relay (44,063, of
+298,154 events: copies of one encoding are kept once), so the figures and the cap's 1.1 GB / 0.7 GB stand; a ledger
+holds more of them than its chain only by what strangers published under its tag in other encodings.
+
 A relay that gives fewer than 100 events a page when asked for more (and more after) is now said to be one in the no
 verdict: "relay U gives N events a page at most, fewer than any relay is taken to: past a stranger's copies it is not
 read whole" (cl gate `a relay giving 10 events a page is said to be one`, Rust `a_relay_paging_at_ten_is_said_to_be_one`).

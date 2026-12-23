@@ -3365,7 +3365,7 @@
     (when cut (setf *cut-read* t))
     events))
 
-(defun ledger-updates-from-relays (node id-hex &key from to numbers judged authors)
+(defun ledger-updates-from-relays (node id-hex &key from to numbers judged authors as-given)
   "Updates the relays hold for ID-HEX, deduplicated, in sequence order — all of
    them, or just sequences FROM..TO or those in NUMBERS (the `n` tag every update event carries),
    or (JUDGED) what a judge reads a dispute from.
@@ -3404,8 +3404,11 @@
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       ;; a parity copy is the update it copies (ONE-PER-UPDATE): no reader picks the copy
-      ;; a window (FROM..TO) need not hold the LedgerOpen: what the replica seats names the forms, as a whole read's
-      (sort (one-per-update out :seed (held-seats node id-hex)) #'< :key #'up:update-seq))))
+      ;; a window (FROM..TO) need not hold the LedgerOpen: what the replica seats names the forms, as a whole read's.
+      ;; AS-GIVEN: not here, for a reader that puts its windows together and restores the whole (a judge's: restored
+      ;; window by window, a 03 opener's updates read by number without the LedgerOpen took the even form, and
+      ;; chained to nothing: regtest 2fea4c6b, no verdict; deposits-rust's walk_updates)
+      (sort (if as-given out (one-per-update out :seed (held-seats node id-hex))) #'< :key #'up:update-seq))))
 
 (defun held-seats (node id-hex)
   "The keys NODE's own record of ID-HEX seats (its operator, its quorum and the next), none when it holds none: what
