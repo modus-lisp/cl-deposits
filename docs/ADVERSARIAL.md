@@ -1346,5 +1346,13 @@ Review of the first version (2026-12-22), Rust only (cl never applies a fault, s
 | The start's skips read the replica as it is now: colluders cosign a theft, then a rotation that leaves the member out (or confirm it, spending the vault), and a member that restarts in between never disputes | **open** | **fixed**: membership is that of the QuorumBegin the fault was signed under (`a_member_left_out_after_the_fault_still_disputes_it_at_start`); a spent vault, a lottery over or custody changed since stop only the arming and pledging, never the proof and the contagion (`stale_faults_noted_before_a_restart_are_proven_and_not_armed`) |
 | `.rulebreak` files of builds that only noted (one sequence, no hash) | | judged on the first start like any other note; the file's old form still loads (`a_flagged_rule_break_survives_a_restart`) |
 
-Still open: a note whose update is no longer in the replica's history (pruned, or a ledger gone) is kept and not
-judged; it still stops cosigning above it on that ledger.
+| A note whose update has left the replica's history was kept unjudged and still stopped cosigning above it, for good | **open** | **fixed**: looked for in the log on disk, then on the relays by sequence and hash (three tries); found, judged like any other; the relays answering without it, dropped and logged; the relays not answering, kept for the next start. `a_noted_fault_gone_from_the_history_is_judged_off_the_relays`, `a_noted_fault_nobody_holds_is_dropped` |
+
+How an update leaves the history, read: the in-memory history is capped at 50,000 updates (`history_retain`), so on
+a busy ledger every fault that old is gone from memory, though not from the log on disk; a ledger we stop holding,
+or a log rewritten (a repair from the relay), takes it from disk too; and a custody change puts the winner's
+updates at the sequences past the fork point, where the fault was, so the note's hash no longer matches what we
+hold. The operator moves the first by publishing; the dispute's winner, another member, the last, but only after a
+dispute, and cosign.rs stops refusing on a note once the ledger is forked. A stranger cannot take a noted update out
+of our history. So no one but the operator, or our own wrong note, could stop our cosigning for an honest operator
+this way, and that now has an end: the relay still holds the deposed operator's update by its hash.
