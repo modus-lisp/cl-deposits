@@ -1416,6 +1416,35 @@ the witness in the crediting operation); a migration drops it (decision 54: the 
 credits that need no request (a payment to an earlier offer's address, an earlier lock completing, an earlier
 invoice paid, a migration) arrive whatever the flag, as DEP-08 now says.
 
+**The receive witness was a bearer pass** (found by the reviewer, `receive-witness` heads; fixed on `receive-bound`).
+It signed `receive(deposit_id, nonce, expiry)` and nothing else: no ledger, no network, no amount, no request,
+and no operator kept its nonce. One witness admitted every invoice and offer to that deposit, of any amount, until
+its expiry, on any ledger where a deposit of the same descriptor was flagged (the id is the descriptor's hash); and
+cl's `receive-witness` signed expiry #xffffffff by default, so "until its expiry" was for ever. Run by the reviewer
+(scratch-review/wal/rw-attack.lisp; Rust `review_receive_witness_binds_little`): five requests on one witness, all
+made. Now the witness signs `ledger_id`, `network`, `kind` and the request (an invoice's `amount_msats`; an offer's
+`max_sats`, `min_sats`, `blocks_valid` and `descriptor`; a transfer's `transfer_id`); the operator refuses an
+expiry past tip + `max_op_expiry_blocks` and keeps each accepted nonce, per ledger and deposit, on disk (synced,
+renamed, directory synced) until its expiry, before it acts, so a restart refuses it too; wallets sign tip + 144 and
+nothing defaults to #xffffffff (cl node, Rust example, web wallet). An invoice's payment hash and an offer's id,
+address and deadline are the operator's, chosen after the request, so they are not bound: the spent nonce keeps
+the witness to one request (accepted by the coordinator). Vector receive_witness.json: 56 cases and 10 operator
+sequences (the reviewer's replays, restarts between two uses), byte-identical in the three repos; the web wallet's
+`buildReceiveOp` gives the pinned sighashes and round-trips through `authorize-receive`. Fails without it: cl, no
+spend 11 checks, nonce in memory only 4, no window 4; Rust, no spend the node test and 9 sequence steps, memory
+only 4 steps, no window the node test and the vector. Only read, not run: the web wallet's browser specs
+(tests/browser/*.spec.mjs, edited, no Playwright here). Not changed: a request sent twice unchanged is one Nostr
+event, which the Rust operator answers once from its cache, so the second sees the first answer, not a refusal.
+Rust's `make_offer` cuts `blocks_valid` to 32 bits where cl keeps the integer; the witness binds what was asked.
+
+**A migration and a confiscation's residue open a deposit without the flag; one opened first keeps it.** Both
+credits open the deposit they credit only when it is not open (cl `ledger.lisp` :migration-credit and
+`acquire.lisp` residue; Rust `ledger_state.rs` MigrationCredit and `residue.rs`). Run: cl swept-migration-test
+"a migration keeps the flag of a deposit opened on the receiver first" (both ways) and winner-residue-test "a
+residue credit keeps the flag of a deposit its depositor opened first"; Rust
+`a_migration_keeps_the_flag_of_a_deposit_opened_first` (fold, cl's migrated case) and
+`a_residue_credit_keeps_the_flag_of_a_deposit_opened_first` (whole nodes). DEP-08 says what a depositor does.
+
 ## One event from a stranger that ends a node (2026-12-17)
 
 | What goes wrong | Now | How it is held |

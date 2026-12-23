@@ -25,7 +25,7 @@
     (check-equal "the slack" nd::*repeat-credit-slack-msat* (gethash "slack" v))
     (check-equal "every case" n 32)))
 
-(defun residue-world (name &key (dust '(300)) dirs other unproven told (then (lambda (w win) (declare (ignore w)) win)))
+(defun residue-world (name &key (dust '(300)) dirs other unproven told flagged (then (lambda (w win) (declare (ignore w)) win)))
   "A ledger whose operator left 3000 sats uncredited (spliced out of its confiscation) and payments of DUST
    sats that are not, to the wallet's deposit or (OTHER) another wallet's: (values world winner
    dust-proofs), its winner's claim confirmed and its acquire the last thing on the chain.  UNPROVEN: the
@@ -33,6 +33,12 @@
   (multiple-value-bind (w a ms la) (offer-world name :dirs dirs)
     (let* ((big (owe w 3000 "a1")) (to (if other (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)) (w-wallet w)))
            (small (loop for sats in dust for i from 0 collect (owe w sats (format nil "a~a" (+ 2 i)) :wallet to))))
+      ;; FLAGGED: the payee opens its deposit with receive_requires_sig after paying, before the residue is credited
+      (when flagged
+        (multiple-value-bind (ok res err)
+            (nd::wallet-request to (w-id w) "deposit_open" (w:json-object "descriptor" (nd::wallet-descriptor to) "receive_requires_sig" t))
+          (declare (ignore res))
+          (unless ok (error "deposit_open: ~a" err))))
       (mine w 80)
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
       (let* ((small (mapcar (lambda (o) (apply #'offer-proof w o)) small)) (proofs (cons (apply #'offer-proof w big) (and (not unproven) small))))
@@ -301,4 +307,16 @@
       (check-equal "and the residue is credited whole" (nd::accepted-msats win b) 0)
       (check "in an OnchainCredit of 300000 msats"
              (find-if (lambda (u) (and (eq (op:update-type u) :onchain-credit) (eql (op:field (op:update-op u) :amount) 300000))) (nd:record-history b))))))
+;; DEP-08 §Receive Authorization: a confiscation's residue credit opens a deposit it finds unopened
+;; without receive_requires_sig; one its depositor opened first, flagged, is credited as it stands.
+(with-gate ("a residue credit keeps the flag of a deposit its depositor opened first")
+  (multiple-value-bind (w win) (residue-world "res-flag" :other t :flagged t)
+    (drive-all w 10)
+    (check "its quorum began" (settled-p w win))
+    (check-equal "the residue credited, no deposit opened for it" (types-since w win) '(:quorum-begin :onchain-credit))
+    (let ((flagged (loop for d being the hash-values of (lg:ledger-deposits (nd:record-ledger (chain-of w win)))
+                         when (lg::deposit-receive-requires-sig d) collect d)))
+      (check-equal "one deposit is flagged on the winner's chain" (length flagged) 1)
+      (check "and it holds the residue" (plusp (lg:deposit-balance (first flagged)))))))
+
 (report)
