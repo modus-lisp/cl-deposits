@@ -39,6 +39,7 @@ lisp_gate expiry-wait inspect/expiry-wait-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate custody-read inspect/custody-read-test.lisp
+lisp_gate seat-warnings inspect/seat-warnings-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp

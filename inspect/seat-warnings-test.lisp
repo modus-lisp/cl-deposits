@@ -1,0 +1,50 @@
+;;;; inspect/seat-warnings-test.lisp -- what a wallet warns of in the quorums a ledger seats (DEP-04 "What a
+;;;; wallet warns of in a quorum"; SHOULD, no rule of validity).  Vectors seat_warnings.json (written by
+;;;; inspect/gen-seat-warnings.lisp) and seat_consent_check.json (seat-consent's), shared with deposits-rust.
+(in-package #:cl-deposits.test)
+
+(defun sw-vector (name) (json-simple:parse (uiop:read-file-string (vector-path name))))
+(defun sw-plain (warnings)
+  "WARNINGS as the vector writes them: (kind seq (key-hex ...))."
+  (mapcar (lambda (x) (list (string-downcase (substitute #\_ #\- (symbol-name (first x)))) (second x) (mapcar #'u:bytes->hex (third x)))) warnings))
+(defun sw-expected (c)
+  (map 'list (lambda (x) (list (gethash "kind" x) (gethash "seq" x) (coerce (gethash "keys" x) 'list))) (gethash "warnings" c)))
+
+(with-gate ("seat_consent_check.json: whose stage carries its member's consent and member-response")
+  (loop for c across (gethash "consents" (sw-vector "seat_consent_check.json"))
+        do (let ((s (gethash "stage" c)) (h (lambda (k) (let ((x (gethash k (gethash "stage" c)))) (and x (hx x))))))
+             (declare (ignorable s))
+             (check-equal (gethash "name" c)
+                          (and (nd::seat-stage-consented-p (hx (gethash "operator" c)) (gethash "ledger_id" c) (funcall h "member")
+                                                           (funcall h "consent") (funcall h "member_response") (funcall h "member_signature"))
+                               t)
+                          (gethash "consented_with_member_response" c)))))
+
+(with-gate ("seat_warnings.json: what a wallet warns of in the quorums a chain seats")
+  (loop for c across (gethash "cases" (sw-vector "seat_warnings.json"))
+        do (let* ((id (gethash "ledger_id" c)) (us (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)))
+                  (want (sw-expected c)) (name (gethash "name" c)))
+             (check-equal name (sw-plain (nd:seat-warnings us id)) want)
+             (check-equal (format nil "~a, read in the other order" name) (sw-plain (nd:seat-warnings (reverse us) id)) want)
+             ;; what a wallet holds: the custody reading of the set
+             (let ((cr (nd::custody-of-ledger us id)))
+               (check (format nil "~a: it has a custody reading" name) cr)
+               (when cr
+                 (check-equal (format nil "~a, from its custody reading" name)
+                              (sw-plain (nd:seat-warnings (append (nd::cr-rows cr) (nd::cr-newest cr)) id)) want))))))
+
+(with-gate ("a wallet warns of a quorum before it pays, off the relays")
+  (let* ((v (sw-vector "seat_warnings.json"))
+         (c (find "a dispute winner seats its own second key and two strangers it holds" (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
+         (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242))))
+    (loop for h across (gethash "updates" c) do (bus:bus-publish bus (w:update-event pub (up:decode-update (hx h)) :created-at 1000)))
+    (let* ((wal (nd:make-wallet :priv (tk 5151515151515151) :bus bus)) (lines (nd:wallet-seat-warnings wal id)))
+      (check-equal "three warnings, one of each kind the chain gives" (length lines) 3)
+      (check "each says what it is about"
+             (and (search "its own key" (first lines)) (search "nobody can show agreed" (second lines)) (search "never seated" (third lines))))
+      (check "and names the QuorumBegin" (every (lambda (l) (search "seq 13" l)) lines)))
+    ;; and a ledger with nothing to warn of
+    (let* ((c (find "a dispute winner seats former members and an outsider that consented" (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
+           (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)))
+      (loop for h across (gethash "updates" c) do (bus:bus-publish bus (w:update-event pub (up:decode-update (hx h)) :created-at 1000)))
+      (check-equal "an honest winner's quorum, nothing" (nd:wallet-seat-warnings (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id) '()))))
