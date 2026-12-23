@@ -307,6 +307,30 @@
              (check-equal "what was noted down is read back" (let ((c (nd::make-checked :acts 77))) (nd::checked-acts c)) 77))
         (sb-int:unencapsulate 'nd::judge-reads-there 'gap)))))
 
+;;; Two acts of one signer at one sequence (two forks of its) are both its signatures: each is asked for and sent.
+;;; (CHECK-FORK-ACTS found the act by its sequence: of two at one, the second was never asked for nor sent.)
+(with-gate ("gaps: two acts of one signer at one sequence are each asked for and sent")
+  (let* ((a (elt (gap-chain 5) 3)) (b (let ((c (up::copy-signed-update a))) (setf (up::update-operator-sig c) (u:cat (u:sha256 (u:ascii->bytes "another fork")) (u:sha256 (u:ascii->bytes "of its"))))
+                                        c))
+         (known (nd::make-checked)) (there '()) (asked '()))
+    (sb-int:encapsulate 'nd::judge-reads-there 'two
+                        (lambda (f bus relay u parties) (declare (ignore f bus relay parties))
+                          (push u asked) (and (member u there) t)))
+    (unwind-protect
+         (flet ((pass (now) (nd::check-fork-acts nil nil (list a b) now known (lambda (u) (push u there) t))))
+           (check "they are two acts at one sequence" (and (= (up:update-seq a) (up:update-seq b)) (not (equalp (up:chain-hash a) (up:chain-hash b)))))
+           (check-equal "neither is there: both go out, in one pass" (pass *day*) '(:sent (3 3)))
+           (check "both were asked for" (and (member a asked) (member b asked)))
+           (check-equal "both there" (list (and (member a there) t) (and (member b there) t)) '(t t))
+           (check "read again, the sequence is owed no longer, and nothing more goes out"
+                  (and (loop for now from (+ *day* 300) below (+ *day* (* 3 3600)) by 300 never (pass now)) (null (nd::checked-owed known))))
+           ;; one of the two lost again: that one alone goes out
+           (setf there (remove b there))
+           (check-equal "one of them lost again: it alone is sent"
+                        (loop for now from (+ *day* (* 3 3600)) below (+ *day* (* 6 3600)) by 300 append (getf (pass now) :sent)) '(3))
+           (check "and it is the one that was lost" (and (member b there) (= 1 (count a there)))))
+      (sb-int:unencapsulate 'nd::judge-reads-there 'two))))
+
 ;;; A relay holds a ledger whole, 70 updates of one kind among them: its members send nothing.  (A member took an
 ;;; update for missing unless a read by name gave it, a read of 64 by its signer and label: of the 65th of one kind
 ;;; on, every one was "missing", and each member in turn sent the ledger again; deposits-rust sent 140 copies of 70
