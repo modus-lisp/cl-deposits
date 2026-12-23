@@ -41,7 +41,8 @@
     (check-equal "every case read" n 16)))
 
 (defun signed (wallet o) (append o (list :witness (d17:sign-operation o (nd::wallet-priv wallet)))))
-(defun a-lock (wallet from to amount id &key (nonce 5) (script "sha256(00)"))
+;; a completion script must be one (DEP-16 validity, DEP-09 §At the lock): a 32-byte digest, not "00"
+(defun a-lock (wallet from to amount id &key (nonce 5) (script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "00"))))))
   (signed wallet (list :type :transfer-lock :transfer-nonce id :source-deposit-id from :destination-deposit-id to :amount amount :fee 0 :completion-script script
                        :timeout-height 1500 :transfer-id id :nonce nonce :expiry 1144)))
 (defun a-withdrawal (wallet from amount id &key (nonce 5))
