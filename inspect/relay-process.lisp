@@ -4,6 +4,13 @@
 (defvar *root-dir* (asdf:system-source-directory "cl-deposits"))
 (defun free-port ()
   (let ((s (usocket:socket-listen "127.0.0.1" 0))) (unwind-protect (usocket:get-local-port s) (usocket:socket-close s))))
+(defun dead-port ()
+  "(values port socket): a port nobody listens on and nobody else can take while SOCKET is open: bound, not
+   listening, so a connection to it is refused.  A port freed for the purpose may be any other process's next
+   (deposits-rust's full run, 2026-12-22).  Close SOCKET when done."
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0)
+    (values (nth-value 1 (sb-bsd-sockets:socket-name s)) s)))
 (defun listening-p (port)
   (handler-case (progn (usocket:socket-close (usocket:socket-connect "127.0.0.1" port)) t) (error () nil)))
 (defun until (seconds test) (loop repeat (* 20 seconds) thereis (funcall test) do (sleep 0.05)))

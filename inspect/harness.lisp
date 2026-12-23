@@ -80,10 +80,48 @@ test integer (or already such a buffer, returned as is).  Tests only."
 (defmacro check-signals (label condition &body body)
   `(check ,label (handler-case (progn ,@body nil) (,condition () t)) "did not signal"))
 
+;;; No gate waits for ever.  One that sat an hour on a busy host (lasting-events, 2026-12-22) hid every gate behind
+;;; it.  Past *GATE-SECONDS* a gate is stopped and fails with what each thread was doing; one that will not even
+;;; unwind in another minute ends its process, which fails the gate file.
+(defvar *gate-seconds* (let ((s (uiop:getenv "CL_GATE_SECONDS"))) (if s (parse-integer s) 1800)))
+
+(define-condition gate-deadline (error) ((seconds :initarg :seconds :reader gate-deadline-seconds))
+  (:report (lambda (c s) (format s "no verdict after ~a s: stopped (what each thread was doing is above)" (gate-deadline-seconds c)))))
+
+(defun print-threads (why)
+  "Each thread's backtrace but ours, for a gate that has stopped moving."
+  (format *error-output* "~&;; ~a; the threads:~%" why)
+  (dolist (th (sb-thread:list-all-threads))
+    (unless (eq th sb-thread:*current-thread*)
+      (ignore-errors
+       (sb-thread:interrupt-thread th (let ((name (sb-thread:thread-name th)))
+                                        (lambda () (format *error-output* "~&;; thread ~a:~%" name)
+                                          (sb-debug:print-backtrace :count 25 :stream *error-output*) (finish-output *error-output*))))))
+    (sleep 0.2)))
+
+(defun call-with-deadline (seconds fn)
+  (let* ((main sb-thread:*current-thread*) (done nil) (lock (sb-thread:make-mutex)) (gate *gate*)
+         (watch (sb-thread:make-thread
+                 (lambda ()
+                   (loop repeat (* 10 seconds) until done do (sleep 0.1))
+                   (unless done
+                     (print-threads (format nil "~a: no verdict after ~a s" gate seconds))
+                     (sb-thread:with-mutex (lock)
+                       (unless done (ignore-errors (sb-thread:interrupt-thread main (lambda () (error 'gate-deadline :seconds seconds))))))
+                     (loop repeat 600 until done do (sleep 0.1))
+                     (unless done
+                       (format *error-output* "~&;; ~a: still stuck a minute after it was stopped; the gate file fails~%" gate)
+                       (finish-output *error-output*) (finish-output)
+                       (sb-ext:exit :code 3 :abort t))))
+                 :name "gate deadline")))
+    (unwind-protect (funcall fn)
+      (sb-thread:with-mutex (lock) (setf done t))
+      (ignore-errors (sb-thread:join-thread watch :default nil)))))
+
 (defmacro with-gate ((name) &body body)
   `(let ((*gate* ,name))
      (format t "~&== ~a ==~%" ,name)
-     (handler-case (progn ,@body)
+     (handler-case (call-with-deadline *gate-seconds* (lambda () ,@body))
        (error (e) (%fail "gate aborted" (princ-to-string e))))))
 
 ;;; A refused update leaves no trace, whatever its operation.  Every gate's nodes fold their live
