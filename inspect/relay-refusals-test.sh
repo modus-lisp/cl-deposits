@@ -12,8 +12,8 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/relay-refusals-XXXXXX")"; trap 'kill $R 2>/dev/n
 PORT=$(( 20000 + RANDOM % 20000 ))
 echo '[{"src":"test","kind":9100,"drop":true}]' > "$T/faults.json"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"
-# as devnet/_common.sh starts it
-RELAY_REFUSALS_PER_MINUTE=5 RELAY_STATS_EVERY=3 RELAY_PORT=$PORT BEACON_DIR="$T/data/" RELAY_FAULTS="$T/faults.json" "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive \
+# as devnet/_common.sh starts it; not with run-all's source registry, whose natrium (deps/) is older than beacon needs
+env -u CL_SOURCE_REGISTRY RELAY_REFUSALS_PER_MINUTE=5 RELAY_STATS_EVERY=3 RELAY_PORT=$PORT BEACON_DIR="$T/data/" RELAY_FAULTS="$T/faults.json" "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --non-interactive \
   --load devnet/beacon-relay.lisp --end-toplevel-options >"$T/relay.log" 2>&1 & R=$!
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\") (:tree \"$QL\") :inherit-configuration)" XDG_CACHE_HOME="$T/cache"
 for i in $(seq 120); do grep -q "listening" "$T/relay.log" && break; sleep 1; done

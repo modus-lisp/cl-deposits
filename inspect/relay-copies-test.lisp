@@ -103,7 +103,7 @@
                (bus:bus-publish pub (cl-nostr.event:build-event stranger 5 "" :tags (list (list "e" first-id)))) (incf sent)
                (sleep 5)
                (let ((text (uiop:read-file-string (format nil "~arelay.log" dir))))
-                 (check "the withdrawal is refused" (search "not withdrawn: it is on a ledger's record" text))
+                 (check "the withdrawal is refused" (search "this relay takes no deletion" text))
                  (check "and the update that would expire" (search "a kind 9100 event does not expire here" text)))
                (let* ((reader (bus)) (held (make-hash-table)))
                  (dolist (e (bus:bus-fetch reader (cl-nostr.filter:make-filter :kinds (list w:+kind-update+) :tags (list (cons "d" (list (subseq id 0 16)))))))
