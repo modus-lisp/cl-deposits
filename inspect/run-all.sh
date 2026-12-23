@@ -70,6 +70,7 @@ lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate strange-entries inspect/strange-entries-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
+lisp_gate dispute-on-fault inspect/dispute-on-fault-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp

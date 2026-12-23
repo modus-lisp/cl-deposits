@@ -3739,7 +3739,8 @@
                (unless (equalp prev (lg:ledger-chain-tip ledger)) (fail "chain mismatch: not our tip"))
                (let ((v (up:header-violation (tip rec) candidate
                                                  (lg:signed-header-applies-p ledger candidate))))
-                 (when v (fail "~a" v)))
+                 ;; ADVERSARY :cosign-blind signs a header that breaks the rules too.
+                 (when (and v (not (getf (node-adversary node) :cosign-blind))) (fail "~a" v)))
                (let ((o (op:decode-operation message)))
                  ;; Speculative apply on a fresh replica: the op must be valid on our state.
                  ;; ADVERSARY :cosign-blind — a member that signs whatever chains (red team #1).

@@ -1317,3 +1317,52 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A fault the member never disputed (2026-12-22)
+
+Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
+hidden-challenge tests beside them. The cause was the node, not the fixture: `handle_ledger_update` handed a
+cosigned update to the ledger's actor and only then read the ledger to judge it, at the next sequence alone. When
+the actor applied it first, the check found it applied and passed over it. The member never disputed a fault its
+quorum had cosigned, and that is what dereliction convicts.
+
+| Way in | Rust before | Rust now | cl (run) |
+|---|---|---|---|
+| Live, the check reads the ledger first | disputed | disputed | disputed |
+| Live, the actor applies it first | **not disputed** | disputed | the refusal is the apply: no such order |
+| Read off the relay (`deliver_update`: catch-up, a cosign request's history) | **not disputed** | disputed | disputed |
+| A catch-up (`apply_updates_to_ledger`, the re-import) | **not disputed, not even noted** | disputed | disputed (`catch-up-all` after missing it) |
+| A gap before it that closes | disputed (the update came again through `handle_ledger_update`) | disputed | disputed |
+| A header that breaks DEP-02 §Block height and hash (a height below its predecessor's) | **noted, not disputed** | disputed | disputed |
+| Noted, then a restart before the dispute | **not disputed**: the replica is past it and nothing applies it again | disputed when the node starts (`faults_not_disputed`, from `<id>.rulebreak`) | disputed: cl never applies the update, so the catch-up after the restart refuses it again and reports it |
+
+Rust now judges where the replica applies an update (`DepositsHandler::found_cosigned_fault`, called by the actor
+and by `apply_updates_to_ledger`) and the node disputes what it sends (`Node::dispute_cosigned_fault`); the check
+in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*` and `a_header_fault_is_disputed`, five of them fail without the change;
+cl's `dispute-on-fault` gate (its header case needs `:cosign-blind` to sign a header too, which it now does).
+
+Review of the first version (2026-12-22), Rust only (cl never applies a fault, so it keeps no notes):
+
+| Attack | Before | Now |
+|---|---|---|
+| One note per ledger, the lowest ever, never cleared: a wrong note at an honest sequence hid a real fault above it from the start sweep, and the member refused every cosign above it for good (`cosign.rs`, run by the reviewer) | **open** | **fixed**: every fault is noted with its update's hash, judged from the history before anything is done; a note the history does not prove is dropped and logged, the replica repaired, its other notes judged again. `a_wrong_note_below_a_real_fault_hides_nothing` |
+| A replica with holes notes faults (`apply_updates_to_ledger` noted before its damage check) | **open** | **fixed**: a damaged replica notes nothing |
+| The start's skips read the replica as it is now: colluders cosign a theft, then a rotation that leaves the member out (or confirm it, spending the vault), and a member that restarts in between never disputes | **open** | **fixed**: membership is that of the QuorumBegin the fault was signed under (`a_member_left_out_after_the_fault_still_disputes_it_at_start`); a spent vault, a lottery over or custody changed since stop only the arming and pledging, never the proof and the contagion (`stale_faults_noted_before_a_restart_are_proven_and_not_armed`) |
+| `.rulebreak` files of builds that only noted (one sequence, no hash) | | judged on the first start like any other note; the file's old form still loads (`a_flagged_rule_break_survives_a_restart`) |
+
+| A note whose update has left the replica's history was kept unjudged and still stopped cosigning above it, for good | **open** | **fixed**: looked for in the log on disk, then on the relays by sequence and hash (three tries); found, judged like any other; the relays answering without it, dropped and logged; the relays not answering, kept for the next start. `a_noted_fault_gone_from_the_history_is_judged_off_the_relays`, `a_noted_fault_nobody_holds_is_dropped` |
+
+How an update leaves the history, read: the in-memory history is capped at 50,000 updates (`history_retain`), so on
+a busy ledger every fault that old is gone from memory, though not from the log on disk; a ledger we stop holding,
+or a log rewritten (a repair from the relay), takes it from disk too; and a custody change puts the winner's
+updates at the sequences past the fork point, where the fault was, so the note's hash no longer matches what we
+hold. The operator moves the first by publishing; the dispute's winner, another member, the last, but only after a
+dispute, and cosign.rs stops refusing on a note once the ledger is forked. A stranger cannot take a noted update out
+of our history. So no one but the operator, or our own wrong note, could stop our cosigning for an honest operator
+this way, and that now has an end: the relay still holds the deposed operator's update by its hash.
+
+| A real fault made to vanish: its update off our disk, then relays (the operator's and its colluders' to run) that answer without it, and the note dropped with no dispute and no proof | **open** with the relay search alone | **closed**: the update's bytes are kept beside the note when it is found (`ledgers/<id>.faults/<seq>-<hash>`), judged from that copy first; only our own copy failing to prove a fault drops the note. `a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed` (history without it, every relay event lost, a restart: disputed) |
+
+Read, not found: a path by which a relay's answers remove an applied update from our history. Repairs from the relay
+fill holes (and a damaged replica now notes nothing); the re-import appends. The copy makes it moot. Notes of older
+builds have no copy and still rest on the relay search.
