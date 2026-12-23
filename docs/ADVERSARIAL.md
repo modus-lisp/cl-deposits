@@ -1315,3 +1315,46 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A key is its x-coordinate: what still compares 33 bytes (2026-12-23; decision 61 open)
+
+The rule, DEP-02 "Keys are compared by x": two keys with the same x-coordinate are one party, and a copy of an update with a key's parity byte flipped is that update. The relay funnels of both programs now keep one copy of each update (`one-per-update` / `one_per_update`, branch `judge-undecodable`). The keys are named from the LedgerOpen the ledger id derives from. A stranger's own LedgerOpen under the id used to name flipped forms for every key, and an honest confiscation in deposits-rust lost its excuse (reviewer's test `a_stranger_naming_the_flipped_forms_changes_no_verdict`, fails on 0838239). Which copy is kept still matters, though.
+
+**The twin test.** `drivers/recorded-verdicts.sh COPIES=twin TWIN_SEED=n` puts the operator-flipped copy in the place of about half the recorded updates. On the 13 ONLY regtest ledgers, with seeds 1 and 2, both judges excuse 0 of the 5 they excuse without it. A census found the comparisons that make the difference.
+
+**The census.** Party keys are compared or keyed by all 33 bytes at 176 places in cl and 203 in deposits-rust (about 60 and 70 of them on a judge's path). `acceptance::same_party` is called nowhere yet. The worst, in both programs:
+- One armer's two forms are two armers, with two MAX_ARMS budgets and two lottery entrants (`armers-of`, `pick-round-arms`, `manifest-arms`; `collect_armers_in`, `pick_round_arms`, `manifest_arms`).
+- One disputant's fork splits in two (`dispute-view` by-operator, `fork-key` with the parity byte, `dispute-scope`, `entries-under`; `dispute_view`, `dispute_scope_of`, `entries_of`).
+- A rotation answer's cosignatures are deduplicated by 33 bytes (`tier-cosignatures` / `tier_cosignatures`).
+- An operator listed under the other form stays a recovery voter (`%recovery-voters`, `lottery_recovery_voters`, `voters_n`).
+- A true proof naming the accused in the other form is refused: `accused-operates-p` and the entry ground compare hex exactly, as does fraud.rs `accused != hex(serialize)`.
+- About half the sites are "seat-form": an operation names a member's key (QuorumBegin, QuorumAdd, new_custodian) in the parity its owner does not use. No collapse of copies reaches those sites, and the 17 cl and about 45 Rust places where a node recognises itself as seated are among them.
+
+**Open:** convert the judge-path sites to `same-party-p` / `same_party` until the twin test is clean. Then the kept copy can be any one (least encoding) and the naming can go. After that come the seat-form sites, and a cl world with odd-y keys (every cl test so far has had only 02 keys).
+
+**Decision 61 (the user's): normalise keys to their even form when decoding?** These facts were read, not tried:
+- A header key is in no hash as bytes. But both programs sort cosignatures by the full 33-byte key before hashing (cl `sorted-cosignatures`; Rust updates.rs:170-178). A cosigner key normalised from 03 to 02 reorders them, changes `content_hash` and the operator digest, and breaks the next update's link. On the recorded data this would hit 286 regtest updates (19 ledgers) and 5,053,647 of 8,956,053 signet updates (76 of 85 ledgers). So DEP-02's "a parity copy has the same hashes" holds only where the flip does not reorder the cosignatures: always for the operator key, not for a cosigner's.
+- Operation fields are inside `content_hash`, so they can only be normalised in memory, keeping the raw bytes. Each field derives something:
+  - the ledger id is SHA256 over the 33-byte operator (genuine 03 openers: regtest 2fea4c6b8c2082dc, signet 5408419cc25fcf40 and 5effb9e8465b4e02);
+  - `proof_hash` covers the accused as hex;
+  - `deposit_id` covers descriptor text.
+  In-memory normalisation is therefore "compare normalised, keep the bytes", which is `same_party` again by another route.
+- The full point matters for:
+  - ECDSA deposit witnesses under descriptor keys (`dep17`; dep16 authorizer.rs:155-205);
+  - P2WPKH change to hash160(operator33) (lottery.lisp:440; tapscript_reserves.rs:1038; the splice-in to P2WPKH(operator));
+  - DEP-13 PTLC points and the DEP-15 key image;
+  - cl's own taproot key-path negation (node.lisp:12745).
+  There is no MuSig2. Tapscript is x-only throughout.
+- Recorded 03 keys:
+  - regtest: in the header of 12,545 updates on 25 ledgers, and in operation fields of 31,495 updates on 539 ledgers (mostly quorum_member);
+  - signet: in all 85 ledgers (7,162,815 updates with a header 03).
+  None has its 02 twin in the same ledger, so these are genuine keys, not copies.
+- **The v10 alternative:** keys as 32-byte x-only on the wire. That touches:
+  - the header (tags 0 and 22) and about 9 operation fields;
+  - about 15 off-ledger message fields;
+  - the ledger id derivation (every existing id becomes underivable);
+  - the `o` tag;
+  - DEP-02, 03, 04, 05, 06, 13, 16, 17, 18, 19 and 20;
+  - every vector with a TLV update (45 cl, 25 Rust, 38 spec).
+  It keeps 33 bytes where the full point is used: P2WPKH (or P2TR instead), DEP-16/17 descriptors and ECDSA, and DEP-13 points.
+- **Recommendation:** no normalisation at decode in v9, because it breaks hashes on most of signet. Instead, `same_party` at the comparison sites, measured by the twin test, and 32-byte x-only keys on the wire for v10.
