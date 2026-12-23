@@ -230,11 +230,14 @@ test integer (or already such a buffer, returned as is).  Tests only."
           (stranger nil))
       (defmethod bus:bus-publish :around ((bus bus:mock-bus) event)
         (let* ((u (and (eql (cl-nostr.event:event-kind event) w:+kind-update+) (ignore-errors (w:event->update event))))
-               (c (and u (funcall pick u)
-                       (let ((c (up:decode-update (up:encode-update u))))
-                         (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
-                         (ignore-errors (up:decode-update (up:encode-update c)))))))
-          (if (and c (ignore-errors (up:authentic-p c)))
-              (call-next-method bus (w:update-event (or stranger (setf stranger (w:nostr-keypair (tk 424242424242424241)))) c
-                                                    :created-at (cl-nostr.event:event-created-at event)))
-              (call-next-method)))))))
+               ;; whatever a gate publishes that will not make a copy (junk that decodes and does not encode) goes as it is
+               (c (ignore-errors
+                   (and u (funcall pick u)
+                        (let ((c (up:decode-update (up:encode-update u))))
+                          (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                          (up:decode-update (up:encode-update c)))))))
+          ;; nor does the hook signal on an authentic update whose operation no event can be made of
+          (let ((e (and c (ignore-errors (up:authentic-p c))
+                        (ignore-errors (w:update-event (or stranger (setf stranger (w:nostr-keypair (tk 424242424242424241)))) c
+                                                       :created-at (cl-nostr.event:event-created-at event))))))
+            (if e (call-next-method bus e) (call-next-method))))))))

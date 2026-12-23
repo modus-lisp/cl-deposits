@@ -13,7 +13,7 @@
   (lambda (f n e)
     (unless (and *deaf* (equalp (nd:node-pubkey n) *deaf*) (<= 9100 (cl-nostr.event:event-kind e) 9112)
                  (not (and *hears* (= (cl-nostr.event:event-kind e) w:+kind-update+)
-                           (equalp (up:update-operator-id (w:event->update e)) *hears*))))
+                           (nd::same-party-p (up:update-operator-id (w:event->update e)) *hears*))))   ; by x: on a relay of copies too (CLD_TEST_TWIN_BUS)
       (funcall f n e))))
 (defmethod bus:bus-fetch :around ((bus bus:mock-bus) filter)
   (let ((fault (and *fetch-fault* (funcall *fetch-fault* filter))))

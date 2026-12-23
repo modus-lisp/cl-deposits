@@ -125,6 +125,13 @@
                    (dolist (k (rest order)) (rp-send w m (getf forms k)))
                    (dotimes (j 2) (dolist (k order) (rp-send w m (getf forms k))))
                    (check-equal "all four, and again: nothing more" (rp-counts w m) '(1 1))
+                   ;; DEP-19 §6: the watch on co-members is what our dereliction proofs are made of, and such a proof
+                   ;; cites its original by hash, as our DisputeEnter does: whatever form is heard later, by anyone,
+                   ;; the watch keeps the proof our entry cites
+                   (check "the watch on co-members holds the proof our DisputeEnter cites"
+                          (let ((watch (gethash (w-id w) (nd::node-derelict-watch m))))
+                            (and watch (equalp (fr:proof-hash (getf watch :proof))
+                                               (op:field (op:decode-operation (up:update-message (getf watch :disclosure))) :fraud-proof-hash)))))
                    (let ((m (w-restart w m (gen-priv w 1))))
                      (dolist (k (reverse order)) (rp-send w m (getf forms k)))
                      (check-equal "nor after a restart" (rp-counts w m) '(1 1)))

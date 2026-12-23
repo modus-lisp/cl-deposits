@@ -1379,6 +1379,53 @@ The rule, DEP-02 "Keys are compared by x": two keys with the same x-coordinate a
 - **Recommendation:** no normalisation at decode in v9, because it breaks hashes on most of signet. Instead, `same_party` at the comparison sites, measured by the twin test, and 32-byte x-only keys on the wire for v10.
 
 
+## Every verifier under parity copies (condition 92; 2026-12-23, branch `judge-undecodable`)
+
+The recorded-verdicts driver judges vault spends only, so every twin and COPIES run before this day showed one verifier. `inspect/twin-verifiers.lisp` (`CLD_TEST_TWINS=1`) wraps every verifier of updates and repeats each outermost call that any gate makes with parity copies: the update lists it is **handed** (what a judge read from a relay), the updates the proof **carries** (its maker's choice), and both; by operator key, first verifying cosigner key, two seeded halves, all; and one argument, one carried update and one signer at a time, since a copy of everything trips a stricter check first and hides an excuse turned off behind it. The rule the fixes follow: the verifiers compare an update's header key by x throughout; a proof's own `accused` field is not touched. Four cells per verifier; a number is how many distinct (gate, mode) pairs differ. Only "carried, accepts -> refuses" is harmless: a maker that copies what its proof carries has refused its own proof.
+
+**The headline: on merge9, a verifier convicts an innocent party on a copy.** `verify-dispute-dereliction`, handed the accused's own updates as parity copies beside a chain that is whole (the one-signer variant), accepts a proof it refuses of the updates themselves: 3 of the pairs below. Every other difference on merge9 goes the other way (a true proof refused), which on a handed set is a third party's doing too.
+
+RUN, cl, 29 proof-judging gates. merge9 as of the morning of 2026-12-23 (75669bd; `fault-notes-keyed`, b2326d5, landed since and does not touch src/fraud.lisp, so the table was not run again on it) with the wrapper only (`kept/ju/tw-m9c.cells`), then 11d42a6 (`tw-after5.cells`):
+
+| verifier | calls | handed refuses->accepts | handed accepts->refuses | carried refuses->accepts | carried accepts->refuses | after: handed | after: carried r->a / a->r |
+|---|---|---|---|---|---|---|---|
+| verify-dispute-dereliction | 36 | **3** | 23 | 0 | 18 | 0 / 0 | 0 / 14 |
+| acted-on-p | 12 | 0 | 4 | 0 | 0 | 0 / 0 | 0 / 0 |
+| equivocation-pair-p | 89 | 0 | 14 | 0 | 0 | 0 / 0 | 0 / 0 |
+| verify-equivocation | 13 | 0 | 0 | 0 | 4 | 0 / 0 | 0 / 0 |
+| verify-censorship | 7 | 0 | 3 | 0 | 0 | 0 / 0 | 0 / 0 |
+| verify-non-conforming-update | 114 | 0 | 0 | 0 | 20 | 0 / 0 | 0 / 4 |
+| verify-non-conforming-cosignature | 12 | 0 | 0 | 0 | 4 | 0 / 0 | 0 / 3 |
+| verify-proof (every type, as a node calls it) | 2350 | 0 | 28 | 0 | 42 | 0 / 0 | 0 / 14 |
+| verify-unauthorized-vault-spend | 103 | 0 | 0 | 0 | 0 | 0 / 0 | 0 / 0 |
+| verified-ledger | 753 | 0 | 98 | 0 | 0 | 0 / 0 | 0 / 0 |
+| rotation-answer | 34 | 0 | 12 (the answering update not found) | 0 | 0 | 0 / 0 | 0 / 0 |
+| members-updates | 762 | 0 | 57 (another set of updates, or none) | 0 | 0 | 0 / 0 | 0 / 0 |
+
+What rides on each handed cell that merge9 has open, and who gains. "Whoever" below is anyone that can make the judge's relay hold the copy in place of the update (the relay's operator; a publisher onto a relay the original never reached); the copy is made from public data.
+- **verify-dispute-dereliction, refuses -> accepts (3).** A member that disputed is convicted: its entry, held as a copy, is nobody's (`acted-on-p`, the 4 beside it). The accuser, or whoever wants that member's vaults disputed, gains; the honest member loses them (the row "A member that disputed is convicted of dereliction…").
+- **verify-dispute-dereliction, accepts -> refuses (23).** A member that did sit a fraud out goes free where the judge holds the defrauded ledger's chain, or the member's own ledger, as copies ("the QuorumBegin is not the one governing…", "member-active update not signed by the accused"). The derelict member gains.
+- **equivocation-pair-p (14).** A node handed one of an operator's two conflicting updates as a copy sees no pair ("operators differ") and makes no proof. The equivocating operator gains: that node never accuses it.
+- **verify-censorship (3).** A member's proof that an operator ignored a request it was handed is refused where the member's or the operator's history is held as copies. The censoring operator gains.
+- **verify-proof (28).** All of them the depositor's proofs: an uncredited payment proved from its wallet, an UnhonouredObligation, a recorded offer. The operator is taken from the first update's header and the accused compared with it as text, so a history that begins with a copy refuses a true proof. The operator, or the winner that owes the residue, gains; the depositor loses its claim.
+- **verified-ledger (98).** A wallet or any reader handed a copy in place of an update reads no ledger ("no LedgerOpen that derives this ledger's id") or stops short of the tip. Whoever wants a ledger unreadable gains: no deposit can be opened on it and a reader keeps a stale operator.
+- **rotation-answer (12).** The QuorumBegin that answers a spend challenge is not found when it is held as a copy: an honest rotation or confiscation is not excused, and its signers stand convicted of an unauthorised vault spend. The accuser gains. (The driver's twin runs measured the same through the node's judge.)
+- **members-updates (57).** The members' updates a confiscation is rebuilt from come out short or different, so an honest confiscation does not rebuild and its signers lose their excuse; same gain.
+
+What is left after, all of it carried and accepts -> refuses, with exactly four reasons: "original_fraud_hash is not the carried proof's hash" (a dereliction proof's maker copied an update inside the proof it cites: `proof_hash` covers the carried bytes, so it now cites another proof); "MIGRATION-EVIDENCE (the QuorumBegin did not consume that notice)" (the notice's bytes are under the QuorumBegin's hash); "the accused does not operate the ledger at that sequence" and "fault follows no update of this ledger" (a fault at sequence 0, which must open the ledger as it stands). The wrapper prints these and does not fail on them.
+
+A consequence, decided by the coordinator: with the header compared with the accused by x, a proof that names the accused in its other form is no longer refused. Everything downstream of a verified proof's `accused` is therefore by x too (rows below).
+
+**What the wrapper cannot see** is a node's decisions around a verifier: whether an update reaches one at all, a read that keeps one of several copies, a store keyed by a hash or a key, and what the node does once a proof fails. For those, `CLD_TEST_TWIN_BUS=all|odd|even` makes every mock relay of every gate hold the operator-flipped copy in place of each update event, so every world any gate builds runs on a relay of copies.
+
+RUN, `CLD_TEST_TWIN_BUS` over 45 world gates on f882ef3: all 36 pass, odd 38, even 37; the same gates fail in each mode (`kept/ju/tb-*.tb`). By class:
+- **A test reads the relay's raw events, or its own machinery compares by 33 bytes or by author** (to be fixed in the tests, which then must pass): `acquire` 1, `nodes` 3 to 7, `restart` 8 to 14, `repeat-proof` 8, `relay-gaps` 3 (the node re-sends what the relay lacks under its own name: copy and original, 14 to 18 events for 13), `missed`'s helper `hand-armed`; and the harness's own relay hook, which signalled on junk two gates publish (`reader-poison`, `stranger-events`).
+- **Reads by name** (row below).
+- **A node decision by 33 bytes, or one that keeps one of several copies by a hash:** none found. RUN for `missed` (its "deaf" hook compared the raw header by `equalp`; by x, the scenarios that are not about floods pass in all three modes) and for the gates that pass untouched; READ for the failing checks of the others until those tests are fixed.
+- **A world that does not form:** none.
+
+**Reads by name, on a relay that holds only the copy of a member's own event (not parity: the relay withheld the member's own event; no change here; mitigated by `member-fill`).** A member's acts and a node's own updates are asked for under the member's own name, so that no stranger's flood can hide them. A copy is under a stranger's name. Where the relay holds only the copy, the read by name is empty and the read of everyone is what a flood can fill: RUN under `CLD_TEST_TWIN_BUS`, `nodes` "a stranger floods: c is acquitted" gives a conviction, `confiscation-vote` loses its own update below a stranger's 64 MB, and `missed`'s flood, crowd and copies gates count 1 or 2 arms of 3. None of it needs a parity copy: a relay that drops the member's event does the same with no copy at all. Who: the relay's operator, together with anyone who floods. The mitigation is another line, `member-fill` (cl a612898+, Rust 5946a04+): seated members send again, under their own names with an r-label, what a relay lacks, and every party is read by name. **To run again when `member-fill` is merged with this line:** the `CLD_TEST_TWIN_BUS=all` world, expecting the acquittal back after a filler's turn.
+
 ## A fault the member never disputed (2026-12-22)
 
 Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
