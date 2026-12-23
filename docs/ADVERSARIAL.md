@@ -1756,8 +1756,48 @@ What remains:
 - Both keep what an armer signed in memory only: after a restart a node can pass on its own reveal, and
   another's only once it has read it again. deposits-rust hands a preimage it holds without its armer's
   signature over as a `lottery_reveal` request, which is not kept by relays.
-- NOT RUN: a quorum of five or more, where those who lack a reveal reach the attestation threshold alone and a
-  subset claim can win while a node holds the omitted armer's valid reveal. With (a) the holder is not asked
-  unless the claimant needs its signature; with (b) the relay gets the reveal after the armer's or a fellow's
-  turn, which may be later than the claim.
+- deposits-rust asks a relay for a reveal by its armer's operator key and by the node's own, and its reveals
+  on this branch are still signed by the armer's transport key: so each member that holds a reveal copies it
+  once, when its turn comes (18 copies in a five-member world with no waits, RUN). Bounded (one copy a holder),
+  and gone once reveals are signed as the operator (receive-bound). Its reveal memory is let go when the node's
+  fork is neither armed nor disputed.
 
+#### Five voters: those who lack a reveal reach the threshold alone (RUN, both, 2026-12-23)
+
+Five honest armers, five recovery voters, threshold three. X's reveal is held by X and one fellow (the
+holder); three members lack it. The three are the threshold: the holder's signature is not needed, so its
+refusal stops nothing. Probes kept/watch/five-probe.lisp (96 worlds, five1.log) and deposits-rust
+`five_voters_and_a_reveal_three_of_them_lack` (ignored; five-rust2.log, 15 worlds).
+- Without the hand-over: whoever drives first wins the race. A lacker claims over four (X cut out, a valid
+  reveal in two nodes' hands) in 15 of 22 claimed worlds here with the holder there (20 of 22 with it away),
+  also where the draw over five is X's own or the holder's (6 of 13 such worlds): another member has custody
+  than the draw over all five gives. deposits-rust:
+  over four in 4 of 6, the others claimed over five by X or the holder, who drove first.
+- With the hand-over but no relay pass before the deadline: here still over four in 3 of 12 claimed worlds (the
+  claimant has its three signatures in the same pass in which the holder hands the reveal over; 2 of 9 with
+  the holder away, where X hands it over); deposits-rust over five in 3 of 3.
+- With the hand-over and the relays looked at before the deadline, as a running node does in every relay-gap
+  pass: every claim opens five, here 12 of 12 with the holder there and 9 of 9 claimed with the holder gone (X
+  sends its own again), deposits-rust 6 of 6. The worlds not claimed with the holder gone are those whose draw
+  over five is the holder's: the winner is away, which is an unclaimed round and no matter of reveals.
+What remains: a reveal that reaches no relay before the reveal deadline (72 blocks) although a node holds it:
+the relays refuse or lose it throughout, or the nodes that hold it are away. Then a subset claim over the
+others can win. That is "an armer that reveals to nobody but itself until after the deadline has not
+revealed", stretched to "nor to anybody who passes it on in time". Not closed, and not closable by the
+holders alone: a subset claim needs no signature of theirs.
+
+#### The re-arm round's fee (condition 129)
+
+Both programs: the re-arm spend pays its fee out of the lottery output and must leave 330 sats (`rearm-spend`;
+deposits-rust `rearm_spend`: "lottery_sats < fee + 330" is refused, READ); the feerate is the QuorumBegin's
+reference feerate, else 2 sat/vB: 376 sats a round. A respectful confiscation's lottery output is
+max(obligations, 330). So a ledger owing under 706 sats cannot be re-armed once, and n rounds need 330 + 376 n.
+Nothing guarantees more. Recorded lottery claims (kept/watch/lottery-values.py over the comparison driver's
+recorded chains; outputs never claimed are not counted): regtest 382 claims, 75 of exactly 330 sats and 77 at
+or under 706, median 49,998,818 (punitive); signet 37 claims, smallest 20,000.
+RUN here with a ledger owing 5,000 sats (kept/watch/split-rearm.lisp, hand-over off to make the stall): round 1
+unclaimed, "spent into round 2's lottery (tier 0)", 4,624 sats in round 2's output. Round 2's claim was not
+reached in that rig (its chain has no block heights of its own, and round 2's windows go by them: the other
+two say "no pending lottery on chain", and 360 blocks on the 4,624 sats were unspent with all three still
+armed: rig or defect is NOT established); the repository's re-arm gates cover round 2. deposits-rust's world owes
+8,000 sats and its re-arm round spends the output (3 runs of 4, earlier).
