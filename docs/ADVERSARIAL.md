@@ -1314,6 +1314,16 @@ chain differently, and a date chosen by its author could hide an update from som
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
 
+## A publisher withdraws what is on a ledger's record (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| Beacon, under the devnet relay, honours NIP-09 deletions by an event's author and NIP-40 `expiration`. An operator deletes one of its own updates after its members cosigned it; a member deletes its own DisputeEnter (or arm) after others relied on it. **Run** against the relay as it runs on merge9 (`RELAY_WITHDRAWAL_RULE=0`): the relay then holds updates 0 1 2 4 5 of 0..6, and a judge with no replica reads 3 of the 6 updates of the operator's chain. | **fixed** in the devnet relay (not deployed: the next relay restart) | `devnet/beacon-relay.lisp` *permanent-kinds*: 9100 (updates, a DisputeEnter and an arm among them), 9101 (fraud proof), 9106 (lottery reveal), 9107 (rotation rung), 9111 (spend challenge), 9112 (its answer). None is taken with an expiration tag, and no kind 5 is taken that names one held. Not 9115 (a responder delegation must expire, and is never published), 20101/20102 (ephemeral), 39100/39102 (adverts, the author's to replace). Gate `relay-withdrawal`: whole, both deletions refused and logged; 5 of 6 checks fail without the rule. |
+
+Only read, not run:
+- Members hold replicas and are not hurt by this.
+- Beacon also blocks a deleted event id from its author for good, so the operator's own re-send of the same event is refused.
+- On merge9 a member puts back nothing of another's ledger. The member fill (`member-fill`, not landed) puts it back after 30 minutes as a member's event.
 ## Copies of an update, and the relay that keeps the first (2026-12-23)
 
 | What goes wrong | Now | How it is held |

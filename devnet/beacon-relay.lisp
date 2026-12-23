@@ -114,8 +114,8 @@
 ;;; only where the relay lacks the update, so it is the first there; the re-sends kept are for those who read a
 ;;; member's re-sends by its key.
 ;;;
-;;; With copies refused, the first is the only one: it is never withdrawn on its publisher's say (WITHDRAWAL-POLICY:
-;;; no expiring update, no deletion of one), and beacon evicts nothing but ephemeral events.
+;;; With copies refused, the first is the only one: it is never withdrawn on its publisher's say (WITHDRAWAL-POLICY,
+;;; below: no expiring update, no deletion of one), and beacon evicts nothing but ephemeral events.
 ;;;
 ;;; What is remembered: of each update seen lately, the publishers kept (*COPIES*, at most RELAY_COPIES_KEPT updates,
 ;;; 200,000); one that fell out is looked up in the store again, by its d and n tags, when a copy comes.
@@ -194,26 +194,6 @@
                       (t (incf *copies-refused*)
                          (list :drop (format nil "a copy of update ~a/~a, which this relay holds~a" d n
                                              (if resent (format nil " and ~a re-sends of" *copies-resent*) "")))))))))))))
-
-(defun held-update-p (id)
-  "Whether the store holds a kind 9100 event of event ID (32 bytes)."
-  (when *relay*
-    (let* ((idx (beacon::store-index (beacon::relay-store *relay*))) (s (beacon::index-find-id idx id)))
-      (and s (not (beacon::serial-deleted-p (beacon::index-columns idx) s))
-           (= (beacon::col-kind (beacon::index-columns idx) s) 9100)))))
-
-(defun withdrawal-policy (e)
-  "A kept update is never withdrawn on its publisher's say: its content is someone else's signed update, and with
-   the copies refused, whoever published first could otherwise take the update off the relay.  So no kind 9100
-   event that expires (NIP-40), and no deletion (NIP-09) that names a kind 9100 event held here."
-  (case (beacon:event-kind e)
-    (9100 (when (tag-values e "expiration") '(:drop "an update does not expire")))
-    (5 (when (some (lambda (v) (let ((id (ignore-errors (beacon:hex-decode v 32)))) (and id (held-update-p id))))
-                   (tag-values e "e"))
-         '(:drop "an update is not withdrawn: it is its signer's, not its publisher's")))))
-
-(defun event-policy (e)
-  (or (fault-policy e) (ignore-errors (withdrawal-policy e)) (ignore-errors (copy-policy e))))
 
 ;;; ---- REQ refusal -------------------------------------------------------------------
 
@@ -309,6 +289,49 @@
             n bad dir (beacon:store-event-count store))
     (beacon::store-fsync store)
     (beacon:close-store store)))
+
+;;; ---- what is never withdrawn --------------------------------------------------------
+;;;
+;;; Beacon honours NIP-09 deletions by an event's author and NIP-40 expiration.  An operator could take back an
+;;; update after its members cosigned it, a member its own DisputeEnter or arm after others relied on it, a
+;;; challenger its challenge: each is on the ledger's record, not its publisher's to withdraw, and a reader with no
+;;; replica (a judge) would read a hole.  So these kinds are permanent here: none is taken with an expiration tag,
+;;; and no deletion is taken that names one held here.  (Beacon evicts nothing else: ephemeral kinds only.)
+
+(defparameter *permanent-kinds*
+  '(9100     ; a ledger update: every operation, a DisputeEnter and an arm among them (DEP-02, DEP-03)
+    9101     ; a fraud proof (DEP-05)
+    9106     ; a lottery reveal (DEP-07): the draw is checked from it
+    9107     ; a rung of a rotation (DEP-03 Rotation ordering)
+    9111     ; a spend challenge (DEP-06)
+    9112)    ; its answer (DEP-06)
+  "Kinds whose events this relay keeps whatever their publisher says.  Not 9115 (a responder delegation: it must
+   expire, and is never published), not 20101/20102 (ephemeral), not 39100/39102 (adverts, the author's to replace).")
+
+
+(defun held-permanent-p (id)
+  "Whether the store holds an event of a permanent kind with event id ID (32 bytes)."
+  (when *relay*
+    (let* ((idx (beacon::store-index (beacon::relay-store *relay*))) (cols (beacon::index-columns idx))
+           (s (beacon::index-find-id idx id)))
+      (and s (not (beacon::serial-deleted-p cols s)) (member (beacon::col-kind cols s) *permanent-kinds*)))))
+
+(defparameter *withdrawal-rule* (not (equal (env "RELAY_WITHDRAWAL_RULE" "1") "0")) "RELAY_WITHDRAWAL_RULE=0: off, to compare.")
+
+(defun withdrawal-policy (e)
+  "(:drop why) for an event that would withdraw a permanent one: one of a permanent kind that expires, or a
+   deletion that names one held here."
+  (let ((kind (beacon:event-kind e)))
+    (cond ((not *withdrawal-rule*) nil)
+          ((member kind *permanent-kinds*)
+           (when (tag-values e "expiration") (list :drop (format nil "a kind ~a event does not expire here" kind))))
+          ((= kind 5)
+           (when (some (lambda (v) (let ((id (ignore-errors (beacon:hex-decode v 32)))) (and id (held-permanent-p id))))
+                       (tag-values e "e"))
+             '(:drop "not withdrawn: it is on a ledger's record, not its publisher's to take back"))))))
+
+(defun event-policy (e)
+  (or (fault-policy e) (ignore-errors (withdrawal-policy e)) (ignore-errors (copy-policy e))))
 
 ;;; ---- main ---------------------------------------------------------------------------
 
