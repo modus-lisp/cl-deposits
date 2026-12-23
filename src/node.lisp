@@ -189,6 +189,7 @@
   (adversary '())                              ; red team (docs/REDTEAM.md): plist of misbehaviours this node performs on purpose
   (hooks '())                                  ; (lambda (rec update op)) called after every accepted/committed update
   (invoices (make-hash-table :test #'equalp :synchronized t))  ; payment hash -> plist (:rec :deposit-id :amount :bolt11)
+  (receive-nonces nil)                         ; (ledger-hex deposit-hex nonce) -> expiry: RECEIVE-NONCES, read from disk on first use
   ;; Payment ids a pay_invoice handler is polling right now; SETTLE-PENDING-PAYMENTS
   ;; leaves those to the handler so a lock is never settled twice.
   (ln-polling (make-hash-table :test #'equalp :synchronized t))
@@ -5185,8 +5186,10 @@
                 (src (lg:find-deposit (record-ledger rec) (op:field o :source-deposit-id))))
            (unless (eq (op:operation-type o) :transfer-lock) (fail "not a TransferLock"))
            (unless (authorized-p node rec o src (op:field o :witness)) (fail "witness does not authorize this operation"))
-           (check-receive node rec (op:field o :destination-deposit-id) params :transfer-id (op:field o :transfer-id))
-           (unless (check-nonce node rec o) (append-operation node rec o))
+           ;; a lock we hold already is that lock sent again: its witness was taken with it
+           (unless (check-nonce node rec o)
+             (check-receive node rec (op:field o :destination-deposit-id) params (list :transfer (op:field o :transfer-id)))
+             (append-operation node rec o))
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((member action '("exit_request" "exit_cancel") :test #'string=)
          ;; DEP-20 §3: a depositor-signed ExitRequest / ExitCancel, appended as signed.
@@ -5213,11 +5216,11 @@
            (append-operation node rec o)
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
-         (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required"))))
-           (check-receive node rec (op:deposit-id descriptor) params)
-           (respond node event t :result (make-offer node rec descriptor
-                                                     (or (w:jget params "max_sats") (fail "max_sats required"))
-                                                     (or (w:jget params "min_sats") 1) (or (w:jget params "blocks_valid") 144)
+         (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required")))
+               (max-sats (or (w:jget params "max_sats") (fail "max_sats required")))
+               (min-sats (or (w:jget params "min_sats") 1)) (blocks-valid (or (w:jget params "blocks_valid") 144)))
+           (check-receive node rec (op:deposit-id descriptor) params (list :offer max-sats min-sats blocks-valid descriptor))
+           (respond node event t :result (make-offer node rec descriptor max-sats min-sats blocks-valid
                                                      :by-owner (requester-owns-p event descriptor)))))
         ((string= action "complete_offer")
          (let* ((tx (w:jget params "txid"))
@@ -5519,18 +5522,68 @@
 (defun tip-content-hash (rec)
   (if (tip rec) (up:content-hash (tip rec)) (make-array 32 :element-type '(unsigned-byte 8))))
 
-(defun check-receive (node rec deposit-id params &key transfer-id)
+(defun check-receive (node rec deposit-id params request)
   "DEP-08 §Receive authorization: a deposit that asked for it takes no offer, invoice or incoming transfer
-   without a receive_witness of its descriptor (CF:RECEIVE-REFUSAL), judged at our tip."
-  (let ((d (ignore-errors (lg:find-deposit (record-ledger rec) deposit-id))))
+   without a receive_witness of its descriptor for this ledger, this network and REQUEST (CF:RECEIVE-ARGS),
+   judged at our tip, its expiry within the quorum's window, and its nonce not spent: one witness, one
+   request.  The nonce is spent here, on disk, before the request is acted on."
+  (let* ((ledger (record-ledger rec)) (d (ignore-errors (lg:find-deposit ledger deposit-id))))
     (when (and d (lg::deposit-receive-requires-sig d))
-      (let ((why (cf:receive-refusal d (w:jget params "receive_witness") (height node) :transfer-id transfer-id)))
-        (when why (fail "~a" why))))))
+      (let* ((witness (w:jget params "receive_witness"))
+             (why (cf:receive-refusal d witness (height node) :ledger-id (hex->bytes (record-id-hex rec)) :network (node-network node)
+                                      :request request
+                                      :window (or (lg:ledger-max-op-expiry-blocks ledger) cf:+default-max-op-expiry-blocks+))))
+        (when why (fail "~a" why))
+        (spend-receive-nonce node (record-id-hex rec) (bytes->hex deposit-id) (w:jget witness "nonce") (w:jget witness "expiry"))))))
 
-(defun receive-witness (deposit-id priv &key transfer-id (nonce 1) (expiry #xffffffff))
-  "What a wallet sends as receive_witness: PRIV's signature of the receive of DEPOSIT-ID (DEP-08)."
-  (let ((pre (d17:operation-preimage (d17::pad-deposit-id deposit-id) "receive"
-                                     (and transfer-id `(("transfer_id" . (:bytes ,transfer-id)))) nonce expiry)))
+(defun receive-nonces-file (node)
+  (and (node-data-dir node) (merge-pathnames "receive-nonces.sexp" (node-data-dir node))))
+
+(defvar *receive-nonce-lock* (sb-thread:make-mutex :name "receive nonces"))
+
+(defun receive-nonces (node)
+  "The receive_witness nonces NODE has spent and whose witnesses have not expired: (ledger-hex deposit-hex
+   nonce) -> expiry.  Read from disk on first use; a file that does not read is an error, not a fresh
+   start, which would take every witness again."
+  (or (node-receive-nonces node)
+      (setf (node-receive-nonces node)
+            (let ((h (make-hash-table :test #'equal)) (f (receive-nonces-file node)))
+              (when (and f (probe-file f))
+                (dolist (e (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in)))))
+                  (destructuring-bind (ledger deposit nonce expiry) e
+                    (setf (gethash (list ledger deposit nonce) h) expiry))))
+              h))))
+
+(defun spend-receive-nonce (node ledger-hex deposit-hex nonce expiry)
+  "Spend NONCE of a receive_witness to the deposit DEPOSIT-HEX on LEDGER-HEX, kept until EXPIRY: fail when
+   it was spent already.  Synced to disk before we return, so a restart refuses it too; when the write
+   fails it is not spent, and neither is the request made."
+  (sb-thread:with-recursive-lock (*receive-nonce-lock*)
+    (let ((h (receive-nonces node)) (key (list ledger-hex deposit-hex nonce)) (tip (height node)))
+      (when (gethash key h) (fail "the receive_witness nonce ~a was used already" nonce))
+      ;; one whose witness has expired cannot come back: CF:RECEIVE-REFUSAL refuses it first
+      (loop for k in (loop for k being the hash-keys of h using (hash-value e) when (< e tip) collect k)
+            do (remhash k h))
+      (setf (gethash key h) expiry)
+      (let ((f (receive-nonces-file node)))
+        (when f
+          (handler-bind ((error (lambda (c) (declare (ignore c)) (remhash key h))))
+            (ensure-directories-exist f)
+            (let ((tmp (make-pathname :type "tmp" :defaults f)))
+              (with-open-file (out tmp :direction :output :if-exists :supersede)
+                (with-standard-io-syntax
+                  (prin1 (loop for (l dep n) being the hash-keys of h using (hash-value e) collect (list l dep n e)) out))
+                (fsync-stream out))
+              (uiop:rename-file-overwriting-target tmp f)
+              (fsync-dir (node-data-dir node)))))))))
+
+(defun receive-witness (deposit-id priv &key ledger-id network request expiry (nonce (be->int (subseq (random-aux) 0 8))))
+  "What a wallet sends as receive_witness: PRIV's signature of the receive by DEPOSIT-ID of REQUEST on the
+   ledger LEDGER-ID (bytes or hex) of NETWORK (DEP-08), good until EXPIRY, which has no default: a wallet
+   signs its tip + 144 (CF:OP-EXPIRY-FOR).  NONCE: fresh by default; an operator takes it once."
+  (check-type expiry (integer 0 #xffffffff))
+  (let* ((ledger-id (if (stringp ledger-id) (hex->bytes ledger-id) ledger-id))
+         (pre (cf:receive-preimage deposit-id ledger-id network request nonce expiry)))
     (w:json-object "nonce" nonce "expiry" expiry
                    "signatures" (w:json-object (bytes->hex (up:compressed-pubkey priv)) (bytes->hex (first (d17::%sign-preimage priv pre)))))))
 
@@ -5548,7 +5601,7 @@
          (ledger (record-ledger rec))
          (by-owner (requester-owns-p event (lg:deposit-descriptor (lg:find-deposit ledger deposit-id)))))
     (unless (and (integerp amount) (plusp amount)) (fail "amount_msats must be a positive number"))
-    (check-receive node rec deposit-id params)
+    (check-receive node rec deposit-id params (list :invoice amount))
     (check-promise-room node rec deposit-id amount "invoice" :owner by-owner)
     (multiple-value-bind (bolt11 hash) (ln:ln-make-invoice (node-ln node) amount (w:jget params "description"))
       (setf (gethash hash (node-invoices node))
@@ -7278,7 +7331,7 @@
             (values (or (cs-ledger (first (last chain))) (lg:replay us)) us)
             (values nil nil "its LedgerOpen does not apply"))))))
 
-(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
+(defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (network "signet") (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
   (ledgers (make-hash-table :test #'equal))
   ;; chain hashes of updates whose signatures this wallet has checked
@@ -7286,9 +7339,11 @@
   ;; ledger id -> (newest-created-at . updates): what it has read under the ledger's tag
   (read (make-hash-table :test #'equal)))
 
-(defun make-wallet (&key priv bus)
+(defun make-wallet (&key priv bus (network "signet"))
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this wallet owns
-         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus) priv)))
+         (wal (gossamer:own (%make-wallet :priv priv :pubkey (up:compressed-pubkey priv) :keypair (w:nostr-keypair priv) :bus bus
+                                          :network network)
+                            priv)))
     (bus:bus-subscribe bus (flt:make-filter :kinds (list w:+kind-response+))
                        (lambda (event)
                          (let ((wt (gethash (w:event-request-id event) (wallet-pending wal))))
@@ -7496,7 +7551,8 @@
                   :nonce (incf (wallet-nonce wal)) :expiry (+ height 144) :witness '())))
     (setf (getf o :witness) (d17:sign-operation o (wallet-priv wal)))
     (wallet-send-lock wal ledger-id-hex o
-                      :receive-witness (and receive-key (receive-witness to receive-key :transfer-id transfer-id :expiry (+ height 144))))
+                      :receive-witness (and receive-key (receive-witness to receive-key :ledger-id ledger-id-hex :network (wallet-network wal)
+                                                                         :request (list :transfer transfer-id) :expiry (+ height 144))))
     (values transfer-id preimage)))
 
 (defun address->spk (address)

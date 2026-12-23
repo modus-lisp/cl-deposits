@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
@@ -303,11 +303,34 @@
   "TEXT as N bytes of hex, either case, or NIL."
   (and (stringp text) (= (length text) (* 2 n)) (every (function d16::hex-char-p) text) (hex->bytes text)))
 
-(defun receive-refusal (d witness height &key transfer-id)
+(defun receive-args (ledger-id network request)
+  "The arguments of the DEP-17 operation `receive` (DEP-08 §Receive Authorization): the ledger's id, the
+   network, the kind of request and what it asks.  REQUEST is (:invoice amount-msats), (:offer max-sats
+   min-sats blocks-valid descriptor) or (:transfer transfer-id).  One witness, one request."
+  (check-type ledger-id (vector (unsigned-byte 8) 32))
+  (check-type network string)
+  (append `(("ledger_id" . (:bytes ,ledger-id)) ("network" . (:symbol ,network)))
+          (ecase (first request)
+            (:invoice (destructuring-bind (amount) (rest request)
+                        `(("amount_msats" . (:int ,amount)) ("kind" . (:symbol "invoice")))))
+            (:offer (destructuring-bind (max-sats min-sats blocks-valid descriptor) (rest request)
+                      `(("blocks_valid" . (:int ,blocks-valid)) ("descriptor" . (:bytes ,(ascii->bytes descriptor)))
+                        ("kind" . (:symbol "offer")) ("max_sats" . (:int ,max-sats)) ("min_sats" . (:int ,min-sats)))))
+            (:transfer (destructuring-bind (transfer-id) (rest request)
+                         `(("kind" . (:symbol "transfer")) ("transfer_id" . (:bytes ,transfer-id))))))))
+
+(defun receive-preimage (deposit-id ledger-id network request nonce expiry)
+  "The DEP-17 preimage a receive_witness signs: see RECEIVE-ARGS."
+  (d17:operation-preimage (d17::pad-deposit-id deposit-id) "receive" (receive-args ledger-id network request) nonce expiry))
+
+(defun receive-refusal (d witness height &key ledger-id network request (window +default-max-op-expiry-blocks+))
   "NIL when WITNESS, the parsed receive_witness {nonce, expiry, signatures: {key hex: signature hex}}, lets
-   deposit D receive at HEIGHT (an offer or invoice; with TRANSFER-ID, that incoming transfer), else why not.
-   It signs the DEP-17 operation `receive` of D's id, zero-padded, with the argument transfer_id when there is
-   one, and its nonce and expiry; it is judged under D's descriptor, which reads D as it stands at HEIGHT."
+   deposit D on the ledger LEDGER-ID of NETWORK receive REQUEST (see RECEIVE-ARGS) at HEIGHT, else why not.
+   It signs the DEP-17 operation `receive` of D's id, zero-padded, with RECEIVE-ARGS, its nonce and its
+   expiry; it is judged under D's descriptor, which reads D as it stands at HEIGHT.  An expiry past
+   HEIGHT + WINDOW (the quorum's max_op_expiry_blocks) is refused: the operator keeps a spent nonce until
+   its expiry, and none for ever.  Whether the nonce was spent already is the operator's to say
+   (ND::SPEND-RECEIVE-NONCE)."
   (let ((nonce (and (hash-table-p witness) (gethash "nonce" witness)))
         (expiry (and (hash-table-p witness) (gethash "expiry" witness)))
         (sigs (and (hash-table-p witness) (gethash "signatures" witness))))
@@ -316,6 +339,8 @@
                      (hash-table-p sigs) (loop for v being the hash-values of sigs always (stringp v))))
            "the receive_witness has not the shape {nonce, expiry, signatures}")
           ((< expiry height) (format nil "the receive_witness expired (expiry ~a < tip ~a)" expiry height))
+          ((> expiry (+ height window))
+           (format nil "the receive_witness expiry ~a is past tip ~a + max_op_expiry_blocks ~a" expiry height window))
           (t
            ;; Keyed by key; of two texts for one key (in two cases) the later in byte order stands, as in the
            ;; reference's map.
@@ -329,7 +354,7 @@
                  (handler-case
                      (d16:evaluate (d16:parse-descriptor (lg:deposit-descriptor d))
                                    (d16:make-operation :deposit-id (d17::pad-deposit-id (lg:deposit-id d)) :op-type "receive"
-                                                       :args (and transfer-id `(("transfer_id" . (:bytes ,transfer-id))))
+                                                       :args (receive-args ledger-id network request)
                                                        :nonce nonce :expiry expiry)
                                    (snapshot d height) (d16:make-witness :signatures keyed))
                    (d16:eval-error () nil)
