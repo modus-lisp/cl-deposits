@@ -1333,3 +1333,20 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A relay that keeps an update from everyone who holds no replica (2026-12-23)
+
+Signet's ledger D lost updates 794553 and 794558 (2026-12-12 05:55 and 06:01 UTC). The operator, ref3, logged
+both as committed and published, and logged no failure to publish. All four members hold both. The relay's store
+never had them. That left every reader without a replica stopped at 794553, and every judge with no verdict on D,
+for good (DEP-06).
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A relay refuses or drops an update. The operator is gone, or leaves the hole on purpose, or the relay drops it after its `OK`. Only the operator filled holes (relay-gaps.lisp, heal.rs). | **fixed** in both | `member-fill`: a seated member runs the operator's own pass and sends what is still missing after 1,800 s, plus 600 s for each member seated before it (by x-only key). One copy for n members, labelled re-sent. Gate case "gaps: the members fill what a relay lost of a ledger whose operator is gone"; Rust `the_members_fill_what_a_relay_lost_of_a_ledger_whose_operator_is_gone`. Both fail without the change. DEP-04. |
+| Copies of others' updates went out with the plain `t` when the relay repair sent them, and under the operator key when no signer is wired. They crowded a member's own acts out of a judge's read by author. | **fixed** in both | The label follows the signer, by x-only key, on every path (ruling A): `w:resent-under`, `resent_under`. Vector `resent_update_tags.json` `paths`. DEP-03. |
+| Why D lost the two updates. No fault rule written then matched ref3's kind 9100: netchaos had cut off cld5 and delayed ref6, and the hostile rule was a dup. The relay kept only counters ("rejected" 359–2,136). The sender logged no result. | **open**, not explained | The devnet relay now logs each refusal with the event id and the reason, bounded to 120 lines a minute, with the rest counted (`relay-logs-refusals`, gate `relay-refusals`). Fixed for the next rehearsal only. |
+
+Only read: a hostile relay that drops a member's fill too can keep the hole open. Each member sends again at
+growing waits (10 minutes, doubling to 6 hours), so it costs that relay nothing more to keep dropping. A judge that
+reads two relays gets past it if either is honest. Nothing here helps a judge that reads only the hostile one.
