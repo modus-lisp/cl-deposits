@@ -220,4 +220,175 @@
                                  :member-ledger-id "ledger" :role 1 :succession-max 5000000000))))
         (check "a QuorumAddMember carries a role and a limit" (and d (= (op:field d :role) 1) (= (op:field d :succession-max) 5000000000)))))))
 
+(defun ovl-apply (ledger o &key (height 0) by (seq 0))
+  "Fold O into LEDGER as an update at HEIGHT by BY would, and return LEDGER; the error's kind if refused."
+  (let ((lg::*block-height* height) (lg::*update-operator* by) (lg:*update-seq* seq) (lg::*check-balance-commitments* nil))
+    (handler-case (progn (lg:apply-operation ledger o)
+                         (setf (lg:ledger-last-height ledger) (max (lg:ledger-last-height ledger) height))
+                         ledger)
+      (lg:ledger-error (e) (lg::ledger-error-kind e)))))
+
+(with-gate ("onevault: the ledger")
+  (let* ((pubs (mapcar #'up:compressed-pubkey (ov-keys 12)))
+         (operator (first pubs)) (m (subseq pubs 1 4)) (s (subseq pubs 4 6)) (extra (subseq pubs 6))
+         (h (u:sha256 (hx "aa"))) (dep (u:int->be 7 16))
+         (l (lg:make-ledger)))
+    (flet ((add (ledger key role height &optional (by operator))
+             (ovl-apply ledger (list :type :quorum-add-member :quorum-member key :quorum-member-signature (u:cat h h)
+                                     :member-ledger-id "x" :role role :succession-max 100000000
+                                     :member-response (tlv:encode (list (cons 7 (apply #'u:cat (mapcar (lambda (n) (u:cat (u:octets (length n)) (u:ascii->bytes n)))
+                                                                                                         '("one-vault-v10" "yield-evidence-v9")))))))
+                        :height height :by by))
+           (begin (ledger members standbys height &key (by operator) (ruleset "one-vault-v10") (amount 80000000) (collateral 20000000) cutoff)
+             (ovl-apply ledger (append (list :type :quorum-begin :reserves-id "v" :spending-txid h :new-outpoint-txid h :new-outpoint-vout 0
+                                             :amount amount :quorum-expiry 5000 :ledger-hash h :quorum-members members
+                                             :collateral-amount collateral :protocol-version ruleset :quorum-standbys standbys)
+                                       (when cutoff (list :exit-cutoff-height cutoff)))
+                        :height height :by by))
+           (removal (ledger by height &key removed reason vacate-height proofs members standbys amount (collateral 0) uncredited)
+             (ovl-apply ledger (append (list :type :quorum-removal :reserves-id "v2" :spending-txid h :new-outpoint-txid h :new-outpoint-vout 0
+                                             :amount amount :ledger-hash h :quorum-members members :collateral-amount collateral)
+                                       (when removed (list :removed-keys removed)) (when proofs (list :removal-proofs proofs))
+                                       (when reason (list :vacate-reason reason)) (when vacate-height (list :vacate-height vacate-height))
+                                       (when uncredited (list :uncredited uncredited)) (when standbys (list :quorum-standbys standbys)))
+                        :height height :by by :seq 9))
+           (due (ledger case &key uncredited (recipients 5))
+             (let ((p (ov:ledger-removal-plan ledger case uncredited recipients 0)))
+               (values (ov:plan-reserves-msats p) (ov:plan-collateral-msats p) p))))
+      (ovl-apply l (list :type :ledger-open :operator-id operator :reserves-id "g" :genesis-block 0 :reserves-amount 0 :collateral-amount 0) :by operator)
+      (dolist (k m) (add l k 0 100)) (dolist (k s) (add l k 1 100))
+      (check-equal "a first QuorumBegin under one-vault-v10 needs 3 of the 5 keys it seats"
+                   (lg:cosign-requirement l (list :type :quorum-begin :protocol-version "one-vault-v10" :quorum-members m :quorum-standbys s) 110) 3)
+      (check-equal "four members and one standby is not a shape" (begin (lg:copy-ledger l) (append m (list (first s))) (rest s) 110) :quorum-size-invalid)
+      (check-equal "a key seated in a role it was not staged in is refused"
+                   (begin (lg:copy-ledger l) (list (first m) (second m) (first s)) (list (third m) (second s)) 110) :quorum-not-staged)
+      (check-equal "the operator's own key is not among its vault's"
+                   (let ((c (lg:copy-ledger l))) (add c operator 0 100) (begin c (list operator (first m) (second m)) s 110))
+                   :operator-holds-vault-key)
+      (check "the first QuorumBegin seats members and standbys" (lg::ledger-p (begin l m s 110)))
+      (check "the ledger is one-vault now" (lg:one-vault-p l))
+      (check-equal "members and standbys, in the record's order"
+                   (list (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l)) (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys l)))
+                   (list m s))
+      (ovl-apply l (list :type :deposit-open :deposit-id dep :descriptor "pk(x)") :height 120 :by operator)
+      (ovl-apply l (list :type :onchain-credit :txid h :vout 0 :deposit-id dep :amount 50000000 :funding-address "x") :height 120 :by operator)
+      (check-equal "the deposit is credited" (lg:total-obligations l) 50000000)
+      ;; who signs what
+      (check-equal "an ordinary update: 2 of the 3 members"
+                   (multiple-value-list (let ((r (multiple-value-list (lg:cosign-requirement l (list :type :deposit-open) 130)))) (values (first r) (length (second r)))))
+                   '(2 3))
+      (check-equal "a removal: 3 of the 5 vault keys"
+                   (multiple-value-list (let ((r (multiple-value-list (lg:cosign-requirement l (list :type :quorum-removal) 130)))) (values (first r) (length (second r)))))
+                   '(3 5))
+      (check-equal "a rotation that keeps the keys: 3" (lg:cosign-requirement l (list :type :quorum-begin :quorum-members m :quorum-standbys s) 130) 3)
+      (check-equal "a rotation that seats a new key: 4"
+                   (lg:cosign-requirement l (list :type :quorum-begin :quorum-members m :quorum-standbys (list (first s) (first extra))) 130) 4)
+      (check-equal "past expiry a record needs the same" (lg:cosign-requirement l (list :type :quorum-removal) 9000) 3)
+      (check-equal "past expiry an ordinary update is not cosigned"
+                   (fifth (multiple-value-list (lg:cosign-requirement l (list :type :deposit-open) 9000))) nil)
+      ;; what a one-vault ledger does not take
+      (check-equal "no arms" (ovl-apply (lg:copy-ledger l) (list :type :dispute-armed :armed-block 1 :commitment-hash (subseq h 0 20) :target-reserves "v") :height 130 :by operator)
+                   :not-in-one-vault)
+      (check-equal "no way back to the timelocked family"
+                   (let ((c (lg:copy-ledger l))) (dolist (k m) (add c k 0 130)) (begin c m nil 300 :ruleset "yield-evidence-v9")) :ruleset-family-mismatch)
+      (check-equal "a removal exists only under one-vault"
+                   (let ((c (lg:make-ledger)))
+                     (ovl-apply c (list :type :ledger-open :operator-id operator :reserves-id "g" :genesis-block 0 :reserves-amount 0 :collateral-amount 0) :by operator)
+                     (removal c (first m) 10 :reason 2 :vacate-height 0 :members m :amount 0))
+                   :one-vault-only)
+      ;; notice for new keys
+      (let ((c (lg:copy-ledger l)) (new-s (list (first s) (first extra))))
+        (dolist (k m) (add c k 0 400)) (add c (first s) 1 400) (add c (first extra) 1 400)
+        (check-equal "a new key staged 100 blocks before the cutoff is refused" (begin (lg:copy-ledger c) m new-s 600 :cutoff 500) :key-notice)
+        (check "one staged 144 blocks before it is seated" (lg::ledger-p (begin (lg:copy-ledger c) m new-s 600 :cutoff 544)))
+        (check-equal "the default cutoff counts the same way" (begin (lg:copy-ledger c) m new-s 687) :key-notice)
+        (check "and passes a block later" (lg::ledger-p (begin (lg:copy-ledger c) m new-s 688))))
+      (let ((c (lg:copy-ledger l)))
+        (dolist (k m) (add c k 0 400)) (dolist (k s) (add c k 1 400))
+        (check "the same keys need no notice" (lg::ledger-p (begin c m s 410))))
+      ;; removal: who, which keys, why
+      (multiple-value-bind (res col) (due l :absent)
+        (check-equal "absent: the vault keeps what is owed" (list res col) '(50000000 0))
+        (flet ((absent (&rest args) (apply #'removal (lg:copy-ledger l) (first m) 264 (append args (list :reason 2 :vacate-height 120 :members m :standbys s :amount res)))))
+          (check-equal "inactive: a block early is refused" (removal (lg:copy-ledger l) (first m) 263 :reason 2 :vacate-height 120 :members m :standbys s :amount res)
+                       :not-inactive)
+          (check-equal "inactive: the height named must be the last update's" (absent :vacate-height 119) :not-inactive)
+          (check-equal "a key outside the vault cannot record it" (removal (lg:copy-ledger l) (first extra) 264 :reason 2 :vacate-height 120 :members m :standbys s :amount res)
+                       :removal-recorder)
+          (check-equal "nor the operator" (removal (lg:copy-ledger l) operator 264 :reason 2 :vacate-height 120 :members m :standbys s :amount res) :removal-recorder)
+          (check-equal "absence removes no key" (absent :removed (list (second m)) :members (list (first m) (first s) (third m)) :standbys (rest s)) :removal-proofs)
+          (check-equal "the amounts are the ones due" (absent :amount (1+ res)) :removal-amounts)
+          (check-equal "absence credits nothing" (absent :uncredited (u:cat dep (u:int->be 1000 8))) :uncredited)
+          (check-equal "expired: not before quorum_expiry" (removal (lg:copy-ledger l) (first m) 4999 :reason 3 :vacate-height 5000 :members m :standbys s :amount res)
+                       :not-expired)
+          (check "expired: from quorum_expiry" (lg::ledger-p (removal (lg:copy-ledger l) (first m) 5000 :reason 3 :vacate-height 5000 :members m :standbys s :amount res)))
+          (let ((v (absent)))
+            (check "inactive: 144 blocks after the last update it is recorded" (lg::ledger-p v))
+            (check "the ledger is vacant, with no operator and no collateral"
+                   (and (lg:ledger-vacant v) (null (lg:ledger-operator-key v)) (zerop (lg:ledger-collateral-amount v))))
+            (check-equal "reserves are what is owed" (lg:ledger-reserves-amount v) 50000000)
+            (check-equal "every key is still in the vault" (lg:vault-keys v) (append m s))
+            (check-equal "a vacant ledger takes no deposit operation"
+                         (ovl-apply (lg:copy-ledger v) (list :type :deposit-open :deposit-id (u:int->be 8 16) :descriptor "pk(y)") :height 270 :by (first m))
+                         :ledger-vacant)
+            (check-equal "there is no operator to remove twice" (removal (lg:copy-ledger v) (first m) 600 :reason 2 :vacate-height 264 :members m :standbys s :amount res)
+                         :ledger-vacant)
+            (check-equal "the seat does not go to a key outside the vault"
+                         (ovl-apply (lg:copy-ledger v) (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 270) :height 276 :by (first extra))
+                         :seat-not-a-vault-key)
+            ;; a member takes the seat
+            (let ((w (second m)))
+              (ovl-apply v (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 270) :height 276 :by w)
+              (check "a member takes the seat and is the operator" (and (equalp (lg:ledger-operator-key v) w) (lg:ledger-seated v) (null (lg:ledger-vacant v))))
+              (check-equal "it is marked drawn" (lg:ledger-drawn v) (list w))
+              (check-equal "until it rotates the ledger takes only establishment operations"
+                           (ovl-apply (lg:copy-ledger v) (list :type :deposit-open :deposit-id (u:int->be 8 16) :descriptor "pk(y)") :height 280 :by w)
+                           :awaiting-first-rotation)
+              ;; it stages a quorum without itself: two members stay, a new member and the standbys
+              (let ((nm (list (first m) (third m) (first extra))) (c (lg:copy-ledger v)))
+                (dolist (k nm) (add c k 0 280 w)) (dolist (k s) (add c k 1 280 w))
+                (check-equal "its first rotation seats a new key: 4 of 5" (lg:cosign-requirement c (list :type :quorum-begin :quorum-members nm :quorum-standbys s) 500) 4)
+                (check-equal "it cannot keep its own key in the vault"
+                             (let ((c2 (lg:copy-ledger v))) (dolist (k m) (add c2 k 0 280 w)) (dolist (k s) (add c2 k 1 280 w)) (begin c2 m s 500 :by w))
+                             :operator-holds-vault-key)
+                (check-equal "its new key needs notice too" (begin (lg:copy-ledger c) nm s 500 :by w :amount 50000000 :collateral 12500000 :cutoff 400) :key-notice)
+                (let ((r (begin c nm s 600 :by w :amount 50000000 :collateral 12500000)))
+                  (check "with notice, its rotation is recorded" (lg::ledger-p r))
+                  (check "the succession is over" (and (null (lg:ledger-seated c)) (null (lg:ledger-drawn c)) (equalp (lg:ledger-operator-key c) w)))
+                  (check "and the ledger takes deposits again"
+                         (lg::ledger-p (ovl-apply c (list :type :deposit-open :deposit-id (u:int->be 8 16) :descriptor "pk(y)") :height 610 :by w))))))
+            ;; a winner passed over: the next takes the seat over it
+            (let ((c (lg:copy-ledger v)))
+              (ovl-apply c (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 270) :height 276 :by (second m))
+              (ovl-apply c (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 414) :height 420 :by (third m))
+              (check "a later winner takes the seat over one that did not rotate"
+                     (and (equalp (lg:ledger-operator-key c) (third m)) (= (length (lg:ledger-drawn c)) 2)))))))
+      ;; a convicted member
+      (multiple-value-bind (res col) (due l :stays)
+        (let* ((left-m (list (first m) (first s) (third m))) (left-s (rest s)))
+          (flet ((convict (&rest args) (apply #'removal (lg:copy-ledger l) (first m) 130
+                                              (append args (list :removed (list (second m)) :proofs "[]"
+                                                                 :members left-m :standbys left-s :amount res :collateral col)))))
+            (check-equal "a key is not removed without a proof" (convict :proofs nil) :removal-proofs)
+            (check-equal "the keys left are the record's, a standby in the emptied seat" (convict :members (list (first m) (third m)) :standbys s) :keys-left)
+            (check-equal "a key does not record its own removal"
+                         (removal (lg:copy-ledger l) (second m) 130 :removed (list (second m)) :proofs "[]" :members left-m :standbys left-s :amount res :collateral col)
+                         :removal-recorder)
+            (let ((v (convict)))
+              (check "a convicted member is removed, and the operator stays" (and (lg::ledger-p v) (equalp (lg:ledger-operator-key v) operator) (null (lg:ledger-vacant v))))
+              (check-equal "the first standby sits as a member" (mapcar #'lg:member-pubkey (lg:ledger-quorum-members v)) left-m)
+              (check-equal "one standby is left" (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys v)) left-s)
+              (check-equal "four keys: a record needs 3" (lg:cosign-requirement v (list :type :quorum-removal) 140) 3)
+              (check-equal "the collateral paid the fee" (list (lg:ledger-reserves-amount v) (< (lg:ledger-collateral-amount v) 20000000)) '(80000000 t))))))
+      ;; fraud: uncredited payments first
+      (multiple-value-bind (res col p) (due l :fraud :uncredited '(10000000))
+        (declare (ignore col))
+        (let ((v (removal (lg:copy-ledger l) (first m) 130 :reason 1 :proofs "[]" :members m :standbys s :amount res
+                                                         :uncredited (u:cat dep (u:int->be 10000000 8)))))
+          (check "an operator removed for fraud leaves the ledger vacant" (and (lg::ledger-p v) (lg:ledger-vacant v)))
+          (check-equal "the uncredited payment is credited" (lg:total-obligations v) 60000000)
+          (check-equal "and the reserves cover it" (lg:ledger-reserves-amount v) 60000000)
+          (check-equal "five keys share what is left" (length (ov:rung-stakes (ov:plan-rung p 0))) 5)
+          (check-equal "fraud needs a proof" (removal (lg:copy-ledger l) (first m) 130 :reason 1 :members m :standbys s :amount res) :removal-proofs))))))
+
 (report)

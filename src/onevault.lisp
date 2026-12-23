@@ -11,7 +11,7 @@
 
 (defpackage #:cl-deposits.onevault
   (:use #:cl #:cl-deposits.util)
-  (:local-nicknames (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:up #:cl-deposits.update)
+  (:local-nicknames (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:up #:cl-deposits.update) (#:lg #:cl-deposits.ledger)
                     (#:tr #:cl-consensus.taproot-script) (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire)
                     (#:schnorr #:secp256k1-fast.schnorr))
   (:export #:+ruleset+ #:+family+ #:threshold #:shape-p #:+shapes+ #:keys-left
@@ -21,7 +21,7 @@
            #:+succession-blocks+ #:+key-notice-blocks+ #:final-depth #:+dust+
            #:vault #:build-vault #:vault-keys #:vault-threshold #:vault-leaf #:vault-spk #:vault-address
            #:vault-chain-keys #:vault-commitment #:vault-parity #:vault-control-block #:sign-vault #:attach-vault-witness #:vault-signers
-           #:pay-to-key-spk #:removal-vsize #:removal-fee-fn #:build-removal))
+           #:pay-to-key-spk #:removal-vsize #:removal-fee-fn #:build-removal #:ledger-removal-plan))
 (in-package #:cl-deposits.onevault)
 
 (defparameter +ruleset+ "one-vault-v10")
@@ -37,24 +37,18 @@
 ;;; ---------------------------------------------------------------------------
 ;;; §2: shapes and thresholds
 
-(defparameter +shapes+ '((3 . 2) (5 . 4) (7 . 4)) "(members . standbys) a QuorumBegin may seat.")
+(defparameter +shapes+ lg:+one-vault-shapes+ "(members . standbys) a QuorumBegin may seat.")
 
 (defun threshold (n)
   "T = floor(N / 2) + 1 over the keys a vault has."
   (1+ (floor n 2)))
 
-(defun shape-p (members standbys)
-  (and (member (cons members standbys) +shapes+ :test #'equal) t))
+(defun shape-p (members standbys) (lg:one-vault-shape-p members standbys))
 
 (defun keys-left (members standbys removed)
   "§5: removed keys leave, and each member seat they empty is filled by the first standby left,
    in STANDBYS order.  Returns (values members standbys)."
-  (flet ((gone (k) (member k removed :test #'equalp)))
-    (let ((spare (remove-if #'gone standbys)))
-      (values (loop for m in members
-                    if (gone m) append (when spare (list (pop spare)))
-                    else collect m)
-              spare))))
+  (lg:keys-left members standbys removed))
 
 ;;; ---------------------------------------------------------------------------
 ;;; §6: a removal's amounts.  Amounts are base units (sats) unless named msats.
@@ -272,3 +266,25 @@
                                          collect (btx:make-txout :value sats :script spk))
                                    (list (btx:make-txout :value 0 :script (rot:anchor-script anchor))))
                   :witnesses (make-list (if splice 2 1)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; A removal of a ledger's vault
+
+(defun ledger-removal-plan (ledger case uncredited recipients splice-msats &key return-spk)
+  "The §6 plan of a QuorumRemoval of LEDGER's vault as its books stand: the vault is what the
+   governing record says it holds, and the fee is at its reference feerate."
+  (removal-plan :case case
+                :vault (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000)
+                :splice (floor splice-msats 1000)
+                :obligations-msats (lg:total-obligations ledger)
+                :reserves-msats (lg:ledger-reserves-amount ledger)
+                :fee-fn (removal-fee-fn (length (lg:vault-keys ledger))
+                                        (or (lg:ledger-reference-feerate ledger) rot:+default-feerate+)
+                                        (plusp splice-msats) :return-spk return-spk)
+                :uncredited uncredited :recipients recipients))
+
+(setf lg:*removal-amounts*
+      (lambda (ledger case uncredited recipients splice-msats)
+        (let ((p (handler-case (ledger-removal-plan ledger case uncredited recipients splice-msats)
+                   (error (e) (error 'lg:ledger-error :kind :removal-amounts :detail (princ-to-string e))))))
+          (values (plan-credits p) (plan-reserves-msats p) (plan-collateral-msats p)))))

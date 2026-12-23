@@ -31,7 +31,12 @@
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:quorum-expiry-ok-p #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
            #:majority-threshold #:+valid-quorum-sizes+ #:+rulesets+ #:+supported-rulesets+ #:+current-ruleset+ #:ruleset-rule-p #:seat-consenting #:lottery-admissible-p #:signed-header-applies-p #:born-expired-p #:collateral-below-floor-p #:+ruleset-rules+ #:reserves-family #:seat-verdict #:upgrade-verdict #:planned-ruleset #:proposed-ruleset #:member-declaration #:member-supported-rulesets #:cosign-requirement #:cosignatures-asked #:lifecycle-tier #:lifecycle-tier-at #:establishment-requirement #:establishment-p #:replay #:copy-ledger #:restore-ledger #:apply-update-atomically #:encode-state #:decode-state #:state-digest
-           #:speculate #:fill-balance-commitments #:commitment-targets))
+           #:speculate #:fill-balance-commitments #:commitment-targets
+           ;; DEP-23
+           #:one-vault-p #:+one-vault-shapes+ #:one-vault-shape-p #:keys-left #:ledger-quorum-standbys #:ledger-vacant
+           #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p
+           #:member-role #:member-succession-max #:member-added-height #:*removal-amounts* #:*removal-proof-checker*
+           #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys))
 (in-package #:cl-deposits.ledger)
 
 (define-condition ledger-error (error)
@@ -47,8 +52,8 @@
 ;; balance-anchor-v6 is anchor-ladder-v5's rules plus that one.  We enforce every rule of every
 ;; registered ruleset, so we declare them all.  A ruleset's rules are frozen once registered: a
 ;; change is a new name.
-(defparameter +rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9"))
-(defparameter +supported-rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9"))
+(defparameter +rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9" "one-vault-v10"))
+(defparameter +supported-rulesets+ '("cltv-offset-v2" "fee-cap-v3" "balance-commit-v4" "anchor-ladder-v5" "balance-anchor-v6" "grounded-arms-v7" "strict-lottery-v8" "yield-evidence-v9" "one-vault-v10"))
 (defparameter +current-ruleset+ "yield-evidence-v9"
   "What a new ledger's LedgerOpen names, and what a quorum moves to when every member declares it.")
 
@@ -65,7 +70,11 @@
     ;; (DEP-06 "What a yield must say"; vector yield_evidence.json).
     ("yield-evidence-v9" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
      :grounded-arms :strict-lottery :fraud-survives-rotation :acquire-on-confirm
-     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence :transfer-fee-paid))
+     :expiry-ends-on-spend :recorded-threshold-answer :yield-evidence :transfer-fee-paid)
+    ;; DEP-23: one multisig vault, removal, succession by draw.  Its own reserves family; none of
+    ;; the lottery's rules, which have nothing to judge there.
+    ("one-vault-v10" :signed-header :born-expired :collateral-floor :vault-spend-proofs :missing-balance-commitment
+     :transfer-fee-paid :one-vault))
   "DEP-18: the gated rules each ruleset adds to the intrinsic ones.")
 
 (defun ruleset-rule-p (ruleset rule)
@@ -83,7 +92,36 @@
       (notany (lambda (p) (member p accused :test #'equalp)) participants)))
 
 (defun reserves-family (ruleset)
-  (when (member ruleset +rulesets+ :test #'equal) "cltv-offset-v2"))
+  (cond ((ruleset-rule-p ruleset :one-vault) "one-vault-v1")
+        ((member ruleset +rulesets+ :test #'equal) "cltv-offset-v2")))
+
+(defun one-vault-p (ledger)
+  "Is LEDGER's active ruleset one of DEP-23's?"
+  (ruleset-rule-p (ledger-active-ruleset ledger) :one-vault))
+
+(defparameter +one-vault-shapes+ '((3 . 2) (5 . 4) (7 . 4)) "DEP-23 §2: (members . standbys) a QuorumBegin may seat.")
+(defun one-vault-shape-p (members standbys) (and (member (cons members standbys) +one-vault-shapes+ :test #'equal) t))
+(defconstant +inactivity-blocks+ 144 "DEP-11 inactivity_blocks (default).")
+(defconstant +key-notice-blocks+ 144 "DEP-23 §1.")
+
+(defun keys-left (members standbys removed)
+  "DEP-23 §5: removed keys leave, and each member seat they empty is filled by the first standby
+   left, in STANDBYS order.  Returns (values members standbys)."
+  (flet ((gone (k) (member k removed :test #'equalp)))
+    (let ((spare (remove-if #'gone standbys)))
+      (values (loop for m in members
+                    if (gone m) append (when spare (list (pop spare)))
+                    else collect m)
+              spare))))
+
+(defvar *removal-amounts* nil
+  "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats)) returning
+   (values credits reserves-msats collateral-msats) for a QuorumRemoval of LEDGER's vault (DEP-23 §6),
+   or signalling when the amounts do not allow it.")
+(defvar *removal-proof-checker* nil
+  "Set by the fraud package: (lambda (ledger proofs-json accused-keys operator-accused-p uncredited))
+   signalling unless PROOFS-JSON holds a valid proof against each of ACCUSED-KEYS, one against the
+   operator if OPERATOR-ACCUSED-P, and one of type 1 or 2 for each of UNCREDITED (DEP-23 §5).")
 
 (defun born-expired-p (ruleset quorum-expiry block-height)
   "DEP-05 born expired, a rule of anchor-ladder-v5: under RULESET (the one the QuorumBegin names),
@@ -342,7 +380,8 @@
   dispute-response-blocks dispute-arm-blocks service-response-blocks max-transfer-timeout-blocks
   max-descriptor-bytes compensation-bps compensation-deposit-id compensation-frequency-blocks
   dormancy-blocks dormancy-notice-blocks
-  member-response)
+  member-response
+  role succession-max added-height)       ; DEP-23: 0 member / 1 standby; succession_max_msats; its QuorumAddMember's height
 
 (defstruct (ledger (:constructor %make-ledger) (:copier nil))   ; COPY-LEDGER is the deep copy below
   id (genesis-block 0) operator-key (reserves-key "")
@@ -373,7 +412,13 @@
   (arm-commitment nil)              ; the commitment_hash of this fork's DisputeArmed, which a re-arm must repeat (DEP-03)
   ;; DEP-17 §nonce and expiry: a closed deposit's live nonces, by id, for when it is opened again
   (closed-nonces (make-hash-table :test #'equalp))
-  (disputant nil))                  ; the author of the fork's DisputeEnter (*UPDATE-OPERATOR*), NIL when unknown
+  (disputant nil)                   ; the author of the fork's DisputeEnter (*UPDATE-OPERATOR*), NIL when unknown
+  ;; DEP-23
+  (quorum-standbys '())             ; the standbys, in the order they fill member seats
+  (vacant nil)                      ; (:seq s :height h) of the QuorumRemoval that removed the operator; NIL when one is seated
+  (seated nil)                      ; (:key k :height h) of an OperatorSeat whose first rotation is not yet recorded
+  (drawn '())                       ; keys that took the seat during this vacancy
+  (last-height 0))                  ; the block_height of the last update applied
 
 (defun make-ledger () (%make-ledger))
 
@@ -851,11 +896,28 @@
                             (format nil "~a: deposit ~a declared (~a, ~a), holds (~a, ~a)"
                                     (op:operation-type o) (bytes->hex id) b l bal lock))))))))
 
+(defun %one-vault-gate (ledger o)
+  "DEP-23: which operations a ledger takes.  The removal and the seat exist only under a one-vault
+   ruleset, and the lottery's operations do not exist there.  A vacant ledger takes only those two;
+   one whose drawn operator has not yet rotated takes them and the establishment operations."
+  (let ((type (op:operation-type o)))
+    (if (one-vault-p ledger)
+        (cond ((member type '(:dispute-armed :dispute-yield :dispute-acquire :obligation-record))
+               (fail :not-in-one-vault (format nil "~(~a~) does not exist under ~a" type (ledger-active-ruleset ledger))))
+              ((and (ledger-vacant ledger) (not (member type '(:quorum-removal :operator-seat))))
+               (fail :ledger-vacant (format nil "a vacant ledger does not take ~(~a~)" type)))
+              ((and (ledger-seated ledger)
+                    (not (member type '(:quorum-removal :operator-seat :quorum-add-member :quorum-remove-member :quorum-begin))))
+               (fail :awaiting-first-rotation (format nil "the drawn operator has not rotated: no ~(~a~) yet" type))))
+        (when (member type '(:quorum-removal :operator-seat))
+          (fail :one-vault-only (format nil "~(~a~) exists only under a one-vault ruleset" type))))))
+
 (defun apply-operation (ledger o)
   "Fold one operation into LEDGER, or signal LEDGER-ERROR leaving it untouched
    in the ways that matter (callers replaying a chain treat any error as fatal)."
   (let ((targets (and *check-balance-commitments* (commitment-targets ledger o)))
         (required (ruleset-rule-p (ledger-active-ruleset ledger) :missing-balance-commitment)))
+    (%one-vault-gate ledger o)
     (prog1 (%apply-operation ledger o)
       ;; DEP-05 §Co-Signer Obligations 3: the running total of obligations does not exceed reserves,
       ;; here after a QuorumBegin set them.  A TransferComplete is not held to it (ruled 2026-12-16): it
@@ -925,8 +987,33 @@
              (ledger-collateral-amount ledger) (f :collateral-amount)))
       (:quorum-begin
        (let* ((declared (f :quorum-members))
-              (promoted (remove-if-not (lambda (m) (member (member-pubkey m) declared :test #'equalp))
+              (staged-before (ledger-next-quorum-members ledger))
+              ;; DEP-23: standbys are seated too, and held to the same declarations and floors
+              (promoted (remove-if-not (lambda (m) (member (member-pubkey m) (append declared (f :quorum-standbys)) :test #'equalp))
                                        (ledger-next-quorum-members ledger))))
+         (when (and (one-vault-p ledger) (not (ruleset-rule-p (f :protocol-version) :one-vault)))
+           (fail :ruleset-family-mismatch "a one-vault ledger does not go back to a family with timelocks"))
+         (when (ruleset-rule-p (f :protocol-version) :one-vault)
+           (let* ((standbys (f :quorum-standbys)) (keys (append declared standbys))
+                  (staged (ledger-next-quorum-members ledger)))
+             (flet ((staged-as (k role) (let ((m (find k staged :key #'member-pubkey :test #'equalp)))
+                                          (and m (eql (or (member-role m) 0) role)))))
+               (unless (one-vault-shape-p (length declared) (length standbys))
+                 (fail :quorum-size-invalid (format nil "~a members and ~a standbys is not a shape of DEP-23" (length declared) (length standbys))))
+               (unless (and (every (lambda (k) (staged-as k 0)) declared) (every (lambda (k) (staged-as k 1)) standbys))
+                 (fail :quorum-not-staged "a QuorumBegin seats only keys staged in the role it gives them"))
+               (unless (= (length keys) (length (remove-duplicates keys :test #'equalp :key (lambda (k) (subseq k 1)))))
+                 (fail :quorum-key-repeated "two keys of a vault share an x-only key"))
+               (when (member *update-operator* keys :test #'equalp)
+                 (fail :operator-holds-vault-key "the operator's key is not among its vault's"))
+               ;; §4: notice for each key the current vault does not have
+               (when (ledger-vault-current-p ledger)
+                 (let ((cutoff (or (f :exit-cutoff-height) (- *block-height* +exit-cutoff-margin+))))
+                   (dolist (k (new-vault-keys ledger o))
+                     (let ((m (find k staged :key #'member-pubkey :test #'equalp)))
+                       (unless (and (member-added-height m) (<= (+ (member-added-height m) +key-notice-blocks+) cutoff))
+                         (fail :key-notice (format nil "a new key was staged at ~a, less than ~a blocks before the exit cutoff ~a"
+                                                   (member-added-height m) +key-notice-blocks+ cutoff))))))))))
          ;; DEP-03 pre-release size policy, enforced by every validator.
          (unless (member (length declared) +valid-quorum-sizes+)
            (fail :quorum-size-invalid (format nil "Q=~a not in ~a" (length declared) +valid-quorum-sizes+)))
@@ -1012,7 +1099,13 @@
                (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
                (ledger-active-ruleset ledger) (f :protocol-version)
                (ledger-quorum-members ledger) promoted
-               (ledger-quorum-state ledger) :active (ledger-quorum-at-fork ledger) '())))
+               (ledger-quorum-state ledger) :active (ledger-quorum-at-fork ledger) '())
+         (when (ruleset-rule-p (f :protocol-version) :one-vault)
+           ;; members in the order the record lists them, then its standbys; the succession is over
+           (flet ((records (keys) (mapcar (lambda (k) (find k staged-before :key #'member-pubkey :test #'equalp)) keys)))
+             (setf (ledger-quorum-members ledger) (records declared)
+                   (ledger-quorum-standbys ledger) (records (f :quorum-standbys))
+                   (ledger-seated ledger) nil (ledger-drawn ledger) '() (ledger-vacant ledger) nil)))))
       (:deposit-open
        (let ((id (f :deposit-id)))
          (when (gethash id (ledger-deposits ledger)) (fail :deposit-exists))
@@ -1146,7 +1239,8 @@
                              :compensation-frequency-blocks (f :compensation-frequency-blocks)
                              :min-collateral-bps (f :min-collateral-bps)
                              :dormancy-blocks (f :dormancy-blocks) :dormancy-notice-blocks (f :dormancy-notice-blocks)
-                             :member-response (f :member-response))))
+                             :member-response (f :member-response)
+                             :role (f :role) :succession-max (f :succession-max) :added-height *block-height*)))
          (setf (ledger-next-quorum-members ledger)
                (append (remove (f :quorum-member) (ledger-next-quorum-members ledger)
                                :key #'member-pubkey :test #'equalp)
@@ -1154,6 +1248,77 @@
       (:quorum-remove-member
        (setf (ledger-next-quorum-members ledger)
              (remove (f :quorum-member) (ledger-next-quorum-members ledger) :key #'member-pubkey :test #'equalp)))
+      (:quorum-removal
+       ;; DEP-23 §5.  The fold checks what the ledger alone can: who records it, which keys leave and
+       ;; which are left, the reason and its heights, and the amounts.  The proofs go to the fraud
+       ;; package's checker; that the move is the one §6 builds is the signer's check (the node's).
+       (let* ((removed (f :removed-keys)) (reason (f :vacate-reason))
+              (members (mapcar #'member-pubkey (ledger-quorum-members ledger)))
+              (standbys (mapcar #'member-pubkey (ledger-quorum-standbys ledger)))
+              (keys (append members standbys)))
+         (unless (ledger-vault-current-p ledger) (fail :no-vault "a QuorumRemoval moves a vault"))
+         (unless (and (member *update-operator* keys :test #'equalp) (not (member *update-operator* removed :test #'equalp)))
+           (fail :removal-recorder "a QuorumRemoval is recorded by a vault key it does not remove"))
+         (unless (and (subsetp removed keys :test #'equalp) (= (length removed) (length (remove-duplicates removed :test #'equalp))))
+           (fail :removed-keys "removed_keys names each of the vault's keys at most once, and no other"))
+         (cond ((null reason) (unless removed (fail :removal-empty "a QuorumRemoval removes a key or the operator")))
+               ((not (<= 1 reason 4)) (fail :vacate-reason (format nil "~a" reason)))
+               ((or (ledger-vacant ledger) (null (ledger-operator-key ledger))) (fail :ledger-vacant "there is no operator to remove")))
+         (case reason
+           (2 (unless (and (eql (f :vacate-height) (ledger-last-height ledger))
+                           (>= *block-height* (+ (ledger-last-height ledger) +inactivity-blocks+)))
+                (fail :not-inactive (format nil "last update at ~a, removal at ~a" (ledger-last-height ledger) *block-height*))))
+           (3 (unless (and (ledger-quorum-expiry ledger) (eql (f :vacate-height) (ledger-quorum-expiry ledger))
+                           (>= *block-height* (ledger-quorum-expiry ledger)))
+                (fail :not-expired (format nil "quorum_expiry ~a, removal at ~a" (ledger-quorum-expiry ledger) *block-height*))))
+           (4 (fail :unsupported "a wind-down is not implemented, so nothing resigns")))
+         (when (and (f :uncredited) (not (eql reason 1))) (fail :uncredited "only a removal for fraud credits payments"))
+         (let ((uncredited (let ((b (f :uncredited)))
+                             (unless (zerop (mod (length b) 24)) (fail :uncredited "entries are 24 bytes"))
+                             (loop for i from 0 below (length b) by 24
+                                   collect (cons (subseq b i (+ i 16)) (be->int b :start (+ i 16) :end (+ i 24)))))))
+           (when (or removed (eql reason 1))
+             (unless (f :removal-proofs) (fail :removal-proofs "a removed key, and an operator removed for fraud, need a proof"))
+             (when *removal-proof-checker*
+               (funcall *removal-proof-checker* ledger (f :removal-proofs) removed (eql reason 1) uncredited)))
+           (multiple-value-bind (members* standbys*) (keys-left members standbys removed)
+             (unless (and (equalp (f :quorum-members) members*) (equalp (f :quorum-standbys) standbys*))
+               (fail :keys-left "quorum_members and quorum_standbys are the keys left, standbys filling emptied seats"))
+             (unless *removal-amounts* (fail :unsupported "no removal amounts"))
+             (multiple-value-bind (credits reserves collateral)
+                 (funcall *removal-amounts* ledger
+                          (cond ((eql reason 1) :fraud) (reason :absent)
+                                ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays) (t :vacant))
+                          (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0))
+               (unless (and (= (f :amount) reserves) (= (f :collateral-amount) collateral))
+                 (fail :removal-amounts (format nil "reserves ~a and collateral ~a recorded, ~a and ~a due"
+                                                (f :amount) (f :collateral-amount) reserves collateral)))
+               (loop for (id) in uncredited for c in credits do (%credit (find-deposit ledger id) c))
+               (let ((all (vault-key-members ledger)))
+                 (flet ((records (ks) (mapcar (lambda (k) (let ((m (copy-structure (find k all :key #'member-pubkey :test #'equalp)))) m)) ks)))
+                   (let ((ms (records members*)) (ss (records standbys*)))
+                     (dolist (m ms) (setf (member-role m) 0))
+                     (setf (ledger-quorum-members ledger) ms (ledger-quorum-standbys ledger) ss))))
+               (setf (ledger-reserves-key ledger) (f :reserves-id)
+                     (ledger-reserves-amount ledger) reserves
+                     (ledger-collateral-amount ledger) collateral)
+               (when reason
+                 (setf (ledger-operator-key ledger) nil
+                       (ledger-vacant ledger) (list :seq *update-seq* :height *block-height*)
+                       (ledger-seated ledger) nil (ledger-drawn ledger) '()
+                       (ledger-next-quorum-members ledger) '())))))))
+      (:operator-seat
+       ;; DEP-23 §8.4.  That the recorder is the draw's winner over the deciding block is the signer's
+       ;; check, on its own chain; the fold takes a vault key, during a vacancy or over a seat not yet
+       ;; rotated (a winner passed over).
+       (unless (or (ledger-vacant ledger) (ledger-seated ledger)) (fail :not-vacant "the ledger has an operator"))
+       (unless (member *update-operator* (vault-keys ledger) :test #'equalp)
+         (fail :seat-not-a-vault-key "the seat goes to a key of the vault"))
+       (setf (ledger-operator-key ledger) *update-operator*
+             (ledger-seated ledger) (list :key *update-operator* :height (f :deciding-block-height))
+             (ledger-vacant ledger) nil
+             (ledger-next-quorum-members ledger) '())
+       (pushnew *update-operator* (ledger-drawn ledger) :test #'equalp))
       (:quorum-upgrade
        ;; DEP-18: a known ruleset, in the current one's reserves family, that every member declared.
        (let ((v (upgrade-verdict (ledger-active-ruleset ledger) (f :new-protocol-version)
@@ -1465,7 +1630,8 @@
       (unless (eq (op:operation-type o) :quorum-begin) (%release-expired-exits ledger *block-height*))
       (apply-operation ledger o)))
   (setf (ledger-sequence ledger) (up:update-seq update)
-        (ledger-chain-tip ledger) (up:chain-hash update))
+        (ledger-chain-tip ledger) (up:chain-hash update)
+        (ledger-last-height ledger) (max (ledger-last-height ledger) (up:update-block-height update)))
   ledger)
 
 ;;; ---------------------------------------------------------------------------
@@ -1537,6 +1703,41 @@
   (let ((tier (if (member ruleset +rulesets+ :test #'equal) (lifecycle-tier-at expiry height) :tier0)))
     (cond ((eq tier :tier0) (majority-threshold n))
           ((establishment-p op) (establishment-requirement n tier)))))
+(defun vault-key-members (ledger)
+  "DEP-23: the keys of LEDGER's vault, members then standbys, as member records."
+  (append (ledger-quorum-members ledger) (ledger-quorum-standbys ledger)))
+(defun vault-keys (ledger) (mapcar #'member-pubkey (vault-key-members ledger)))
+
+(defun record-p (op)
+  "DEP-23 §4: the records, which the vault's keys sign."
+  (member (cl-deposits.operation:operation-type op) '(:quorum-begin :quorum-removal :operator-seat)))
+
+(defun new-vault-keys (ledger op)
+  "The keys a QuorumBegin OP seats that LEDGER's current vault does not have."
+  (let ((have (vault-keys ledger)))
+    (remove-if (lambda (k) (member k have :test #'equalp))
+               (append (cl-deposits.operation:field op :quorum-members) (cl-deposits.operation:field op :quorum-standbys)))))
+
+(defun one-vault-requirement (ledger op height)
+  "DEP-23 §4.  A record needs T signatures by the vault's keys, standbys included, at any height;
+   a QuorumBegin that seats a key the vault does not have needs T + 1; a first QuorumBegin, T of
+   the keys it seats.  The recorder's own signature counts when its key is a vault key, which the
+   caller sees to.  Any other update is cosigned by a majority of the members, before expiry."
+  (let* ((vault (vault-key-members ledger))
+         (type (cl-deposits.operation:operation-type op)))
+    (cond ((record-p op)
+           (if vault
+               (values (+ (majority-threshold (length vault))
+                          (if (and (eq type :quorum-begin) (new-vault-keys ledger op)) 1 0))
+                       vault :tier0 nil t)
+               (let ((staged (ledger-next-quorum-members ledger)))
+                 (values (if staged (majority-threshold (length staged)) 0) staged :tier0 nil t))))
+          ((null (ledger-quorum-members ledger)) (values 0 '() :tier0 nil t))
+          (t (let ((members (ledger-quorum-members ledger))
+                   (expiry (ledger-quorum-expiry ledger)))
+               (if (and expiry (>= height expiry) (not (establishment-p op)))
+                   (values 0 members :tier0-post-expiry nil nil)
+                   (values (majority-threshold (length members)) members :tier0 nil t)))))))
 
 (defun cosign-requirement (ledger op height)
   "(values required-sigs signers tier operator-alone-p allowed-p).  SIGNERS is the
@@ -1547,6 +1748,12 @@
          (signers (cond (active active)
                         ((and staged (eq (cl-deposits.operation:operation-type op) :quorum-begin)) staged)
                         (t nil))))
+    ;; DEP-23: a ledger of a one-vault ruleset, or a QuorumBegin that takes it there
+    (when (or (one-vault-p ledger)
+              (and (eq (cl-deposits.operation:operation-type op) :quorum-begin)
+                   (ruleset-rule-p (cl-deposits.operation:field op :protocol-version) :one-vault)
+                   (null active)))
+      (return-from cosign-requirement (one-vault-requirement ledger op height)))
     (when (null signers)
       (return-from cosign-requirement (values 0 '() :tier0 nil t)))
     (let ((tier (if (member (ledger-active-ruleset ledger) +rulesets+ :test #'string=)
