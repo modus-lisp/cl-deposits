@@ -6,9 +6,9 @@
 (defun sw-vector (name) (json-simple:parse (uiop:read-file-string (vector-path name))))
 (defun sw-plain (warnings)
   "WARNINGS as the vector writes them: (kind seq (key-hex ...))."
-  (mapcar (lambda (x) (list (string-downcase (substitute #\_ #\- (symbol-name (first x)))) (second x) (mapcar #'u:bytes->hex (third x)))) warnings))
+  (mapcar (lambda (x) (list* (string-downcase (substitute #\_ #\- (symbol-name (first x)))) (second x) (mapcar #'u:bytes->hex (third x)) (nthcdr 3 x))) warnings))
 (defun sw-expected (c)
-  (map 'list (lambda (x) (list (gethash "kind" x) (gethash "seq" x) (coerce (gethash "keys" x) 'list))) (gethash "warnings" c)))
+  (map 'list (lambda (x) (list* (gethash "kind" x) (gethash "seq" x) (coerce (gethash "keys" x) 'list) (and (gethash "block" x) (list (gethash "block" x))))) (gethash "warnings" c)))
 
 (with-gate ("seat_consent_check.json: whose stage carries its member's consent and member-response")
   (loop for c across (gethash "consents" (sw-vector "seat_consent_check.json"))
@@ -52,4 +52,13 @@
     (let* ((c (find "a dispute winner seats former members and an outsider that consented" (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
            (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)))
       (loop for h across (gethash "updates" c) do (bus:bus-publish bus (w:update-event pub (up:decode-update (hx h)) :created-at 1000)))
-      (check-equal "an honest winner's quorum, nothing" (nd:wallet-seat-warnings (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id) '()))))
+      (check-equal "an honest winner's quorum, nothing" (nd:wallet-seat-warnings (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id) '()))
+    ;; a winner that has seated no quorum: whose key holds the balance, since when, and how long that is
+    (let* ((c (find "a dispute winner that has seated no quorum since its acquire" (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
+           (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)) (block (gethash "block" (aref (gethash "warnings" c) 0))))
+      (loop for h across (gethash "updates" c) do (bus:bus-publish bus (w:update-event pub (up:decode-update (hx h)) :created-at 1000)))
+      (let ((lines (nd:wallet-seat-warnings (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id :height (+ block 300))))
+        (check-equal "one warning" (length lines) 1)
+        (check "it says the balance is held by one key, since the acquire's block, and how long ago"
+               (and lines (search "has not formed a quorum since block" (first lines)) (search (format nil "~d" block) (first lines))
+                    (search "300 blocks ago" (first lines)) (search "your balance is held by one key" (first lines))))))))

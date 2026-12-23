@@ -563,17 +563,19 @@
    of the QuorumBegin's author; :UNCONSENTED, members not of the quorum before it (by x-only key) whose latest
    QuorumAddMember since, by the same author, lacks a consent and a member-response that verify
    (SEAT-STAGE-CONSENTED-P); :WINNER-STRANGERS, on a custodian's first QuorumBegin after a DisputeAcquire, the
-   members no earlier QuorumBegin seated and no operator of the ledger held, when they are more than half."
+   members no earlier QuorumBegin seated and no operator of the ledger held, when they are more than half.  Last,
+   when the chain ends in a DisputeAcquire that no QuorumBegin followed, (:CUSTODIAN-ALONE seq (custodian) block):
+   the custodian holds the vault's worth alone, under one key, since BLOCK (the acquire's)."
   (let ((us (sort (remove-duplicates (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) (hex->bytes id-hex))) chain)
                                      :key #'up:encode-update :test #'equalp)
                   #'< :key #'up:update-seq))
-        (seen (make-hash-table :test #'equalp)) (before '()) (stages (make-hash-table :test #'equalp)) (acquired nil) (out '()))
-    (dolist (u us (nreverse out))
-      (let* ((o (ignore-errors (op:decode-operation (up:update-message u)))) (by (up:update-operator-id u)))
+        (seen (make-hash-table :test #'equalp)) (before '()) (stages (make-hash-table :test #'equalp)) (acquired nil) (alone nil) (out '()))
+    (dolist (u us (nreverse (if alone (cons (list :custodian-alone (first alone) (list (second alone)) (third alone)) out) out)))
+      (let* ((o (ignore-errors (op:decode-operation (up:update-message u)))) (by (up:update-operator-id u)) (seq-of-u (up:update-seq u)))
         (case (and o (op:operation-type o))
           (:ledger-open (setf (gethash (up:x-only by) seen) t))
           (:quorum-add-member (setf (gethash (list by (op:field o :quorum-member)) stages) o))
-          (:dispute-acquire (setf acquired t))
+          (:dispute-acquire (setf acquired t alone (list seq-of-u (or (op:field o :new-custodian) by) (up:update-block-height u))))
           (:quorum-begin
            (let* ((ms (op:field o :quorum-members)) (xs (mapcar #'up:x-only ms)) (seq (up:update-seq u)))
              (flet ((say (kind keys) (when keys (push (list kind seq keys) out))))
@@ -588,24 +590,31 @@
                (when acquired
                  (let ((new (remove-if (lambda (m) (gethash (up:x-only m) seen)) ms)))
                    (when (> (* 2 (length new)) (length ms)) (say :winner-strangers new)))))
-             (setf before xs acquired nil (gethash (up:x-only by) seen) t)
+             (setf before xs acquired nil alone nil (gethash (up:x-only by) seen) t)
              (clrhash stages)
              (dolist (x xs) (setf (gethash x seen) t)))))))))
 
-(defun seat-warning-line (w)
-  "A sentence for the seat warning W, (kind seq keys)."
-  (destructuring-bind (kind seq keys) w
+(defun seat-warning-line (w &optional height)
+  "A sentence for the seat warning W, (kind seq keys [block]); HEIGHT, the height the wallet goes by, if known."
+  (destructuring-bind (kind seq keys &optional block) w
     (let ((names (format nil "~{~a~^, ~}" (mapcar (lambda (k) (subseq (bytes->hex k) 0 16)) keys))))
       (ecase kind
         (:seated-twice (format nil "the QuorumBegin at seq ~d seats one party twice, in both parities of one key (~a): it holds two of the quorum's votes" seq names))
         (:custodian-seated (format nil "the QuorumBegin at seq ~d seats its own key, the custodian's in the other parity (~a): the custodian holds votes in its own quorum" seq names))
         (:unconsented (format nil "the QuorumBegin at seq ~d seats ~d member~:p nobody can show agreed to sit (~a): no consent and member-response that verify" seq (length keys) names))
-        (:winner-strangers (format nil "the dispute winner's first QuorumBegin, at seq ~d, seats ~d member~:p this ledger never seated before (~a)" seq (length keys) names))))))
+        (:winner-strangers (format nil "the dispute winner's first QuorumBegin, at seq ~d, seats ~d member~:p this ledger never seated before (~a)" seq (length keys) names))
+        (:custodian-alone (format nil "this ledger's custodian (~a) has not formed a quorum since block ~d~@[, ~d blocks ago~]: your balance is held by one key"
+                                  names block (and height (> height block) (- height block))))))))
 
-(defun wallet-seat-warnings (wal id-hex)
-  "SEAT-WARNINGS of the ledger ID-HEX as WAL reads it (WALLET-LEDGER), each a sentence; NIL when it is unread."
-  (multiple-value-bind (ledger chain) (wallet-ledger wal id-hex)
-    (and ledger (mapcar #'seat-warning-line (seat-warnings chain id-hex)))))
+(defun wallet-seat-warnings (wal id-hex &key height)
+  "SEAT-WARNINGS of the ledger ID-HEX as WAL reads it (WALLET-LEDGER), each a sentence; NIL when it is unread.
+   HEIGHT: the height the wallet goes by; else the chain's newest block, or what the operator's advertisement tells."
+  (multiple-value-bind (ledger chain responders) (wallet-ledger wal id-hex)
+    (and ledger
+         (let* ((ws (seat-warnings chain id-hex))
+                (height (and ws (max (reduce #'max chain :key #'up:update-block-height :initial-value 0)
+                                     (or height (ignore-errors (wallet-told-height wal id-hex (first responders) nil)) 0)))))
+           (mapcar (lambda (w) (seat-warning-line w height)) ws)))))
 
 (defparameter +seat-warned-actions+ '("balance" "transfer" "pay" "invoice" "exit" "migrate" "open" "offer" "complete-offer" "complete" "exit-cancel")
   "The wallet runner's actions that move or show money on a ledger: each says the ledger's seat warnings first.")
