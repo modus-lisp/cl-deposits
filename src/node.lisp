@@ -5179,6 +5179,7 @@
                                                         "available_msats" (lg:deposit-available-balance d)
                                                         "balance" (lg:deposit-balance d)
                                                         "locked_balance" (lg:deposit-locked-balance d)
+                                                        "block_height" (height node)
                                                         ;; DEP-08: the update these stand after, for a wallet whose relay may be behind
                                                         "sequence" (lg:ledger-sequence (record-ledger rec))
                                                         "chain_hash" (bytes->hex (lg:ledger-chain-tip (record-ledger rec)))))))
@@ -7209,15 +7210,15 @@
            (let ((l (wallet-ledger wal ledger-id-hex)) (tid (hx (first args))))
              (and l tid (getf (gethash tid (lg:ledger-pending-transfers l)) :destination)))))))
 
-(defun wallet-height (wal ledger-id-hex given)
+(defun wallet-height (wal ledger-id-hex given &key deposit)
   "The height to sign at, and the last block the operation may be taken at (as the reference's clock).  The verified
    chain's newest update is a floor: its quorum signed it near the tip.  Above it GIVEN, if the caller gives one, else
-   what the ledger's operator advertises.  Nothing is signed past the end of the quorum's term.  Third value: the
-   height the caller or the operator told, 0 if neither did (the newest update can be far behind the chain)."
+   the operator's (WALLET-TOLD-HEIGHT).  Nothing is signed past the end of the quorum's term.  Third value: the height
+   the caller or the operator told, 0 if neither did (the newest update can be far behind the chain)."
   (multiple-value-bind (ledger chain responders why) (wallet-ledger wal ledger-id-hex)
     (unless ledger (fail "ledger ~a is UNVERIFIED (~a): nothing signed" (subseq ledger-id-hex 0 (min 16 (length ledger-id-hex))) why))
     (let* ((seen (up:update-block-height (first (last chain))))
-           (told (if (plusp given) given (wallet-advertised-height wal ledger-id-hex (first responders))))
+           (told (if (plusp given) given (wallet-told-height wal ledger-id-hex (first responders) deposit)))
            (tip (max seen told)) (end (lg:ledger-quorum-expiry ledger)))
       (when (zerop tip) (fail "nothing signed: the block height is not known; give it"))
       (when (and end (plusp end) (>= tip end))
@@ -7226,13 +7227,31 @@
                                                   (and end (plusp end) end))))
               told))))
 
-(defun wallet-advertised-height (wal ledger-id-hex operator-x)
+(defparameter *advertisement-fresh-seconds* 3600
+  "An operator's advertised block counts for the height only this long after the advertisement was made, by our clock:
+   a relay may serve an old one, really signed (the reviewer's replay, 2026-12-22).")
+
+(defun wallet-told-height (wal ledger-id-hex operator-x deposit)
+  "The block height the operator tells: its signed answer to a balance query of our own about DEPOSIT (a random ask
+   makes it a request no earlier answer fits), else its advertisement if that is fresh, else 0."
+  (or (and deposit
+           (multiple-value-bind (ok res)
+               (ignore-errors (wallet-request wal ledger-id-hex "balance_query"
+                                              (w:json-object "deposit_id" (bytes->hex deposit) "ask" (bytes->hex (random-aux)))))
+             (let ((h (and ok (hash-table-p res) (w:jget res "block_height"))))
+               (and (typep h '(integer 1)) h))))
+      (wallet-advertised-height wal ledger-id-hex operator-x)))
+
+(defun wallet-advertised-height (wal ledger-id-hex operator-x &optional (now (- (get-universal-time) 2208988800)))
+  "The current_block of OPERATOR-X's newest advertisement for the ledger, if it is at most *ADVERTISEMENT-FRESH-SECONDS*
+   old (and not from the future by more than that); 0 if not."
   (let ((ad (first (sort (remove-if-not (lambda (e) (string= (ev:event-pubkey e) operator-x))
                                         (bus:bus-fetch (wallet-bus wal)
                                                        (flt:make-filter :kinds (list w:+kind-advertisement+) :authors (list operator-x)
                                                                         :tags (list (cons "d" (list ledger-id-hex))))))
                          #'> :key #'ev:event-created-at))))
-    (let ((h (and ad (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "current_block")))))
+    (let ((h (and ad (<= (abs (- now (ev:event-created-at ad))) *advertisement-fresh-seconds*)
+                  (ignore-errors (w:jget (w:parse-json (ev:event-content ad)) "current_block")))))
       (if (typep h '(integer 0)) h 0))))
 
 (defun wallet-ledger (wal ledger-id-hex &key refresh)
@@ -7732,7 +7751,7 @@
    (WALLET-TRANSFER-SECRET) the same call again is the same payment.  The lock holds the money for TIMEOUT-BLOCKS, at
    most MAX-BLOCKS (*MAX-LOCK-BLOCKS*)."
   (lock-blocks-allowed timeout-blocks max-blocks)
-  (multiple-value-bind (height expiry told) (wallet-height wal ledger-id-hex height)
+  (multiple-value-bind (height expiry told) (wallet-height wal ledger-id-hex height :deposit from)
     (let* ((preimage (or preimage (random-aux)))
            (transfer-nonce (random-aux))
            (transfer-id (sha256 (cat transfer-nonce from to)))

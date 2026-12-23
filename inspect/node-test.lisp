@@ -1064,9 +1064,32 @@
               (ignore-errors (delete-file file))
               (check "two blocks before its timeout, its secret is not given"
                      (search "too near" (funcall says (lambda () (funcall at 80021 (+ *height* 142))))))
-              (check "nor where no height is told"
-                     (let ((why (funcall says (lambda () (funcall at 80022 0)))))
-                       (or (search "cannot be told" why) (search "height is not known" why))))
+              ;; With no height given, the operator tells it: in its signed answer to a question of our own, or else in
+              ;; an advertisement made within the hour.  A relay that serves an old advertisement, really signed, told
+              ;; an old block, and the wallet went on with 2 blocks left (review, 2026-12-22).
+              (let* ((op (nd:node-pubkey-hex a)) (hf (nd::node-height-fn a)) (h0 *height*)
+                     (ad (lambda (block age)
+                           (bus:bus-publish bus (cl-nostr.event:build-event (nd::node-keypair a) w:+kind-advertisement+
+                                                                (w::json (w:json-object "ledger_id" id "operator_pubkey" op "current_block" block))
+                                                                :tags (list (list "d" id) (list "n" "signet") (list "o" op))
+                                                                :created-at (- (- (get-universal-time) 2208988800) age)))))
+                     (untold (lambda (why) (or (search "cannot be told" why) (search "height is not known" why)))))
+                (unwind-protect
+                     (progn
+                       (setf (nd::node-height-fn a) (lambda () nil))   ; an operator whose answer has no block_height
+                       (check "nor where no height is told" (funcall untold (funcall says (lambda () (funcall at 80022 0)))))
+                       (funcall ad *height* 7200)
+                       (check "nor by an advertisement two hours old" (funcall untold (funcall says (lambda () (funcall at 80024 0)))))
+                       (funcall ad *height* 60)
+                       (check-equal "one of a minute ago tells it, where the operator's answer does not"
+                                    (multiple-value-list (funcall at 80025 0)) (list tid3 pre3))
+                       (setf (nd::node-height-fn a) hf)
+                       (check-equal "and so does the operator's answer, with none"
+                                    (multiple-value-list (funcall at 80026 0)) (list tid3 pre3))
+                       (incf *height* 142)
+                       (check "the advertisement says an older block, the operator's answer two before the timeout: refused"
+                              (search "too near" (funcall says (lambda () (funcall at 80027 0))))))
+                  (setf (nd::node-height-fn a) hf *height* h0)))
               (check-equal "and far enough from it, it is gone on with" (multiple-value-list (funcall at 80023 *height*)) (list tid3 pre3))))
           (nd:wallet-complete-transfer w2 id tid pre)
           (check "paid: the same command pays nothing more, without the list"
