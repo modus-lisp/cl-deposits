@@ -3707,6 +3707,15 @@
                    (gethash "recorded_lifecycle_tier" e))
       (check-equal "where the ledger required" (lg:establishment-requirement (length members) :tier1) (gethash "recorded_threshold" e)))
     (check-equal "cosignatures by the governing quorum's members" (fr:tier-cosignatures ans members) (gethash "member_cosignatures" e))
+    ;; one party's cosignature under both parity forms is one cosignature (review 2026-12-23: a QuorumBegin
+    ;; seating a member in both forms made one signature count twice toward a tier)
+    (let* ((c (first (up:update-cosignatures ans)))
+           (twin (up::copy-cosignature c))
+           (two (up::copy-signed-update ans)))
+      (setf (up:cosig-pubkey twin) (let ((k (copy-seq (up:cosig-pubkey c)))) (setf (aref k 0) (logxor 1 (aref k 0))) k)
+            (up:update-cosignatures two) (cons twin (up:update-cosignatures ans)))
+      (check-equal "a member's cosignature under both parity forms counts once" (fr:tier-cosignatures two members)
+                   (fr:tier-cosignatures ans members)))
     (check-equal "so a judge accepts it as the answer" (and (fr:rotation-answer (list ans) anchor txid reserves ti) t) (gethash "answers" e))
     ;; The negative: C's operations re-signed with test keys (C's own update cannot lose a
     ;; cosignature and keep its operator signature, which commits to them).
