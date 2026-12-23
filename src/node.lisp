@@ -4214,7 +4214,7 @@
    the fork point is the one of the QuorumBegin in force below the acquire; a stage counts from the acquire
    on, with its consent and member-response verified."
   (let* ((aseq (up:update-seq acquire)) (fork-qb (record-latest rec :quorum-begin :below aseq)))
-    (acquisition-seat-refusal (and fork-qb (op:field (op:update-op fork-qb) :quorum-members)) (op:field o :quorum-members)
+    (acquisition-seat-refusal (up:update-operator-id acquire) (and fork-qb (op:field (op:update-op fork-qb) :quorum-members)) (op:field o :quorum-members)
                               (lambda (m) (let ((u (latest-stage rec m aseq))) (and u (stage-consented-p rec u :require-blob t)))))))
 
 (defun check-reserves-outpoint (node rec o)

@@ -498,13 +498,16 @@
   (find-if (lambda (u) (and (> (up:update-seq u) since) (equalp (op:field (op:update-op u) :quorum-member) member)))
            (reverse (record-updates-of rec :quorum-add-member)) :from-end t))
 
-(defun acquisition-seat-refusal (former seated stage-of)
+(defun acquisition-seat-refusal (operator former seated stage-of)
   "DEP-06 §Phase 4, what a member asked to cosign a winner's first QuorumBegin checks of whom it seats
-   (node behaviour; refusing is always allowed): every one of SEATED is of FORMER, the quorum at the
-   fork point (by x-only key), or its stage (STAGE-OF: key -> its latest QuorumAddMember since the acquire,
-   or NIL) carries its consent and a member-response that verify for this operator and ledger.  The
-   first that is neither, as a refusal, or NIL."
+   (node behaviour; refusing is always allowed): none of SEATED is OPERATOR, the custodian, by x-only key
+   (it never seats itself, and a fork point's quorum may hold it), and every one is of FORMER, the quorum
+   at the fork point (by x-only key), or its stage (STAGE-OF: key -> whether its latest QuorumAddMember
+   since the acquire carries its consent and a member-response that verify for this operator and ledger).
+   The first that breaks it, as a refusal, or NIL."
   (loop for m in seated
+        when (equalp (up:x-only m) (up:x-only operator))
+          return (format nil "it seats ~a, the custodian's own key" (subseq (bytes->hex m) 0 16))
         unless (or (member (up:x-only m) (mapcar #'up:x-only former) :test #'equalp)
                    (funcall stage-of m))
           return (format nil "it seats ~a, which is not of the quorum at the fork point and whose consent does not verify"

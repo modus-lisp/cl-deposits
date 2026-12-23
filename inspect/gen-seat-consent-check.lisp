@@ -65,10 +65,13 @@
                (list "two of it and a stranger with a zero consent" (list f1 f2 s) (list bad))
                (list "two of it and a stranger never staged" (list f1 f2 s) '())
                (list "the 03 twin of a former member, never staged: x-only, it is that member" (list f1 f2 (gcc-flip f3)) '())
-               (list "a stranger whose stage lacks a member-response" (list f1 f2 s) (list (gcc-stage 5 s op L :no-blob t)))))
+               (list "a stranger whose stage lacks a member-response" (list f1 f2 s) (list (gcc-stage 5 s op L :no-blob t)))
+               (list "the custodian's own 03 twin, with its own consent, where the custodian sat in the quorum at the fork point"
+                     (list f1 f2 (gcc-flip op)) (list (gcc-stage 1 (gcc-flip op) op L)))))
+       (former (list f1 f2 f3 op))
        (refusal-cases
          (loop for (name seated stages) in refusals
-               collect (let ((why (nd::acquisition-seat-refusal former seated
+               collect (let ((why (nd::acquisition-seat-refusal op former seated
                                                                 (lambda (m) (let ((st (find (u:bytes->hex m) stages :key (lambda (x) (w:jget x "member")) :test #'string=)))
                                                                               (and st (gcc-consented st op L t)))))))
                          (gcc-obj "name" name "operator" (u:bytes->hex op) "ledger_id" L
@@ -76,13 +79,13 @@
                                         "seated" (coerce (mapcar #'u:bytes->hex seated) 'vector)
                                         "stages" (coerce stages 'vector)
                                         "refused" (and why t)
-                                        "refused_seat" (and why (u:bytes->hex (find-if-not (lambda (m) (or (member (up:x-only m) (mapcar #'up:x-only former) :test #'equalp)
+                                        "refused_seat" (and why (u:bytes->hex (find-if-not (lambda (m) (and (not (equalp (up:x-only m) (up:x-only op))) (or (member (up:x-only m) (mapcar #'up:x-only former) :test #'equalp)
                                                                                                              (let ((st (find (u:bytes->hex m) stages :key (lambda (x) (w:jget x "member")) :test #'string=)))
-                                                                                                               (and st (gcc-consented st op L t)))))
+                                                                                                               (and st (gcc-consented st op L t))))))
                                                                                        seated))))))))
   (with-open-file (o (merge-pathnames "inspect/vectors/seat_consent_check.json" (uiop:getcwd)) :direction :output :if-exists :supersede)
     (write-string (w:json (w:json-object
-      "_doc" "DEP-06 §Phase 4, Whom it seats (node behaviour, SHOULD; any rule of validity awaits decision 62). Shared cl-deposits / deposits-rust / spec vector, written by cl inspect/gen-seat-consent-check.lisp. `consents`: whether a QuorumAddMember's stage carries its member's own consent: `consent` is BIP-340 under the member's x-only key of SHA256(\"COLLATERAL_CONSENT\" || operator 33 bytes || ledger id as ASCII hex); `consented` reads the member-response only when there is one, `consented_with_member_response` requires it; it names the member (2), operator (3) and ledger (4) and verifies under the member's key over the tagged hash deposits/quorum-member-response/v1. A winner seats only the quorum at the fork point and `consented` stages. `refusals`: a member asked to cosign a winner's first QuorumBegin over `seated` refuses unless each is of `quorum_at_fork` (by x-only key) or its stage is `consented_with_member_response`; `refused_seat` is the first that is neither."
+      "_doc" "DEP-06 §Phase 4, Whom it seats (node behaviour, SHOULD; any rule of validity awaits decision 62). Shared cl-deposits / deposits-rust / spec vector, written by cl inspect/gen-seat-consent-check.lisp. `consents`: whether a QuorumAddMember's stage carries its member's own consent: `consent` is BIP-340 under the member's x-only key of SHA256(\"COLLATERAL_CONSENT\" || operator 33 bytes || ledger id as ASCII hex); `consented` reads the member-response only when there is one, `consented_with_member_response` requires it; it names the member (2), operator (3) and ledger (4) and verifies under the member's key over the tagged hash deposits/quorum-member-response/v1. A winner seats only the quorum at the fork point and `consented` stages. `refusals`: a member asked to cosign a winner's first QuorumBegin over `seated` refuses a seat whose x-only key is the operator's (the custodian never seats itself), and unless each is of `quorum_at_fork` (by x-only key) or its stage is `consented_with_member_response`; `refused_seat` is the first that is neither."
       "consents" (coerce consent-cases 'vector) "refusals" (coerce refusal-cases 'vector)))
      o))
   (format t "~&wrote ~a consent cases, ~a refusal cases~%" (length consent-cases) (length refusal-cases)))

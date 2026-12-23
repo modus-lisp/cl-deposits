@@ -45,6 +45,11 @@
                   (error (e) (princ-to-string e)))))
       (check "the member holds the winner's acquire and its stage of the stranger" (and acq (nd::latest-stage r (nd:node-pubkey s) (up:update-seq acq)) t))
       (check (format nil "a QuorumBegin seating the stranger is refused before its vault is read: ~a" why) (and why (search "not of the quorum at the fork point" why)))
+      (let ((twin (copy-seq (nd:node-pubkey win))))
+        (setf (aref twin 0) (logxor (aref twin 0) 1))
+        (check "one seating the custodian's own 03 twin is refused, though the custodian sat in the quorum at the fork point"
+               (let ((why (nd::acquired-begin-seat-refusal r acq (list :type :quorum-begin :quorum-members (cons twin (rest (mapcar #'nd:node-pubkey former)))))))
+                 (and why (search "the custodian's own key" why)))))
       (check "one over the quorum at the fork point alone is not"
              (null (and acq (nd::acquired-begin-seat-refusal r acq (list :type :quorum-begin :quorum-members (mapcar #'nd:node-pubkey former)))))))))
 (report)

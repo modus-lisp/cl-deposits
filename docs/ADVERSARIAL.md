@@ -1523,8 +1523,9 @@ staged on the winner's chain with a zero consent and never asked, was seated: RU
   kept on the chain with its `QuorumAddMember`, so a consent from an earlier pass still counts and is not
   asked again (cl `seat-consented-p` / `stage-consented-p`; Rust `deposits_core::seat_consent::seat_consented`,
   `acquisition_checks::stage_consented`).
-- Asked to cosign a custodian's first `QuorumBegin`, a member refuses, before reading the vault, unless each
-  seated party meets one of two conditions:
+- Asked to cosign a custodian's first `QuorumBegin`, a member refuses, before reading the vault, if a
+  seat is the custodian's own key by x-only key (the winner sat in the quorum at the fork point, so its
+  03 twin passed that test: found by the Rust test) and unless each seated party meets one of two conditions:
   - it is of the quorum at the fork point: the `QuorumBegin` in force below the acquire, compared by x-only key;
   - its latest stage since the acquire carries a consent and a member-response that verify for this operator
     and this ledger.
@@ -1534,9 +1535,9 @@ staged on the winner's chain with a zero consent and never asked, was seated: RU
 - cl `inspect/seat-consent-node-test.lisp`, 8 checks: no unconsented seat; an honest rotation over several
   passes still seats three; the member's refusal.
 - Rust `run_a_winner_that_staged_its_own_keys`, now an assertion test.
-- The shared vector `seat_consent_check.json` (11 consent cases, 6 refusal cases), byte-identical in cl, Rust
+- The shared vector `seat_consent_check.json` (11 consent cases, 7 refusal cases), byte-identical in cl, Rust
   and the spec, with `deposits-core/tests/seat_consent_check.rs`.
 *Still open:*
-- This does not stop RUN 5. A winner's own second key (the 03 twin) and keys it holds can each sign a valid
-  consent and member-response, and the vector records the twin as consented. That is decisions 60 and 62.
+- This stops RUN 5's twin seat but not its socks: keys a winner holds can each sign a valid consent and
+  member-response (the vector records a twin's own consent as verifying). That is decisions 60 and 62.
 - Nothing here changes validity. A reader still accepts such a `QuorumBegin`.
