@@ -50,6 +50,7 @@ lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate relay-gaps inspect/relay-gaps-test.lisp
 lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
+lisp_gate gate-deadline inspect/gate-deadline-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate last-words inspect/last-words-test.lisp
