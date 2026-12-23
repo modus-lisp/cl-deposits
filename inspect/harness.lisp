@@ -172,3 +172,7 @@ test integer (or already such a buffer, returned as is).  Tests only."
               ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (or (null b) (equalp b (hx blk)))) (values :paid h (hx spk) (parse-integer sats)))
               (beside (funcall beside tx v b))
               (t :absent))))))
+
+;; CLD_TEST_TWINS=1: every verifier call of every gate is made again with parity copies (inspect/twin-verifiers.lisp).
+(when (uiop:getenv "CLD_TEST_TWINS")
+  (load (merge-pathnames "inspect/twin-verifiers.lisp" (asdf:system-source-directory "cl-deposits"))))
