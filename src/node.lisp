@@ -9498,8 +9498,9 @@
    its chain (CUSTODY-OF), and only a dispute of the latest counts.  As deposits-rust's
    rotation_order::dispute_scope.  Vectors inspect/vectors/enter_after_yield.txt, second_dispute.json.
    OF, a QuorumBegin's sequence: the dispute of that one, of the entries it governs and no others
-   (an entry naming a later sequence does not move it to another; NAMED-DISPUTE)."
-  (let* ((updates (cosigned-updates updates)) (custody (custody-of updates))
+   (an entry naming a later sequence does not move it to another; NAMED-DISPUTE).  One whose operation does not
+   decode is no part of it (DECODABLE-UPDATES)."
+  (let* ((updates (cosigned-updates (decodable-updates updates))) (custody (custody-of updates))
          (enters (and custody
                       (remove-if-not (lambda (u) (and (eq (%op-type u) :dispute-enter)
                                                       (custody-disputant-p custody u)
@@ -11339,7 +11340,7 @@
   ;; and without those whose operation does not decode (review 2026-12-23): anyone signs one, under any key of
   ;; its own, and it is no entry, arm, QuorumBegin or anything else.  One of a member's, at the sequence of its
   ;; own arm, beside another member's entry, left that member's arm out of the rebuild.
-  (one-per-update (remove-if-not (lambda (u) (and (authentic-memo-p u) (ignore-errors (op:update-op u)) t)) updates)))
+  (one-per-update (decodable-updates (remove-if-not #'authentic-memo-p updates))))
 
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
@@ -11664,7 +11665,7 @@
    Neither counts an entry signed above the spend's block: one a member signed 15 blocks after, at the
    sequence of the entry its arm stands on, took that entry's place and the arm with it, and the honest
    confiscation was not excused (regtest c5d4449f; vector confiscation_entered_after.txt)."
-  (let* ((updates (without-enters-above updates spend-height)) (latest (read-confiscation-p node id-hex tx updates spend-height)))
+  (let* ((updates (without-enters-above (decodable-updates updates) spend-height)) (latest (read-confiscation-p node id-hex tx updates spend-height)))
     (if (eq latest t)
         t
         ;; no confiscation of a ledger that had changed hands was built under that reading
