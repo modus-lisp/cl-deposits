@@ -1491,3 +1491,19 @@ claim output under its one key, with no tier and no clock (the rotation is due w
 of the acquire, but nothing enforces it on chain), the ledger can cosign nothing, and the old quorum's one power,
 to dispute the custodian, has nothing to confiscate.  (a) does not cause it; it is the case "no former member
 answers" of decision 62, and its only way out is the winner seating outsiders, which (a) keeps.
+
+*Run: a Rust winner doing it itself* (deposits-rust seat-consent `run_a_winner_that_staged_its_own_keys`,
+acquisition_tests.rs, whole Rust nodes on the test net).  The winner has recorded since its acquire three
+QuorumAddMembers with a membership far ahead and a zero consent: its own key in the other parity and two
+strangers (real nodes, which were never asked; their blobs signed with their keys, as the attacker holding them
+would).  Its own, unmodified rotation, with two former members: it counts the staged stranger as a live consent
+(`live_consents`/`without_consent` read only `membership_until`), drops its own flipped key and the other
+stranger, and seats the stranger beside the two former members: the plan funds that vault and the claim is spent
+into it.  The first pass timed out (0 of 2 cosignatures) because the former members had not caught up; caught up
+and asked, a former member cosigns, and the winner's next pass records the QuorumBegin seating 0373d4811e, the
+stranger that never consented, cosigned by both former members.  So in Rust no modification is needed for a
+seat nobody consented to: a winner's chain that carries one is enough, and the honest members cosign it.  cl's
+winner differs (RUN 4: it seats only consents it collected in the pass, and unstages the rest).  The full sock
+quorum (every seat the attacker's) is not reached by the unmodified Rust winner: it fills only the seats its
+former members leave short of three.  A Rust winner whose consent collection is replaced, as cl's RUN 5, is not
+built (it needs a hook in acquire_rotation.rs).
