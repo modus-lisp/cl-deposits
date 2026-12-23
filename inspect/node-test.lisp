@@ -4795,6 +4795,22 @@
                             (list required (and allowed t)) (list (gethash "required" c) (and (gethash "allowed" c) t)))))
     (check-equal "fork_cosign: every case read" n 14)))
 
+;;; over_reserves_seq7.json (shared with deposits-rust and the spec): regtest 02c9179406f80c6b as recorded, whose
+;;; operator's OnchainCredit at 7 credits over the reserves.  DEP-02 "No successor state": the fold refuses it and
+;;; changes nothing; through 6 it folds.
+(with-gate ("no successor state: the shared over_reserves_seq7 vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "over_reserves_seq7.json"))))
+         (chain (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" v)))
+         (l (lg:replay (subseq chain 0 7)))
+         (before (lg:encode-state l)))
+    (check-equal "over_reserves_seq7: eight updates" (length chain) 8)
+    (check-equal "folded through 6" (lg:ledger-sequence l) 6)
+    (check-equal "the credit at 7 has no successor state"
+                 (handler-case (progn (lg:apply-update l (nth 7 chain)) :applied)
+                   (lg::ledger-error (e) (lg::ledger-error-kind e)))
+                 :over-obligation)
+    (check "and the state is as it was" (equalp (lg:encode-state l) before))))
+
 ;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
 ;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.
 (with-gate ("wallet reads: the shared verified_chain vector")
