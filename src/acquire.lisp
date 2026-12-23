@@ -228,7 +228,7 @@
   (remove-if-not
    (lambda (u) (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (eq (%op-type u) type)
                     (ignore-errors (up:verify-operator-signature u))))
-   (mapcar (lambda (e) (ignore-errors (w:event->update e)))
+   (mapcar (lambda (e) (let ((u (ignore-errors (w:event->update e)))) (and u (restored-in node id-hex u))))   ; as HANDLE-UPDATE
            (bus:bus-fetch (node-bus node)
                           (flt:make-filter :kinds (list w:+kind-update+)
                                            :tags (list (cons "d" (list (subseq id-hex 0 16)))

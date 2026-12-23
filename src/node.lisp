@@ -1431,7 +1431,7 @@
       (let ((*cut-read* nil))
         (dolist (e (relay-read node id (flt:make-filter :kinds (list w:+kind-update+) :authors (list (node-author node))
                                                         :tags (list (cons "d" (list (subseq id 0 16))) (cons "n" (list (princ-to-string seq)))))))
-          (ours (ignore-errors (w:event->update e))))
+          (ours (let ((u (ignore-errors (w:event->update e)))) (and u (restored-in node id u)))))
         (when *cut-read* (fail "the relays did not finish giving our own updates at seq ~a" seq)))
       (let ((*cut-read* nil))
         (mapc #'ours (ledger-updates-from-relays node id :from seq :to seq))))
@@ -2739,9 +2739,20 @@
   (let ((p (getf (node-adversary node) :lag-replica)))
     (and (stringp p) (plusp (length p)) (<= (length p) (length id-hex)) (string= p id-hex :end2 (length p)))))
 
+(defun restored-in (node id-hex update)
+  "UPDATE with its header keys in the forms NODE's own record of ID-HEX seats them in (RESTORED-UPDATE, HELD-SEATS;
+   anyone else's even): what every update that enters a node singly goes through, as a relay read goes through
+   ONE-PER-UPDATE.  A relay that delivered the parity copy of a member's DisputeArmed in place of the update left the
+   node with no arm of that member's (its signer was no quorum member, byte for byte), and one that delivered the
+   copy of the operator's update left its replica behind, cosigning nothing (the twin bus, review 2026-12-23)."
+  (let ((seats (held-seats node id-hex)))
+    ;; a ledger we hold no record of names nobody here: left as it came, for the whole read that judges it
+    (if seats (restored-update update (key-forms '() seats)) update)))
+
 (defun handle-update (node event)
   (let* ((update (w:event->update event))
          (id (bytes->hex (up:update-ledger-id update)))
+         (update (restored-in node id update))
          (rec (and (not (lagging-p node id)) (find-record node id)))
          (signer (up:update-operator-id update)))
     ;; Before anything else is spent on it, a relay fetch above all: anyone can publish this.
@@ -2886,7 +2897,7 @@
 (defun note-refused (node fork update)
   "A member's own FORK does not take UPDATE (dated below what it follows, say), but a judge reads whatever its
    member signed, and so do deposits-rust's builders and voters: kept apart, for DISPUTE-UPDATES-HELD."
-  (when (and (record-fork-p fork) (equalp (up:update-operator-id update) (record-fork-operator fork)) (authentic-memo-p update)
+  (when (and (record-fork-p fork) (same-party-p (up:update-operator-id update) (record-fork-operator fork)) (authentic-memo-p update)
              (member (ignore-errors (op:update-type update)) '(:dispute-enter :dispute-armed :dispute-yield :dispute-acquire)))
     (hold-aside node (refused-key (record-fork-of fork) (record-fork-operator fork)) update)))
 
@@ -3022,7 +3033,7 @@
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
     (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
-    (when (and (record-fork-p rec) (not (equalp (up:update-operator-id update) (record-fork-operator rec))))
+    (when (and (record-fork-p rec) (not (same-party-p (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
       (report-conflict node rec update)
@@ -3315,7 +3326,7 @@
                  (error (e) (log! node "fork catch-up on ~a: fetch failed: ~a" (subseq (record-id-hex fork) 0 8) e) '()))
                n)
       (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                 (equalp (up:update-operator-id u) (record-fork-operator fork))
+                 (same-party-p (up:update-operator-id u) (record-fork-operator fork))
                  (chains-on-p fork u))
         (handler-case (when (eq (accept-update node fork u) :applied) (incf n))
           (lg:ledger-error (e)
@@ -3429,7 +3440,7 @@
     (sb-thread:with-recursive-lock ((record-apply-lock rec))
       (let ((ledger (record-ledger rec))
             (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
-        (dolist (u updates)
+        (dolist (u (mapcar (lambda (u) (restored-in node (record-id-hex rec) u)) updates))   ; as HANDLE-UPDATE
           (let ((next (1+ (lg:ledger-sequence ledger))))
             (cond ((< (up:update-seq u) next)                         ; held already, or its rival
                    (unless (record-fork-p rec) (note-rival node rec u)))
@@ -5761,7 +5772,7 @@
         ;; the operator's own, by its signature: a junk-signed update naming it at a huge sequence
         ;; read as "our replica is behind", and no expired quorum was disputed while it stayed
         ;; among the newest
-        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (equalp (up:update-operator-id u) operator33)
+        (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (same-party-p (up:update-operator-id u) operator33)
                    (authentic-memo-p u))
           (setf best (max (or best 0) (up:update-seq u))))))))
 
@@ -7109,6 +7120,9 @@
    (Until 2026-12 the walk chose first and judged after.  It looked for the acquire down the first child
    alone, so one DisputeEnter that anybody can publish on the winner's chain hid it; and it gave up past
    64 refusals, so 65 forged custody changes left a reader with the deposed operator.)"
+  ;; every key in its party's one form first (ONE-PER-UPDATE): a relay that holds only a parity copy of the
+  ;; LedgerOpen holds no update that derives the id until it is restored (review 2026-12-23, the twin bus)
+  (setf updates (one-per-update (decodable-updates updates)))
   (let* ((id (hex->bytes id-hex)) (by-prev (make-hash-table :test #'equalp)) (n 0) (root (make-chain-step))
          (on (make-hash-table :test #'equalp)))   ; chain hash -> how many updates stand on it, refused or not
     (dolist (u updates)
@@ -10665,7 +10679,7 @@
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-rotation-sign nil))
     (handler-case
-        (let* ((qu (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no quorum_begin")))))
+        (let* ((qu (restored-in node id (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no quorum_begin"))))))
                (o (op:decode-operation (up:update-message qu)))
                (proposed (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
                                  (coerce (or (w:jget params "unsigned_rungs") (fail "no unsigned_rungs")) 'list)))
@@ -11306,7 +11320,7 @@
     (unless (= (length (cut-manifest view id-hex)) (length manifest))
       (fail "the proposal names ~a arms; ~a are participants" (length manifest) (length (cut-manifest view id-hex))))
     (dolist (a (proposed-cut node ours id-hex) view)
-      (unless (find (first a) manifest :key #'first :test #'equalp)
+      (unless (find (first a) manifest :key #'first :test #'same-party-p)
         (fail "the proposal leaves out the armer ~a" (subseq (bytes->hex (first a)) 0 8)))))))
 
 (defparameter *voter-window-slack* 2
@@ -13243,7 +13257,8 @@
    accused's could hold the verdict off."
   (let* ((out '()) (whole t) (tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "t" (list "54" "57"))))
          (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
-                             (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) (push u out))))))
+                             (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u))
+                               (push (restored-in node id-hex u) out))))))
     (dolist (m members) (unless (read-by-name node id-hex m w:+kind-update+ tags take) (setf whole nil)))
     (read-some node id-hex 400 w:+kind-update+ tags take)
     (values out whole)))
@@ -13426,7 +13441,7 @@
      (let* ((c c) (id id)
           (updates (loop for b in (coerce (or (w:jget c "updates") #()) 'list)
                          for u = (ignore-errors (up:decode-update (base64-decode b)))
-                         when (and u (equalp (up:update-ledger-id u) (hex->bytes id)) (authentic-memo-p u)) collect u)))
+                         when (and u (equalp (up:update-ledger-id u) (hex->bytes id)) (authentic-memo-p u)) collect (restored-in node id u))))
      (when updates
        (let* ((by (string-downcase (ev:event-pubkey event))) (hs (mapcar #'up:chain-hash updates))
               ;; what is heard again is the last heard
