@@ -7495,7 +7495,7 @@
   (unless (w:jget offer "cosign_signature") (fail "no member of the quorum cosigned this offer, so nobody will count a proof of it"))
   (let* ((history (sort (copy-list history) #'< :key #'up:update-seq)) (accused (hex->bytes (w:jget offer "operator_id"))) (height (getf paid :height))
          ;; the operator's newest update: what it signed last, the payment still not on the ledger
-         (last (or (find accused history :key #'up:update-operator-id :test #'equalp :from-end t)
+         (last (or (find accused history :key #'up:update-operator-id :test #'same-party-p :from-end t)   ; the party, by x
                    (fail "the operator that made this offer signed nothing on this ledger")))
          (due (+ height (fr:credit-terms (fr:governing-service-response-blocks history (up:update-seq last)) (fr:address-deposit-depth (w:jget offer "funding_address")))))
          (proof (fr:make-uncredited-offer-proof ledger-id-hex offer descriptor txid (getf paid :vout) (getf paid :sats) (getf paid :block) 0 last)))
@@ -8275,7 +8275,7 @@
    itself (signet soak, 2026-11-19: deposits-rust ref4 forked its own 5effb9e8 at 432509 on a
    QuorumExpired proof against it, then signed the main chain's 432510).  Vector
    self_dispute.json."
-  (cond ((and accused33 (equalp accused33 us)) "the proof accuses us")
+  (cond ((and accused33 (same-party-p accused33 us)) "the proof accuses us")   ; by x: a proof names a party, whatever the form
         ((and operator33 (equalp operator33 us)) "we operate the ledger")))
 
 (defun enter-lock (node id-hex)
@@ -9727,8 +9727,9 @@
                (cond ((null proof) (values :ungrounded "its fraud_proof does not parse"))
                      ((not (and hash (equalp (fr:proof-hash proof) hash)))
                       (values :ungrounded "its fraud_proof does not hash to its fraud_proof_hash"))
+                     ;; by x (DEP-02): a proof names a party; one that names the operator's other form accuses it
                      ((not (and fork-point-operator (stringp (getf proof :accused))
-                                (string-equal (getf proof :accused) (bytes->hex fork-point-operator))))
+                                (same-party-p (ignore-errors (hex->bytes (getf proof :accused))) fork-point-operator)))
                       (values :ungrounded "its proof does not accuse the operator at its fork point"))
                      (t (values proof "a proof to verify"))))))))
 
@@ -12893,21 +12894,36 @@
 ;;; theft cost a colluder nothing (docs/TRUST-MODEL.md §2a: the difference between
 ;;; ~5% and ~30% collusion tolerated at Q = 7).
 
+(defun other-key-form (key33)
+  "KEY33 with the other parity byte: the same party's key (DEP-02)."
+  (let ((k (copy-seq key33))) (setf (aref k 0) (logxor 1 (aref k 0))) k))
+
 (defun ledgers-operated-by (node pubkey33 &key strict)
   "Ledger ids PUBKEY33 operates: its advertisements (Kind 39100, tag o) and our
    replicas of ledgers it operates.  Second value: NIL if the relay fetch failed (so the
-   list may be incomplete); STRICT callers retry later instead of treating it as final."
+   list may be incomplete); STRICT callers retry later instead of treating it as final.  Third value:
+   ((id . key33) ...), the form each ledger has the party's key in (our replica's operator key, else the
+   advertisement's), for whoever names the party on that ledger.  The party is found by x."
   (declare (ignore strict))
-  (let ((ids '()) (ok t))
+  (let ((ids '()) (ok t) (forms '()))
     (dolist (e (handler-case (bus:bus-fetch (node-bus node)
                                             (flt:make-filter :kinds (list w:+kind-advertisement+)
-                                                             :tags (list (cons "o" (list (bytes->hex pubkey33))))))
+                                                             ;; the party, under either form of its key (DEP-02 "Keys are
+                                                             ;; compared by x"): a ledger may seat it, and a proof name
+                                                             ;; it, in the form it does not advertise under
+                                                             :tags (list (cons "o" (list (bytes->hex pubkey33)
+                                                                                         (bytes->hex (other-key-form pubkey33)))))))
                  (error () (setf ok nil) '())))
-      (let ((d (ev:first-tag-value e "d"))) (when (and d (= (length d) 64)) (pushnew d ids :test #'string=))))
+      (let ((d (ev:first-tag-value e "d")) (o (ignore-errors (hex->bytes (ev:first-tag-value e "o")))))
+        (when (and d (= (length d) 64))
+          (pushnew d ids :test #'string=)
+          (when (and (same-party-p o pubkey33) (not (assoc d forms :test #'string=))) (push (cons d o) forms)))))
     (loop for rec being the hash-values of (node-ledgers node)
-          when (and (not (record-fork-p rec)) (equalp (lg:ledger-operator-key (record-ledger rec)) pubkey33))
-            do (pushnew (record-id-hex rec) ids :test #'string=))
-    (values ids ok)))
+          when (and (not (record-fork-p rec)) (same-party-p (lg:ledger-operator-key (record-ledger rec)) pubkey33))
+            do (pushnew (record-id-hex rec) ids :test #'string=)
+               (setf forms (acons (record-id-hex rec) (lg:ledger-operator-key (record-ledger rec))
+                                  (remove (record-id-hex rec) forms :key #'car :test #'string=))))
+    (values ids ok forms)))
 
 (defun governing-quorum-begin-seq (rec seq)
   (let ((qb (record-latest rec :quorum-begin :below (1+ seq))))   ; the latest at or before SEQ
@@ -12957,7 +12973,7 @@
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   ;; the fault ledger itself is judged by its own proof, from before the fault
                                   (not (string= (record-id-hex rec) (getf (getf proof :evidence) :fault-ledger-id)))
-                                  (equalp (lg:ledger-operator-key (record-ledger rec)) accused)
+                                  (same-party-p (lg:ledger-operator-key (record-ledger rec)) accused)
                                   (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                                   (not (blocking-fork node (record-id-hex rec) t)))
                           collect rec)))
@@ -13914,13 +13930,17 @@
                                 (log! node "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: ~a's spend ~a is one we signed; no proof against ourselves"
                                       (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
                                 (push "self" (getf e :published)) (setf changed t))
-                           ;; x-only key; the operated ledgers are advertised under the full key, either parity
-                           (dolist (full (list (cat (octets 2) x) (cat (octets 3) x)))
-                             (multiple-value-bind (targets ok) (ledgers-operated-by node full :strict t)
+                           ;; x-only key; the operated ledgers are found by x, and the signer is named on each in
+                           ;; the form that ledger has its key in: one proof for one signer and ledger, never one
+                           ;; for each form (a proof in the other form is the same proof, DEP-06)
+                           (progn
+                             (multiple-value-bind (targets ok forms) (ledgers-operated-by node (cat (octets 2) x) :strict t)
                                (unless ok (setf complete nil))
                                (dolist (target targets)
-                                 (let ((pk (format nil "~a:~a" (bytes->hex full) target)))
-                                   (unless (member pk (getf e :published) :test #'string=)
+                                 (let* ((full (or (cdr (assoc target forms :test #'string=)) (cat (octets 2) x)))
+                                        (pk (format nil "~a:~a" (bytes->hex full) target)))
+                                   (unless (or (member pk (getf e :published) :test #'string=)
+                                               (member (format nil "~a:~a" (bytes->hex (other-key-form full)) target) (getf e :published) :test #'string=))
                                      (log! node "vault spend: ~a signed it; ~a proof against its ledger ~a" (subseq xh 0 8)
                                            (if lapse "lapsed-challenge" "unanchored") (subseq target 0 8))
                                      (broadcast-fraud node (fr:make-unauthorized-vault-spend-proof
@@ -13945,7 +13965,7 @@
   (let* ((ev (getf proof :evidence)) (spent-id (getf ev :spent-ledger-id)))
     ;; The blocks are part of what is judged: a verdict on one block's claim is none on another's
     ;; (a copy naming a wrong block must not answer for the proof that names the right one).
-    (let* ((key (list (getf proof :accused) spent-id (getf ev :spend-tx-hex) (getf ev :governing-quorumbegin-seq)
+    (let* ((key (list (ignore-errors (bytes->hex (up:x-only (hex->bytes (getf proof :accused))))) spent-id (getf ev :spend-tx-hex) (getf ev :governing-quorumbegin-seq)
                             (getf ev :challenge-update)
                             (bytes->hex (getf ev :spend-block-hash))
                             (and (getf ev :lapse-block-hash) (bytes->hex (getf ev :lapse-block-hash)))))
@@ -14007,7 +14027,7 @@
          (targets (loop for rec being the hash-values of (node-ledgers node)
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   (not (string= (record-id-hex rec) spent-id))
-                                  (equalp (lg:ledger-operator-key (record-ledger rec)) accused)
+                                  (same-party-p (lg:ledger-operator-key (record-ledger rec)) accused)
                                   (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'equalp)
                                   (not (blocking-fork node (record-id-hex rec) t)))
                           collect rec)))
@@ -14091,20 +14111,22 @@
 (defun park-proof (node proof needs &key (now (get-universal-time)) on-chain)
   "Park PROOF under its accused ledger, ON-CHAIN when it waits for our chain view and not for an
    update.  Returns :parked, :already-parked, :parked-displacing
-   (the set was full and PROOF reaches less far than the one it displaced) or :full.  Proofs of one hash take
+   (the set was full and PROOF reaches less far than the one it displaced) or :full.  Proofs of one fault
+   (FR:SAME-FAULT-KEY: one hash, or hashes that differ only by the parity form a key is named in) take
    one place together, a few of them (*PARKED-PROOF-VARIANTS*), and leave it together: anybody can make any
    number of copies of a proof, so a copy puts nothing out, its own kind or another."
   (let* ((id (getf proof :ledger-id)) (key (parked-proof-key proof)) (hash (fr:proof-hash proof))
+         (fault (or (ignore-errors (fr:same-fault-key proof)) hash))
          (set (gethash id (node-parked-proofs node)))     ; expired ones too: REJUDGE-PARKED-PROOFS drops them
-         (kinds (remove-duplicates (mapcar (lambda (p) (getf p :hash)) set) :test #'equalp))
-         (entry (list :key key :hash hash :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
+         (kinds (remove-duplicates (mapcar (lambda (p) (getf p :fault)) set) :test #'equalp))
+         (entry (list :key key :hash hash :fault fault :proof proof :content *received-broadcast* :needs needs :at now :on-chain on-chain :judged now
                       :tips (proof-need-tips node needs))))
     (labels ((done (set outcome) (setf (gethash id (node-parked-proofs node)) set) outcome)
-             (kin (h) (remove h set :key (lambda (p) (getf p :hash)) :test-not #'equalp))
+             (kin (h) (remove h set :key (lambda (p) (getf p :fault)) :test-not #'equalp))
              ;; by the copy that reaches least far, or a copy that reaches further would put the kind out
              (reach (h) (reduce #'min (kin h) :key (lambda (p) (proof-shortfall node (getf p :needs))))))
       (cond ((find key set :key (lambda (p) (getf p :key)) :test #'equalp) :already-parked)
-            ((kin hash) (if (< (length (kin hash)) *parked-proof-variants*) (done (cons entry set) :parked) :full))
+            ((kin fault) (if (< (length (kin fault)) *parked-proof-variants*) (done (cons entry set) :parked) :full))
             ((< (length kinds) *parked-proofs-per-ledger*) (done (cons entry set) :parked))
             (t (let ((worst (reduce (lambda (a b) (if (>= (reach a) (reach b)) a b)) kinds)))
                  (if (> (reach worst) (proof-shortfall node needs))
@@ -14218,7 +14240,7 @@
                   collect (ignore-errors (up:chain-hash (up:decode-update (hex->bytes (fr::e proof k))))))))
     (bytes->hex (if (every #'identity us)
                     (sha256 (apply #'cat (ascii->bytes (string-downcase (getf proof :ledger-id))) us))
-                    (fr:proof-hash proof)))))
+                    (fr:same-fault-key proof)))))
 
 (defun accusations (node)
   "FAULT-KEY -> (:until HEIGHT :proof JSON :content BROADCAST :mine BOOLEAN), loaded from disk once."
@@ -14301,8 +14323,17 @@
   (when (and (offer-proof-p proof) (string-equal (getf proof :ledger-id) (record-id-hex rec)))
     (multiple-value-bind (ok why unknown) (verify-proof-here node proof :history (reverse (record-history rec)))
       (declare (ignore why))
-      (when ok (pushnew (w:json (fr:proof->json proof)) (gethash (record-id-hex rec) (node-obligation-proofs node)) :test #'string=))
+      (when ok (keep-obligation-proof node (record-id-hex rec) proof))
       (values (and ok t) (and unknown t)))))
+
+(defun keep-obligation-proof (node id-hex proof)
+  "Keep PROOF's text among the payments proven uncredited on ID-HEX, once for its fault (FR:SAME-FAULT-KEY): the
+   same payment proven again with the accused named in its other form, or with a carried update's copy, is the
+   one already kept, and the text first heard stays (it may be on a record by now, byte for byte)."
+  (let ((key (fr:same-fault-key proof)) (held (gethash id-hex (node-obligation-proofs node))))
+    (unless (find key held :test #'equalp
+                           :key (lambda (json) (ignore-errors (fr:same-fault-key (fr:json->proof (w:parse-json json))))))
+      (setf (gethash id-hex (node-obligation-proofs node)) (cons (w:json (fr:proof->json proof)) held)))))
 
 (defun dispute-new-operator (node chain proof)
   "A verified UnhonouredObligation (DEP-06) against the operator CHAIN's ledger has had since a
@@ -14316,8 +14347,8 @@
          ;; outside it and no one disputed (regtest 2026-10-14); the base replica holds it.
          (base (find-record node id))
          (members (or (lg:ledger-disputing-quorum l) (and base (lg:ledger-disputing-quorum (record-ledger base))))))
-    (cond ((equalp accused us) nil)
-          ((not (equalp accused (lg:ledger-operator-key l)))
+    (cond ((same-party-p accused us) nil)
+          ((not (same-party-p accused (lg:ledger-operator-key l)))
            (log! node "unhonoured-obligation proof on ~a names ~a, not its operator" (subseq id 0 8) (subseq (bytes->hex accused) 0 8)) nil)
           ((not (member us members :key #'lg:member-pubkey :test #'equalp))
            (log! node "unhonoured-obligation proof on ~a: not a member of its quorum; not disputing" (subseq id 0 8)) nil)
@@ -14388,7 +14419,7 @@
         (unless unknown (settle-parked-proof node proof))
         (when (and ok (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update)))
           ;; DEP-06: a proven-uncredited payment is owed at confiscation: keep it to record before arming
-          (pushnew (w:json (fr:proof->json proof)) (gethash id (node-obligation-proofs node)) :test #'string=))
+          (keep-obligation-proof node id proof))
         (when (fr:migration-proof-p proof)
           (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
                  (log! node "an uncredited migration on ~a, verified: the accused has until ~a to credit it" (subseq id 0 8)

@@ -13,7 +13,7 @@
                     (#:w #:cl-deposits.wire) (#:cf #:cl-deposits.conformance)
                     (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
-  (:export #:proof-hash #:evidence-bytes #:proof-discriminant #:respectful-p
+  (:export #:proof-hash #:same-fault-key #:even-keyed-proof #:even-keyed-update #:evidence-bytes #:proof-discriminant #:respectful-p
            #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
@@ -85,6 +85,52 @@
 (defun proof-hash (proof)
   (tagged-hash "deposits/fraud_proof" (octets (proof-discriminant (getf proof :type)))
                (ascii->bytes (getf proof :accused)) (ascii->bytes (getf proof :ledger-id)) (evidence-bytes proof)))
+
+;;; One fault, whatever form its proof names keys in (DEP-02 "Keys are compared by x"; review 2026-12-23).  A proof
+;;; that names its accused in the other parity form, or carries an update as a parity copy, proves the same fault
+;;; against the same party; only its hash differs, for the hash is over the bytes.  SAME-FAULT-KEY is the hash of
+;;; the proof with every such byte in one form: the accused in its even form, and every update the evidence carries
+;;; with its header keys in their even forms (the operator key always; the cosigner keys, all of them, if that leaves
+;;; the cosignatures in the order they are in, else none: CUSTODY's RESTORED-UPDATE with no form named), in a proof the
+;;; evidence carries as well (a dereliction's original proof).  A proof carried as text (uncredited_proof) is
+;;; left as it is: that text is on record byte for byte.  Whatever counts, stores or deduplicates proofs by fault
+;;; goes by this key, and both programs compute the same one (vector accused_form.json).
+(defun %even-key (k) (let ((c (copy-seq k))) (setf (aref c 0) 2) c))
+
+(defun even-keyed-update (u)
+  "U with its header keys in their even forms: the operator's, and the cosigners' where the cosignatures then
+   sort as they do now.  A fresh update; U is not touched."
+  (let* ((c (up:decode-update (up:encode-update u)))
+         (cs (up:update-cosignatures c))
+         (new (mapcar (lambda (x) (%even-key (up:cosig-pubkey x))) cs))
+         (order (lambda (keys) (mapcar #'cdr (sort (loop for k in keys for i from 0 collect (cons k i)) #'bytes< :key #'car)))))
+    (setf (up:update-operator-id c) (%even-key (up:update-operator-id c)))
+    (when (equal (funcall order (mapcar #'up:cosig-pubkey cs)) (funcall order new))
+      (loop for x in cs for k in new do (setf (up:cosig-pubkey x) k)))
+    c))
+
+(defun %even-update-hex (s)
+  "S, when it is the hex of an encoded update, as the hex of that update with even header keys; else NIL."
+  (and (stringp s) (> (length s) 100) (evenp (length s)) (every (lambda (ch) (digit-char-p ch 16)) s)
+       (let* ((bytes (ignore-errors (hex->bytes s))) (u (and bytes (ignore-errors (up:decode-update bytes)))))
+         (and u (equalp (ignore-errors (up:encode-update u)) bytes)
+              (string-downcase (bytes->hex (up:encode-update (even-keyed-update u))))))))
+
+(defun even-keyed-proof (proof)
+  "PROOF with its accused in the even form and every update its evidence carries with even header keys."
+  (labels ((value (v)
+             (cond ((stringp v) (or (%even-update-hex v) v))
+                   ((and (consp v) (keywordp (car v)) (getf v :evidence) (getf v :accused)) (even-keyed-proof v))
+                   ((and (consp v) (every #'stringp v)) (mapcar #'value v))
+                   (t v))))
+    (let ((accused (getf proof :accused)))
+      (list* :accused (if (and (stringp accused) (= (length accused) 66)) (format nil "02~a" (string-downcase (subseq accused 2))) accused)
+             :evidence (loop for (k v) on (getf proof :evidence) by #'cddr append (list k (value v)))
+             (loop for (k v) on proof by #'cddr unless (member k '(:accused :evidence)) append (list k v))))))
+
+(defun same-fault-key (proof)
+  "The 32 bytes two proofs share exactly when they prove one fault against one party (above)."
+  (proof-hash (even-keyed-proof proof)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Constructing the proofs a node can produce from what it sees
@@ -200,7 +246,8 @@
    the ledger.  A quorum member can sign anything under the ledger's id, chained
    onto its tip; accusing itself, it froze an honest operator's ledger."
   (let ((key (operator-at history seq prefix-ledger-fn)))
-    (or (eq key :genesis) (and key (string= (bytes->hex key) accused-hex)))))
+    ;; by x: ACCUSED-HEX names a party (DEP-02 "Keys are compared by x"), in whichever form its maker wrote
+    (or (eq key :genesis) (and key (same-x-p key (ignore-errors (hex->bytes accused-hex)))))))
 
 (defun equivocation-pair-p (ours update)
   "OURS (an update we hold) and UPDATE are the operator double-signing one slot: same ledger,
@@ -342,7 +389,7 @@
               ((not (up:verify-cosignature fault cosig)) (values nil "the accused's cosignature does not verify"))
               ((not (and qb-op (eq (op:operation-type qb-op) :quorum-begin) (<= qb-seq seq)))
                (values nil "no governing QuorumBegin at that sequence"))
-              ((not (member accused (op:field qb-op :quorum-members) :test #'equalp))
+              ((not (member accused (op:field qb-op :quorum-members) :test #'same-x-p))
                (values nil "the governing QuorumBegin does not name the accused"))
               (t (verify-non-conforming-update
                   (make-non-conforming-update-proof (up:update-operator-id fault) (up:update-ledger-id fault) fault)
@@ -409,7 +456,7 @@
     (dolist (u chain)
       (when (and (<= (up:update-seq u) qb-seq) (eq (ignore-errors (op:update-type u)) :quorum-add-member))
         (let ((o (ignore-errors (op:update-op u))))
-          (when (and o (equalp (op:field o :quorum-member) member33))
+          (when (and o (same-x-p (op:field o :quorum-member) member33))
             (setf found (op:field o :dispute-response-blocks))))))
     (or found +default-dispute-response-blocks+)))
 
@@ -473,7 +520,7 @@
                                                 (eq (ignore-errors (op:update-type u)) :quorum-begin)))
                                chain)))
              (values nil "the QuorumBegin is not the one governing the defrauded ledger at the fault"))
-            ((not (member mk (op:field qb-op :quorum-members) :test #'equalp))
+            ((not (member mk (op:field qb-op :quorum-members) :test #'same-x-p))
              (values nil "the accused held no seat on the defrauded ledger's quorum"))
             ((not (member (up:update-operator-id disc) (op:field qb-op :quorum-members) :test #'same-x-p))
              (values nil "the disclosure is not by a member of that quorum"))
@@ -1109,7 +1156,7 @@
              (block-hash (let ((b (e proof :confirmed-at-block-hash))) (if (stringp b) (hex->bytes b) b)))
              (seq (e proof :proof-sequence)) (least (check-offer-signatures proof))
              (pu (find seq history :key #'up:update-seq)))
-        (unless (string-equal (getf proof :accused) (e proof :accused-operator-pubkey)) (error "the offer is not the accused's"))
+        (unless (same-x-p (ignore-errors (hex->bytes (getf proof :accused))) (ignore-errors (hex->bytes (e proof :accused-operator-pubkey)))) (error "the offer is not the accused's"))
         (unless (and (stringp (e proof :descriptor)) (equalp (op:deposit-id (e proof :descriptor)) deposit))
           (error "descriptor does not hash to the offer's deposit_id"))
         (unless (and (= (length txid) 32) (= (length block-hash) 32)) (error "txid and block hash are 32 bytes"))
@@ -1419,7 +1466,7 @@
                      (list :uncredited-proof (e proof :uncredited-proof))
                      (list :source-notice-update (e proof :source-notice-update) :source-qb-update (e proof :source-qb-update)))))
         (if (not (and (eq (op:operation-type ao) :dispute-acquire) (funcall in au)
-                      (string-equal (bytes->hex (op:field ao :new-custodian)) (getf proof :accused))
+                      (same-x-p (op:field ao :new-custodian) (ignore-errors (hex->bytes (getf proof :accused))))
                       (equalp (op:field ao :confiscation-txid) (btx:tx-txid tx))))
             (values nil "acquire_update is not the accused's custody change naming this confiscation")
             (multiple-value-bind (entries credited-p prefix) (obligation-owed history au ev tx output-in-block)

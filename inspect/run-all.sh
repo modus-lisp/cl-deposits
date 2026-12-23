@@ -38,6 +38,7 @@ lisp_gate expiry-wait inspect/expiry-wait-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate key-forms inspect/key-forms-test.lisp
+lisp_gate accused-form inspect/accused-form-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate outcome-queue inspect/outcome-queue-test.lisp
@@ -94,5 +95,7 @@ CLD_TEST_TWINS=1 lisp_gate twins-reader-poison inspect/reader-poison-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-batch inspect/batch-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-custodian-cycle inspect/custodian-cycle-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-winner-residue inspect/winner-residue-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-accused-form inspect/accused-form-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-repeat-proof inspect/repeat-proof-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

@@ -3065,6 +3065,11 @@
       (check-equal "the next pass publishes the proof against the thief's ledger" (proofs) 1)
       (nd::publish-owed-vault-spends node)
       (check-equal "and does not publish it twice" (proofs) 1)
+      ;; one proof, naming the thief in the form its ledger advertises its key in: never one for each form
+      (check-equal "the proof names the thief as its ledger does"
+                   (mapcar (lambda (e) (getf (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e))) :accused))
+                           (remove w:+kind-fraud-proof+ (bus:mock-bus-events bus) :key #'ev-kind :test-not #'eql))
+                   (list (u:bytes->hex thief)))
       (nd::save-vault-watch node)
       (let ((again (nd:make-node :priv (tk 99999999999) :bus (bus:make-mock-bus) :height-fn (lambda () 1000) :data-dir dir)))
         (nd::load-vault-watch again)
