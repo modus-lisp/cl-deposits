@@ -165,6 +165,8 @@
 ;; NODE-JUDGE-CHAINS: ledger id -> (last asked for, updates, gaps); GAPS is (update above . first lacking) -> when read.
 ;; In memory only: a node that restarts begins again, and has no verdict until it has read it all.
 
+(defvar *span-begins* nil) ; custody.lisp, which loads after this file
+
 (defun chain-lacks (updates)
   "What UPDATES lack of the ledger's chain, from its start up to the fork point of its dispute: (values sequences
    needed last custodians bases entrants).  The sequences, lowest first, and of what is past the LAST we have no more
