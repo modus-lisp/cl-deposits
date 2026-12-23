@@ -1313,3 +1313,13 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## Copies of an update, and the relay that keeps the first (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A stranger republishes copies of one signer's updates, each a new event. Every reader pages through all of them; 100,000 at a page of 500 held a judge at "no verdict" (deposits-rust `flood_of_one_signers_copies`). | **fixed** in the devnet relay; the readers are being fixed (they keep their place) | `devnet/beacon-relay.lisp` keeps the first event carrying an update (ledger, number, x-only signer, chain hash) and 3 more labelled re-sent from other publishers, and refuses and logs the rest. Gate `relay-copies`; without the rule, 346 events of one update. |
+| With copies refused, the first is the only one. Its publisher could withdraw it: a NIP-09 deletion, or a NIP-40 `expiration` tag. | **fixed** | No kind 9100 event that expires, and no deletion naming a held kind 9100 event, is taken. Beacon evicts nothing but ephemeral events. Gate `relay-copies`: both refused, the update still there; the refusal checks fail without the guard. Also, what the relay remembers is checked against the store after 10 s, so a first copy that is gone holds nothing back. |
+| A first copy whose operator key has the other parity is then the only copy. merge9's readers compare 33-byte keys and misjudge it. | **open until `judge-undecodable` lands** | This relay rule lands after `judge-undecodable`, whose funnel restores key forms. Its test (flipped copy first, genuine refused, judge reads whole and right) is added then. |
+
+Only read: the memory bound. At most 200,000 updates are remembered (RELAY_COPIES_KEPT), about 150 MB by estimate, and the rest are looked up in the store. That holds whatever the length of signet's largest ledger (0aeebcc5).

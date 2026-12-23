@@ -114,6 +114,9 @@
 ;;; only where the relay lacks the update, so it is the first there; the re-sends kept are for those who read a
 ;;; member's re-sends by its key.
 ;;;
+;;; With copies refused, the first is the only one: it is never withdrawn on its publisher's say (WITHDRAWAL-POLICY:
+;;; no expiring update, no deletion of one), and beacon evicts nothing but ephemeral events.
+;;;
 ;;; What is remembered: of each update seen lately, the publishers kept (*COPIES*, at most RELAY_COPIES_KEPT updates,
 ;;; 200,000); one that fell out is looked up in the store again, by its d and n tags, when a copy comes.
 
@@ -190,8 +193,25 @@
                          (list :drop (format nil "a copy of update ~a/~a, which this relay holds~a" d n
                                              (if resent (format nil " and ~a re-sends of" *copies-resent*) "")))))))))))))
 
+(defun held-update-p (id)
+  "Whether the store holds a kind 9100 event of event ID (32 bytes)."
+  (when *relay*
+    (let* ((idx (beacon::store-index (beacon::relay-store *relay*))) (s (beacon::index-find-id idx id)))
+      (and s (not (beacon::serial-deleted-p (beacon::index-columns idx) s))
+           (= (beacon::col-kind (beacon::index-columns idx) s) 9100)))))
+
+(defun withdrawal-policy (e)
+  "A kept update is never withdrawn on its publisher's say: its content is someone else's signed update, and with
+   the copies refused, whoever published first could otherwise take the update off the relay.  So no kind 9100
+   event that expires (NIP-40), and no deletion (NIP-09) that names a kind 9100 event held here."
+  (case (beacon:event-kind e)
+    (9100 (when (tag-values e "expiration") '(:drop "an update does not expire")))
+    (5 (when (some (lambda (v) (let ((id (ignore-errors (beacon:hex-decode v 32)))) (and id (held-update-p id))))
+                   (tag-values e "e"))
+         '(:drop "an update is not withdrawn: it is its signer's, not its publisher's")))))
+
 (defun event-policy (e)
-  (or (fault-policy e) (ignore-errors (copy-policy e))))
+  (or (fault-policy e) (ignore-errors (withdrawal-policy e)) (ignore-errors (copy-policy e))))
 
 ;;; ---- REQ refusal -------------------------------------------------------------------
 
