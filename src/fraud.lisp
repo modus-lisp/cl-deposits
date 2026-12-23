@@ -23,7 +23,7 @@
            #:+date-tolerance+ #:lapse-excused #:may-sign-on-lapse #:spend-signers-of
            #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
            #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof
-           #:credit-terms #:governing-service-response-blocks #:address-deposit-depth))
+           #:credit-terms #:fork-unfollowed-arms #:winner-time #:winner-time-stands #:governing-service-response-blocks #:address-deposit-depth))
 (in-package #:cl-deposits.fraud)
 
 (defparameter +types+
@@ -1376,6 +1376,38 @@
                                 (cond ((null enter) (push '() beneath))
                                       ((and (<= q lvs) (< lvs aseq)) (push (uncredited-proofs-of chain) beneath)))))
                    (and beneath (reduce (lambda (a b) (intersection a b :test #'string=)) beneath))))))
+
+(defun fork-unfollowed-arms (updates vault-qb aseq counted)
+  "Decision 51 (ruled 2026-12-22): the keys (x-only) of COUNTED (FORK-RECORDED-PAYMENTS) with an arm of
+   their commitment among UPDATES whose chain back reaches no DisputeEnter: a previous_hash names an update
+   nobody has shown.  Something beneath it is held back, and what is beneath it is no verdict: not nothing
+   owed.  Mirrors deposits-rust's fraud::unfollowed_counted_arms."
+  (declare (ignore aseq))
+  (let ((updates (members-updates updates vault-qb)))
+    (loop for (key . commitment) in counted
+          for own = (remove key updates :key (lambda (u) (up:x-only (up:update-operator-id u))) :test-not #'equalp)
+          for by-hash = (let ((h (make-hash-table :test #'equalp))) (dolist (u own h) (setf (gethash (up:chain-hash u) h) u)))
+          when (loop for arm being the hash-values of by-hash
+                     thereis (and (eq (ignore-errors (op:update-type arm)) :dispute-armed)
+                                  (equalp (op:field (op:update-op arm) :commitment-hash) commitment)
+                                  (up:verify-operator-signature arm)
+                                  (not (loop for u = arm then (gethash (up:update-prev-hash u) by-hash)
+                                             while (and u (up:verify-operator-signature u))
+                                             thereis (eq (ignore-errors (op:update-type u)) :dispute-enter)))))
+            collect key)))
+
+(defun winner-time (first-sight service-response-blocks due)
+  "Decision 51 (ruled 2026-12-22): the block until which a judge that first saw, at FIRST-SIGHT, a record
+   beneath an arm the claim counted has no verdict on the winner's failure to credit it: its
+   SERVICE-RESPONSE-BLOCKS from then, never before the residue is DUE (RESIDUE-DUE).  Vector
+   winner_time.json."
+  (max (+ first-sight service-response-blocks) due))
+
+(defun winner-time-stands (tip until proof-height)
+  "Decision 51: at TIP, a proof 11 whose payment the winner has had until UNTIL (WINNER-TIME) to credit,
+   its proof update dated PROOF-HEIGHT: :NONE (no verdict yet), :TOO-EARLY (that update says nothing: the
+   winner had until UNTIL), or :STANDS.  Vector winner_time.json."
+  (cond ((< tip until) :none) ((< proof-height until) :too-early) (t :stands)))
 
 (defun payment-recorded-p (history aseq uncredited-proof records)
   "UNCREDITED-PROOF (a JSON text) is on record, byte for byte: on the custodian's own chain, or in

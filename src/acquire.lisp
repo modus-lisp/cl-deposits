@@ -617,15 +617,18 @@
    chain (DEP-06 §Residue): on that chain since the QuorumBegin whose vault was confiscated, and on the forks of
    the others its lottery counted, beneath their arms.  Second value: what else the members recorded, which
    binds nobody.  RELAYS: read theirs too, as a judge must, who may hold one of two forks a member signed.
-   Signals CHAIN-UNREAD while a member's record turns on a claim our chain has not shown."
+   Signals CHAIN-UNREAD while a member's record turns on a claim our chain has not shown.  Third value:
+   the counted keys with an arm whose chain back we cannot follow (FR:FORK-UNFOLLOWED-ARMS, decision 51)."
   (let* ((aseq (up:update-seq acquire)) (qb (record-latest rec :quorum-begin :below aseq)) (q (if qb (up:update-seq qb) -1))
          (own (fr::uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) (record-updates-of rec :obligation-record))))
          (forks (append (loop for f in (forks-of node (record-id-hex rec)) unless (eq f rec) append (fork-own-segment f))
                         (and relays (ledger-updates-from-relays node (record-id-hex rec)))))
          (noted (set-difference (fr::noted-payments forks qb) own :test #'string=))
-         (counted (and noted (fr::fork-recorded-payments forks qb aseq (claimed-members node acquire)))))
+         (members (and forks (ignore-errors (claimed-members node acquire))))
+         (counted (and noted (fr::fork-recorded-payments forks qb aseq (claimed-members node acquire))))
+         (unfollowed (and members (fr:fork-unfollowed-arms forks qb aseq members))))
     (flet ((once (l) (remove-duplicates l :test #'string= :from-end t)))
-      (let ((records (once (append own counted)))) (values records (once (set-difference noted records :test #'string=)))))))
+      (let ((records (once (append own counted)))) (values records (once (set-difference noted records :test #'string=)) unfollowed)))))
 
 (defvar *claimed-members* (make-hash-table :test #'equalp :synchronized t) "claim txid -> (LOT:CLAIM-MEMBERS), once confirmed.")
 
@@ -716,9 +719,15 @@
   (let* ((id (record-id-hex rec)) (aseq (up:update-seq acquire)) (history nil) (prefix nil)
          (items '()) (undecided '()) (seen '()) (records '()) (jsons '()))
     (unless own-only
-      (multiple-value-bind (binding noted)
+      (multiple-value-bind (binding noted unfollowed)
           (handler-case (obligation-records node rec acquire)
-            (chain-unread (c) (push (detail c) undecided) (values '() '())))
+            (chain-unread (c) (push (detail c) undecided) (values '() '() '())))
+        ;; decision 51: a gap beneath a counted arm is no verdict; the winner goes on, keeps asking, and
+        ;; credits what turns up (how much room it keeps for it has no number yet)
+        (dolist (k unfollowed)
+          (push (format nil "the arm of ~a the claim counted leads to no entry we hold: what is beneath it is held back (decision 51)"
+                        (subseq (bytes->hex k) 0 16))
+                undecided))
         (setf records binding jsons (append binding noted (gethash id (node-obligation-proofs node))))))
     (multiple-value-bind (m unsaid) (residue-migration node rec acquire conf own-only)
       (when m (push m items))
