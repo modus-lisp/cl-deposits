@@ -57,12 +57,21 @@
     (let ((mtime (ignore-errors (file-write-date *faults-path*))))
       (unless (eql mtime *faults-mtime*)
         (setf *faults-mtime* mtime
-              *faults* (or (ignore-errors
-                            (let ((v (beacon::json-parse-string
-                                      (with-open-file (s *faults-path* :external-format :utf-8)
-                                        (let ((str (make-string (file-length s))))
-                                          (subseq str 0 (read-sequence str s)))))))
-                              (and (simple-vector-p v) (coerce v 'list))))
+              ;; (a faults file that is there and does not parse left no rule, silently: a scenario that rests on
+              ;;  one then tests nothing.  It is said aloud, each time the file changes.)
+              *faults* (or (handler-case
+                               (let ((v (beacon::json-parse-string
+                                         (with-open-file (s *faults-path* :external-format :utf-8)
+                                           (let ((str (make-string (file-length s))))
+                                             (subseq str 0 (read-sequence str s)))))))
+                                 (cond ((simple-vector-p v) (coerce v 'list))
+                                       (t (format *error-output* "~&relay: FAULT RULES: ~a is not a list of rules: NO RULE is in force~%" *faults-path*)
+                                          (finish-output *error-output*) nil)))
+                             (error (c)
+                               (when mtime
+                                 (format *error-output* "~&relay: FAULT RULES: ~a was not read (~a): NO RULE is in force~%" *faults-path* (type-of c))
+                                 (finish-output *error-output*))
+                               nil))
                            '()))
         (format *error-output* "~&relay: ~d fault rules loaded~%" (length *faults*)))
       *faults*)))
@@ -150,7 +159,16 @@
            (filter (beacon::parse-filter `(("kinds" . #(9100)) ("#d" . ,(vector d)) ("#n" . ,(vector n)))))
            (first nil) (resent '()))
       (dolist (serial (reverse (beacon::store-query store (list filter))) (and first (cons first resent)))
-        (let ((e (ignore-errors (beacon:parse-event-json (beacon::read-event-json store serial)))))
+        ;; (READ-EVENT-JSON gives its buffer and where the event is in it.  Parsing the whole buffer signalled, the
+        ;;  error was swallowed here, and this look found nothing, ever: 10 s after a copy was taken the next was a
+        ;;  "first" again.  A record that does not parse is said aloud, and counts as a copy held: never as none.)
+        (let ((e (handler-case (multiple-value-bind (buf start end) (beacon::read-event-json store serial)
+                                 (beacon:parse-event-json (subseq buf start end)))
+                   (error (c)
+                     (format *error-output* "~&~a relay: COPY RULE: stored event ~a at ~a/~a was not read (~a)~%" (utc-stamp) serial d n (type-of c))
+                     (finish-output *error-output*)
+                     (unless first (setf first "unread"))
+                     nil))))
           (when e
             (multiple-value-bind (k r) (update-key e)
               (when (equal k key)
@@ -335,8 +353,14 @@
   (handler-case (withdrawal-policy e)
     (error (c) (list :drop (format nil "refused: the withdrawal check failed (~a)" (type-of c))))))
 
+(defun safe-copy-policy (e)
+  "COPY-POLICY, failing closed: an error inside it refuses the event, and the refusal log says why.  (It was
+   IGNORE-ERRORS: an error made the rule a no-op for that event, silently.)  Its publisher sends it again."
+  (handler-case (copy-policy e)
+    (error (c) (list :drop (format nil "refused: the copy check failed (~a)" (type-of c))))))
+
 (defun event-policy (e)
-  (or (safe-withdrawal-policy e) (fault-policy e) (ignore-errors (copy-policy e))))
+  (or (safe-withdrawal-policy e) (fault-policy e) (safe-copy-policy e)))
 
 ;;; ---- main ---------------------------------------------------------------------------
 

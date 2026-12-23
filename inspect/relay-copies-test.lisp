@@ -112,6 +112,22 @@
                  (check (format nil "of each, at most 1 + 3 events (~a)" (loop for v being the hash-values of held maximize v))
                         (loop for v being the hash-values of held always (<= v 4)))
                  (check "re-sends are kept, three of them" (loop for s from 1 below all thereis (= (gethash s held 0) 4)))
+                 ;; What the relay remembers of an update it trusts for 10 s; after that the store says.  Its look in
+                 ;; the store found nothing at all (it parsed beacon's whole read buffer, and the error was
+                 ;; swallowed), so 10 s after a copy was taken the next was taken as a first one: one more copy of
+                 ;; any update every 10 s, from anyone (run 2026-12-23: 6 re-sends across the boundary, 2 held).
+                 (sleep 12)
+                 (let ((late (w:nostr-keypair (tk 939393939393))))
+                   (loop for u in us for i from 0
+                         do (bus:bus-publish pub (funcall copy late u (+ 9000 i) :resent nil)) (incf sent)
+                            (bus:bus-publish pub (funcall copy stranger u (+ 9100 i) :resent nil)) (incf sent))
+                   (sleep 4)
+                   (let ((now (make-hash-table)))
+                     (dolist (e (bus:bus-fetch (bus) (cl-nostr.filter:make-filter :kinds (list w:+kind-update+) :tags (list (cons "d" (list (subseq id 0 16)))))))
+                       (incf (gethash (up:update-seq (w:event->update e)) now 0)))
+                     (check-equal "copies sent 12 s later are refused: the store is asked, and answers"
+                                  (loop for s below all collect (gethash s now 0)) (loop for s below all collect (gethash s held 0)))
+                     (setf held now)))
                  (sleep 3)
                  (multiple-value-bind (logged unlogged reqs-before) (relay-said dir)
                    (let ((stored (loop for v being the hash-values of held sum v)))
