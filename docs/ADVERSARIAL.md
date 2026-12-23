@@ -1673,11 +1673,41 @@ recovery decide by `armers_unheard`; `ruleset_reveals_by_name` is false for ever
 reveals_read.json has 13 cases, byte-identical in the three repositories. Not run in deposits-rust: the world to
 the claim (only the read and the function).
 
-**Open: the cap per author is not the same in the two programs (READ).** cl-deposits reads up to 10,000 events
-/ 32 MB of one author (`*most-of-one*`, the same for dispute acts and reveals); deposits-rust 64 events / 16 MB
-(`ANSWERS_PER_MEMBER`, `ANSWER_BYTES_PER_MEMBER`). An armer that publishes its reveal and then 65 to 10,000
-events of the kind under its own key is "revealed" to a cl node and "capped: did not reveal" to a deposits-rust
-node (its reveal older than the newest 64): the voters of a mixed quorum then attest different subsets. It can
-decide to do so after seeing the others' reveals. Under the exception, behind a
-burst, the cl node has the reveal in hand and goes on while the deposits-rust node says unheard and waits. One number in the spec, the same in both, closes it: not chosen here.
+**The cap per author: one number (2026-12-23; RUN in both).** For the reveals read by name: the armer's newest
+64 events of the kind for each of the ledger's two tags (`d`, `l`), in a relay's order (by date, of one second the
+lower id first), about 16 MB at most: `*reveals-of-one*` / `*reveal-bytes-of-one*` here, `REVEALS_PER_ARMER` /
+`REVEAL_BYTES_PER_ARMER` in deposits-rust (which read 64 of them before, by how its pages fell; here it was
+10,000 / 32 MB, `*most-of-one*`). Both keep exactly the newest 64 of what a read by name brought
+(`newest-of-author` / `newest_of_author`), so the same events are in hand in both.
+- Recorded data (kept/watch/cap-count.py, read-only over the relays' logs): reveals per (ledger, author) at most
+  7 on regtest (2,985 pairs) and 2 on signet (252 pairs). Dispute acts under their own label per (ledger,
+  author): signed by the author itself at most 29 `DisputeEnter` and 23 `DisputeArmed` (regtest), 13 and 12
+  (signet); counting every plain-labelled event under one key (an operator republishing a chain publishes
+  others' acts under its key), up to 459 and 456 on regtest (one key, 72 ledgers over 64) and 14 and 37 on signet.
+- RUN here (gate hidden-reveal, 48 checks): a reveal under 63 later events of its author's own: read, claimed
+  over both; under 64: not read, the other claims over the revealers. RUN in deposits-rust
+  (`an_armers_reveal_is_read_among_its_newest_64_and_not_below`): 64 events: read, Finished; 65: not read,
+  Capped. `by_name_cap` in reveals_read.json: 6 cases, both programs.
+- Earliest first: not to be had. A relay gives the newest first; the dates are the author's to choose and
+  nobody else can publish under its key, so whatever order is asked, an author that wants its reveal buried
+  buries it. A reveal published in time and buried under its author's own later heap is that author's loss,
+  the same in both programs. A reveal in hand from any other read (everyone's, heard live, a fellow's copy)
+  counts all the same.
+- What the cap does not close, and nothing in this read can: two nodes that hold different reveals (one heard
+  it live before the heap, one read later and found it buried; or an armer that hands its reveal to some nodes
+  only) attest different subsets. That needs no heap and no difference between the programs.
+- Which other reads here share `*most-of-one*` (10,000 / 32 MB), unchanged: in `read-dispute`, of each party by
+  name, its own updates of a dispute (QuorumBegin, DisputeEnter, DisputeAcquire, DisputeYield, DisputeArmed in
+  one read), what it re-sent of others', a held fork's next 200 sequences, and the dispute's proofs, rotation
+  transactions, challenges and answers. The judge's read of who acted (`*answers-per-member*` 64 own-signed,
+  `*copies-read*` 2,000 past others' copies) is already the same numbers as deposits-rust's
+  (`ANSWERS_PER_MEMBER`, `COPIES_READ`). `read-dispute`'s read of a party's entries and arms, which the lottery
+  set is taken from, has no by-name counterpart in deposits-rust on this branch: READ, a difference of its own
+  (the `author-scoped-reads` rows), and bringing it to 64 would need the passing of others' copies that the
+  judge's read has: 459 plain-labelled entries under one key are on record.
+- deposits-rust, the world to the claim (RUN, `reveals_world`, named_dispute_tests.rs; three armers, two
+  reveal, 1,200 in one second, relay gives 500): own key, either ruleset: claimed, 3 preimages; withheld, by
+  name: claimed over the two; withheld, the exception: not claimed, "the lottery reveals were not all read";
+  own heap, by name: claimed; stray key, the exception: not claimed, same words; stray key, by name: claimed
+  over the two. The six rows as here. Not run there: what follows once the relay lets the burst go.
 

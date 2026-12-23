@@ -115,15 +115,46 @@
   "((author x-only hex . how the read of that author's own reveals ended) ...) of the read under way, for READ-DISPUTE.")
 (defparameter *reveals-unheard* t "NIL: as until 2026-12-23, an armer with no reveal in hand did not reveal (to compare).")
 
+(defparameter *reveals-of-one* 64
+  "Most reveals read of one armer by name, for each of the ledger's two tags: its newest (DEP-04; the same number
+   in deposits-rust, REVEALS_PER_ARMER; vectors/reveals_read.json).  The most on record of one key on one
+   ledger: 7 (regtest), 2 (signet).")
+(defparameter *reveal-bytes-of-one* (* 16 1024 1024) "And about this much of them.")
+
+(defun newest-of-author (events most &key (at #'ev:event-created-at) (id #'ev:event-id))
+  "(values the MOST newest of EVENTS, whether there were more).  Newest first as a relay gives them (NIP-01):
+   by date, and of one second the lower id first.  What an author publishes past the cap buries its own."
+  (let ((sorted (sort (copy-list events)
+                      (lambda (a b) (let ((ta (funcall at a)) (tb (funcall at b)))
+                                      (or (> ta tb) (and (= ta tb) (string< (funcall id a) (funcall id b)))))))))
+    (values (subseq sorted 0 (min most (length sorted))) (> (length sorted) most))))
+
+(defun read-reveals-of (node bus author d ids)
+  "The reveals under AUTHOR's own key about IDS, its newest *REVEALS-OF-ONE* under each tag handled as if just
+   arrived.  T when the relays gave them to the end; :MORE when it has more than that (its own heap: what lies
+   below is not read, at its own loss); NIL when a read was cut."
+  (let ((end t))
+    (dolist (tag (list (cons "l" ids) d) end)
+      (let* ((got '())
+             (done (read-pages bus (lambda (events) (setf got (append events got))) (list w:+kind-lottery-reveal+) (list tag)
+                               :authors (list author) :most *reveals-of-one* :most-bytes (1- *reveal-bytes-of-one*))))
+        (multiple-value-bind (newest more) (newest-of-author (remove-duplicates got :key #'ev:event-id :test #'string=) *reveals-of-one*)
+          (dolist (e (sort (copy-list newest) #'< :key #'ev:event-created-at)) (handle-event node e))
+          (setf end (worse-read end (cond ((null done) nil) ((or more (not (eq done t))) :more) (t t)))))))))
+
 (defun read-missed-rest (node bus d ids &rest keys &key &allow-other-keys)
   "READ-PAGES of what else is published about IDS, each event handled as if it had just arrived.  After
    the updates: a proof, a challenge or a reveal is about a dispute we must hold."
   (flet ((take (events) (dolist (e (sort (copy-list events) #'< :key #'ev:event-created-at)) (handle-event node e))))
     (let ((rest (apply #'read-pages bus #'take +dispute-kinds+ (list d) keys))
-          (reveals (apply #'read-pages bus #'take (list w:+kind-lottery-reveal+) (list (cons "l" ids)) keys)))
-      (if (getf keys :authors)
-          (dolist (a (getf keys :authors)) (push (cons a reveals) *reveals-by-name*))
-          (setf *reveals-everyone* reveals))
+          (reveals (if (getf keys :authors)
+                       ;; by name: each author's newest few, the same in both implementations
+                       (let ((end t))
+                         (dolist (a (getf keys :authors) end)
+                           (let ((its (read-reveals-of node bus a d ids)))
+                             (push (cons a its) *reveals-by-name*)
+                             (setf end (worse-read end its)))))
+                       (setf *reveals-everyone* (apply #'read-pages bus #'take (list w:+kind-lottery-reveal+) (list (cons "l" ids)) keys)))))
       (worse-read rest reveals))))
 
 (defun tag-of (id-hex) (subseq id-hex 0 16))

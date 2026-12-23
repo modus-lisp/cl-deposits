@@ -11,7 +11,7 @@
 ;; as node-test.lisp, whose withheld-reveal world this is (its disputes carry no proof: the ruleset before grounded arms)
 (setf lg:+current-ruleset+ "balance-anchor-v6" nd:*expiry-grace-blocks* 0)
 
-(defun hidden-reveal-world (&key (reveal :stray) by-name (unheard-rule t))
+(defun hidden-reveal-world (&key (reveal :stray) by-name (unheard-rule t) (own-junk 0))
   "The withheld-reveal world of node-test.lisp: two armers, B reveals; the relay gives 500 at once and holds
    1,200 events of the reveal kind under the ledger's tag in one second, and no node hears a reveal of C's live.
    REVEAL, what there is of C's on the relay, in that second:
@@ -20,6 +20,7 @@
      :NONE      nothing: it withheld;
      :OWN-HEAP  nothing, and the 1,200 are its own, under its own key.
    (The 1,200 are a stranger's otherwise.)  BY-NAME: the ledger's ruleset carries :REVEALS-BY-NAME.
+   OWN-JUNK: so many events of the kind under C's own key besides, each in a later second of its own.
    UNHEARD-RULE: ND::*REVEALS-UNHEARD*.  => a plist of what happened."
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (depth 3)
@@ -81,10 +82,13 @@
                                  collect (cl-nostr.event:build-event (if (eq reveal :own-heap) (nd::node-keypair c) stranger)
                                                                      w:+kind-lottery-reveal+ (format nil "{\"junk\":~a}" i)
                                                                      :tags (list (list "l" id)) :created-at second-of-it)))
+                     (heap (loop for i below own-junk
+                                 collect (cl-nostr.event:build-event (nd::node-keypair c) w:+kind-lottery-reveal+ (format nil "{\"own\":~a}" i)
+                                                                     :tags (list (list "l" id)) :created-at (+ second-of-it 1 i))))
                      (lottery-out (cons (coerce (btx:tx-txid conf) 'list) 0))
                      (*page* 500))
                 ;; onto the relay, delivered to nobody
-                (setf (bus:mock-bus-events bus) (append junk its (bus:mock-bus-events bus)))
+                (setf (bus:mock-bus-events bus) (append heap junk its (bus:mock-bus-events bus)))
                 (setf (getf out :c-heard-live) (and (assoc (nd:node-pubkey c) (nd:reveals-of b id) :test #'equalp) t))
                 (setf depth 80)       ; past the reveal deadline
                 (drive) (drive)
@@ -150,6 +154,17 @@
     (check-equal "past the deadline the revealer claims over the revealers" (claimed-over w) '(t t nil))
     (check "nobody is unheard" (zerop (getf w :said-unheard)))))
 
+(with-gate ("the cap per author, each side of it: an armer's reveal among its newest 64 is read; buried under 64 later ones of its own it is not")
+  (let ((w (hidden-reveal-world :reveal :own :by-name t :own-junk 63)))
+    (format t "~&HIDDEN own-key reveal under 63 later ones of its own: ~s~%" w)
+    (check "64 events under its key: its reveal, the oldest, is read by name" (getf w :c-reveal-held-by-b))
+    (check "nobody is unheard, and the lottery is claimed over both" (and (zerop (getf w :said-unheard)) (getf w :claimed-after) (= 1 (count t (getf w :acquired-after))))))
+  (let ((w (hidden-reveal-world :reveal :own :by-name t :own-junk 64)))
+    (format t "~&HIDDEN own-key reveal under 64 later ones of its own: ~s~%" w)
+    (check-equal "65 events under its key: its reveal is below the cap, not read; the other claims over the revealers: its own loss"
+                 (claimed-over w) '(t t nil))
+    (check "nobody is unheard" (zerop (getf w :said-unheard)))))
+
 (with-gate ("a reveal under no party's key under :reveals-by-name: not read for, its armer did not reveal")
   (let ((w (hidden-reveal-world :reveal :stray :by-name t)))
     (format t "~&HIDDEN stray reveal, by-name ruleset: ~s~%" w)
@@ -182,10 +197,34 @@
               (c "the exception: an armer's own heap, everyone's read cut: unheard" (list a b) (list f cap) (list a) "cut" "read" 1)
               (c "the exception: every armer's reveal in hand, everyone's read cut: nothing is missing" (list a b) (list cut f) (list a b) "cut" "read" 0))))))
 
+(defun by-name-cap-cases ()
+  "Which of an author's events a read by name takes: (date id) pairs as the relay holds them."
+  (flet ((id (i) (u:bytes->hex (u:sha256 (u:octets 7 i))))
+         (c (name events)
+           (multiple-value-bind (newest more) (nd::newest-of-author events 64 :at #'first :id #'second)
+             (w:json-object "name" name
+                            "events" (coerce (mapcar (lambda (e) (vector (first e) (second e))) events) 'vector)
+                            "read" (coerce (mapcar #'second newest) 'vector)
+                            "by_name" (if more "capped" "finished")
+                            ;; the reveal is the first event listed
+                            "reveal_read" (if (member (second (first events)) newest :key #'second :test #'string=) "yes" "no")))))
+    (list (c "64 events, the reveal the oldest: all read, the reveal among them"
+             (cons (list 999 (id 0)) (loop for i from 1 to 63 collect (list (+ 1000 i) (id i)))))
+          (c "65 events, the reveal the oldest: the newest 64 read, the reveal buried under its author's own later ones: its own loss"
+             (cons (list 999 (id 0)) (loop for i from 1 to 64 collect (list (+ 1000 i) (id i)))))
+          (c "65 events, the reveal the newest: read, the author capped all the same"
+             (cons (list 2000 (id 0)) (loop for i from 1 to 64 collect (list (+ 1000 i) (id i)))))
+          (c "65 events in one second: the 64 lower ids are read"
+             (loop for i from 0 to 64 collect (list 1000 (id i))))
+          (c "one event" (list (list 5 (id 0))))
+          (c "none" '()))))
+
 (when (uiop:getenv "CL_DEPOSITS_WRITE_VECTORS")
   (with-open-file (out (vector-path "reveals_read.json") :direction :output :if-exists :supersede)
     (write-string (w:json (w:json-object "about" "Who is unheard after a read of the lottery reveals (DEP-04, a read that must be whole is by name). commitments: the armers' hash160 commitments. by_name, parallel to them: how the read of that armer's own reveals ended (finished: to the end; capped: its own events are more than the cap per author, or more in one second than a relay gives; cut: the relay did not answer). preimages: those in hand, whoever carried them. everyones_read: whether the read of everyone's reveals reached the end (whole) or not (cut). reveals_under_other_keys: read while the ledger's ruleset lacks reveals-by-name (the exception), else not read."
-                                         "cases" (coerce (reveals-read-cases) 'vector)))
+                                         "cases" (coerce (reveals-read-cases) 'vector)
+                                         "by_name_cap" (w:json-object "about" "Which of one author's reveals (for one ledger tag) a read by name takes: the newest `cap` as a relay gives them (NIP-01: by created_at, of one second the lower id first); events are [created_at, id] pairs, the reveal the first listed. More than `cap`: capped, and what lies below is not read."
+                                                                      "cap" 64 "cases" (coerce (by-name-cap-cases) 'vector))))
                   out)))
 
 (with-gate ("who is unheard after a read of the reveals (reveals_read.json)")
@@ -200,3 +239,17 @@
                                                 (string= (gethash "reveals_under_other_keys" case) "read"))
                             (gethash "unheard" case)))
          (gethash "cases" v))))
+
+(with-gate ("which of an author's events a read by name takes (reveals_read.json, by_name_cap)")
+  (let* ((v (gethash "by_name_cap" (w:parse-json (uiop:read-file-string (vector-path "reveals_read.json"))))) (cap (gethash "cap" v)))
+    (check-equal "the cap per author" (list cap nd::*reveals-of-one* nd::*reveal-bytes-of-one*) (list 64 64 16777216))
+    (check-equal "six cases" (length (gethash "cases" v)) 6)
+    (map nil (lambda (case)
+               (let ((events (map 'list (lambda (e) (list (aref e 0) (aref e 1))) (gethash "events" case))))
+                 (multiple-value-bind (newest more) (nd::newest-of-author events cap :at #'first :id #'second)
+                   (check-equal (gethash "name" case)
+                                (list (mapcar #'second newest) (if more "capped" "finished")
+                                      (if (and events (member (second (first events)) newest :key #'second :test #'string=)) "yes" "no"))
+                                (list (coerce (gethash "read" case) 'list) (gethash "by_name" case) (gethash "reveal_read" case))))))
+         (gethash "cases" v))))
+
