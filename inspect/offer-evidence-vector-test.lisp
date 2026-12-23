@@ -16,13 +16,19 @@
             (t (values :unread "down"))))))
 
 (with-gate ("DEP-06 offer evidence: the shared vector")
-  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "offer_evidence.json")))) (n 0)
+  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "offer_evidence.json")))) (n 0) (unread 0)
          (histories (loop for k being the hash-keys of (w:jget v "histories") using (hash-value us)
                           collect (cons k (map 'list (lambda (u) (up:decode-update (hx u))) us)))))
     (loop for c across (w:jget v "cases")
-          for proof = (fr:json->proof (w:jget c "proof"))
+          for proof = (ignore-errors (fr:json->proof (w:jget c "proof")))
           for chain = (let ((x (w:jget c "chain"))) (and (hash-table-p x) x))
           do (incf n)
+           (if (null proof)
+             ;; no proof at all: hex in upper case (DEP-06 "Hex in a proof is lower-case", proof_hex_case.json).  Its
+             ;; verdict is invalid; the hash the vector gives it is of a text nothing reads any more.
+             (progn (incf unread)
+                    (check-equal (format nil "~a: not read as a proof" (w:jget c "name")) "invalid" (w:jget c "verdict")))
+            (progn
              (check-equal (format nil "~a: its hash" (w:jget c "name")) (u:bytes->hex (fr:proof-hash proof)) (w:jget c "hash"))
              (multiple-value-bind (ok why unknown)
                  (fr:verify-proof proof :history (cdr (assoc (w:jget c "history") histories :test #'string=)) :output-in-block (vector-chain chain)
@@ -31,7 +37,8 @@
                                                     (list (list (up:decode-update (hx (fr::e proof :source-notice-update))) (up:decode-update (hx (fr::e proof :source-qb-update)))))))
                (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why)
                             (list (cond (ok "proven") (unknown "no verdict") (t "invalid")) (and (integerp ok) ok))
-                            (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))
+                            (list (w:jget c "verdict") (let ((s (w:jget c "sats"))) (and (integerp s) s))))))))
+    (check-equal "one case is no proof: the ledger's id in capitals" unread 1)
     (check-equal "every case" n 96)))
 
 (with-gate ("DEP-10: what an operator and a member sign of an offer: the shared vector")
