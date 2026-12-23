@@ -304,9 +304,9 @@
 
 ;;; The reviewer's review_re_sent_arms_hide_the_senders_own_entry (deposits-rust, 2026-12-22): what a member
 ;;; re-sent of another's under its key was tagged as its own acts, and a judge that reads a member's newest 64
-;;; found only those.  Labelled apart, a read by author is of its own acts; and more than 64 it signed or
-;;; published as its own is no answer, never "it sat the dispute out".
-(with-gate ("missed: what a member re-sends hides no act of its own from a judge, and its own read cut short is no answer")
+;;; found only those.  Labelled apart, a read by author is of its own acts; what a member heaps as its own is
+;;; at its own loss, as before.
+(with-gate ("missed: what a member re-sends hides no act of its own from a judge, and what it heaps as its own hides only its own")
   (deaf-world "resent-acts"
     (lambda (w m o)
       (let* ((b (third-member w m o)) (id (w-id w)) (ok (cl-nostr.keys:public-hex (nd::node-keypair o)))
@@ -316,21 +316,17 @@
         (dotimes (i 500)
           (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (format nil "junk ~a" i)
                                                                  :tags (list (list "d" (subseq id 0 16)) (list "t" "54")) :created-at (+ now 500 i))))
-        (multiple-value-bind (acts whole) (nd::dispute-acts-on-relays m id (list ok))
+        (multiple-value-bind (acts whole) (let ((*page* 64)) (nd::dispute-acts-on-relays m id (list ok)))
           (check "the judge reads O's acts to their end" whole)
           (check "and finds O's own entry under O's key"
                  (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))
-        ;; a hostile member's copies tagged as its own acts: seventy, past the 64 a judge used to read, are read
-        ;; to the end; more than *DISPUTE-ACTS-OF-ONE* are no answer
-        (dotimes (i 70) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1100 i))))
-        (let ((*page* 500))
-          (multiple-value-bind (acts whole) (nd::dispute-acts-on-relays m id (list ok))
-            (check "70 newer than its entry under its key: read to the end, its own entry among them"
-                   (and whole (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts))))
-          (let ((nd::*dispute-acts-of-one* 200))
-            (dotimes (i 200) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1200 i))))
-            (check "more than a judge reads of one member: no answer"
-                   (not (nth-value 1 (nd::dispute-acts-on-relays m id (list ok)))))))))))
+        ;; a hostile member's copies tagged as its own acts, more than a judge reads of it and of everyone: they
+        ;; hide only its own, the judge answers, and none of them is counted as O's
+        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1100 i))))
+        (multiple-value-bind (acts whole) (let ((*page* 64)) (nd::dispute-acts-on-relays m id (list ok)))
+          (check "its own heap: an answer all the same" whole)
+          (check "without its entry, and none of the copies as its"
+                 (notany (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))))))
 
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
 ;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
