@@ -41,13 +41,15 @@
                     (height 1000)
                     (node-of (lambda () (nd:make-node :priv (tk 11111111111111111111) :bus (bus:make-mock-bus) :data-dir dir
                                                       :height-fn (lambda () height))))
-                    (node (funcall node-of)) (d (vector-deposit c)) (i 0))
+                    (nodes (vector (funcall node-of) (funcall node-of))) (d (vector-deposit c)) (i 0)
+                    ;; every spend rewrites the file with the live entries only: the pruning is what is judged
+                    (nd::*receive-nonce-compact-after* -1))
                (unwind-protect
                     (map nil (lambda (st)
                                (incf i)
                                (setf height (w:jget st "height"))
-                               (when (eq t (w:jget st "restart_before")) (setf node (funcall node-of)))
-                               (let* ((witness (w:jget st "receive_witness"))
+                               (when (eq t (w:jget st "restart_before")) (setf nodes (vector (funcall node-of) (funcall node-of))))
+                               (let* ((witness (w:jget st "receive_witness")) (node (aref nodes (w:jget st "instance")))
                                       (ok (and (null (vector-refusal c d witness height (w:jget st "request")))
                                                (handler-case
                                                    (progn (nd::spend-receive-nonce node (w:jget c "ledger_id") (w:jget c "deposit_id")
@@ -58,6 +60,39 @@
                          (w:jget c "steps"))
                  (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
        (w:jget *vector* "sequences")))
+
+(with-gate ("offer terms: the shared vector, judged directly (DEP-10)")
+  (let ((v (w:parse-json (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/offer_terms.json")))))
+    (check "the vector has its cases" (>= (length (w:jget v "cases")) 25))
+    (map nil (lambda (c)
+               (let ((why (cl-deposits.conformance:offer-terms-refusal (w:jget c "max_sats") (w:jget c "min_sats") (w:jget c "blocks_valid"))))
+                 (check-equal (format nil "~a (~a)" (w:jget c "name") why) (null why) (eq t (w:jget c "accepted")))))
+         (w:jget v "cases"))))
+
+(defun scratch-dir (what)
+  (uiop:ensure-directory-pathname
+   (format nil "/tmp/claude-1001/s/878738905803/scratchpad/~a-~a-~a/" what (sb-posix:getpid) (random 1000000000))))
+
+(with-gate ("one operator process per data dir, and a nonce file a crash cut short (DEP-08)")
+  (let ((dir (scratch-dir "lockdir")))
+    (unwind-protect
+         (progn
+           (nd::lock-data-dir dir)
+           (let ((fd (sb-posix:open (namestring (merge-pathnames "cld.lock" dir)) sb-posix:o-rdwr)))
+             (unwind-protect
+                  (check "another process cannot take the data dir"
+                         (minusp (nd::flock-fd fd (logior nd::+flock-ex+ nd::+flock-nb+))))
+               (sb-posix:close fd)))
+           (let ((f (merge-pathnames "receive-nonces.sexp" dir)))
+             (with-open-file (o f :direction :output :if-exists :supersede)
+               (format o "(\"aa\" \"bb\" 1 1010)~%(\"aa\" \"bb\" 2 10"))
+             (check-equal "a last line cut short is dropped" (length (nd::read-receive-nonces f)) 1)
+             (with-open-file (o f :direction :output :if-exists :supersede)
+               (format o "(\"aa\" \"bb\" 1 1010)~%garbage~%(\"aa\" \"bb\" 2 1010)~%"))
+             (check-signals "a line that does not read, not the last, is an error" error (nd::read-receive-nonces f))))
+      (let ((fd (gethash (namestring (merge-pathnames "cld.lock" dir)) nd::*data-dir-locks*)))
+        (when fd (sb-posix:close fd) (remhash (namestring (merge-pathnames "cld.lock" dir)) nd::*data-dir-locks*)))
+      (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))
 
 (defvar *height* 1000)
 
@@ -110,7 +145,7 @@
            (for-transfer (funcall wit owner (list :transfer (make-array 32 :element-type '(unsigned-byte 8) :initial-element 1)))))
       (labels ((ask (action params) (multiple-value-list (nd::wallet-request w id action params)))
                (refused (r) (and (null (first r)) (stringp (third r)) (search "receive_witness" (third r)) t))
-               (offer (&rest extra) (ask "make_offer" (apply #'w:json-object "descriptor" desc "max_sats" 2000 "min_sats" 1000 extra)))
+               (offer (&rest extra) (ask "make_offer" (apply #'w:json-object "descriptor" desc "max_sats" 2000 "min_sats" 1000 "blocks_valid" 144 extra)))
                (invoice (dep &rest extra) (ask "make_invoice" (apply #'w:json-object "deposit_id" (u:bytes->hex dep) "amount_msats" 1000 extra)))
                (lock (&rest extra)
                  (handler-case (progn (apply #'nd::wallet-transfer w id plain flagged 1000 :height *height* extra) t)

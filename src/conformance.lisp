@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:offer-terms-refusal #:+receive-reorg-margin+ #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
@@ -303,6 +303,26 @@
   "TEXT as N bytes of hex, either case, or NIL."
   (and (stringp text) (= (length text) (* 2 n)) (every (function d16::hex-char-p) text) (hex->bytes text)))
 
+(defun offer-terms-refusal (max-sats min-sats blocks-valid)
+  "NIL when a make_offer's terms are in range (DEP-10 §Offers), else why not.  Each is a JSON integer:
+   1 <= min_sats < max_sats <= floor((2^64 - 1) / 1000), and 1 <= blocks_valid <= 2^32 - 1.  One missing
+   or out of range is refused, never cut or defaulted (the lifetime's own bound, 1008, is policy after)."
+  (flet ((int (name v lo hi)
+           (unless (and (integerp v) (<= lo v hi))
+             (return-from offer-terms-refusal
+               (if (null v)
+                   (format nil "Missing ~a parameter" name)
+                   (format nil "~a must be an integer from ~a to ~a" name lo hi))))))
+    (int "max_sats" max-sats 2 (floor (1- (expt 2 64)) 1000))
+    (int "min_sats" min-sats 1 (floor (1- (expt 2 64)) 1000))
+    (int "blocks_valid" blocks-valid 1 (1- (expt 2 32)))
+    (unless (< min-sats max-sats) "min_sats must be less than max_sats")))
+
+(defparameter +receive-reorg-margin+ 6
+  "DEP-08: a receive witness needs this many blocks to go before its expiry, and an operator keeps its
+   spent nonce this many blocks past it, so a reorganisation of up to twice this depth (DEP-02's 6) takes
+   no witness twice.")
+
 (defun receive-args (ledger-id network request)
   "The arguments of the DEP-17 operation `receive` (DEP-08 §Receive Authorization): the ledger's id, the
    network, the kind of request and what it asks.  REQUEST is (:invoice amount-msats), (:offer max-sats
@@ -338,7 +358,8 @@
           ((not (and (typep nonce '(integer 0 18446744073709551615)) (typep expiry '(integer 0 4294967295))
                      (hash-table-p sigs) (loop for v being the hash-values of sigs always (stringp v))))
            "the receive_witness has not the shape {nonce, expiry, signatures}")
-          ((< expiry height) (format nil "the receive_witness expired (expiry ~a < tip ~a)" expiry height))
+          ((< expiry (+ height +receive-reorg-margin+))
+           (format nil "the receive_witness expires too soon (expiry ~a < tip ~a + ~a)" expiry height +receive-reorg-margin+))
           ((> expiry (+ height window))
            (format nil "the receive_witness expiry ~a is past tip ~a + max_op_expiry_blocks ~a" expiry height window))
           (t

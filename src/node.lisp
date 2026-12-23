@@ -189,7 +189,7 @@
   (adversary '())                              ; red team (docs/REDTEAM.md): plist of misbehaviours this node performs on purpose
   (hooks '())                                  ; (lambda (rec update op)) called after every accepted/committed update
   (invoices (make-hash-table :test #'equalp :synchronized t))  ; payment hash -> plist (:rec :deposit-id :amount :bolt11)
-  (receive-nonces nil)                         ; (ledger-hex deposit-hex nonce) -> expiry: RECEIVE-NONCES, read from disk on first use
+  (receive-nonces nil)                         ; no data dir: (ledger-hex deposit-hex nonce) -> expiry (SPEND-RECEIVE-NONCE)
   ;; Payment ids a pay_invoice handler is polling right now; SETTLE-PENDING-PAYMENTS
   ;; leaves those to the handler so a lock is never settled twice.
   (ln-polling (make-hash-table :test #'equalp :synchronized t))
@@ -5217,8 +5217,9 @@
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
          (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required")))
-               (max-sats (or (w:jget params "max_sats") (fail "max_sats required")))
-               (min-sats (or (w:jget params "min_sats") 1)) (blocks-valid (or (w:jget params "blocks_valid") 144)))
+               (max-sats (w:jget params "max_sats")) (min-sats (w:jget params "min_sats"))
+               (blocks-valid (w:jget params "blocks_valid")))
+           (let ((why (cf:offer-terms-refusal max-sats min-sats blocks-valid))) (when why (fail "~a" why)))
            (check-receive node rec (op:deposit-id descriptor) params (list :offer max-sats min-sats blocks-valid descriptor))
            (respond node event t :result (make-offer node rec descriptor max-sats min-sats blocks-valid
                                                      :by-owner (requester-owns-p event descriptor)))))
@@ -5539,43 +5540,96 @@
 (defun receive-nonces-file (node)
   (and (node-data-dir node) (merge-pathnames "receive-nonces.sexp" (node-data-dir node))))
 
+(defconstant +flock-ex+ 2)
+(defconstant +flock-nb+ 4)
+
+(defun flock-fd (fd how)
+  (sb-alien:alien-funcall (sb-alien:extern-alien "flock" (function sb-alien:int sb-alien:int sb-alien:int)) fd how))
+
+(defun call-with-file-lock (path fn)
+  "FN called holding an exclusive flock(2) on PATH (created): one process at a time, and one node of
+   this process at a time, since each call opens it anew."
+  (ensure-directories-exist path)
+  (let ((fd (sb-posix:open (namestring path) (logior sb-posix:o-rdwr sb-posix:o-creat) #o600)))
+    (unwind-protect (progn (when (minusp (flock-fd fd +flock-ex+)) (error "could not lock ~a" path))
+                           (funcall fn))
+      (sb-posix:close fd))))
+
+(defvar *data-dir-locks* (make-hash-table :test #'equal) "data dir -> the fd whose flock holds it, for this process's life")
+
+(defun lock-data-dir (dir)
+  "Hold DIR for this process, or fail: two operator processes on one data dir would each act on what
+   the other wrote (a receive witness taken twice, invoices, routes, records overwritten).  A daemon
+   takes it before it reads anything there; it is held until the process ends."
+  (let* ((path (merge-pathnames "cld.lock" (uiop:ensure-directory-pathname dir))) (key (namestring path)))
+    (or (gethash key *data-dir-locks*)
+        (progn
+          (ensure-directories-exist path)
+          (let ((fd (sb-posix:open key (logior sb-posix:o-rdwr sb-posix:o-creat) #o600)))
+            (when (minusp (flock-fd fd (logior +flock-ex+ +flock-nb+)))
+              (sb-posix:close fd)
+              (error "another process holds the data dir ~a (~a): one operator process per data dir" dir key))
+            (setf (gethash key *data-dir-locks*) fd))))))
+
 (defvar *receive-nonce-lock* (sb-thread:make-mutex :name "receive nonces"))
 
-(defun receive-nonces (node)
-  "The receive_witness nonces NODE has spent and whose witnesses have not expired: (ledger-hex deposit-hex
-   nonce) -> expiry.  Read from disk on first use; a file that does not read is an error, not a fresh
-   start, which would take every witness again."
-  (or (node-receive-nonces node)
-      (setf (node-receive-nonces node)
-            (let ((h (make-hash-table :test #'equal)) (f (receive-nonces-file node)))
-              (when (and f (probe-file f))
-                (dolist (e (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in)))))
-                  (destructuring-bind (ledger deposit nonce expiry) e
-                    (setf (gethash (list ledger deposit nonce) h) expiry))))
-              h))))
+(defparameter *receive-nonce-compact-after* 256
+  "Rewrite the nonce file, keeping the live entries only, when more than this many are dead.")
+
+(defun read-receive-nonces (f)
+  "The entries (ledger-hex deposit-hex nonce expiry) of nonce file F, one a line, oldest first.  A last
+   line cut short is an append a crash interrupted before it was synced, so before its request was acted
+   on: it is dropped.  Any other line that does not read is an error, not a fresh start, which would take
+   every witness again."
+  (if (probe-file f)
+      (let* ((text (uiop:read-file-string f))
+             (lines (uiop:split-string text :separator '(#\Newline)))
+             (torn (and (plusp (length text)) (char/= (char text (1- (length text))) #\Newline))))
+        (loop for (line . more) on lines
+              for e = (and (plusp (length line))
+                           (ignore-errors (with-standard-io-syntax (let ((*read-eval* nil)) (read-from-string line)))))
+              when (plusp (length line))
+                if (and (consp e) (= 4 (length e)) (stringp (first e)) (stringp (second e))
+                        (integerp (third e)) (integerp (fourth e)))
+                  collect e
+                else do (unless (and torn (null more)) (error "~a: not a nonce entry: ~a" f line))))
+      '()))
 
 (defun spend-receive-nonce (node ledger-hex deposit-hex nonce expiry)
-  "Spend NONCE of a receive_witness to the deposit DEPOSIT-HEX on LEDGER-HEX, kept until EXPIRY: fail when
-   it was spent already.  Synced to disk before we return, so a restart refuses it too; when the write
-   fails it is not spent, and neither is the request made."
-  (sb-thread:with-recursive-lock (*receive-nonce-lock*)
-    (let ((h (receive-nonces node)) (key (list ledger-hex deposit-hex nonce)) (tip (height node)))
-      (when (gethash key h) (fail "the receive_witness nonce ~a was used already" nonce))
-      ;; one whose witness has expired cannot come back: CF:RECEIVE-REFUSAL refuses it first
-      (loop for k in (loop for k being the hash-keys of h using (hash-value e) when (< e tip) collect k)
-            do (remhash k h))
-      (setf (gethash key h) expiry)
-      (let ((f (receive-nonces-file node)))
-        (when f
-          (handler-bind ((error (lambda (c) (declare (ignore c)) (remhash key h))))
-            (ensure-directories-exist f)
-            (let ((tmp (make-pathname :type "tmp" :defaults f)))
-              (with-open-file (out tmp :direction :output :if-exists :supersede)
-                (with-standard-io-syntax
-                  (prin1 (loop for (l dep n) being the hash-keys of h using (hash-value e) collect (list l dep n e)) out))
-                (fsync-stream out))
-              (uiop:rename-file-overwriting-target tmp f)
-              (fsync-dir (node-data-dir node)))))))))
+  "Spend NONCE of a receive_witness to the deposit DEPOSIT-HEX on LEDGER-HEX, kept until EXPIRY +
+   +RECEIVE-REORG-MARGIN+: fail when it was spent already.  With a data dir the store is the file, read
+   under its lock before the check and appended (synced) before we return, so another node or process on
+   the dir, or this one after a restart, refuses it too; when the write fails it is not spent.  Without
+   one, this node's memory."
+  (let ((key (list (string-downcase ledger-hex) (string-downcase deposit-hex) nonce)) (tip (height node))
+        (f (receive-nonces-file node)))
+    (flet ((live (e) (>= (+ (fourth e) cf:+receive-reorg-margin+) tip))
+           (spent () (fail "the receive_witness nonce ~a was used already" nonce)))
+      (if (null f)
+          (sb-thread:with-recursive-lock (*receive-nonce-lock*)
+            (let ((h (or (node-receive-nonces node) (setf (node-receive-nonces node) (make-hash-table :test #'equal)))))
+              (when (gethash key h) (spent))
+              (loop for k in (loop for k being the hash-keys of h using (hash-value e)
+                                   when (< (+ e cf:+receive-reorg-margin+) tip) collect k)
+                    do (remhash k h))
+              (setf (gethash key h) expiry)))
+          (sb-thread:with-recursive-lock (*receive-nonce-lock*)
+            (call-with-file-lock (make-pathname :type "lock" :defaults f)
+              (lambda ()
+                (let* ((all (read-receive-nonces f)) (live (remove-if-not #'live all)))
+                  (when (find key live :key (lambda (e) (subseq e 0 3)) :test #'equal) (spent))
+                  (if (> (- (length all) (length live)) *receive-nonce-compact-after*)
+                      ;; mostly dead: write the live ones and ours anew
+                      (let ((tmp (make-pathname :type "tmp" :defaults f)))
+                        (with-open-file (out tmp :direction :output :if-exists :supersede)
+                          (with-standard-io-syntax
+                            (dolist (e (append live (list (append key (list expiry))))) (prin1 e out) (terpri out)))
+                          (fsync-stream out))
+                        (uiop:rename-file-overwriting-target tmp f))
+                      (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
+                        (with-standard-io-syntax (prin1 (append key (list expiry)) out) (terpri out))
+                        (fsync-stream out)))
+                  (fsync-dir (node-data-dir node))))))))))
 
 (defun receive-witness (deposit-id priv &key ledger-id network request expiry (nonce (be->int (subseq (random-aux) 0 8))))
   "What a wallet sends as receive_witness: PRIV's signature of the receive by DEPOSIT-ID of REQUEST on the

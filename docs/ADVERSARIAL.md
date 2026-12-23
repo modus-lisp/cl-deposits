@@ -1437,6 +1437,36 @@ only 4 steps, no window the node test and the vector. Only read, not run: the we
 event, which the Rust operator answers once from its cache, so the second sees the first answer, not a refusal.
 Rust's `make_offer` cuts `blocks_valid` to 32 bits where cl keeps the integer; the witness binds what was asked.
 
+**Receive nonces across instances, reorganisations, resends** (reviewer, rb-attack.lisp on cl 9ce380c; Rust read).
+Each operator process read the nonce store once and rewrote it from memory: two processes on one data dir each
+took one witness ("PROCESS 1, nonce 7: taken / PROCESS 2: taken") and wrote over the other's spends, and nothing
+held the data dir (cl's cld.pid is :supersede). Fixed in both: the daemon takes an exclusive flock(2) on the data
+dir before it reads anything there (cl `lock-data-dir`, cld.lock; Rust `lock_data_dir`, deposits-node.lock, in
+`run`; other Rust commands that open the dir are short-lived and take none), and the store is the file, read under
+its own lock before each check and appended (synced), a last line cut short by a crash dropped, any other bad line
+an error. That lock covers every other file a second process would have overwritten there (invoices, offers,
+routes, records); not audited file by file. Instances that share no store (hot spares with their own dirs, a new
+custodian, a restore from an older backup) each take a witness once: a transfer's lock is on the ledger, so it
+is refused again; an offer or invoice leaves nothing on the ledger until paid, so each instance can make one, on
+the signed terms, until the witness expires (144 blocks). DEP-08 says so. A stronger bound would record the
+witness's nonce on the ledger at the request (a wire change: for the user). Reorganisations: a pruned nonce came
+back if the tip fell to its expiry; now a witness needs 6 blocks to go and its nonce is kept 6 past its expiry, so
+a fall of up to 12 blocks finds it spent (vector sequence "a reorganisation within the margin"; it is judged with
+the file rewritten at every spend, since an append-only file filters by the current tip and loses nothing until it
+is compacted). Resends: an unchanged resend is one Nostr event (same id: the operator dedups by event id and the
+wallet fetches the first answer); the same request delivered to the handler twice makes one invoice, the second
+refused on the spent nonce (deposits-node `one_request_delivered_twice_makes_one_invoice`, both ways). Fails
+without: cl, memory per instance 6 checks, no margin 3; Rust, memory per instance 3 tests (6 sequence steps), no
+margin the sequences and the vector.
+
+**Offer terms were cut in Rust** (`blocks_valid` `as u32`: 2^32 + 144 made an offer open 144 blocks where cl
+refused it; `min_sats` 0 was taken by Rust and refused by cl; cl defaulted a missing `min_sats` to 1 and
+`blocks_valid` to 144 where Rust refused). Now DEP-10 §Offers gives each its range and both refuse alike, never cut
+or defaulted (cl `cf:offer-terms-refusal`, Rust `offer_terms_refusal`); vector offer_terms.json (25 cases: 2^32 - 1,
+2^32, 2^32 + 1, 2^32 + 144, 2^64, fractions, strings, missing, min 0, the largest max_sats). Fails without: a 32-bit
+cut, 3 cases in cl and the vector in Rust. Read, alike in both, left: a hex digest or key of decimal digits only is
+read as a number, so `sha256(<64 decimal digits>)` cannot be written (about 1 digest in 10^13).
+
 **A migration and a confiscation's residue open a deposit without the flag; one opened first keeps it.** Both
 credits open the deposit they credit only when it is not open (cl `ledger.lisp` :migration-credit and
 `acquire.lisp` residue; Rust `ledger_state.rs` MigrationCredit and `residue.rs`). Run: cl swept-migration-test
