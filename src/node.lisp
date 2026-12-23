@@ -11066,7 +11066,7 @@
    takes ours, nor its turn.  Our own question of a vault we are seated on goes before every other and is
    never refused; the rest wait in order, at most *ONE-LEDGERS-WAITING* of one ledger and
    *STRANGERS-WAITING* in all."
-  (destructuring-bind (ledger &optional seated (own t)) place
+  (destructuring-bind (&optional ledger seated (own t)) place   ; NIL outside REBUILT-CONFISCATION-P
     (flet ((first-p (j) (and (fourth j) (fifth j))))
       (bt:with-lock-held (*outcome-jobs-lock*)
         (unless (assoc evidence *outcome-jobs* :test #'equalp)
