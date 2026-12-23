@@ -465,13 +465,63 @@
    figure, else a third of it (a quorum of three holds it)."
   (or *min-member-collateral-msats* (ceiling (* 1000 claim-sats) 3)))
 
+;;; ---------------------------------------------------------------------------
+;;; Whose seat a winner may take as consented, and a member may cosign (node behaviour, DEP-06 §Phase 4,
+;;; "Whom it seats"; awaits decision 62 for any rule of validity).  Shared with deposits-rust
+;;; (deposits-core seat_consent.rs); vector seat_consent_check.json.
+
+(defun seat-consented-p (operator33 ledger-id-hex member33 consent blob blob-sig &key require-blob)
+  "Whether a QuorumAddMember of MEMBER33 on LEDGER-ID-HEX, written by OPERATOR33, carries MEMBER33's own
+   consent: CONSENT, BIP-340 under MEMBER33's x-only key of SHA256(\"COLLATERAL_CONSENT\" || OPERATOR33 ||
+   LEDGER-ID-HEX as ASCII), what an operator checks of the answer it takes; and BLOB (the member-response),
+   when there is one or REQUIRE-BLOB, names MEMBER33, OPERATOR33 and LEDGER-ID-HEX and verifies under it."
+  (flet ((verifies (msg sig) (and (typep sig '(vector (unsigned-byte 8))) (= (length sig) 64)
+                                  (ignore-errors (schnorr:schnorr-verify (up:x-only member33) msg sig)) t)))
+    (and (= (length member33) 33)
+         (verifies (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") operator33 (ascii->bytes ledger-id-hex))) consent)
+         (if (or blob require-blob)
+             (let ((tl (and blob (ignore-errors (tlv:decode blob)))))
+               (and tl (equalp (cdr (assoc 2 tl)) member33) (equalp (cdr (assoc 3 tl)) operator33)
+                    (equalp (cdr (assoc 4 tl)) (ascii->bytes ledger-id-hex))
+                    (verifies (tagged-hash "deposits/quorum-member-response/v1" blob) blob-sig)))
+             t))))
+
+(defun stage-consented-p (rec update &key require-blob)
+  "SEAT-CONSENTED-P of the QuorumAddMember UPDATE on REC's ledger, by its writer."
+  (let ((o (op:update-op update)))
+    (seat-consented-p (up:update-operator-id update) (record-id-hex rec) (op:field o :quorum-member)
+                      (op:field o :quorum-member-signature) (op:field o :member-response) (op:field o :member-signature)
+                      :require-blob require-blob)))
+
+(defun latest-stage (rec member &optional (since -1))
+  "The latest QuorumAddMember of MEMBER on REC above sequence SINCE, or NIL."
+  (find-if (lambda (u) (and (> (up:update-seq u) since) (equalp (op:field (op:update-op u) :quorum-member) member)))
+           (reverse (record-updates-of rec :quorum-add-member)) :from-end t))
+
+(defun acquisition-seat-refusal (former seated stage-of)
+  "DEP-06 §Phase 4, what a member asked to cosign a winner's first QuorumBegin checks of whom it seats
+   (node behaviour; refusing is always allowed): every one of SEATED is of FORMER, the quorum at the
+   fork point (by x-only key), or its stage (STAGE-OF: key -> its latest QuorumAddMember since the acquire,
+   or NIL) carries its consent and a member-response that verify for this operator and ledger.  The
+   first that is neither, as a refusal, or NIL."
+  (loop for m in seated
+        unless (or (member (up:x-only m) (mapcar #'up:x-only former) :test #'equalp)
+                   (funcall stage-of m))
+          return (format nil "it seats ~a, which is not of the quorum at the fork point and whose consent does not verify"
+                         (subseq (bytes->hex m) 0 16))))
+
 (defun live-consents (node rec margin)
-  "The staged members of REC whose commitment runs past our tip by MARGIN.  One with no commitment
-   recorded consented to nobody we can hold it to."
+  "The staged members of REC whose commitment runs past our tip by MARGIN and whose stage carries their
+   own consent, verified (SEAT-CONSENTED-P): the answers we took, in this pass or an earlier one, kept on
+   the chain with what they were verified against.  One with no commitment recorded consented to nobody we
+   can hold it to; a stage with a membership and no consent (written by us, or carried on our chain) is no
+   consent at all (2026-12-23, RUN 4b: such a stranger was seated)."
   (loop with h = (height node)
         for m in (lg:ledger-next-quorum-members (record-ledger rec))
         for until = (lg:member-membership-until m)
-        when (and until (> until (+ h margin))) collect (lg:member-pubkey m)))
+        when (and until (> until (+ h margin))
+                  (let ((u (latest-stage rec (lg:member-pubkey m)))) (and u (stage-consented-p rec u))))
+          collect (lg:member-pubkey m)))
 
 (defparameter *member-ledgers-asked* 3
   "At most this many of a member's ledgers are tried in one ask: each is a wait of its own when the

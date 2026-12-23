@@ -4209,6 +4209,14 @@
                           (b (loop for i from want downto 0 thereis (nth i rungs))))
                      (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
 
+(defun acquired-begin-seat-refusal (rec acquire o)
+  "ACQUISITION-SEAT-REFUSAL of the QuorumBegin O, a custodian's first after ACQUIRE on REC: the quorum at
+   the fork point is the one of the QuorumBegin in force below the acquire; a stage counts from the acquire
+   on, with its consent and member-response verified."
+  (let* ((aseq (up:update-seq acquire)) (fork-qb (record-latest rec :quorum-begin :below aseq)))
+    (acquisition-seat-refusal (and fork-qb (op:field (op:update-op fork-qb) :quorum-members)) (op:field o :quorum-members)
+                              (lambda (m) (let ((u (latest-stage rec m aseq))) (and u (stage-consented-p rec u :require-blob t)))))))
+
 (defun check-reserves-outpoint (node rec o)
   "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it
    declares, under REC's operator (the custodian after a custody change), and its outpoint, in our own
@@ -4222,6 +4230,8 @@
                                                   :ruleset (or (op:field o :protocol-version) "cltv-offset-v2")
                                                   :network (intern (string-upcase (node-network node)) :keyword))))
          (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
+    (when acquire
+      (let ((why (acquired-begin-seat-refusal rec acquire o))) (when why (fail "~a" why))))
     (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
       (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
     (when acquire (check-acquisition-chain node rec acquire))
