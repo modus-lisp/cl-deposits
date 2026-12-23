@@ -3445,6 +3445,57 @@
 (defparameter *cosigned-gap-max-backoff* 900 "Longest wait between two chases of one gap, in seconds.")
 (defparameter *ledger-history-max* 64 "Updates one ledger_history answer carries at most.")
 
+;;; What a member cosigned at a sequence, remembered on disk (decision 57): the re-stage digest of the
+;;; draft it cosigned at the highest sequence of each replica.  It cosigns that sequence again only for
+;;; the same digest (the draft re-dated), so it never holds cosignatures on two different updates at one
+;;; sequence: the pair an Equivocation would convict it by.  deposits-signer keeps the same rule.
+
+(defvar *cosign-memory* (make-hash-table :test #'equal :synchronized t)
+  "(node pubkey hex . cosign key) -> (seq . re-stage digest hex), and (node pubkey hex . :loaded).")
+
+(defun restage-digest (update)
+  "SHA-256 of UPDATE's DEP-02 cosign_data without its block height and hash: the same for a draft and
+   its re-stage, different for any other update at that sequence.  deposits-signer-api's
+   restage_digest."
+  (let ((d (up::cosign-data update))) (sha256 (cat (subseq d 0 40) (subseq d 76)))))
+
+(defun cosign-memory-path (node) (and (node-data-dir node) (merge-pathnames "cosign-memory.txt" (node-data-dir node))))
+
+(defun cosign-memory-load (node)
+  (let ((me (node-pubkey-hex node)))
+    (unless (gethash (cons me :loaded) *cosign-memory*)
+      (let ((path (cosign-memory-path node)))
+        (when (and path (probe-file path))
+          (with-open-file (in path :external-format :latin-1)
+            (loop for line = (read-line in nil) while line
+                  for parts = (uiop:split-string line :separator " ")
+                  when (= (length parts) 3)
+                    do (setf (gethash (cons me (first parts)) *cosign-memory*)
+                             (cons (parse-integer (second parts)) (third parts)))))))
+      (setf (gethash (cons me :loaded) *cosign-memory*) t))))
+
+(defun cosign-memory-refusal (node rec seq digest)
+  "Why we do not cosign the update at SEQ of REC whose re-stage digest is DIGEST, or NIL."
+  (cosign-memory-load node)
+  (let ((e (gethash (cons (node-pubkey-hex node) (cosign-key rec)) *cosign-memory*)))
+    (cond ((null e) nil)
+          ((> (car e) seq) (format nil "member policy: we cosigned seq ~a of this ledger, past ~a" (car e) seq))
+          ((and (= (car e) seq) (string/= (cdr e) (bytes->hex digest)))
+           (format nil "member policy: we cosigned another update at seq ~a; there we cosign only its re-stage" seq)))))
+
+(defun remember-cosign (node rec seq digest)
+  "Keep, on disk before our signature goes out, that we cosigned SEQ of REC with re-stage DIGEST."
+  (cosign-memory-load node)
+  (let ((key (cons (node-pubkey-hex node) (cosign-key rec))) (hex (bytes->hex digest)))
+    (unless (equal (gethash key *cosign-memory*) (cons seq hex))
+      (let ((path (cosign-memory-path node)))
+        (when path
+          (ensure-directories-exist path)
+          (with-open-file (out path :direction :output :if-exists :append :if-does-not-exist :create :external-format :latin-1)
+            (format out "~a ~a ~a~%" (cosign-key rec) seq hex)
+            (fsync-stream out))))
+      (setf (gethash key *cosign-memory*) (cons seq hex)))))
+
 (defun cosign-key (rec)
   (if (record-fork-p rec)
       (concatenate 'string (record-id-hex rec) ":" (bytes->hex (record-fork-operator rec)))
@@ -3771,6 +3822,9 @@
                                                   (btx:parse-tx (bw:make-reader (op:field leaf :confiscation-tx)))))))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
+               (let ((why (cosign-memory-refusal node rec seq (restage-digest candidate))))
+                 (when why (fail "~a" why)))
+               (remember-cosign node rec seq (restage-digest candidate))
                (let* ((mlh (member-ledger-hash node))
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)

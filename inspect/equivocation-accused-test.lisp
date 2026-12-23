@@ -1,4 +1,5 @@
-;;;; inspect/equivocation-accused-test.lisp — decision 57: an Equivocation convicts its operator alone.  With
+;;;; inspect/equivocation-accused-test.lisp — decision 57, option (f): an Equivocation of a draft and its
+;;;; re-stage convicts its operator alone, and a member cosigns no other update at a sequence it cosigned.  With
 ;;;; inspect/acquire-world.lisp.  An operator re-stages one draft, every member cosigns both versions (as a
 ;;;; re-stage asks), the operator signs both and publishes the pair.  Under the old reading every member was
 ;;;; accused by its own dispute's grounds, nobody could win the lottery, and the vault waited for its time tiers,
@@ -6,7 +7,7 @@
 (in-package #:cl-deposits.test)
 
 (with-gate ("equivocation: a re-staged draft cosigned twice convicts the operator alone, and its vault is confiscated")
-  (multiple-value-bind (w a ms la) (offer-world "equiv-accused")
+  (multiple-value-bind (w a ms la) (offer-world "equiv-accused" :dirs t)
     (let* ((id (w-id w))
            (op (list :type :delivery-embed :request-hash (u:sha256 (u:int->be 7 4)) :target-ledger-id (u:hex->bytes id)
                      :target-operator (nd:node-pubkey a)))
@@ -18,6 +19,18 @@
         (nd::solicit-cosignatures a la d2 signers (length signers))
         (check "every member cosigned both drafts at one sequence"
                (every (lambda (d) (= (length (up:update-cosignatures d)) (length ms))) (list d1 d2)))
+        ;; another operation at that sequence: no member that cosigned the draft cosigns it
+        (let* ((other (list :type :delivery-embed :request-hash (u:sha256 (u:int->be 8 4)) :target-ledger-id (u:hex->bytes id)
+                            :target-operator (nd:node-pubkey a)))
+               (d3 (nd::new-update a la other :height (1+ h))))
+          (ignore-errors (nd::solicit-cosignatures a la d3 signers (length signers)))
+          (check-equal "and none cosigns another update there" (length (up:update-cosignatures d3)) 0)
+          ;; it is on disk: a member restarted still refuses
+          (let ((m (first ms)))
+            (remhash (cons (nd:node-pubkey-hex m) :loaded) nd::*cosign-memory*)
+            (remhash (cons (nd:node-pubkey-hex m) (nd::cosign-key (nd:find-record m id))) nd::*cosign-memory*)
+            (check "after a restart too" (nd::cosign-memory-refusal m (nd:find-record m id) (up:update-seq d3) (nd::restage-digest d3)))
+            (check "but not the re-stage" (null (nd::cosign-memory-refusal m (nd:find-record m id) (up:update-seq d2) (nd::restage-digest d2))))))
         (up:sign-operator d1 (nd::node-priv a)) (up:sign-operator d2 (nd::node-priv a))
         (let ((proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) d1 d2)))
           (check "the pair is an equivocation" (fr:verify-proof proof :history (nd:record-history la)))

@@ -1676,19 +1676,34 @@
         (loop for c in (up:update-cosignatures update)
               when (ignore-errors (up:verify-cosignature update c)) collect (up:x-only (up:cosig-pubkey c)))))
 
+(defun re-stage-pair-p (a b)
+  "Whether updates A and B at one sequence are one draft and its re-stage: the same ledger, sequence,
+   previous hash and message, differing only in their block height and hash (decision 57)."
+  (and (= (up:update-seq a) (up:update-seq b))
+       (equalp (up:update-ledger-id a) (up:update-ledger-id b))
+       (equalp (up:update-prev-hash a) (up:update-prev-hash b))
+       (equalp (up:update-message a) (up:update-message b))))
+
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence (DEP-03 §Lottery): its accused, plus the
-   signers of the faulty update (non-conforming update or cosignature) or the spend's witness signers
-   (unauthorised vault spend).  An equivocation, an omission (uncredited payment, unhonoured
-   obligation) or an expiry convicts only its accused.  An equivocation's cosigners are not convicted
-   by it (decision 57): a re-stage asks every member to cosign a second draft at one sequence, the
-   operator signs neither until it chooses, and convicting the members who cosigned both let an
-   operator alone empty its own dispute's lottery."
+   signers of the faulty update (non-conforming update or cosignature), the keys that signed both
+   updates of an equivocation that is no re-stage, or the spend's witness signers (unauthorised vault
+   spend).  An omission (uncredited payment, unhonoured obligation) or an expiry convicts only its
+   accused.  An equivocation whose two updates are one draft and its re-stage (RE-STAGE-PAIR-P)
+   convicts only its operator (decision 57): a re-stage asks every member to cosign the draft again,
+   re-dated, and the operator signs neither until it chooses, so convicting its cosigners let an
+   operator alone empty its own dispute's lottery.  Two updates that say different things still
+   convict every key that signed both."
   (let ((accused (ignore-errors (up:x-only (hex->bytes (getf proof :accused)))))
         (more (ignore-errors
                (case (getf proof :type)
                  ((:non-conforming-update :non-conforming-cosignature)
                   (update-signer-keys (up:decode-update (hex->bytes (e proof :fault-update-hex)))))
+                 (:equivocation
+                  (let ((a (up:decode-update (hex->bytes (e proof :update-a-hex))))
+                        (b (up:decode-update (hex->bytes (e proof :update-b-hex)))))
+                    (unless (re-stage-pair-p a b)
+                      (intersection (update-signer-keys a) (update-signer-keys b) :test #'equalp))))
                  (:unauthorized-vault-spend
                   (witness-signer-keys (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))
                                        (parse-prevouts (e proof :prevouts))))))))
