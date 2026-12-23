@@ -334,7 +334,16 @@
           for wait = (and acts
                           (cond ((equalp (record-fork-operator fork) (node-pubkey node)) 0)
                                 ((equalp (lg:ledger-operator-key l) (node-pubkey node))
-                                 (+ *member-fill-wait* (* *member-fill-step* (length (seated-parties node base)))))
+                                 ;; after every member: the rank past the last of them
+                                 (+ *member-fill-wait*
+                                    (* *member-fill-step*
+                                       (flet ((x (k) (if (= (length k) 33) (subseq k 1) k)))
+                                         (length (remove-duplicates
+                                                  (remove (x (lg:ledger-operator-key l))
+                                                          (mapcar (lambda (m) (x (lg:member-pubkey m)))
+                                                                  (append (lg:ledger-quorum-members l) (lg:ledger-next-quorum-members l)))
+                                                          :test #'equalp)
+                                                  :test #'equalp))))))
                                 (t (let ((rank (member-rank l (node-pubkey node))))
                                      (and rank (+ *member-fill-wait* (* rank *member-fill-step*)))))))
           when wait
