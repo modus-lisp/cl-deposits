@@ -1780,6 +1780,28 @@ reached after that from the edited files, so its 2,196/0 is of no one commit: it
 From now on, runs go from a detached worktree pinned at the head under test
 (/mnt/lisp/wt/pin-rbound-<head>), which nothing edits.
 
+## A read that did not finish, taken for an answer; and one second holding more than a relay gives (2026-12-23)
+
+Decision (1) (the coordinator's ruling): a failed read is never "nothing there"; "cannot tell" is carried up and the act deferred. Then the reviewer's break (RUN by it): a relay giving 500 at once and a stranger's 600 events under the ledger's tag in ONE second leave every tag-wide read paged by time unfinished for as long as the relay keeps them, so a deferral on such a read is a deferral for good. Ruled (coordinator): the paging rule in DEP-04 ("A read that must be whole is by name"); reads whose deciding authors are not known in advance go to the user as **decision 69**.
+
+| Read (Rust) | Before (b51a055, RUN) | Now (f2c5211) | How shown |
+|---|---|---|---|
+| fault evidence (9101 type + dispute-carried evidence) | both unfinished: `None`, the builder built PUNITIVE | dispute read unfinished: `Err`, the builder waits, the voter refuses; the 9101 read is best effort | RUN `no_fault_from_a_dispute_read_that_did_not_finish`; old answers RUN on b51a055 ("OLD fault: A None, B None") |
+| reveals (9106, 20101) | unfinished: "0 preimages", an answer | each disputant by author first; whole when every armer's reveal is in hand; else unheard = no answer | RUN `reveals_by_author_first_and_no_answer_from_an_unheard_source`; old "OLD revealed: 0 preimages" |
+| uncredited proofs | unfinished: "0 proofs", the arm went on | unchanged in outcome (decision 69): asked again 3 times, then taken, logged "read short". **Open: a flood can hide a depositor's proof from the arm** | RUN `who_is_owed_stays_best_effort_and_waits_for_nobody`; old "OLD owed: 0 proofs" |
+| update walks (armer set, evidence, catch-up, import) | stepped past a crowded second, cut taken silently | same outcome, `UpdatesWindow.whole` false and logged; no new wait, nothing newly taken as whole | RUN `a_one_second_flood_leaves_the_update_walks_as_merge9_left_them` (600 in one second, relay cap 500); old "OLD lottery: 0 updates" from a relay that never finished |
+| `fetch_whole` | EOSE only: a relay's silent cap came back "finished" | asks with a limit; a page of min(limit, 100) or more is "more may exist" | RUN `a_page_a_relay_capped_is_not_whole` (relay cap 150) |
+| subkey list (10301) | (b51a055 already EOSE) | whole by author, limit 20 | RUN `no_subkey_list_from_a_read_that_did_not_finish` |
+
+What stays open: the author-scoped update walks and wallet history (rows 6, 8, 9–12, 16) are branch `author-scoped-reads`; decision 69 (13, 14, reveals with an armer unrevealed: a non-revealer, or anyone for it, holds the answer off with one second of junk under the tag).
+
+**cl, READ only** (Explore helper, 2026-12-23), not changed here:
+- `record-obligations` (node.lisp ~8877) ignores the `:cut` of its 9101 fetch and `arm-dispute` arms anyway. Under decision 69 this is the same best-effort behaviour as Rust's: recorded, not changed.
+- `prepare-confiscation` / `send-prepared-confiscations` (node.lisp ~10638-10678) sign and broadcast a one-signature-tier spend without `need-dispute-read`. **Open, to fix** (the shape rests on the dispute, which is read by name): failing test first, on its own branch.
+- `claim-or-yield` (~11838) yields on held reveals without `:yield-evidence`: recorded only.
+- Subkeys: cl has no Kind 10301 revocation (`speaks-for-p`, `requester-owns-p`); Rust's subkey list read is now whole-or-no-answer. Not RUN yet: a revoked subkey accepted after a lagged read (branch `subkey-revocation`).
+- Harvest: cl keeps no harvest cursor; Rust's moves only on a finished page. READ only.
+
 ## A publisher withdraws what is on a ledger's record (2026-12-23)
 
 | What goes wrong | Now | How it is held |
