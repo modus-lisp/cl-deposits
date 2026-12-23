@@ -42,6 +42,7 @@ lisp_gate key-forms inspect/key-forms-test.lisp
 lisp_gate accused-form inspect/accused-form-test.lisp
 lisp_gate acquirer-form inspect/key-forms-test.lisp inspect/acquirer-form-test.lisp
 lisp_gate proof-hex-case inspect/proof-hex-case-test.lisp
+lisp_gate recorded-texts inspect/key-forms-test.lisp inspect/acquirer-form-test.lisp inspect/recorded-texts-test.lisp
 lisp_gate hex-case inspect/hex-case-test.lisp
 lisp_gate partial-set inspect/partial-set-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
