@@ -6,7 +6,7 @@
 (load (merge-pathnames "inspect/acquire-world.lisp" (uiop:getcwd)))
 (in-package #:cl-deposits.test)
 
-(defun or-dir (w priv) (format nil "/tmp/cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
+(defun or-dir (w priv) (scratch "cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
 (defun or-copy (from to)
   (uiop:run-program (list "rm" "-rf" to)) (uiop:run-program (list "cp" "-a" (string-right-trim "/" from) (string-right-trim "/" to))))
 

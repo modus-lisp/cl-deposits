@@ -10,7 +10,7 @@
                     (#:bus #:cl-deposits.bus) (#:box #:cl-deposits.outbox) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
                     (#:secp #:secp256k1-fast.schnorr))
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
-           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id))
+           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id #:scratch))
 (in-package #:cl-deposits.test)
 
 ;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
@@ -25,6 +25,37 @@
 (defun scratch-id ()
   "A name for a scratch directory that no other run, at the same time or before, has."
   (format nil "~d-~d" (sb-posix:getpid) (random 1000000000 *scratch-state*)))
+
+;; Scratch directories are made off the root disk, which every run on the machine shares and which the gates'
+;; leavings filled (2026-12-23: 1,350 directories of gates that had passed): under CLD_GATE_TMP, else
+;; /mnt/lisp/tmp-suites where there is one, else TMPDIR, else /tmp; all of one gate's in one directory, which
+;; REPORT removes when nothing failed.  A gate that fails, or ends without its report, keeps it and says where.
+(defvar *scratch-root* nil)
+(defun scratch-base ()
+  (flet ((dir (s) (and s (plusp (length s)) (uiop:directory-exists-p (uiop:ensure-directory-pathname s)))))
+    (namestring (or (let ((s (uiop:getenv "CLD_GATE_TMP")))
+                      (and s (plusp (length s)) (ensure-directories-exist (uiop:ensure-directory-pathname s))))
+                    (let ((d (dir "/mnt/lisp/tmp-suites"))) (and d (zerop (sb-posix:access (namestring d) sb-posix:w-ok)) d))
+                    (dir (uiop:getenv "TMPDIR"))
+                    #p"/tmp/"))))
+(defun scratch-root ()
+  (or *scratch-root*
+      (let ((d (format nil "~acl-deposits-scratch-~a/" (scratch-base) (scratch-id))))
+        (ensure-directories-exist d)
+        (setf *scratch-root* d))))
+(defun scratch (control &rest args)
+  "The name (a string) of a scratch file or directory of this gate: CONTROL and ARGS as FORMAT takes them, under
+   the gate's own scratch directory.  Every gate file names its scratch through this; none writes \"/tmp/\"."
+  (concatenate 'string (scratch-root) (apply #'format nil control args)))
+(defun scratch-done (clean)
+  (when *scratch-root*
+    (if clean
+        (handler-case (progn (uiop:delete-directory-tree (pathname *scratch-root*) :validate t :if-does-not-exist :ignore)
+                             (setf *scratch-root* nil))
+          (error (e) (format t "~&;; scratch not removed (~a): ~a~%" e *scratch-root*)))
+        (progn (format t "~&;; scratch kept: ~a~%" *scratch-root*) (setf *scratch-root* nil)))
+    (finish-output)))
+(push (lambda () (scratch-done nil)) sb-ext:*exit-hooks*)   ; an end that is not REPORT's with no failure
 
 (defvar *checks* 0)
 (defvar *failures* '())
@@ -236,6 +267,7 @@ test integer (or already such a buffer, returned as is).  Tests only."
              (null *refusal-traces*) (format nil "~s" *refusal-traces*))))
   (format t "~&~%~a checks, ~a failures~%" *checks* (length *failures*))
   (dolist (f (reverse *failures*)) (format t "  ~a~%" f))
+  (scratch-done (null *failures*))
   (finish-output)
   (uiop:quit (if *failures* 1 0)))
 

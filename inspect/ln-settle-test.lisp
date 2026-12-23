@@ -102,7 +102,7 @@
 ;;; itself paid.  cl asks for the invoice; but it kept its invoices in memory only, so a restart
 ;;; lost every one of them (2026-12).
 (with-gate ("lightning: a paid invoice is credited once, and an invoice outlives a restart")
-  (let* ((dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-ln-invoices-~a/" (scratch-id))))
+  (let* ((dir (uiop:ensure-directory-pathname (scratch "cld-ln-invoices-~a/" (scratch-id))))
          (bus (bus:make-mock-bus)) (tip 1000) (hf (lambda () tip)) (mock-ln (ln:make-mock-ln))
          (priv (tk 11111111111111111951))
          (mk (lambda () (nd:make-node :priv priv :bus bus :height-fn hf :ln mock-ln :data-dir dir)))

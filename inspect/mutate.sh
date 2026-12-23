@@ -9,8 +9,9 @@ QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] 
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
 export PROPERTY_SEED=31337
 bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
-OUT="${MUTATE_OUT:-/tmp/cl-deposits-mutants.txt}"; : > "$OUT"
-gate() { "$SBCL" --non-interactive --eval '(require :asdf)' --eval '(handler-bind ((warning #'"'"'muffle-warning)) (asdf:load-system "cl-deposits"))' --load inspect/harness.lisp "$@" >/tmp/mutant.log 2>&1; }
+BASE="${CLD_GATE_TMP:-}"; [ -n "$BASE" ] || { [ -d /mnt/lisp/tmp-suites ] && [ -w /mnt/lisp/tmp-suites ] && BASE=/mnt/lisp/tmp-suites || BASE="${TMPDIR:-/tmp}"; }   # off the root disk (inspect/harness.lisp)
+OUT="${MUTATE_OUT:-$BASE/cl-deposits-mutants.txt}"; : > "$OUT"
+gate() { "$SBCL" --non-interactive --eval '(require :asdf)' --eval '(handler-bind ((warning #'"'"'muffle-warning)) (asdf:load-system "cl-deposits"))' --load inspect/harness.lisp "$@" >"$BASE/cl-deposits-mutant-$$.log" 2>&1; }
 ONLY="${MUTATE_ONLY:-}"
 run_mutant() {  # name file 'sed-expression'
   local name=$1 file=$2 expr=$3

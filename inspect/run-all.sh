@@ -6,7 +6,8 @@ ROOT="$(pwd -P)"
 SBCL="${SBCL:-sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""   # ahead of ~: see cld_registry in devnet/_common.sh
 export CL_SOURCE_REGISTRY="(:source-registry (:tree \"$ROOT\")$QL :inherit-configuration)"
-LOGS="${GATE_LOG_DIR:-/tmp/cl-deposits-gates-$(basename "$ROOT")}"; mkdir -p "$LOGS"   # per checkout: several run at once
+BASE="${CLD_GATE_TMP:-}"; [ -n "$BASE" ] || { [ -d /mnt/lisp/tmp-suites ] && [ -w /mnt/lisp/tmp-suites ] && BASE=/mnt/lisp/tmp-suites || BASE="${TMPDIR:-/tmp}"; }   # off the root disk, as the gates' scratch is (inspect/harness.lisp)
+LOGS="${GATE_LOG_DIR:-$BASE/cl-deposits-gates-$(basename "$ROOT")}"; mkdir -p "$LOGS"   # per checkout: several run at once
 pass=0; fail=0; failed=()
 run_gate () {
   local name="$1"; shift
@@ -40,6 +41,7 @@ lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate key-forms inspect/key-forms-test.lisp
 lisp_gate accused-form inspect/accused-form-test.lisp
 lisp_gate hex-case inspect/hex-case-test.lisp
+lisp_gate partial-set inspect/partial-set-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate outcome-queue inspect/outcome-queue-test.lisp
@@ -104,5 +106,7 @@ CLD_TEST_TWINS=1 lisp_gate twins-custodian-cycle inspect/custodian-cycle-test.li
 CLD_TEST_TWINS=1 lisp_gate twins-winner-residue inspect/winner-residue-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-accused-form inspect/accused-form-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-repeat-proof inspect/repeat-proof-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-hex-case inspect/hex-case-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-partial-set inspect/partial-set-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

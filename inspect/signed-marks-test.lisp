@@ -7,10 +7,10 @@
 
 (defun sm-call (name &rest args)
   (let ((f (find-symbol name '#:cl-deposits.node))) (if (and f (fboundp f)) (apply f args) (error "this tree has no ~a" name))))
-(defun sm-dir (w priv) (format nil "/tmp/cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
+(defun sm-dir (w priv) (scratch "cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
 (defun sm-copy (from to)
   (uiop:run-program (list "rm" "-rf" to)) (uiop:run-program (list "cp" "-a" (string-right-trim "/" from) (string-right-trim "/" to))))
-(defun sm-marks (w) (format nil "/tmp/cl-deposits-acquire-~a/~a.signed" *acq-run* (w-name w)))   ; outside every data dir
+(defun sm-marks (w) (scratch "cl-deposits-acquire-~a/~a.signed" *acq-run* (w-name w)))   ; outside every data dir
 (defun sm-log (n text) (find-if (lambda (l) (search text l)) (nd::node-log n)))
 
 (defun sm-world (name)
@@ -115,7 +115,7 @@
 (with-gate ("signed marks: the file cannot be written")
   (let* ((w (make-world :name (format nil "sm-ro-~a" (scratch-id)) :bus (bus:make-mock-bus)))
          (a (w-node w (gen-priv w 0) :dir t)) (ms (loop for i from 1 to 3 collect (w-node w (gen-priv w i))))
-         (mdir (format nil "/tmp/cl-deposits-acquire-~a/~a-marks/" *acq-run* (w-name w))) (path (format nil "~anode.key.signed" mdir)))
+         (mdir (scratch "cl-deposits-acquire-~a/~a-marks/" *acq-run* (w-name w))) (path (format nil "~anode.key.signed" mdir)))
     (setf (w-nodes w) (cons a ms) *height* 1000)
     (ensure-directories-exist mdir)
     (sm-call "USE-SIGNED-MARKS" a path)

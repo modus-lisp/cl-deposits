@@ -6,7 +6,7 @@
 (defun le-event (kind n &key tags (at 1700000000) (key (tk 9)))
   (cl-nostr.event:build-event (w:nostr-keypair key) kind (format nil "{\"n\":~a}" n) :tags tags :created-at at))
 (defun ids (events) (mapcar #'cl-nostr.event:event-id events))
-(defun scratch-dir () (let ((d (pathname (format nil "/tmp/cl-deposits-~a/" (scratch-id))))) (ensure-directories-exist d) d))
+(defun scratch-dir () (let ((d (pathname (scratch "cl-deposits-~a/" (scratch-id))))) (ensure-directories-exist d) d))
 
 (with-gate ("outbox: an answer goes before a backlog of 2000 updates, and is never what falls out")
   (let* ((b (box:make-outbox :log (constantly nil))) (of (cons "l" 0))

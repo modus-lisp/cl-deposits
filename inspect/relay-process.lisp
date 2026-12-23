@@ -27,7 +27,7 @@
   (uiop:terminate-process (process r) :urgent t) (uiop:wait-process (process r))
   (until 10 (lambda () (not (listening-p (port r))))))
 (defun make-relay (name n)
-  (let ((dir (format nil "/tmp/cl-deposits-~a-~a/" name n))) (ensure-directories-exist dir)
+  (let ((dir (scratch "cl-deposits-~a-~a/" name n))) (ensure-directories-exist dir)
     (relay-up (make-instance 'relay-process :port (free-port) :dir dir))))
 
 (defun relay-faults (r json)
