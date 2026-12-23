@@ -544,3 +544,34 @@
         (format o "# the one the dispute's DisputeEnter chains to, back by hash links, never \"until it forks\".~%")
         (dolist (l lines) (unless (or (zerop (length l)) (char= (char l 0) #\#)) (format o "~a~%" l)))
         (dolist (s out) (format o "sibling ~a ~a~%" (car s) (u:bytes->hex (up:encode-update (cdr s)))))))))
+
+;;; A window reads as the whole does (review 2026-12-23): a relay read of sequences FROM..TO need not hold the
+;;; LedgerOpen, so its key forms come from what the reader's own record seats (HELD-SEATS).  With a parity copy of
+;;; every update on the relay, each window of every node holding the ledger restores exactly the whole read's
+;;; updates in that range.  Meaningful with CLD_TEST_ODD_Y=1 too: with 02 keys only, the even fallback is the
+;;; genuine form and hides a window that was never seeded.
+(with-gate ("a window of the relay reads as the whole: every node holding the ledger, every copy on the relay")
+  ;; (the whole read is compared as a set: the copy a relay hands over first stands at its place among the
+  ;; updates at its sequence, restored to the update it copies)
+  (let* ((w (acquired-world "rp-window")) (id (w-id w))
+         (holders (remove-if-not (lambda (n) (nd:find-record n id)) (w-nodes w)))
+         (all (nd::ledger-updates-from-relays (first holders) id))
+         (top (reduce #'max all :key #'up:update-seq)))
+    (loop for u in all for i from 0 do (dolist (c (parity-copies-of u)) (publish-as-stranger w c (+ 2000 i))))
+    (check "the ledger has updates past its LedgerOpen" (> top 3))
+    (dolist (n holders)
+      (let ((whole (nd::ledger-updates-from-relays n id)))
+        (let* ((e-all (mapcar #'up:encode-update all)) (e-whole (mapcar #'up:encode-update whole))
+               (extra (remove-if (lambda (e) (member e e-all :test #'equalp)) e-whole))
+               (lost (remove-if (lambda (e) (member e e-whole :test #'equalp)) e-all)))
+          (check-equal (format nil "~a: the whole read, with every copy on the relay, is the read without them" (subseq (nd:node-pubkey-hex n) 0 8))
+                       (list (length extra) (length lost)
+                             (mapcar (lambda (e) (let ((u (up:decode-update e))) (list (up:update-seq u) (op:update-type u) (subseq (u:bytes->hex (up:update-operator-id u)) 0 10)
+                                                                                       (mapcar (lambda (c) (subseq (u:bytes->hex (up:cosig-pubkey c)) 0 4)) (up:update-cosignatures u)))))
+                                     (append extra lost)))
+                       (list 0 0 nil)))
+        (loop for (from to) in (list (list 1 top) (list 2 (min top 4)) (list (max 1 (- top 2)) top) (list top top))
+              do (check-equal (format nil "~a: sequences ~a..~a read alone are the whole read's" (subseq (nd:node-pubkey-hex n) 0 8) from to)
+                              ;; as sets: updates at one sequence come in the order they arrived
+                              (sort (mapcar #'up:encode-update (nd::ledger-updates-from-relays n id :from from :to to)) #'u:bytes<)
+                              (sort (mapcar #'up:encode-update (remove-if-not (lambda (u) (<= from (up:update-seq u) to)) whole)) #'u:bytes<)))))))
