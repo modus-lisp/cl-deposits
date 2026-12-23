@@ -42,10 +42,14 @@
 ;;; Private keys are FIXED 32-byte buffers (secp256k1-fast refuses integers and
 ;;; heap vectors); EVEN-Y-PRIVKEY returns a fresh POOLED buffer the caller owns.
 
+(defvar *odd-y-keys* (and (uiop:getenv "CLD_TEST_ODD_Y") t)
+  "For tests only (CLD_TEST_ODD_Y=1): EVEN-Y-PRIVKEY keeps a key whose point has an odd y as it is, so a world's
+   nodes carry 03 keys as deposits-rust's do half the time (review 2026-12-23: every cl test had only 02 keys).")
+
 (defun even-y-privkey (priv)
   (secp256k1-fast:secp-init)
   (let ((pt (secp256k1-fast:secp-pubkey priv)) (out (gossamer:acquire :octets 32)))
-    (secp256k1-fast:seckey-negate-into priv out :negate (oddp (secp256k1-fast:secp-y pt)))
+    (secp256k1-fast:seckey-negate-into priv out :negate (and (not *odd-y-keys*) (oddp (secp256k1-fast:secp-y pt))))
     out))
 
 (defun read-key-file (path)
