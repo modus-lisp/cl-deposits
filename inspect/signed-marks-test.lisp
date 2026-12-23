@@ -37,8 +37,10 @@
                      (bus::mock-bus-events bus)))
     lost))
 
-;;; The case nothing else closes: no quorum begun, an older backup, the relay lost the last update.
-(with-gate ("signed marks: an older backup, no quorum, the relay behind: refused by the mark")
+;;; The case nothing else closes: no quorum begun, an older backup, the relay lost the last update.  The mark
+;;; says the sequence is used, and holds the update signed there: the node puts that very update back and
+;;; signs nothing beside it.  (Without the update in the file: refused, the gate "signed and never kept".)
+(with-gate ("signed marks: an older backup, no quorum, the relay behind: the mark's own update, and no other")
   (multiple-value-bind (w a ms la) (sm-world (format nil "sm-behind-~a" (scratch-id)))
     (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir))))
       (sm-copy dir bak)
@@ -51,13 +53,16 @@
           (check "the start says the data dir is behind the mark" (sm-log a2 "behind what this key has signed"))
           (let ((refusal (handler-case (progn (nd:add-member a2 (nd:find-record a2 id) (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 1000) nil)
                            (error (e) (princ-to-string e)))))
-            (format t "~&  the restored operator: ~a~%" refusal)
-            (check "it refuses to sign, and says the mark is why" (and refusal (search "already signed" refusal)))
-            (let ((tip (first (nd:record-history (nd:find-record a2 id)))))
-              (check "it signed nothing at the used sequence" (< (up:update-seq tip) (up:update-seq lost))))
-            (check "the relay holds no update of its at that sequence"
+            (format t "~&  the restored operator: ~a~%" (or refusal "signed"))
+            (check "it signs, after the update the mark holds" (null refusal))
+            (let* ((hist (nd:record-history (nd:find-record a2 id))) (at (find (up:update-seq lost) hist :key #'up:update-seq)))
+              (check "at the used sequence it holds the update it had signed there, its very bytes"
+                     (and at (equalp (up:encode-update at) (up:encode-update lost))))
+              (check "and signed the next sequence" (= (up:update-seq (first hist)) (1+ (up:update-seq lost)))))
+            (check "the relay holds no other update of its at the used sequence"
                    (notany (lambda (e) (let ((u (ignore-errors (w:event->update e))))
                                          (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (= (up:update-seq u) (up:update-seq lost))
+                                              (not (equalp (up:content-hash u) (up:content-hash lost)))
                                               (equalp (up:x-only (up:update-operator-id u)) (up:x-only (nd:node-pubkey a))))))
                            (bus::mock-bus-events (w-bus w))))))))))
 
@@ -196,12 +201,26 @@
     (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir))))
       (sm-copy dir bak)
       (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (nd:add-member a la (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 1000)
       (nd:stop-node a) (sm-copy bak dir) (sm-wipe w id)
       (let ((a2 (w-node w (gen-priv w 0) :dir t)))
         (sm-call "USE-SIGNED-MARKS" a2 (sm-marks w))
         (let ((refusal (sm-try-add a2 id (fifth ms))))
-          (format t "~&  the data dir behind the mark, the relays empty: ~a~%" refusal)
-          (check "behind its mark it does not sign, and says that" (and refusal (search "behind its signed mark" refusal))))))))
+          (format t "~&  the data dir two behind the mark, the relays empty: ~a~%" refusal)
+          (check "behind its mark it does not sign, and says that" (and refusal (search "behind its signed mark" refusal)))))))
+  ;; one behind the mark: the mark holds the update signed there, and with it the data dir is at the mark
+  (multiple-value-bind (w a ms la) (sm-world (format nil "sm-wiped-one-~a" (scratch-id)))
+    (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir))))
+      (sm-copy dir bak)
+      (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (let ((n (up:update-seq (first (nd:record-history la)))))
+        (nd:stop-node a) (sm-copy bak dir) (sm-wipe w id)
+        (let ((a2 (w-node w (gen-priv w 0) :dir t)))
+          (sm-call "USE-SIGNED-MARKS" a2 (sm-marks w))
+          (let ((refusal (sm-try-add a2 id (fifth ms))))
+            (format t "~&  the data dir one behind the mark, the relays empty: ~a; the relay holds again: ~a~%" (or refusal "signed") (sm-relay-seqs w id))
+            (check "one behind its mark, the update signed there kept with it: completed, then it signs" (null refusal))
+            (check "and the relay is given the ledger whole" (equal (sm-relay-seqs w id) (loop for i from 0 to (1+ n) collect i)))))))))
 
 ;;; An older backup, the marks file lost with it, the relays empty: the node begins its marks from the data
 ;;; dir, and such a mark is at the tip by construction.  It says nothing about what the key signed.
@@ -349,9 +368,12 @@
           (let* ((l2 (nd:open-ledger a2 :reserves-id (format nil "genesis:~a" name) :genesis-block 1000 :reserves *res* :collateral *col*))
                  (refusal (handler-case (progn (nd:add-member a2 l2 (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 1000) nil)
                             (error (e) (princ-to-string e)))))
-            (check "the ledger is taken back from the relays, one short" (and (string= (nd:record-id-hex l2) id) (= (lg:ledger-sequence (nd:record-ledger l2)) (1- (up:update-seq lost)))))
-            (format t "~&  the restored operator: ~a~%" refusal)
-            (check "the sequence the relay lost is not signed again" (and refusal (search "already signed" refusal)))))))))
+            (check "the ledger is taken back from the relays" (string= (nd:record-id-hex l2) id))
+            (format t "~&  the restored operator: ~a~%" (or refusal "signed"))
+            (let ((at (find (up:update-seq lost) (nd:record-history l2) :key #'up:update-seq)))
+              (check "the update the relay lost is completed from the mark, its very bytes"
+                     (and at (equalp (up:encode-update at) (up:encode-update lost)))))
+            (check "and the next is signed after it" (and (null refusal) (= (lg:ledger-sequence (nd:record-ledger l2)) (1+ (up:update-seq lost)))))))))))
 
 ;;; A custodian: the winner of a dispute signs as the ledger's operator through the same place.
 (with-gate ("signed marks: a custodian of a ledger it won")
