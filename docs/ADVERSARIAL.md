@@ -1387,6 +1387,7 @@ What a node writes in the ledger's form: its cosignature entry and `cosigner_pub
 | `%promote-fork`, `make-fork`, `load-record`, `%load-data-dir`, `retire-fork`, `fill-relay-gaps`, `our-updates-at`, `residue-stamp` | owned or not: a fork, a ledger, an update is ours | by x |
 | `custody-moved-to`, `dispute-new-operator`, `%others-binding-acquires` | "the new custodian is someone else" | by x |
 | `acquisition-candidates` | never seat ourselves or the deposed in our new quorum | in either parity |
+| `handle-rotation-sign`, `handle-confiscation-sign`, `handle-acquisition-sign`, `handle-theft-sign`: `"signer"` of a vault-tier signature | the key the proposer maps our signature to a voter by (deposits-rust: 33 bytes, `tier_witness`) | `self-key`: as the ledger names us |
 | `add-member`, `make-offer`, `handle-make-invoice`, daemon `advertise` | the operator key we ask, offer and advertise as; the consent we verify | the key the ledger names its operator |
 | `cosign-refusal` (own among the freezing disputants), `self-dispute-refusal` (accused is us, operator is us) | pure, vectors `cosign_refusal.json`, `self_dispute.json` | own key by x; the vectors pass unchanged |
 | `fork-from-relays` | a party's DisputeEnters on the relay, and the key the rebuilt fork is held under | the party by x; the key its entry names |
@@ -1395,7 +1396,7 @@ Left as they are (and why):
 
 | Site | Why |
 |---|---|
-| `"signer"` in the answers to `rotation_sign`, `confiscation_sign`, `theft_sign`, `acquisition_sign`, `lottery_subset_attest`, `lottery_rearm_sign` (6) | every taker reads it `x-only` already (tapscript signatures) |
+| `"signer"` in the answers to `lottery_subset_attest` and `lottery_rearm_sign` (2) | every taker in both programs maps it by x (lottery paths); deposits-rust leaves the same two |
 | `open-ledger` (`compute-ledger-id`, LedgerOpen `operator_id`), `equivocate` | our own ledger: the key we were started with names it |
 | `rs:build-reserves :operator (node-pubkey node)` (3) | the scripts take `x-only` of it |
 | `member-response-blob` tag 2 (the member's own key in its consent) | the member's own declaration before it is seated; consent is not verified by any reader today (decisions 59, 62) |
@@ -1406,10 +1407,265 @@ Left as they are (and why):
 
 Handed to acdb85 (not edited): the fork ingest path `ingest-member-update` / `catch-up-fork` / node.lisp 2889, 3025, 3318 (`update-operator-id` = `record-fork-operator` by 33 bytes); `dispute-view`, `armers-of`, `pick-round-arms`, `manifest-arms`, `tier-cosignatures`, the recovery voters, `accused-operates-p`.
 
+**deposits-rust: the sites** (deposits-rust `self-by-x`: sites where a node compared or wrote its own key (head 4d71bf4, base 7054089)). Tests `deposits-node/src/node/self_by_x_tests.rs` (6 failed on 15846ba, 7 pass on 4d71bf4), vector test in `node/self_key.rs`.
+
+Helpers (deposits-node/src/node/self_key.rs, handler.rs): `is_me(k)` (same x), `key_form_on(own, seats, history)` (vector
+`self_key_form.json`: first key with our x among operator, quorum members, next quorum members; else `key_forms_from`; else
+own), `key_on(ledger_id)` / `key_in(&ledger)` / `named_as(&our_update)` (the key we write), `fork_key_is_of(key, who)`
+(a fork tracking key is a party's under either form), `our_fork_key(ledger_id, seq)` (the fork we hold under either form,
+else the key a new one takes).
+
+#### Converted (188 changed lines; grouped, every line is listed below the groups)
+
+| Group | What it decided | Now |
+|---|---|---|
+| `X == self.node_id` / `!=` on `operator_key()`, `state.operator_key`, `state.parent_pubkey` (69 by script, 31 files) | do we operate this ledger / is this fork ours / is this update ours | `is_me` |
+| `m.pubkey == self.node_id` over `quorum_members` / `disputing_quorum()` (dispute.rs auto_dispute_expired_quorums, inbound.rs fork DisputeEnter join, relays_gone.rs patience, consent_bounds.rs, dereliction.rs plan) | are we seated | `is_me` / `same_party` |
+| `.contains(&self.node_id)` over vault keys (acquisition_checks.rs lapsed vault move, custody.rs rotation sign: spent vault and QuorumBegin members, dispute.rs initiate_confiscations) | are we a member of the (spent) vault | any `is_me`; in initiate_confiscations our signatures go under the seat's key (`our_seat`) |
+| helper fns taking `me`/`us`/`our_key` and filtering `u.operator_id == *me` (dispute.rs committed_outpoints, fork_events, dispute_acquire_candidates, dispute_vault, yield_self_check; dispute_era.rs acquired_in, superseded; fork_publish.rs fork_fate, own_conflicting_signatures, unsendable, own_updates_to_send_again; yield_backfill.rs; inbound.rs armed_on_proof_in; rearm.rs our_round_arm, is_our_fork; acquire_rotation.rs unrotated_acquire, takes_join, candidates; armers.rs own_dispute, in_current_dispute; ledger_queries.rs operator_of_cached) | which updates / forks / acquires are ours | `same_party` |
+| fork tracking key suffix `ends_with(pk16)` (handler.rs find_our_fork; dispute.rs own_fork_kinds, auto_dispute disputed set, drop_expiry_disputes_of_unseated_custodians, auto_rearm_disputes, enter_again_where_outrun; dispute_era.rs superseded; fork_publish.rs logs; rearm.rs is_our_fork) | is this table entry / log file a fork of ours | `fork_key_is_of` (x) |
+| `fork_tracking_key(id, seq, &self.node_id)` then lookup (inbound.rs x3, dispute.rs set_expiry_dispute_aside, entered_own_fork) | our fork at a sequence | `our_fork_key` |
+| lottery: `participants ... == our_pubkey`, winner, `rows[i].armer` (dispute.rs try_lottery_claim_or_yield, rearm.rs) | are we in the draw / did we win / our arms | `same_party` / `is_me` |
+| inbound.rs `self_dispute_refusal` (accused hex, current operator; vector self_dispute.json) | does the proof accuse us / do we operate | by x |
+| node_cli/recovery.rs comparisons (13), node_cli/ledger.rs, deposit.rs, admin_api.rs, hub.rs | CLI / admin views of "ours" | `same_party` / `is_me` |
+| WRITE: cosign answers `cosigner_pubkey` (cosign.rs x2, invoice.rs) | key of our cosignature entry | `key_on(ledger)` |
+| WRITE: `"signer"` of vault-tier signatures (custody.rs confiscation_sign, forfeit_sweep_sign, rotation_sign; acquisition_checks.rs lapsed vault move) | key the proposer maps our signature to a voter by (33 bytes) | `key_on(ledger)` |
+| WRITE: fork `parent_pubkey` and header `operator_id` of DisputeEnter, QuorumAddMember-on-fork, ObligationRecord x2, DisputeArmed (arm and re-arm), DisputeYield x3, DisputeAcquire (dispute.rs) | who the fork's updates say signed them | `key_in(&fork)` / `named_as(our tip)` |
+| WRITE: `DisputeAcquire.new_custodian` (dispute.rs claim) | the new custodian | the key the fork is written under (`named_as(our_armed)`): custody.rs:200 / chain.rs:78 want `new_custodian == operator_id` by 33 bytes |
+| WRITE: lottery reveal `member_pubkey` (dispute.rs, kind 9106 and its check) | whose reveal | `key_on(ledger)`, the key we armed with |
+| WRITE as custodian: consent request `operator_pubkey` and the COLLATERAL_CONSENT digest we verify (coordination.rs), offer `operator_id` (ledger_queries.rs), invoice `operator_pubkey` (invoice.rs), rotation voter set / signature map / TaprootReservesInfo.operator (ledger_queries.rs, acquire_rotation.rs) | the ledger's operator | `key_on(ledger)` (the ledger's operator key when it is ours) |
+| acquire_rotation.rs `candidates` | whom the winner asks into its new quorum | never a key with our x, a deposed x, or an x already taken |
+| acquire_rotation.rs `newest_quorum_begin(.., Some(operator))` | whose QuorumBegin shows a stranger's collateral | `same_party`: a read of QuorumBegins alone has no LedgerOpen, `one_per_update` restores its headers to the even form, and a 03 operator had no collateral (three acquisition tests failed on 996e6f1; not run on the base 7054089) |
+| fork_publish.rs `fork_fate` base operator | is the fork of a ledger we operate (void) | `same_party` |
+| cosign_policy.rs `refusal_for` | are we frozen by our own dispute | `own` is the member with our x |
+
+#### Left as they are (deliberately)
+
+| Site | Why |
+|---|---|
+| dispute.rs arm `target_reserves` / replacement collateral P2WPKH, claim collateral script and witness push, `auto_rearm` P2WPKH; acquire_rotation.rs `own_script`, acquisition spend witness; ledger_queries.rs splice-in P2WPKH and witness (`wallet_key`) | hash160 of the 33-byte key our wallet holds: the full point |
+| ledger_queries.rs 66/82/124/132/174 (own ledger: genesis id, LedgerOpen, handshake) | our own ledger; its id derives from the 33 bytes |
+| request_handlers/quorum.rs:993 (QuorumMemberResponse.member_pubkey), hub.rs:156, admin_api.rs:342, node_cli/quorum.rs:370 (`quorum_member: node.node_id`) | how a node names itself when it asks or consents to be seated: its own key |
+| rearm.rs:685, lottery_recovery.rs:882, cooperative_refund.rs:374/377 `"signer"`/`"pubkey"` | lottery paths: their readers map the signer by x (lottery_recovery.rs:845, acquire_rotation.rs:1382, rearm.rs:1509) |
+| request_auth.rs, request_handlers/mod.rs, admin.rs, dormancy.rs, coordination.rs:1126, rearm.rs/lottery_recovery.rs `our_xonly` | already x-only |
+| node_cli/recovery.rs write sites (`operator_id: our_pubkey` x10, `new_custodian: our_pubkey` x2), node_cli/danger.rs:679/705 | manual recovery commands still write the node's own key; their comparisons are by x. Not converted: no test drives them |
+| handler.rs:746 `fork_tracking_key` format (`<id>_<seq:06>_<pk16>`, pk16 with the parity byte) | it is a file name on disk (`.jsonl`, `.void`, archive.rs); recognition is by x instead. One party's two forms are still two table entries for OTHER parties' forks |
+| main_loop.rs:1747 `"requester"`, custody.rs:1596 `attester`, coordination.rs:80/346 fallback, expiry_watch.rs:672 cache key, dispute.rs:7399 discriminant | off-ledger labels / cache keys; no decision by 33 bytes found (READ) |
+| admin_api.rs:183 `operator_pubkey: node.node_id` | node-wide identity, not one ledger's |
+
+#### Not edited: judge path or ambiguous (for acdb85)
+
+| Site | What it compares |
+|---|---|
+| deposits-core custody.rs:200, chain.rs:78 | `new_custodian == a.operator_id` by 33 bytes (why the node must write new_custodian in its fork's form) |
+| deposits-core ledger.rs:352 | `new_custodian == state.parent_pubkey` |
+| deposits-core custody.rs:316 disputant, 461/469 completes | `u.operator_id` vs custodian by 33 bytes |
+| deposits-node acquire_binding.rs:449 | the acquirer's earlier updates, `u.operator_id == acquire.operator_id` |
+| node/mod.rs:245 cosign collector `eligible.contains(&cosigner_pubkey)`; rung_signatures.rs:125 `eligible.contains(&pk)`; dispute.rs `tier_witness` `sigs.get(&voter)` | answers mapped to seats by 33 bytes (why the node answers under its seat's form) |
+| deposits-protocol updates.rs `verify_cosign_signatures` | cosigner in quorum by 33 bytes (a validity rule) |
+| dereliction.rs:120 | `c.cosigner_pubkey == m.pubkey` |
+| handler.rs:1665 | a loaded fork's owner is its first DisputeEnter/DisputeArmed's `operator_id` |
+| fork keys of other parties' forks (inbound ingest, node_cli/archive.rs:251) | keyed by the 33 bytes of `u.operator_id` |
+| EDITED inside acdb85's files, self-recognition only: armers.rs:104 `own_dispute`, armers.rs:143 `in_current_dispute` (only caller is the node about itself), confiscation_rebuild.rs:1090 `outrun_hold`'s `ours` | now by x |
+| rearm.rs `our_round_arm` | now by x; also called by acquisition_checks.rs:133 with another party's key |
+
+#### Every converted line
+
+- `deposits-node/src/admin_api.rs:211` `let is_ours = node.is_me(&l.operator_key());`
+- `deposits-node/src/admin_api.rs:350` `let is_ours = node.is_me(&l.operator_key());`
+- `deposits-node/src/handler.rs:791` `pub fn is_me(&self, k: &PublicKey) -> bool {`
+- `deposits-node/src/handler.rs:792` `deposits_core::acceptance::same_party(k, &self.our_node_id)`
+- `deposits-node/src/handler.rs:797` `pub fn key_on(&self, ledger_id: &str) -> PublicKey {`
+- `deposits-node/src/handler.rs:808` `pub fn our_fork_key(&self, ledger_id: &str, fork_seq: u64) -> String {`
+- `deposits-node/src/handler.rs:809` `let named = self.key_on(ledger_id);`
+- `deposits-node/src/handler.rs:841` `((!crate::node::self_key::fork_key_is_of(k, &self.our_node_id), over, rank, k.clone()), k)`
+- `deposits-node/src/handler.rs:881` `deposits_core::acceptance::same_party(&l.state.operator_key, &our_id)`
+- `deposits-node/src/handler.rs:928` `&& deposits_core::acceptance::same_party(&b.state.operator_key, &our_id)`
+- `deposits-node/src/handler.rs:2149` `let role = if self.is_me(&operator) {`
+- `deposits-node/src/handler.rs:2165` `if is_new && self.is_me(&operator) {`
+- `deposits-node/src/handler.rs:3846` `if self.is_me(&export.operator_id) {`
+- `deposits-node/src/handler.rs:6352` `Ok(LedgerOperation::DisputeAcquire { new_custodian, .. }) if deposits_core::acceptance::same_party(&new_custodian, &us))`
+- `deposits-node/src/hub.rs:195` `if node.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/acquire_rotation.rs:50` `found = (deposits_core::acceptance::same_party(&new_custodian, us)).then_some((`
+- `deposits-node/src/node/acquire_rotation.rs:84` `let among = |ks: &[PublicKey]| ks.iter().any(|k| deposits_core::acceptance::same_party(k, pk));`
+- `deposits-node/src/node/acquire_rotation.rs:85` `if !deposits_core::acceptance::same_party(pk, us) && !among(deposed) && lid.len() == 64 && !among(&seen) {`
+- `deposits-node/src/node/acquire_rotation.rs:287` `deposits_core::acceptance::same_party(&state.operator_key, us)`
+- `deposits-node/src/node/acquire_rotation.rs:388` `&& self.is_me(&l.state.operator_key)`
+- `deposits-node/src/node/acquire_rotation.rs:476` `if !self.is_me(&new_custodian) =>`
+- `deposits-node/src/node/acquire_rotation.rs:483` `deposed.retain(|p| !self.is_me(p));`
+- `deposits-node/src/node/acquire_rotation.rs:1592` `operator: self.key_on(ledger_id),`
+- `deposits-node/src/node/acquisition_checks.rs:348` `if !cur.keys()?.iter().any(|k| self.is_me(k)) {`
+- `deposits-node/src/node/acquisition_checks.rs:440` `"signer": self.key_on(&request.ledger_id).to_string(),`
+- `deposits-node/src/node/armers.rs:104` `.rposition(|u| !deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/armers.rs:143` `deposits_core::acceptance::same_party(&u.operator_id, key)`
+- `deposits-node/src/node/auto_tasks.rs:397` `if !self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/auto_tasks.rs:477` `.filter(|(_, arc)| self.is_me(&arc.read().unwrap().operator_key()))`
+- `deposits-node/src/node/auto_tasks.rs:575` `.filter(|(_, arc)| self.is_me(&arc.read().unwrap().operator_key()))`
+- `deposits-node/src/node/auto_tasks.rs:1218` `if !self.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/confiscation_rebuild.rs:1090` `.any(|u| self.is_me(&u.operator_id) && custody.dispute_enter(u).is_some())`
+- `deposits-node/src/node/consent_bounds.rs:79` `l.state.quorum_members.iter().any(|m| deposits_core::acceptance::same_party(&m.pubkey, &me))`
+- `deposits-node/src/node/coordination.rs:186` `if !self.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/coordination.rs:459` `let as_operator = asked_on.map_or(self.node_id, |l| self.key_on(&l));`
+- `deposits-node/src/node/coordination.rs:463` `Some(w) if w.consented(&as_operator, &sig) => {`
+- `deposits-node/src/node/coordination.rs:948` `"operator_pubkey": hex::encode(self.key_on(our_ledger_id).serialize()),`
+- `deposits-node/src/node/dereliction.rs:112` `if deposits_core::acceptance::same_party(&m.pubkey, our_key)`
+- `deposits-node/src/node/dereliction.rs:204` `self.is_me(&u.operator_id)`
+- `deposits-node/src/node/dereliction.rs:254` `.filter(|m| !self.is_me(&m.pubkey) && !shown.contains(&m.pubkey))`
+- `deposits-node/src/node/dispute.rs:430` `k.len() > ledger_id.len() && k.starts_with(ledger_id) && crate::node::self_key::fork_key_is_of(k, me)`
+- `deposits-node/src/node/dispute.rs:1085` `if self.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/dispute.rs:1093` `.any(|m| self.is_me(&m.pubkey));`
+- `deposits-node/src/node/dispute.rs:1115` `.filter(|k| crate::node::self_key::fork_key_is_of(k, &self.node_id))`
+- `deposits-node/src/node/dispute.rs:1212` `let key = self.handler.our_fork_key(ledger_id, base);`
+- `deposits-node/src/node/dispute.rs:1260` `self.yield_self_check_or_hold(ledger_id, &history, &self.named_as(tip), tip, &reason, height)?;`
+- `deposits-node/src/node/dispute.rs:1267` `let named = self.key_in(&f);`
+- `deposits-node/src/node/dispute.rs:1297` `.filter(|(k, _)| k.starts_with(ledger_id) && crate::node::self_key::fork_key_is_of(k, &self.node_id))`
+- `deposits-node/src/node/dispute.rs:1304` `&& self.is_me(&fork.state.parent_pubkey)`
+- `deposits-node/src/node/dispute.rs:1341` `.filter(|(key, _)| crate::node::self_key::fork_key_is_of(key, &self.node_id))`
+- `deposits-node/src/node/dispute.rs:1351` `if !self.is_me(&l.state.parent_pubkey) {`
+- `deposits-node/src/node/dispute.rs:1440` `.filter(|(k, _)| crate::node::self_key::fork_key_is_of(k, &self.node_id))`
+- `deposits-node/src/node/dispute.rs:1448` `(self.is_me(&l.state.parent_pubkey)`
+- `deposits-node/src/node/dispute.rs:1486` `.filter(|r| !r.updates.iter().any(|u| self.is_me(&u.operator_id)))`
+- `deposits-node/src/node/dispute.rs:1763` `let named = self.key_in(&fork_ledger);`
+- `deposits-node/src/node/dispute.rs:1848` `self.is_me(&l.operator_key()) && lid.len() <= 64`
+- `deposits-node/src/node/dispute.rs:1944` `let named = self.key_in(&fork_ledger);`
+- `deposits-node/src/node/dispute.rs:2117` `let named = self.key_in(&fork_ledger);`
+- `deposits-node/src/node/dispute.rs:2162` `let named = self.key_in(&fork_ledger);`
+- `deposits-node/src/node/dispute.rs:2455` `let named = self.key_in(&fork_ledger);`
+- `deposits-node/src/node/dispute.rs:2573` `let our_member = hex::encode(self.key_on(ledger_id).serialize());`
+- `deposits-node/src/node/dispute.rs:2705` `&hex::encode(self.key_on(ledger_id).serialize()),`
+- `deposits-node/src/node/dispute.rs:2897` `.position(|(pk, _)| deposits_core::acceptance::same_party(pk, &our_pubkey));`
+- `deposits-node/src/node/dispute.rs:2970` `if !ctx.participants.iter().any(|(pk, _)| deposits_core::acceptance::same_party(pk, &our_pubkey)) {`
+- `deposits-node/src/node/dispute.rs:3010` `if !deposits_core::acceptance::same_party(winner_pubkey, &our_pubkey) {`
+- `deposits-node/src/node/dispute.rs:3314` `new_custodian: self.named_as(our_armed),`
+- `deposits-node/src/node/dispute.rs:3388` `operator_id: self.named_as(our_armed),`
+- `deposits-node/src/node/dispute.rs:3506` `self.yield_self_check_or_hold(ledger_id, &history, &self.named_as(tip), tip, &reason, height)?;`
+- `deposits-node/src/node/dispute.rs:3522` `let named = self.key_in(&fork);`
+- `deposits-node/src/node/dispute.rs:3770` `&self.named_as(our_armed),`
+- `deposits-node/src/node/dispute.rs:3792` `operator_id: self.named_as(our_armed),`
+- `deposits-node/src/node/dispute.rs:4551` `.filter(|u| self.is_me(&u.operator_id))`
+- `deposits-node/src/node/dispute.rs:4968` `let Some(our_seat) = quorum_members.iter().copied().find(|k| self.is_me(k)) else {`
+- `deposits-node/src/node/dispute.rs:5380` `signatures.insert(our_seat, ours);`
+- `deposits-node/src/node/dispute.rs:5774` `self.is_me(&l.state.operator_key)`
+- `deposits-node/src/node/dispute.rs:6537` `for u in history.iter().filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me)) {`
+- `deposits-node/src/node/dispute.rs:6571` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/dispute.rs:6595` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/dispute.rs:6612` `.filter(|u| u.sequence_number > enter_seq && !deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/dispute.rs:6625` `if !deposits_core::acceptance::same_party(&new_custodian, me) && !candidates.iter().any(|(c, _)| *c == claim) {`
+- `deposits-node/src/node/dispute.rs:6774` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/dispute.rs:6819` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/dispute.rs:7223` `self.handler.our_fork_key(ledger_id, base);`
+- `deposits-node/src/node/dispute.rs:7227` `self.is_me(&l.state.parent_pubkey)`
+- `deposits-node/src/node/dispute.rs:7268` `.filter(|u| self.is_me(&u.operator_id))`
+- `deposits-node/src/node/dispute.rs:7562` `let named = self.key_in(&fork);`
+- `deposits-node/src/node/dispute_era.rs:35` `if !crate::node::self_key::fork_key_is_of(key, me) {`
+- `deposits-node/src/node/dispute_era.rs:46` `&& crate::node::self_key::fork_key_is_of(k, me)`
+- `deposits-node/src/node/dispute_era.rs:93` `deposits_core::acceptance::same_party(&u.operator_id, me)`
+- `deposits-node/src/node/dispute_era.rs:138` `self.is_me(&l.state.parent_pubkey)`
+- `deposits-node/src/node/expiry_watch.rs:726` `if !self.is_me(&fork.state.parent_pubkey)`
+- `deposits-node/src/node/expiry_watch.rs:740` `!Arc::ptr_eq(b, arc) && self.is_me(&b.read().unwrap().state.parent_pubkey)`
+- `deposits-node/src/node/fork_publish.rs:121` `if !deposits_core::acceptance::same_party(&f.fork_owner, our_key) || !f.live {`
+- `deposits-node/src/node/fork_publish.rs:145` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, our_key))`
+- `deposits-node/src/node/fork_publish.rs:150` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, our_key))`
+- `deposits-node/src/node/fork_publish.rs:173` `let ours = |b: &&SignedLedgerUpdate| deposits_core::acceptance::same_party(&b.operator_id, us);`
+- `deposits-node/src/node/fork_publish.rs:222` `&& crate::node::self_key::fork_key_is_of(key, us)`
+- `deposits-node/src/node/fork_publish.rs:237` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, us))`
+- `deposits-node/src/node/fork_publish.rs:254` `let ours = || chain.iter().filter(|u| deposits_core::acceptance::same_party(&u.operator_id, us));`
+- `deposits-node/src/node/fork_publish.rs:585` `.filter(|(k, l)| k.len() == 64 && deposits_core::acceptance::same_party(&l.read().unwrap().state.parent_pubkey, &us))`
+- `deposits-node/src/node/heal.rs:355` `id.len() == 64 && self.is_me(&l.read().unwrap().operator_key())`
+- `deposits-node/src/node/inbound.rs:321` `.map(|arc| self.is_me(&arc.read().unwrap().state.operator_key))`
+- `deposits-node/src/node/inbound.rs:664` `if self.is_me(&pk) || targets.contains_key(&pk) {`
+- `deposits-node/src/node/inbound.rs:763` `if self.is_me(&update.operator_id) {`
+- `deposits-node/src/node/inbound.rs:944` `if !self.is_me(&inbound.update.operator_id) && !inbound.update.cosignatures.is_empty() {`
+- `deposits-node/src/node/inbound.rs:1427` `let we_are_operator = self.is_me(&l.operator_key());`
+- `deposits-node/src/node/inbound.rs:1432` `.any(|m| self.is_me(&m.pubkey));`
+- `deposits-node/src/node/inbound.rs:2318` `&& current_operator.is_some_and(|o| self.is_me(&o))`
+- `deposits-node/src/node/inbound.rs:2539` `self.handler.our_fork_key(ledger_id, last_valid_seq);`
+- `deposits-node/src/node/inbound.rs:2785` `.is_some_and(|arc| self.is_me(&arc.read().unwrap().state.parent_pubkey))`
+- `deposits-node/src/node/inbound.rs:2811` `if self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/inbound.rs:2820` `if self.is_me(&ledger.state.parent_pubkey) {`
+- `deposits-node/src/node/inbound.rs:2926` `let exact = self.handler.our_fork_key(ledger_id, last_valid_seq);`
+- `deposits-node/src/node/inbound.rs:3031` `let fork_key = self.handler.our_fork_key(ledger_id, last_valid_seq);`
+- `deposits-node/src/node/inbound.rs:3230` `deposits_core::acceptance::same_party(&u.operator_id, me)`
+- `deposits-node/src/node/inbound.rs:3238` `deposits_core::acceptance::same_party(&u.operator_id, me)`
+- `deposits-node/src/node/inbound.rs:3291` `if hex::decode(accused_hex).is_ok_and(|a| a.len() == 33 && a[1..] == our_key.serialize()[1..]) {`
+- `deposits-node/src/node/inbound.rs:3294` `if current_operator.is_some_and(|o| deposits_core::acceptance::same_party(o, our_key)) {`
+- `deposits-node/src/node/inbound.rs:3425` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &me))`
+- `deposits-node/src/node/init.rs:206` `.filter(|(_, larc)| deposits_core::acceptance::same_party(&larc.read().unwrap().operator_key(), &node_id))`
+- `deposits-node/src/node/init.rs:574` `if !deposits_core::acceptance::same_party(&update.operator_id, &our_key) {`
+- `deposits-node/src/node/ledger_queries.rs:210` `if self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/ledger_queries.rs:1034` `let operator_key = self.key_on(ledger_id);`
+- `deposits-node/src/node/ledger_queries.rs:1035` `let wallet_key = self.node_id;`
+- `deposits-node/src/node/ledger_queries.rs:1151` `let ours = bitcoin::CompressedPublicKey(wallet_key);`
+- `deposits-node/src/node/ledger_queries.rs:1395` `let operator_key = self.key_on(ledger_id);`
+- `deposits-node/src/node/ledger_queries.rs:1396` `let wallet_key = self.node_id;`
+- `deposits-node/src/node/ledger_queries.rs:1591` `w.push(wallet_key.serialize());`
+- `deposits-node/src/node/ledger_queries.rs:1769` `operator_id: self.key_on(ledger_id),`
+- `deposits-node/src/node/ledger_queries.rs:2119` `.filter(|(k, arc)| k.len() == 64 && self.is_me(&arc.read().unwrap().operator_key()))`
+- `deposits-node/src/node/ledger_queries.rs:3124` `if self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/ledger_queries.rs:3464` `let result = deposits_core::acceptance::same_party(&ledger.operator_key(), node_id)`
+- `deposits-node/src/node/ledger_queries.rs:3470` `if deposits_core::acceptance::same_party(&new_custodian, node_id)`
+- `deposits-node/src/node/lottery_recovery.rs:361` `if self.is_me(&update.operator_id)`
+- `deposits-node/src/node/main_loop.rs:348` `if self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/main_loop.rs:426` `(self.is_me(&l.operator_key()))`
+- `deposits-node/src/node/main_loop.rs:437` `if self.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/main_loop.rs:1046` `k.starts_with(ledger_id) && self.is_me(&arc.read().unwrap().operator_key())`
+- `deposits-node/src/node/main_loop.rs:1976` `.filter(|(_, a)| self.is_me(&a.read().unwrap().operator_key()))`
+- `deposits-node/src/node/main_loop.rs:2642` `if self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/rearm.rs:1111` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, me))`
+- `deposits-node/src/node/rearm.rs:1143` `&& (deposits_core::acceptance::same_party(parent_pubkey, me)`
+- `deposits-node/src/node/rearm.rs:1144` `|| crate::node::self_key::fork_key_is_of(key, me))`
+- `deposits-node/src/node/rearm.rs:1337` `let ours = rows.iter().filter(|r| self.is_me(&r.armer)).count();`
+- `deposits-node/src/node/rearm.rs:1341` `.any(|i| self.is_me(&rows[i].armer))`
+- `deposits-node/src/node/relays_gone.rs:89` `let m = l.state.quorum_members.iter().find(|m| self.is_me(&m.pubkey))?;`
+- `deposits-node/src/node/request_auth.rs:249` `if !self.is_me(&l.operator_key()) {`
+- `deposits-node/src/node/request_handlers/admin.rs:498` `.filter(|(_, a)| self.is_me(&a.read().unwrap().operator_key()))`
+- `deposits-node/src/node/request_handlers/cooperative_refund.rs:322` `if !deposits_core::acceptance::same_party(&our_rc.0, &our_pk) {`
+- `deposits-node/src/node/request_handlers/cosign.rs:759` `if !self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/request_handlers/cosign.rs:1537` `"cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/cosign.rs:1688` `if !self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/request_handlers/cosign.rs:1807` `"cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/custody.rs:156` `"signer": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/custody.rs:719` `"signer": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/custody.rs:921` `if !current.iter().any(|k| self.is_me(k)) {`
+- `deposits-node/src/node/request_handlers/custody.rs:1113` `"signer": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/custody.rs:1336` `if !qb_members.iter().any(|k| self.is_me(k)) {`
+- `deposits-node/src/node/request_handlers/health.rs:77` `.filter(|_| !self.is_me(&ledger.operator_key()))`
+- `deposits-node/src/node/request_handlers/invoice.rs:339` `let operator_pubkey_hex = hex::encode(self.key_on(&request.ledger_id).serialize());`
+- `deposits-node/src/node/request_handlers/invoice.rs:1338` `if !self.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node/request_handlers/invoice.rs:1405` `"cosigner_pubkey": hex::encode(self.key_on(&request.ledger_id).serialize()),`
+- `deposits-node/src/node/request_handlers/quorum.rs:560` `let ours = self.is_me(&l.state.operator_key)`
+- `deposits-node/src/node/residue.rs:735` `&& self.is_me(&l.state.operator_key)`
+- `deposits-node/src/node/vault_watch.rs:1228` `self.is_me(&l.state.operator_key)`
+- `deposits-node/src/node/vault_watch.rs:1476` `if self.is_me(&pk) {`
+- `deposits-node/src/node/write_ahead.rs:277` `.find(|u| self.is_me(&u.operator_id))`
+- `deposits-node/src/node/yield_backfill.rs:56` `&& deposits_core::acceptance::same_party(&u.operator_id, me)`
+- `deposits-node/src/node/yield_backfill.rs:91` `(deposits_core::acceptance::same_party(&tip.operator_id, me)`
+- `deposits-node/src/node/yield_backfill.rs:145` `if !self.is_me(&l.state.parent_pubkey)`
+- `deposits-node/src/node_cli/deposit.rs:860` `if !node.is_me(&ledger.operator_key()) {`
+- `deposits-node/src/node_cli/ledger.rs:249` `let role = if node.is_me(&operator) {`
+- `deposits-node/src/node_cli/ledger.rs:597` `let is_operator = node.is_me(&ledger.operator_key());`
+- `deposits-node/src/node_cli/recovery.rs:1557` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))`
+- `deposits-node/src/node_cli/recovery.rs:2017` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:2182` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:2338` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:2672` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:2678` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey)`
+- `deposits-node/src/node_cli/recovery.rs:2699` `let marker = if deposits_core::acceptance::same_party(pk, &our_pubkey) { " (you)" } else { "" };`
+- `deposits-node/src/node_cli/recovery.rs:2759` `let we_won = deposits_core::acceptance::same_party(&winner, &our_pubkey);`
+- `deposits-node/src/node_cli/recovery.rs:2987` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:4902` `if !deposits_core::acceptance::same_party(winner_pubkey, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:5198` `if deposits_core::acceptance::same_party(&update.operator_id, &our_pubkey) {`
+- `deposits-node/src/node_cli/recovery.rs:5390` `.filter(|u| deposits_core::acceptance::same_party(&u.operator_id, &our_pubkey))`
+- `deposits-node/src/node_cli/recovery.rs:6863` `if deposits_core::acceptance::same_party(&spec.owner, &our_pubkey) {`
+- `deposits-node/src/node/acquire_rotation.rs:1628` `same_party(&u.operator_id, k) && u.verify_operator_signature().is_ok()`
+- `deposits-node/src/node/fork_publish.rs:127` `f.base_operator.as_ref().is_some_and(|o| same_party(o, our_key))`
+
 **What a member seated in its other form does now** (gates `self-by-x` and `self-by-x-odd`, whole nodes): holds the ledger, cosigns under its seat's key, enters and arms at the lapse under that key, is one armer to every other member, finds its fork, entry and arm after a restart and after a read of the relay alone, wins the lottery, names itself `new_custodian` in the seat's form, forms a new quorum and credits a wallet's deposit as the ledger's operator; and where another wins, follows it.
 
 **Found on the way.**
 - A node seated without having been asked holds no replica, and the cosign requests it heard before the QuorumBegin make it note the ledger as not its own for six hours (`node-not-ours`). Only after that does a request make it look. In either parity; the tests clear the note. (RUN)
 - Once a member named in its other form is custodian, the ledger's operator key is that form for good: every later rule that takes the operator's 33 bytes takes it, among them the change of a respectful confiscation, paid to hash160 of the operator's 33 bytes (lottery.lisp:440). The node can sign for that with its negated key, but nothing in it looks for coins there. (READ, not tried)
 - The form a node writes is the current seat's. `key-forms` gives a party the first form in chain order. They differ only for a party seated again later in the other form; then a restored update names it otherwise than the quorum in force does. (READ)
+- deposits-rust keeps its fork table keyed with the parity byte (`fork_tracking_key`, handler.rs:746: it is the fork's file name on disk). Its own forks it finds by x; another party's two forms are still two entries there. (READ)
+- A deposits-rust node that lost its data dir enters and arms a second time, whatever its key's form: it never reads its own fork back from the relay. (RUN, by the Rust half)
 - A party seated in both forms (decision 60) has two seats and one node: it cosigns under the first in the quorum's order only. (READ; the vector fixes "the first")

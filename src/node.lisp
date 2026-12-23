@@ -10709,7 +10709,7 @@
               (unless (equalp expected (hex->bytes (w:jget params "sighash")))
                 (fail "sighash is not for the theft we expect"))
               (log! node "ADVERSARY: signing vault theft of ~a proposed by ~a" (subseq id 0 8) (subseq (ev:event-pubkey event) 0 8))
-              (respond node event t :result (w:json-object "signer" (node-pubkey-hex node)
+              (respond node event t :result (w:json-object "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                                            "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node) expected (random-aux))))))))
       (error (e) (log! node "refused theft_sign: ~a" e) (respond node event nil :error (princ-to-string e))))))
 
@@ -10798,7 +10798,7 @@
                       (length ours) (subseq id 0 8) (up:update-seq qu) tier-index)
                 (respond node event t
                          :result (w:json-object
-                                  "signer" (node-pubkey-hex node)
+                                  "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                   "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash tx 0 prevouts leaf) (random-aux)))) ours) 'vector)
                                   ;; DEP-03: a vault-script splice-in is signed through the same tier
                                   "splice_signatures" (and vault-splice
@@ -11485,7 +11485,7 @@
                     (- (reduce #'+ prevouts :key #'car) (reduce #'+ (btx:tx-outputs tx) :key #'btx:txout-value)))
               (handler-case (dolist (r (if proposed-rungs rungs (list proposed))) (publish-arm-manifest node id r lottery :arms manifest))
                 (error (e) (log! node "arm manifest of ~a: ~a" (subseq id 0 8) e)))
-              (respond node event t :result (w:json-object "signer" (node-pubkey-hex node)
+              (respond node event t :result (w:json-object "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                                            "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node) expected (random-aux)))
                                                            ;; DEP-06: one signature per swept migration output
                                                            "sweep_signatures"

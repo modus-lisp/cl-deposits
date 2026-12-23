@@ -1390,7 +1390,7 @@
                 (fail "the next vault would hold less than the claim should have paid, whole but for the fees")))
             (log! node "signing ~a's move of its lapsed vault to its next quorum's" (subseq id 0 8))
             (respond node event t
-                     :result (w:json-object "signer" (node-pubkey-hex node)
+                     :result (w:json-object "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                             "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node)
                                                                                           (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))) (random-aux)))))))
       (error (e) (log! node "refused acquisition_sign for ~a: ~a" (subseq id 0 8) e)
