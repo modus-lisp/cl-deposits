@@ -185,7 +185,7 @@
          (ups (map 'list (lambda (x) (up:decode-update (cv-hex x))) (gethash "updates" v)))
          (n (cv-node v 2 (bus:make-mock-bus))))
     (check "a member that entered at 8 does not sign it"
-           (handler-case (progn (nd::dispute-proposed n id arms) nil) (error (e) (search "participants" (princ-to-string e)))))
+           (handler-case (progn (nd::dispute-proposed n id arms) nil) (error (e) (search "participant" (princ-to-string e)))))   ; "… is no participant"
     (let ((views (nd::named-views n id ups arms :closes h)))
       (loop for rung across (gethash "unsigned_rungs" req)
             for tx = (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex rung)))

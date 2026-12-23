@@ -11262,7 +11262,7 @@
    QuorumBegin past it, took the ledger in every other member's reading, and none of them could confiscate.
    With what a member signed beside the fork we hold (HELD-ASIDE), as a judge reads it all: without, a
    later entry dated ahead of the chain hid the one that counts, and its arm."
-  (settled-updates (append (record-history (find-record node id-hex))
+  (settled-updates (append (let ((rec (find-record node id-hex))) (and rec (record-history rec)))   ; none held: the forks'
                            (let* ((own (loop for f in (forks-of node id-hex) append (fork-own-segment f))) (aside (held-aside node id-hex)))
                              ;; What was refused once (a gap, since filled) may be on the fork by now.  Two members' entries may
                              ;; have one content hash: it is not of who signed.
