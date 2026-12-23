@@ -1790,3 +1790,9 @@ staged on the winner's chain with a zero consent and never asked, was seated: RU
 - This stops RUN 5's twin seat but not its socks: keys a winner holds can each sign a valid consent and
   member-response (the vector records a twin's own consent as verifying). That is decisions 60 and 62.
 - Nothing here changes validity. A reader still accepts such a `QuorumBegin`.
+- Open, read and not run (from the wallet agent, 2026-12-23): both winners' candidate filters bar the
+  winner and the deposed operator by 33 bytes (Rust `candidates`, cl `acquisition-candidates`). The
+  winner's own 03 twin passes that filter, while the cosigner refusal now compares by x-only. Only the
+  winner's own secret can sign a consent for its twin, so no outsider can use this. The fix is to compare
+  by x-only in both, as node behaviour. It was left out of seat-consent while its suites ran on these
+  heads.
