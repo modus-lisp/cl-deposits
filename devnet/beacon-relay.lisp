@@ -155,9 +155,11 @@
                   (cond ((null first) (setf first by))
                         (r (pushnew by resent :test #'string=))))))))))))
 
+(defparameter *copy-rule* (not (equal (env "RELAY_COPY_RULE" "1") "0")) "RELAY_COPY_RULE=0: off, to compare.")
+
 (defun copy-policy (e)
   "NIL to take E; (:drop why) for a copy of an update kept often enough already."
-  (when (= (beacon:event-kind e) 9100)
+  (when (and *copy-rule* (= (beacon:event-kind e) 9100))
     (multiple-value-bind (key resent d n) (update-key e)
       (when key
         (let ((by (beacon:hex-encode (beacon:event-pubkey e))))
