@@ -68,8 +68,10 @@
       (assert (null (set-difference members seats :test #'equalp)))
       (push (gsw-case "a dispute winner seats its own second key and two strangers it holds" b
                       (list (list "custodian_seated" seq (remove-if-not (lambda (k) (gsw-x= k (nd:node-pubkey win))) members))
-                            (list "unconsented" seq members)
-                            (list "winner_strangers" seq members)))
+                            ;; the twin's x-only key is the winner's, a member of the quorum before: only
+                            ;; custodian_seated names it
+                            (list "unconsented" seq (remove-if (lambda (k) (gsw-x= k (nd:node-pubkey win))) members))
+                            (list "winner_strangers" seq (remove-if (lambda (k) (gsw-x= k (nd:node-pubkey win))) members))))
             cases)))
   (with-open-file (o (merge-pathnames "inspect/vectors/seat_warnings.json" (uiop:getcwd)) :direction :output :if-exists :supersede)
     (write-string (w:json (w:json-object

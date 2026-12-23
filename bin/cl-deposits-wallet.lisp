@@ -76,6 +76,9 @@
         (let ((deposit (cl-deposits.node:wallet-action-deposit wal ledger action rest)))
           (let ((why (and deposit (cl-deposits.node:wallet-shared-key-warning wal ledger deposit))))
             (when why (format t "~s~%" (list :warning why)))))
+        ;; what the quorums its chain seats give cause to think about (DEP-04): said, nothing refused
+        (dolist (why (cl-deposits.node::wallet-action-seat-warnings wal ledger action))
+          (format t "~s~%" (list :warning why)))
         (cond
           ((string= action "pubkey") (format t "~s~%" (append (list :pubkey (funcall hex (cl-deposits.node:wallet-pubkey wal)))
                                                                    (when (= (length ledger) 64)

@@ -535,3 +535,82 @@
                 (%keep-chain wal id-hex ledger chain (append (getf kept :passed) fresh) now
                              (remove-duplicates (append (mapcar #'hex->bytes (getf kept :seats)) (%chain-seats more)) :test #'equalp))
                 (values ledger (last chain +custody-newest+))))))))))
+
+;;; What a wallet warns of in the quorums a ledger's chain seats (DEP-04 "What a wallet warns of in a quorum").
+;;; A warning, not a refusal: no rule of validity says any of these is wrong (decisions 59, 60 and 62 are the
+;;; user's), and the ledger stays as it reads.  Vector seat_warnings.json, shared with deposits-rust.
+
+(defun seat-stage-consented-p (operator33 ledger-id-hex member33 consent blob blob-sig)
+  "Whether a QuorumAddMember of MEMBER33 on LEDGER-ID-HEX, written by OPERATOR33, carries MEMBER33's own consent:
+   CONSENT, BIP-340 under MEMBER33's x-only key of SHA256(\"COLLATERAL_CONSENT\" || OPERATOR33 || the ledger id as
+   ASCII hex), and the member-response BLOB naming MEMBER33 (2), OPERATOR33 (3) and the ledger (4), BLOB-SIG
+   under MEMBER33's key over its tagged hash \"deposits/quorum-member-response/v1\".  As seat-consent's
+   SEAT-CONSENTED-P with :REQUIRE-BLOB (seat_consent_check.json, consented_with_member_response)."
+  (flet ((verifies (msg sig) (and (typep sig '(vector (unsigned-byte 8))) (= (length sig) 64)
+                                  (ignore-errors (schnorr:schnorr-verify (up:x-only member33) msg sig)) t)))
+    (and (typep member33 '(vector (unsigned-byte 8))) (= (length member33) 33)
+         (verifies (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") operator33 (ascii->bytes ledger-id-hex))) consent)
+         (let ((tl (and blob (ignore-errors (tlv:decode blob)))))
+           (and tl (equalp (cdr (assoc 2 tl)) member33) (equalp (cdr (assoc 3 tl)) operator33)
+                (equalp (cdr (assoc 4 tl)) (ascii->bytes ledger-id-hex))
+                (verifies (tagged-hash "deposits/quorum-member-response/v1" blob) blob-sig)))
+         t)))
+
+(defun seat-warnings (chain id-hex)
+  "What a wallet warns of in the quorums CHAIN seats (the ledger ID-HEX's updates on its chain, any order, a custody
+   reading's or the whole): for each QuorumBegin, by sequence, (kind seq keys), KEYS in the QuorumBegin's order:
+   :SEATED-TWICE, members two or more of which share an x-only key; :CUSTODIAN-SEATED, members with the x-only key
+   of the QuorumBegin's author; :UNCONSENTED, members not of the quorum before it (by x-only key) whose latest
+   QuorumAddMember since, by the same author, lacks a consent and a member-response that verify
+   (SEAT-STAGE-CONSENTED-P); :WINNER-STRANGERS, on a custodian's first QuorumBegin after a DisputeAcquire, the
+   members no earlier QuorumBegin seated and no operator of the ledger held, when they are more than half."
+  (let ((us (sort (remove-duplicates (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) (hex->bytes id-hex))) chain)
+                                     :key #'up:encode-update :test #'equalp)
+                  #'< :key #'up:update-seq))
+        (seen (make-hash-table :test #'equalp)) (before '()) (stages (make-hash-table :test #'equalp)) (acquired nil) (out '()))
+    (dolist (u us (nreverse out))
+      (let* ((o (ignore-errors (op:decode-operation (up:update-message u)))) (by (up:update-operator-id u)))
+        (case (and o (op:operation-type o))
+          (:ledger-open (setf (gethash (up:x-only by) seen) t))
+          (:quorum-add-member (setf (gethash (list by (op:field o :quorum-member)) stages) o))
+          (:dispute-acquire (setf acquired t))
+          (:quorum-begin
+           (let* ((ms (op:field o :quorum-members)) (xs (mapcar #'up:x-only ms)) (seq (up:update-seq u)))
+             (flet ((say (kind keys) (when keys (push (list kind seq keys) out))))
+               (say :seated-twice (remove-if-not (lambda (m) (> (count (up:x-only m) xs :test #'equalp) 1)) ms))
+               (say :custodian-seated (remove-if-not (lambda (m) (equalp (up:x-only m) (up:x-only by))) ms))
+               (say :unconsented (remove-if (lambda (m)
+                                               (or (member (up:x-only m) before :test #'equalp)
+                                                   (let ((s (gethash (list by m) stages)))
+                                                     (and s (seat-stage-consented-p by id-hex m (op:field s :quorum-member-signature)
+                                                                                    (op:field s :member-response) (op:field s :member-signature))))))
+                                             ms))
+               (when acquired
+                 (let ((new (remove-if (lambda (m) (gethash (up:x-only m) seen)) ms)))
+                   (when (> (* 2 (length new)) (length ms)) (say :winner-strangers new)))))
+             (setf before xs acquired nil (gethash (up:x-only by) seen) t)
+             (clrhash stages)
+             (dolist (x xs) (setf (gethash x seen) t)))))))))
+
+(defun seat-warning-line (w)
+  "A sentence for the seat warning W, (kind seq keys)."
+  (destructuring-bind (kind seq keys) w
+    (let ((names (format nil "~{~a~^, ~}" (mapcar (lambda (k) (subseq (bytes->hex k) 0 16)) keys))))
+      (ecase kind
+        (:seated-twice (format nil "the QuorumBegin at seq ~d seats one party twice, in both parities of one key (~a): it holds two of the quorum's votes" seq names))
+        (:custodian-seated (format nil "the QuorumBegin at seq ~d seats its own key, the custodian's in the other parity (~a): the custodian holds votes in its own quorum" seq names))
+        (:unconsented (format nil "the QuorumBegin at seq ~d seats ~d member~:p nobody can show agreed to sit (~a): no consent and member-response that verify" seq (length keys) names))
+        (:winner-strangers (format nil "the dispute winner's first QuorumBegin, at seq ~d, seats ~d member~:p this ledger never seated before (~a)" seq (length keys) names))))))
+
+(defun wallet-seat-warnings (wal id-hex)
+  "SEAT-WARNINGS of the ledger ID-HEX as WAL reads it (WALLET-LEDGER), each a sentence; NIL when it is unread."
+  (multiple-value-bind (ledger chain) (wallet-ledger wal id-hex)
+    (and ledger (mapcar #'seat-warning-line (seat-warnings chain id-hex)))))
+
+(defparameter +seat-warned-actions+ '("balance" "transfer" "pay" "invoice" "exit" "migrate" "open" "offer" "complete-offer" "complete" "exit-cancel")
+  "The wallet runner's actions that move or show money on a ledger: each says the ledger's seat warnings first.")
+
+(defun wallet-action-seat-warnings (wal id-hex action)
+  "The seat warnings bin/cl-deposits-wallet says before ACTION on the ledger ID-HEX."
+  (and (member action +seat-warned-actions+ :test #'string=) (= (length id-hex) 64)
+       (wallet-seat-warnings wal id-hex)))

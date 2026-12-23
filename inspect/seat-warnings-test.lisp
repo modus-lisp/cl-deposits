@@ -42,7 +42,12 @@
       (check-equal "three warnings, one of each kind the chain gives" (length lines) 3)
       (check "each says what it is about"
              (and (search "its own key" (first lines)) (search "nobody can show agreed" (second lines)) (search "never seated" (third lines))))
-      (check "and names the QuorumBegin" (every (lambda (l) (search "seq 13" l)) lines)))
+      (check "and names the QuorumBegin" (every (lambda (l) (search "seq 13" l)) lines))
+      ;; the runner says them before what moves or shows money, not before a key is shown
+      (check-equal "before a balance, a payment, an exit or a deposit" (mapcar (lambda (a) (length (nd::wallet-action-seat-warnings wal id a)))
+                                                                             '("balance" "transfer" "pay" "invoice" "exit" "migrate" "open" "offer"))
+                   '(3 3 3 3 3 3 3 3))
+      (check-equal "not before pubkey" (nd::wallet-action-seat-warnings wal id "pubkey") '()))
     ;; and a ledger with nothing to warn of
     (let* ((c (find "a dispute winner seats former members and an outsider that consented" (gethash "cases" v) :key (lambda (c) (gethash "name" c)) :test #'string=))
            (id (gethash "ledger_id" c)) (bus (bus:make-mock-bus)))
