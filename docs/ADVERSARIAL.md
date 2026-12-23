@@ -1467,6 +1467,38 @@ or defaulted (cl `cf:offer-terms-refusal`, Rust `offer_terms_refusal`); vector o
 cut, 3 cases in cl and the vector in Rust. Read, alike in both, left: a hex digest or key of decimal digits only is
 read as a number, so `sha256(<64 decimal digits>)` cannot be written (about 1 digest in 10^13).
 
+**A torn last line in the nonce file survived one read** (reviewer, `rb-nonce.lisp` on cl b8d79f5 / Rust 1b829c4;
+fixed on `receive-bound`). Both programs dropped a last line with no newline when reading. Neither cut it off
+before the next append, so the next spend was written onto the fragment.
+- cl, an entry cut mid-way: the merged line refused every later receive, "not a nonce entry", for good.
+- cl, a whole entry without its newline: two entries on one line, of which `read-from-string` read the first,
+  so a nonce was taken twice.
+- Rust, either case: later spends were refused, and at restart `ReceiveNonces::open` failed, which made the
+  daemon fatal at init. It would not start.
+Fixed in both:
+- Before any append, under the store's lock, the file is truncated back to its last complete line and synced
+  (cl `cut-torn-tail`, Rust `cut_torn_tail`).
+- cl's reader refuses anything after the form on a line.
+- A store that does not read refuses every receive with the same words in both programs ("the receive nonce
+  file does not read (...): receives are refused until it is repaired"). The node stays up, and Rust's `open`
+  logs it and no longer fails. *Chosen* that way, not a refusal to start: a node that will not start also
+  stops its cosigning and disputes, which a bad receive store has no reason to stop. It never fails open.
+- A nonce on record refuses its witness whether live or not.
+- Compaction drops an entry only when it is dead at the lower of this spend's tip and the previous spend's,
+  so one reading of a tip too high (the reviewer's purge, from a backend's height) purges nothing. Two
+  successive high readings still purge: the vector records that too.
+Vector `receive_nonce_file.json` has 10 file states and sequences, byte-identical in all three repos: a clean
+file, an entry cut mid-way, a whole entry without its newline, only a partial first line, empty, a junk line,
+an entry with more on its line, two entries on one line, a tip too high once, and dead at two readings.
+- cl `inspect/receive-witness-test.lisp`: 19 failures on the old code, 0 now.
+- Rust `receive_nonce_file_vector`: the old code panics at its first unreadable case; it passes now.
+The refusal messages now agree word for word in two places, pinned by tests in both programs:
+- A JSON `false` term of `make_offer` is "... must be an integer from ..." in cl as in Rust; cl used to say
+  "Missing ...". `offer_terms.json` now carries every refusal's `why`, 32 cases.
+- A key that is no point, or a key or signature not of its length or not hex, is "the receive_witness names
+  no key, or no signature, it could" in Rust as in cl; Rust used to say "does not satisfy the deposit's
+  descriptor".
+
 **A migration and a confiscation's residue open a deposit without the flag; one opened first keeps it.** Both
 credits open the deposit they credit only when it is not open (cl `ledger.lisp` :migration-credit and
 `acquire.lisp` residue; Rust `ledger_state.rs` MigrationCredit and `residue.rs`). Run: cl swept-migration-test

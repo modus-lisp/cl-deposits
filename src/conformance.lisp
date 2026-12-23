@@ -19,7 +19,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:offer-terms-refusal #:+receive-reorg-margin+ #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:offer-terms-refusal #:json-term #:+receive-reorg-margin+ #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
@@ -302,6 +302,12 @@
 (defun strict-hex (text n)
   "TEXT as N bytes of hex, either case, or NIL."
   (and (stringp text) (= (length text) (* 2 n)) (every (function d16::hex-char-p) text) (hex->bytes text)))
+
+(defun json-term (object key)
+  "OBJECT's KEY as OFFER-TERMS-REFUSAL reads it: NIL when absent or JSON null, :FALSE when JSON false
+   (the parser reads false as NIL, and false is a value given, not a parameter missing), else the value."
+  (multiple-value-bind (v present) (and (hash-table-p object) (gethash key object))
+    (cond ((not present) nil) ((eq v 'null) nil) ((null v) :false) (t v))))
 
 (defun offer-terms-refusal (max-sats min-sats blocks-valid)
   "NIL when a make_offer's terms are in range (DEP-10 §Offers), else why not.  Each is a JSON integer:

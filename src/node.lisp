@@ -5218,8 +5218,8 @@
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
         ((string= action "make_offer")
          (let ((descriptor (or (w:jget params "descriptor") (fail "descriptor required")))
-               (max-sats (w:jget params "max_sats")) (min-sats (w:jget params "min_sats"))
-               (blocks-valid (w:jget params "blocks_valid")))
+               (max-sats (cf:json-term params "max_sats")) (min-sats (cf:json-term params "min_sats"))
+               (blocks-valid (cf:json-term params "blocks_valid")))
            (let ((why (cf:offer-terms-refusal max-sats min-sats blocks-valid))) (when why (fail "~a" why)))
            (check-receive node rec (op:deposit-id descriptor) params (list :offer max-sats min-sats blocks-valid descriptor))
            (respond node event t :result (make-offer node rec descriptor max-sats min-sats blocks-valid
@@ -5579,16 +5579,21 @@
 
 (defun read-receive-nonces (f)
   "The entries (ledger-hex deposit-hex nonce expiry) of nonce file F, one a line, oldest first.  A last
-   line cut short is an append a crash interrupted before it was synced, so before its request was acted
-   on: it is dropped.  Any other line that does not read is an error, not a fresh start, which would take
-   every witness again."
+   line with no newline is an append a crash interrupted before it was synced, so before its request was
+   acted on: it is dropped (and SPEND-RECEIVE-NONCE cuts it off the file before it appends).  Any other
+   line that does not read as exactly one entry, nothing after it, is an error, not a fresh start, which
+   would take every witness again."
   (if (probe-file f)
       (let* ((text (uiop:read-file-string f))
              (lines (uiop:split-string text :separator '(#\Newline)))
              (torn (and (plusp (length text)) (char/= (char text (1- (length text))) #\Newline))))
         (loop for (line . more) on lines
               for e = (and (plusp (length line))
-                           (ignore-errors (with-standard-io-syntax (let ((*read-eval* nil)) (read-from-string line)))))
+                           (ignore-errors
+                            (with-standard-io-syntax
+                              (let ((*read-eval* nil))
+                                (multiple-value-bind (form end) (read-from-string line)
+                                  (and (every (lambda (c) (member c '(#\Space #\Tab #\Return))) (subseq line end)) form))))))
               when (plusp (length line))
                 if (and (consp e) (= 4 (length e)) (stringp (first e)) (stringp (second e))
                         (integerp (third e)) (integerp (fourth e)))
@@ -5596,15 +5601,36 @@
                 else do (unless (and torn (null more)) (error "~a: not a nonce entry: ~a" f line))))
       '()))
 
+(defun cut-torn-tail (f)
+  "Truncate nonce file F back to its last complete line, synced, when a crash left it ending without a
+   newline: else the next append is written onto the fragment, a line that never reads again (or, after a
+   whole entry, two entries on one line).  Returns the bytes cut."
+  (with-open-file (in f :element-type '(unsigned-byte 8) :if-does-not-exist nil)
+    (when in
+      (let* ((n (file-length in)) (buf (make-array n :element-type '(unsigned-byte 8))))
+        (read-sequence buf in)
+        (when (and (plusp n) (/= (aref buf (1- n)) 10))
+          (let ((keep (let ((p (position 10 buf :from-end t))) (if p (1+ p) 0))))
+            (let ((fd (sb-posix:open (namestring f) sb-posix:o-rdwr)))
+              (unwind-protect (progn (sb-posix:ftruncate fd keep) (sb-posix:fsync fd)) (sb-posix:close fd)))
+            (- n keep)))))))
+
+(defvar *receive-nonce-tips* (make-hash-table :test #'equal)
+  "nonce file -> the tip of the last spend this process made on it: compaction drops an entry only when it
+   is dead at both that reading and this one.")
+
 (defun spend-receive-nonce (node ledger-hex deposit-hex nonce expiry)
   "Spend NONCE of a receive_witness to the deposit DEPOSIT-HEX on LEDGER-HEX, kept until EXPIRY +
    +RECEIVE-REORG-MARGIN+: fail when it was spent already.  With a data dir the store is the file, read
    under its lock before the check and appended (synced) before we return, so another node or process on
-   the dir, or this one after a restart, refuses it too; when the write fails it is not spent.  Without
-   one, this node's memory."
+   the dir, or this one after a restart, refuses it too; when the write fails it is not spent.  A file that
+   does not read refuses every receive, with why, and the node stays up: never a fresh start.  Any entry
+   on file refuses its nonce, live or not (a dead one's witness has expired anyway); compaction drops one
+   only when it is dead at the lower of this spend's tip and the last one's, so one reading of a tip too
+   high purges nothing.  Without a data dir, this node's memory."
   (let ((key (list (string-downcase ledger-hex) (string-downcase deposit-hex) nonce)) (tip (height node))
         (f (receive-nonces-file node)))
-    (flet ((live (e) (>= (+ (fourth e) cf:+receive-reorg-margin+) tip))
+    (flet ((live (e at) (>= (+ (fourth e) cf:+receive-reorg-margin+) at))
            (spent () (fail "the receive_witness nonce ~a was used already" nonce)))
       (if (null f)
           (sb-thread:with-recursive-lock (*receive-nonce-lock*)
@@ -5617,8 +5643,13 @@
           (sb-thread:with-recursive-lock (*receive-nonce-lock*)
             (call-with-file-lock (make-pathname :type "lock" :defaults f)
               (lambda ()
-                (let* ((all (read-receive-nonces f)) (live (remove-if-not #'live all)))
-                  (when (find key live :key (lambda (e) (subseq e 0 3)) :test #'equal) (spent))
+                (cut-torn-tail f)
+                (let* ((all (handler-case (read-receive-nonces f)
+                              (error (e) (fail "the receive nonce file does not read (~a): receives are refused until it is repaired" e))))
+                       (prev (gethash (namestring f) *receive-nonce-tips*))
+                       (at (if prev (min prev tip) 0))
+                       (live (remove-if-not (lambda (e) (live e at)) all)))
+                  (when (find key all :key (lambda (e) (subseq e 0 3)) :test #'equal) (spent))
                   (if (> (- (length all) (length live)) *receive-nonce-compact-after*)
                       ;; mostly dead: write the live ones and ours anew
                       (let ((tmp (make-pathname :type "tmp" :defaults f)))
@@ -5630,7 +5661,8 @@
                       (with-open-file (out f :direction :output :if-exists :append :if-does-not-exist :create)
                         (with-standard-io-syntax (prin1 (append key (list expiry)) out) (terpri out))
                         (fsync-stream out)))
-                  (fsync-dir (node-data-dir node))))))))))
+                  (fsync-dir (node-data-dir node))
+                  (setf (gethash (namestring f) *receive-nonce-tips*) tip)))))))))
 
 (defun receive-witness (deposit-id priv &key ledger-id network request expiry (nonce (be->int (subseq (random-aux) 0 8))))
   "What a wallet sends as receive_witness: PRIV's signature of the receive by DEPOSIT-ID of REQUEST on the
