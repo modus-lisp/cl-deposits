@@ -18,6 +18,7 @@
   (:export #:message-type #:update-type #:update-op #:decode-operation #:batch-operations #:encode-operation #:operation-type #:field
            #:op-error #:discriminant #:type-of-discriminant
            #:leaves #:batchable-p #:batch-refusal #:+max-batch-ops+ #:+batchable+
+           #:challenge-answer-refusal #:+max-challenge-answer-updates+ #:+max-challenge-answer-bytes+
            #:deposit-id #:compute-ledger-id #:*operations*
            #:fees #:transfer-fees #:make-fees #:make-transfer-fees
            #:fees-annualized-msats #:fees-annualized-bps #:fees-frequency-blocks
@@ -112,6 +113,11 @@
     (46 :quorum-join (:operator-id 56 :pubkey) (:ledger-id 58 :string) (:membership-expires 82 :u32))
     (47 :quorum-challenge
      (:challenged-ledger-id 360 :bytes32) (:challenged-txid 362 :bytes32) (:challenged-anchor 364 :bytes32))
+    ;; DEP-06 §Spend challenge, decision 48 (c′): the answerer's own dated record of its answer, the
+    ;; answering updates' TLVs in it (vector answer_excuse.json)
+    (48 :quorum-challenge-answer
+     (:challenged-ledger-id 360 :bytes32) (:challenged-txid 362 :bytes32) (:challenged-anchor 364 :bytes32)
+     (:challenge-answer 376 :challenge-answer))
     (50 :fee-collect
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:block-height 36 :u32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
@@ -263,6 +269,39 @@
 (defun encode-exit-outputs (entries)
   (apply #'cat (loop for (id amount vout) in entries collect (cat id (int->be amount 8) (int->be vout 4)))))
 
+(defparameter +max-challenge-answer-updates+ 64
+  "DEP-06 §Spend challenge, decision 48 (c′): the most updates a QuorumChallengeAnswer carries.  An
+   answer is a rotation's QuorumBegin, or a confiscation's disputant updates (four arms a round at
+   most, DEP-03); 64 is what a judge reads of one key's answers to one spend.")
+(defparameter +max-challenge-answer-bytes+ 250000
+  "... and the most bytes, its updates together: a judge may stop at one answer larger than 250 kB;
+   the largest on record is 98 kB.")
+
+(defun challenge-answer-refusal (answer)
+  "Why ANSWER, a QuorumChallengeAnswer's updates (octet vectors), is refused, if it is."
+  (let ((bytes (reduce #'+ answer :key #'length)))
+    (cond ((null answer) "a challenge answer with no update")
+          ((> (length answer) +max-challenge-answer-updates+)
+           (format nil "~a updates in a challenge answer, past ~a" (length answer) +max-challenge-answer-updates+))
+          ((> bytes +max-challenge-answer-bytes+)
+           (format nil "~a bytes in a challenge answer, past ~a" bytes +max-challenge-answer-bytes+)))))
+
+(defun decode-challenge-answer (bytes)
+  "DEP-02 type 376: repeated u32 BE length, then an update's TLV; bounded before anything is copied."
+  (let ((pos 0) (out '()) (n 0))
+    (loop while (< pos (length bytes))
+          do (when (= n +max-challenge-answer-updates+)
+               (error 'op-error :detail "more updates in a challenge answer than it may carry"))
+             (when (> (+ pos 4) (length bytes)) (error 'op-error :detail "an answer's length runs past the field"))
+             (let ((len (be->int bytes :start pos :end (+ pos 4))))
+               (when (> (+ pos 4 len) (length bytes)) (error 'op-error :detail "an answer's length runs past the field"))
+               (push (subseq bytes (+ pos 4) (+ pos 4 len)) out)
+               (incf n)
+               (incf pos (+ 4 len))))
+    (let* ((answer (nreverse out)) (why (challenge-answer-refusal answer)))
+      (when why (error 'op-error :detail why))
+      answer)))
+
 (defun decode-manifest (bytes)
   "DEP-02 type 316: repeated deposit_id(16) amount(8) annualized_msats(8) annualized_bps(2)
    frequency_blocks(4) u16 len descriptor, as plists."
@@ -349,7 +388,8 @@
     (:string (bytes->ascii bytes))
     (:witness (decode-witness bytes)) (:fees (decode-fees bytes)) (:transfer-fees (decode-transfer-fees bytes))
     (:pubkeys (decode-pubkeys bytes)) (:ledger-ids (decode-ledger-ids bytes))
-    (:exit-outputs (decode-exit-outputs bytes)) (:manifest (decode-manifest bytes))))
+    (:exit-outputs (decode-exit-outputs bytes)) (:manifest (decode-manifest bytes))
+    (:challenge-answer (decode-challenge-answer bytes))))
 
 (defun encode-kind (kind value)
   (ecase kind
@@ -360,7 +400,8 @@
     (:string (ascii->bytes value))
     (:witness (encode-witness value)) (:fees (encode-fees value)) (:transfer-fees (encode-transfer-fees value))
     (:pubkeys (apply #'cat value)) (:ledger-ids (encode-ledger-ids value))
-    (:exit-outputs (encode-exit-outputs value)) (:manifest (encode-manifest value))))
+    (:exit-outputs (encode-exit-outputs value)) (:manifest (encode-manifest value))
+    (:challenge-answer (apply #'cat (loop for u in value collect (int->be (length u) 4) collect u)))))
 
 ;;; ---------------------------------------------------------------------------
 

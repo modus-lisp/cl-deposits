@@ -1356,6 +1356,10 @@
       (:delivery-embed nil)
       ;; DEP-06 §Spend challenge: a notice on the challenger's own ledger; no state.
       (:quorum-challenge nil)
+      ;; and of the answerer's (decision 48 (c′)), bounded here as at decode
+      (:quorum-challenge-answer
+       (let ((why (op:challenge-answer-refusal (f :challenge-answer))))
+         (when why (fail :challenge-answer-bounds why))))
       ;; DEP-02 §Batch: transactional.  Each inner operation is folded as if it stood alone (its
       ;; own balance commitments included) on a copy, which becomes the ledger only when all applied.
       (:batch
