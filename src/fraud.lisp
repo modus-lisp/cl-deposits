@@ -363,10 +363,15 @@
       (values nil "the original proof is not a punitive fraud proof")
       (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
+(defun same-x-p (a b)
+  "Whether the 33-byte keys A and B are one party's (DEP-02 \"Keys are compared by x\"): as CUSTODY's SAME-PARTY-P,
+   for the verifiers here, which are handed sets nobody need have restored."
+  (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
+
 (defun acquired-ledger-p (updates operator33)
   "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it.
    Only the LedgerOpen that derives the ledger's id says who did: anybody signs an update at sequence 0."
-  (some (lambda (u) (and (not (equalp (up:update-operator-id u) operator33)) (update-opens-ledger-p u (up:update-ledger-id u)))) updates))
+  (some (lambda (u) (and (not (same-x-p (up:update-operator-id u) operator33)) (update-opens-ledger-p u (up:update-ledger-id u)))) updates))
 
 (defun operator-chain (updates operator33 qb)
   "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order.  One
@@ -381,7 +386,7 @@
               for seq = (and u (up:update-seq u))
               while (and u (or (null below) (< seq below)))
               do (setf (gethash seq by-seq) u reached (max reached seq)))))
-    (dolist (u updates) (when (and (equalp (up:update-operator-id u) operator33) (> (up:update-seq u) reached) (up:verify-operator-signature u))
+    (dolist (u updates) (when (and (same-x-p (up:update-operator-id u) operator33) (> (up:update-seq u) reached) (up:verify-operator-signature u))
                           (unless (gethash (up:update-seq u) by-seq) (setf (gethash (up:update-seq u) by-seq) u))))
     (sort (loop for u being the hash-values of by-seq collect u) #'< :key #'up:update-seq)))
 
@@ -400,8 +405,7 @@
    are compared by x\"): a parity copy of its entry is its entry, and whoever holds only the copy must not find it idle
    (review 2026-12-23: with the header key compared by 33 bytes, a member that disputed stood convicted of dereliction
    before any judge whose relay held the copy in place of the update)."
-  (and (= (length (up:update-operator-id u)) 33) (= (length member33) 33)
-       (equalp (up:x-only (up:update-operator-id u)) (up:x-only member33)) (equalp (up:update-ledger-id u) ledger-id)
+  (and (same-x-p (up:update-operator-id u) member33) (equalp (up:update-ledger-id u) ledger-id)
        (member (ignore-errors (op:update-type u)) '(:dispute-armed :dispute-enter))
        (up:verify-operator-signature u)
        (let ((o (ignore-errors (op:update-op u))))
@@ -461,7 +465,7 @@
             ((not (member (up:update-operator-id disc) (op:field qb-op :quorum-members) :test #'equalp))
              (values nil "the disclosure is not by a member of that quorum"))
             ;; by x: the disclosure is the accuser's to carry, and its header's parity byte is under no hash
-            ((equalp (up:x-only (up:update-operator-id disc)) (up:x-only mk)) (values nil "the accused disclosed it: it acted"))
+            ((same-x-p (up:update-operator-id disc) mk) (values nil "the accused disclosed it: it acted"))
             ((not (and (equalp (up:update-ledger-id vis) d-id) (>= (up:update-block-height vis) anchor) (confirmed-at-p vis)
                        (find-if (lambda (c) (and (equalp (up:cosig-pubkey c) mk) (up:verify-cosignature vis c))) (up:update-cosignatures vis))))
              (values nil "no cosignature by the accused on the defrauded ledger at or after the anchor"))
@@ -542,7 +546,7 @@
                  (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
                    (and o (eq (op:operation-type o) :quorum-begin)
                         (equalp (up:update-prev-hash u) anchor)
-                        (equalp (up:update-operator-id u) operator)
+                        (same-x-p (up:update-operator-id u) operator)
                         (member txid (rotation-rungs o) :test #'equalp)
                         (up:verify-operator-signature u)
                         (or (>= (tier-cosignatures u keys) needed)
@@ -1312,7 +1316,7 @@
 (defun members-updates (updates vault-qb)
   "Those of UPDATES by a member of the quorum VAULT-QB (the QuorumBegin update of the confiscated vault) seated."
   (let ((members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members))))
-    (remove-if-not (lambda (u) (member (up:update-operator-id u) members :test #'equalp)) updates)))
+    (remove-if-not (lambda (u) (member (up:update-operator-id u) members :test #'same-x-p)) updates)))
 
 (defun noted-payments (updates vault-qb)
   "The uncredited_proofs (JSON texts) any member of VAULT-QB's quorum has recorded among UPDATES, of other forks
