@@ -2,7 +2,7 @@
 ;;;
 ;;; A ledger's records can name one x-coordinate in both parity forms.  KEY-FORMS gives each party the form it is
 ;;; first given in chain order (sequence, then encoding; the opener's from the LedgerOpen that derives the id),
-;;; counting only what a known party signed; the reader's own seats (SEED) come before all; a key nobody names is
+;;; counting only what a known party signed; the reader's own seats (SEED) come before all; in a set that holds its LedgerOpen a key nobody names is
 ;;; even.  ONE-PER-UPDATE rewrites every header key to that form.  Both programs must name the same form, or one
 ;;; reads two parties where the other reads one.
 ;;;
@@ -75,7 +75,7 @@
            (list (lopen o ok "genesis:kf-g") (add id o 1 (kf-form mk 3)) (enter id m 3) (enter id m 4 :header (kf-flip mk))))
         (c "a window without the LedgerOpen, the reader's seats alone" id (list ok (kf-form mk 3) nk)
            (list (enter id m 3) (enter id m 4 :header (kf-flip mk)) (enter id n 5 :header (kf-flip nk)) (enter id s 6)))
-        (c "a window without the LedgerOpen and no seats: every key even" id '()
+        (c "a window without the LedgerOpen and no seats: every key as it is written" id '()
            (list (add id o 1 (kf-form mk 3)) (enter id m 3 :header (kf-form mk 3)) (enter id n 5))))
       (let ((id (id-of ok "genesis:kf-h")))
         (c "a key nobody names is even" id '()

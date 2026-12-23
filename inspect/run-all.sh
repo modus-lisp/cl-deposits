@@ -40,6 +40,7 @@ lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate key-forms inspect/key-forms-test.lisp
 lisp_gate accused-form inspect/accused-form-test.lisp
 lisp_gate hex-case inspect/hex-case-test.lisp
+lisp_gate partial-set inspect/partial-set-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate outcome-queue inspect/outcome-queue-test.lisp

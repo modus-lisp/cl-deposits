@@ -2751,7 +2751,9 @@
    copy of the operator's update left its replica behind, cosigning nothing (the twin bus, review 2026-12-23)."
   (let ((seats (held-seats node id-hex)))
     ;; a ledger we hold no record of names nobody here: left as it came, for the whole read that judges it
-    (if seats (restored-update update (key-forms '() seats)) update)))
+    ;; one update is a part of a ledger: a signer our record does not seat (a custodian since replaced, an armer
+    ;; from outside the quorum) keeps the form it is written in
+    (if seats (restored-update update (key-forms '() seats) :unnamed :as-given) update)))
 
 (defun handle-update (node event)
   (let* ((update (w:event->update event))
