@@ -1458,3 +1458,36 @@ address, accepted by the interpreter.  Rust's reader takes the same chain: every
 cosigners) and folds, leaving those three seated (`deposits-core/tests/seat_sock_chain.rs`, on the chain RUN 5
 writes with SEAT_CHAIN_OUT).  Not run: a wallet's view, a Rust winner doing it, and whether any judge objects to
 the vault spend afterwards (a spend by the vault's whole quorum is no confiscation to judge).
+
+*Gates that fail today (awaits decisions 59, 60, 62).*  `seat_consent.json` (cl `inspect/gen-seat-consent.lisp`
+writes it; byte-identical in deposits-rust `deposits-core/tests/vectors/` and the spec's `vectors/`): three chains
+as a relay returns them, a seat with a consent and blob that verify under nothing (59), one party in two seats
+(60), and RUN 5's winner (62).  `today`: a reader with no replica (cl `verified-ledger`, Rust
+`chain::verified_ledger`, what a wallet uses) takes every update of all three; cl and Rust agree (cl
+`inspect/seat-consent-test.lisp`, Rust `seat_consent_today_as_cl`).  `ruled`: nothing from the named seq on is
+taken, and no vault it takes seats one party twice: 5 failures in each program today, the same 5 (cl gate not in
+run-all; Rust `seat_consent_ruled`, `#[ignore = "awaits decisions 59, 60, 62"]`).
+
+*What the others say about the winner's tier-0 spend* (RUN 5, the spend mined): a former member's judge,
+`rebuilt-confiscation-p`, says "no confiscation" (it is no rung of the ladder); a wallet with no replica still
+takes the ledger, the attacker's quorum seated (`verified-ledger` true).  An UnauthorizedVaultSpend (unanchored
+form) built against each key in the witness, the winner and both strangers, each presented on that key's own
+ledger, verifies on a former member's node.  So the theft is provable by anyone, after the fact, against every
+signer; it is punitive and reaches only collateral the accused hold in vaults of their own ledgers, which a sock
+holds none of and which the winner chooses (in RUN 5 none).  It returns nothing to the depositors of the vault
+taken.  Not run: a Rust winner doing it itself (the Rust reader is run on the cl chain).
+
+*Under (a), "the quorum at the fork point".*  The members the QuorumBegin in force at the dispute's fork point
+seats (DEP-06 §Phase 4: after an earlier acquire, the custodian's QuorumBegin, whose members are its quorum; Rust
+`LedgerState::quorum_at_fork`, cl `acquisition-candidates`' FORMER: the latest QuorumBegin below the acquire),
+less the winner itself and every operator the ledger was taken from, both compared by x-only key (today both
+programs bar them by 33 bytes, so a winner's own flipped key passes: RUN 5).  A dispute between an acquire and the
+custodian's first QuorumBegin confiscates nothing (no vault, no voters, DEP-06), so it has no winner to bind.
+When too few former members consent, (a) changes nothing that is done today: three or more seat a quorum by
+themselves; one or two are completed to three by outsiders with verified collateral (under (a) their consent must
+also verify, which every outsider's already does, since both programs' members return a signed blob); none seats
+nobody and the winner retries.  The last is a freeze today as well: until its QuorumBegin the winner holds the
+claim output under its one key, with no tier and no clock (the rotation is due within `service_response_blocks`
+of the acquire, but nothing enforces it on chain), the ledger can cosign nothing, and the old quorum's one power,
+to dispute the custodian, has nothing to confiscate.  (a) does not cause it; it is the case "no former member
+answers" of decision 62, and its only way out is the winner seating outsiders, which (a) keeps.

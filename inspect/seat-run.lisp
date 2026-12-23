@@ -155,7 +155,23 @@
                (sigs (rot:sign-tier tx 0 prevouts r 0 ring)))
           (format t "~&  vault ~a sats; script rebuilt matches its output ~a; tier 0 ~a of ~a~%" amount (equalp (rs:reserves-spk r) (getf u :spk))
                   (rs::tier-threshold (first (rs:reserves-tiers r))) (length (rs::tier-keys (first (rs:reserves-tiers r)))))
-          (check "the attacker's keys alone spend the vault at tier 0, now, to its own address"
-                 (rot:verify-spend (rot:attach-tier-witness tx 0 r 0 sigs) 0 prevouts))))
+          (let ((signed (rot:attach-tier-witness tx 0 r 0 sigs)))
+            (check "the attacker's keys alone spend the vault at tier 0, now, to its own address"
+                   (rot:verify-spend signed 0 prevouts))
+            ;; What the others make of it once it confirms.
+            (w-broadcast w (btx:serialize-tx signed)) (mine w 1)
+            (let* ((judge (first former)) (h *height*) (block (w-block h)))
+              (format t "~&  a former member judges the spend: ~a~%"
+                      (multiple-value-bind (ok unknown) (ignore-errors (nd::rebuilt-confiscation-p judge id signed :spend-height h))
+                        (cond (ok "excused") (unknown "no verdict") (t "no confiscation"))))
+              (format t "~&  a wallet with no replica takes the ledger: ~a~%"
+                      (and (nd::verified-ledger (reverse (nd:record-history b)) id) t))
+              (dolist (signer (cons win socks))
+                (let* ((own (nd::joining-ledger signer))
+                       (proof (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:hex->bytes (nd:record-id-hex own)) (u:hex->bytes id)
+                                                                      (up:update-seq qb) signed prevouts block)))
+                  (format t "~&  UnauthorizedVaultSpend against ~a (its ledger ~a), judged by a former member: ~s~%"
+                          (h8 (nd:node-pubkey signer)) (subseq (nd:record-id-hex own) 0 8)
+                          (multiple-value-list (ignore-errors (nd::vault-spend-proof-verdict judge proof)))))))))))
       (check "ran" t))))
 (report)
