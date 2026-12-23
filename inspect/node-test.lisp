@@ -4830,6 +4830,21 @@
                                   (coerce (gethash "chain" c #()) 'list)))))
     (check-equal "verified_chain: every case read" n 15)))
 
+;;; named_form.json (shared with deposits-rust, which writes it): a member, or the operator, names members' keys
+;;; in their other parity form on updates nobody cosigned.  Every case reads as the ledger alone (DEP-02 "Keys are
+;;; compared by x"; review 2026-12-23: one member's word cut every reader off at the first cosigned update).
+(with-gate ("the form a member names decides nothing: the shared named_form vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "named_form.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for updates = (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))
+          do (incf n)
+             (multiple-value-bind (ledger chain) (nd::verified-ledger updates (gethash "ledger_id" c))
+               (check-equal (format nil "named_form: ~a" (gethash "name" c))
+                            (list (and ledger t) (and ledger (u:bytes->hex (lg:ledger-operator-key ledger)))
+                                  (mapcar (lambda (u) (u:bytes->hex (up:chain-hash u))) chain))
+                            (list (and (gethash "verified" c) t) (gethash "operator" c) (coerce (gethash "chain" c #()) 'list)))))
+    (check-equal "named_form: every case read" n 22)))
+
 ;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
 (with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))

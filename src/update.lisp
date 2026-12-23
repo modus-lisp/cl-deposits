@@ -214,19 +214,21 @@ when checking a disclosed PTLC secret against its point)."
 
 (defun verify-cosignatures (u &key (quorum nil quorum-p) (threshold 0))
   "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
-   is given) belong to it.  Returns (values ok-p reason)."
+   is given) belong to it by x (DEP-02: which form a header is restored to is what some member named
+   first, and decides nothing); THRESHOLD counts each party once.  Returns (values ok-p reason)."
   (let ((seen '()))
     (dolist (c (update-cosignatures u))
       (when (member (cosig-pubkey c) seen :test #'equalp)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
       (push (cosig-pubkey c) seen)
-      (when (and quorum-p (not (member (cosig-pubkey c) quorum :test #'equalp)))
+      (when (and quorum-p (not (member (x-only (cosig-pubkey c)) quorum :key #'x-only :test #'equalp)))
         (return-from verify-cosignatures (values nil "cosigner not in quorum")))
       (unless (verify-cosignature u c)
         (return-from verify-cosignatures (values nil "bad cosignature"))))
-    (if (< (length seen) threshold)
-        (values nil (format nil "~a of ~a cosignatures" (length seen) threshold))
-        (values t nil))))
+    (let ((parties (length (remove-duplicates (mapcar #'x-only seen) :test #'equalp))))
+      (if (< parties threshold)
+          (values nil (format nil "~a of ~a cosignatures" parties threshold))
+          (values t nil)))))
 
 (defun authentic-p (u)
   "U is its operator's, whole: its signature verifies, and so does every cosignature U carries.

@@ -3237,7 +3237,7 @@
         (dolist (u updates)
           (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                     (equalp (up:update-operator-id u) (lg:ledger-operator-key ledger))
+                     (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
                      ;; Not one that follows something else: a relabelled update here
                      ;; failed the chain check, was taken for a rule the operator broke,
                      ;; and stopped this replica's catch-up for good.
@@ -7361,11 +7361,11 @@
   (let* ((op (op:decode-operation (up:update-message update)))
          (type (op:operation-type op)) (by (up:update-operator-id update))
          (normal (eq (lg:ledger-dispute-state ledger) :normal)))
-    (or (unless (cond ((eq type :ledger-open) (equalp by (op:field op :operator-id)))
-                      ((and (eq type :dispute-enter) (or normal (not (equalp after by))))
-                       (member by (lg:ledger-disputing-quorum ledger) :key #'lg:member-pubkey :test #'equalp))
-                      ((not normal) (or (null after) (equalp after by)))
-                      (t (equalp by (lg:ledger-operator-key ledger))))
+    (or (unless (cond ((eq type :ledger-open) (same-party-p by (op:field op :operator-id)))
+                      ((and (eq type :dispute-enter) (or normal (not (same-party-p after by))))
+                       (member by (lg:ledger-disputing-quorum ledger) :key #'lg:member-pubkey :test #'same-party-p))
+                      ((not normal) (or (null after) (same-party-p after by)))
+                      (t (same-party-p by (lg:ledger-operator-key ledger))))
           "not by who may write it")
         (unless (or (not normal) (eq type :dispute-enter))
           (multiple-value-bind (required signers tier operator-alone allowed)
@@ -8160,7 +8160,7 @@
     (loop with expiry = (lg:ledger-quorum-expiry (record-ledger rec))
           for f in (forks-of node (record-id-hex rec))
           for (u o) = (multiple-value-list (fork-op f :dispute-enter))
-          when (and o (member (record-fork-operator f) members :test #'equalp)
+          when (and o (member (record-fork-operator f) members :test #'same-party-p)
                     (>= (or (op:field o :last-valid-sequence) -1) qb-seq)
                     ;; respectful: the operator re-establishes.  Any other dispute counts in
                     ;; every state: a loser yields only once the vault is confiscated.
@@ -8284,7 +8284,7 @@
                (claimant (and witness (lot:claim-claimant witness))))
           (cond ((null witness) :unconfirmed)
                 ((null claimant) :not-a-claim)
-                ((not (and (equalp claimant (up:x-only author)) (equalp author custodian))) :others-claim)
+                ((not (and (equalp claimant (up:x-only author)) (same-party-p author custodian))) :others-claim)
                 (t (values :binds round)))))))
 
 ;;; DEP-06 "What a yield must say" (yield-evidence-v9, ruled 2026-11-23): a DisputeYield names why
@@ -8827,10 +8827,10 @@
          (operator (chain-operator-at rec below))
          (qb (and operator
                   (record-latest rec :quorum-begin :below below
-                                 :test (lambda (u) (and (equalp (up:update-operator-id u) operator)
+                                 :test (lambda (u) (and (same-party-p (up:update-operator-id u) operator)
                                                         (or (null acq) (> (up:update-seq u) (up:update-seq acq))))))))
          (members (and qb (op:field (op:update-op qb) :quorum-members))))
-    (remove-duplicates (mapcar #'up:x-only (remove operator members :test #'equalp)) :test #'equalp)))
+    (remove-duplicates (mapcar #'up:x-only (remove operator members :test #'same-party-p)) :test #'equalp)))
 
 (defun our-target-address (node)
   (cl-consensus.encoding:segwit-encode (rs:hrp-for (intern (string-upcase (node-network node)) :keyword)) 1
@@ -9328,13 +9328,13 @@
   "The DisputeArmed NAMED, (armer seq &optional operator-digest), names among UPDATES, or NIL.
    Without a digest: the one the dispute's counted entries give, else the lowest digest's."
   (destructuring-bind (armer seq &optional digest) named
-    (let ((at (remove-if-not (lambda (u) (and (= (up:update-seq u) seq) (equalp (up:update-operator-id u) armer)
+    (let ((at (remove-if-not (lambda (u) (and (= (up:update-seq u) seq) (same-party-p (up:update-operator-id u) armer)
                                               (eq (%op-type u) :dispute-armed)
                                               (or (null digest) (equalp digest (up:operator-digest u)))))
                              updates)))
       (if (null (cdr at))
           (first at)
-          (let ((counted (mapcar #'up:chain-hash (remove armer (dispute-scope updates) :key #'up:update-operator-id :test-not #'equalp)))
+          (let ((counted (mapcar #'up:chain-hash (remove armer (dispute-scope updates) :key #'up:update-operator-id :test-not #'same-party-p)))
                 (at (sort (copy-list at) #'bytes< :key #'up:operator-digest)))
             (or (find-if (lambda (u) (member (up:chain-hash u) counted :test #'equalp)) at) (first at)))))))
 
@@ -9475,7 +9475,7 @@
           ;; below the branch's governing QuorumBegin the entry is an older quorum's
           when (and b (<= (second b) lvs (third b))
                     (equalp (up:chain-hash (aref (first b) (up:update-seq root))) (up:chain-hash root)))
-            do (push (list (and (member who (op:field (op:update-op (aref (first b) (second b))) :quorum-members) :test #'equalp) t)
+            do (push (list (and (member who (op:field (op:update-op (aref (first b) (second b))) :quorum-members) :test #'same-party-p) t)
                            b lvs hash)
                      forks))
     (let ((seated (and (find-if #'first forks) t)) (taken '()))
@@ -9567,7 +9567,7 @@
          (who (loop for u in (reading-updates reading)
                     when (and (eql (%enter-lvs u) seq) (custody-disputant-p custody u)) collect (up:update-operator-id u)))
          (past (sort (remove-if-not (lambda (u) (and (custody-on-chain-p custody u) (> (up:update-seq u) seq)
-                                                     (some (lambda (c) (member (up:cosig-pubkey c) who :test #'equalp)) (up:update-cosignatures u))
+                                                     (some (lambda (c) (member (up:cosig-pubkey c) who :test #'same-party-p)) (up:update-cosignatures u))
                                                      (value-moving-p u)))
                                     updates)
                      #'< :key #'up:update-seq)))
@@ -9736,7 +9736,10 @@
    twice, each arm among its armer's first +MAX-ARMS+ (by sequence, every round), of ROUND, and
    signed inside the window.  Omitting an armer is not a fault (signing policy)."
   (let ((by (make-hash-table :test #'equalp)) (out '()) (seen '()))
-    (dolist (a arms) (push a (gethash (first a) by)))
+    ;; by party (DEP-02): it may name an armer in another form than its header is restored to
+    (flet ((party (k) (if (stringp k) k (up:x-only k))))
+      (setf arms (mapcar (lambda (a) (cons (party (first a)) a)) arms) manifest (mapcar (lambda (m) (cons (party (first m)) (rest m))) manifest)))
+    (loop for (k . a) in arms do (push a (gethash k by)))
     (when (null manifest) (return-from manifest-arms (values nil "empty manifest")))
     (dolist (m manifest (values (sort out (lambda (x y) (if (stringp x) (string< x y) (bytes< x y))) :key #'first) nil))
       (destructuring-bind (armer seq &optional digest) m
@@ -9826,10 +9829,10 @@
                  (qo (and qb (ignore-errors (op:update-op qb))))
                  (ours (and base (<= lvs (lg:ledger-sequence (record-ledger base))) (record-update-at base lvs))))
             (push lvs low)
-            (when (and before qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'equalp)) (push lvs low-seated))
+            (when (and before qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'same-party-p)) (push lvs low-seated))
             (when (and ours (equalp (up:chain-hash ours) (up:update-prev-hash u)))
               (push lvs all)
-              (when (and qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'equalp))
+              (when (and qo (member (up:update-operator-id u) (op:field qo :quorum-members) :test #'same-party-p))
                 (push lvs seated)))))))
     (cond (before (and low (reduce #'min (or low-seated low))))
           (seated (reduce #'max seated)) (all (reduce #'max all)) (low (reduce #'min low)))))
@@ -10143,7 +10146,7 @@
     (if (lg:ruleset-rule-p (ruleset-at-fork-point node id-hex) :strict-lottery)
         (multiple-value-bind (members held) (disputed-members node id-hex)
           ;; with no QuorumBegin at the fork point nobody is seated, and there is no vault
-          (if held (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'equalp)) forks) forks))
+          (if held (remove-if-not (lambda (f) (member (record-fork-operator f) members :test #'same-party-p)) forks) forks))
         forks)))
 
 (defun dispute-accused-keys (node id-hex)
@@ -13318,7 +13321,7 @@
                          (let ((hit nil))
                            (do-history (u rec)
                              (unless (>= (up:update-block-height u) anchor) (return))
-                             (when (find mk (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp)
+                             (when (find mk (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'same-party-p)
                                (setf hit u)))
                            hit)))
                (required (and vis (fr::member-response-blocks (reverse (record-updates-of rec :quorum-add-member)) mk (up:update-seq qb)))))
@@ -13327,10 +13330,10 @@
               (let* ((mrec (find-record node target))
                      (key (format nil "~a:~a:~a" target (bytes->hex mk) id))
                      (newest (and mrec (not (record-fork-p mrec))
-                                  (do-history (u mrec) (when (equalp (up:update-operator-id u) mk) (return u))))))
+                                  (do-history (u mrec) (when (same-party-p (up:update-operator-id u) mk) (return u))))))
                 (when (and newest
                            (not (gethash key (node-reported-derelict node)))
-                           (equalp (lg:ledger-operator-key (record-ledger mrec)) mk)   ; it operates target, we hold it
+                           (same-party-p (lg:ledger-operator-key (record-ledger mrec)) mk)   ; it operates target, we hold it
                            (>= (up:update-block-height newest) (+ (up:update-block-height vis) required))
                            ;; we may not have heard it act: the relays are asked before anyone is accused
                            (let ((on-relays (multiple-value-list (dispute-acts-on-relays node id (list (bytes->hex (up:x-only mk)))))))
