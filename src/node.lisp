@@ -519,13 +519,19 @@
   "Whether LEDGER's quorum seats us, in either parity of our key."
   (and ledger (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'same-party-p) t))
 
+(defun self-key-form (own operator quorum next)
+  "The form of the 33-byte key OWN a ledger names: the first key with OWN's x-coordinate among its OPERATOR,
+   then its QUORUM's members in their order, then those staged for the NEXT; OWN when none has it.  The seed
+   order of KEY-FORMS (HELD-SEATS).  Vector self_key_form.json, shared with deposits-rust."
+  (or (own-form own (and operator (list operator)) quorum next) own))
+
 (defun self-key (node id-hex)
-  "Our key in the form our replica of ID-HEX names us: as its operator, else as a member of its quorum, else as
-   one staged for the next (HELD-SEATS' order, the seed of KEY-FORMS); the key we were started with when it names
-   us nowhere or we hold none."
+  "Our key in the form our replica of ID-HEX names us (SELF-KEY-FORM); the key we were started with when it
+   names us nowhere or we hold none."
   (let* ((r (find-record node id-hex)) (l (and r (record-ledger r))))
-    (or (and l (own-form (node-pubkey node) (remove nil (list (lg:ledger-operator-key l)))))
-        (seat-key node l)
+    (if l
+        (self-key-form (node-pubkey node) (lg:ledger-operator-key l) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))
+                       (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members l)))
         (node-pubkey node))))
 
 (defun writing-key (node rec)
@@ -3921,7 +3927,7 @@
                          (and r (or (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger r)) :key #'lg:member-pubkey :test #'same-party-p)
                                     (let ((f (acquired-fork node id)))
                                       (and f (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger f))
-                                                     :key #'lg:member-pubkey :test #'equalp))))
+                                                     :key #'lg:member-pubkey :test #'same-party-p))))
                               t))))
          (held (let ((j (find-if (lambda (j) (and (equalp (getf j :operator-id) operator) (string= (getf j :ledger-id) their-id)))
                                  (lg:ledger-joined-quorums (record-ledger own)))))
@@ -4603,7 +4609,7 @@
                   (mlh (hex->bytes (w:jget res "member_ledger_hash_hex"))))
               (unless (schnorr:schnorr-verify (up:x-only pk) (lg:signed-offer-cosign-digest
                                                               (lg:offer-digest id offer-id deposit-id address deadline min-sats max-sats)
-                                                              (node-pubkey node) sig mlh)
+                                                              (writing-key node rec) sig mlh)   ; the operator_id of the terms
                                               cosig)
                 (fail "offer cosignature does not verify"))
               (setf cosign res))))
@@ -5642,7 +5648,7 @@
                          ;; as for an offer: a member of an operator in good standing
                          (check-not-deposed node rec)
                          (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
-                                         :key #'lg:member-pubkey :test #'equalp)
+                                         :key #'lg:member-pubkey :test #'same-party-p)
                            (fail "not a quorum member"))
                          (hex->bytes (w:jget params "payment_hash"))))
                  (deposit-id (hex->bytes (w:jget params "deposit_id")))
@@ -8240,7 +8246,7 @@
                                    (member (getf d :by) members :test #'equalp))
                            collect (getf d :by))
                    :test #'equalp)))
-    (cond ((member own freezing :test #'equalp) "we disputed it; not extending the operator's chain")
+    (cond ((member own freezing :test #'same-party-p) "we disputed it; not extending the operator's chain")   ; in either parity
           ((> (* 2 (length freezing)) (length members))
            (format nil "~a of ~a members disputed it" (length freezing) (length members)))))))
 
@@ -8314,8 +8320,8 @@
    itself (signet soak, 2026-11-19: deposits-rust ref4 forked its own 5effb9e8 at 432509 on a
    QuorumExpired proof against it, then signed the main chain's 432510).  Vector
    self_dispute.json."
-  (cond ((and accused33 (equalp accused33 us)) "the proof accuses us")
-        ((and operator33 (equalp operator33 us)) "we operate the ledger")))
+  (cond ((and accused33 (same-party-p accused33 us)) "the proof accuses us")   ; US in either parity
+        ((and operator33 (same-party-p operator33 us)) "we operate the ledger")))
 
 (defun enter-lock (node id-hex)
   "FORK-LOCK of ID-HEX, held across ENTER-DISPUTE: never by a running drive (above), so entering

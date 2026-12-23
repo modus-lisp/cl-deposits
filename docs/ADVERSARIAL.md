@@ -1359,3 +1359,54 @@ The rule, DEP-02 "Keys are compared by x": two keys with the same x-coordinate a
   - every vector with a TLV update (45 cl, 25 Rust, 38 spec).
   It keeps 33 bytes where the full point is used: P2WPKH (or P2TR instead), DEP-16/17 descriptors and ECDSA, and DEP-13 points.
 - **Recommendation:** no normalisation at decode in v9, because it breaks hashes on most of signet. Instead, `same_party` at the comparison sites, measured by the twin test, and 32-byte x-only keys on the wire for v10.
+
+## A node knows itself by x (2026-12-23; branch `self-by-x` of both programs)
+
+Whoever writes a QuorumAddMember, a QuorumBegin or a `new_custodian` chooses the parity byte it names a party with. The vault's scripts hold x-only keys, so a member named in the form its node does not use is in the vault all the same. Before this branch its node did not know: it held no replica, cosigned nothing, entered no dispute and did not arm at a lapse, and found none of its own forks once a reader had restored their keys to the ledger's form (`inspect/self-by-x-test.lisp`: 21 of 24 checks fail on f84c7b5, 44 of 47 with `CLD_TEST_ODD_Y=1`).
+
+**The rule, both programs.** A node *recognises* itself by x: wherever its own key is looked for among members, armers, reveals, vault members, a fork's operator, a custodian or an accused. A node *writes* its key as the ledger names it: the first key with its x among the ledger's operator, its quorum's members in order, then those staged for the next (`self-key-form` / `self_key_form`; the seed order of `key-forms`, so the judges' restore gives the same form). Otherwise it writes the key it was started with. Shared vector `self_key_form.json`, 14 cases. The written form matters because others count by 33 bytes: the ledger's cosignature threshold (ledger.lisp `member … :test equalp`), the operator's intake of cosign answers (`round-add`), `new_custodian` = the disputant (ledger.lisp:1172), a reveal matched to its armer, and the cosignature entry's key is under the update's hash through the cosignatures' order. A cosignature under the node's other form would be a valid signature that nobody counts.
+
+What a node writes in the ledger's form: its cosignature entry and `cosigner_pubkey` (update, offer, invoice); the header `operator_id` of its dispute fork, and of the ledger once it is custodian; `new_custodian` of its own DisputeAcquire; `operator_pubkey` of its consent requests, the key under `COLLATERAL_CONSENT` it verifies, an offer's `operator_id`, an invoice's `operator_pubkey`, its advertisement; `member_pubkey` of its lottery reveal (the key it armed with).
+
+**cl: the sites.** Converted, by function (about 60 comparisons or write sites in 50 functions):
+
+| Site | What it decided | Now |
+|---|---|---|
+| `fork-key` | the table key of a party's fork, with the parity byte | by x: one party, one fork. Every `(find-fork node id (node-pubkey node))` (about 30 places) finds our fork under either form with no edit. Agreed with acdb85; `dispute-view` reads it too |
+| `quorum-names-us-p`, `refollow-if-member` | whether to build and keep a replica of a ledger a request names | by x |
+| `handle-cosign`, `handle-cosign-offer`, `handle-cosign-invoice`, `handle-update` (member check), `handle-rotation-sign`, `handle-acquisition-sign`, `confiscation-refusal` | "not a quorum member", "not a member of the (spent) vault": whether we sign | by x; the answers name our seat's key |
+| `expired-quorum-p`, `report-conflict`, `report-non-conforming`, `report-derelict-members`, `handle-operator-fraud`, `handle-cosigner-fraud`, `handle-vault-spend-fraud`, `relay-patience` | whether a lapse or a fault on a ledger is ours to dispute | by x |
+| `%enter-dispute`, `make-fork` callers, `own-fork-key` | the key our fork is held and signed under | the ledger's form for us (now, else at the fork point) |
+| `new-update`, `yield-self-check`, `arm-sibling` | header `operator_id` of what we sign | `writing-key`: the fork's or ledger's key when it is ours |
+| `%drive-dispute`, `%drive-rearm`, `late-rearm-pledge`, `claim-or-yield`, `outrun-hold`, `entry-outrun` | our arm among the armers, our reveal among the reveals, MAX_ARMS for ourselves, "we are first armer", whether a reading already holds our entry | by x |
+| `claim-or-yield`, `phantom-acquire` | `new_custodian` we write | the key our fork is held under |
+| `publish-reveal` | the key our reveal is noted and published under | the key we armed with |
+| `%promote-fork`, `make-fork`, `load-record`, `%load-data-dir`, `retire-fork`, `fill-relay-gaps`, `our-updates-at`, `residue-stamp` | owned or not: a fork, a ledger, an update is ours | by x |
+| `custody-moved-to`, `dispute-new-operator`, `%others-binding-acquires` | "the new custodian is someone else" | by x |
+| `acquisition-candidates` | never seat ourselves or the deposed in our new quorum | in either parity |
+| `add-member`, `make-offer`, `handle-make-invoice`, daemon `advertise` | the operator key we ask, offer and advertise as; the consent we verify | the key the ledger names its operator |
+| `cosign-refusal` (own among the freezing disputants), `self-dispute-refusal` (accused is us, operator is us) | pure, vectors `cosign_refusal.json`, `self_dispute.json` | own key by x; the vectors pass unchanged |
+| `fork-from-relays` | a party's DisputeEnters on the relay, and the key the rebuilt fork is held under | the party by x; the key its entry names |
+
+Left as they are (and why):
+
+| Site | Why |
+|---|---|
+| `"signer"` in the answers to `rotation_sign`, `confiscation_sign`, `theft_sign`, `acquisition_sign`, `lottery_subset_attest`, `lottery_rearm_sign` (6) | every taker reads it `x-only` already (tapscript signatures) |
+| `open-ledger` (`compute-ledger-id`, LedgerOpen `operator_id`), `equivocate` | our own ledger: the key we were started with names it |
+| `rs:build-reserves :operator (node-pubkey node)` (3) | the scripts take `x-only` of it |
+| `member-response-blob` tag 2 (the member's own key in its consent) | the member's own declaration before it is seated; consent is not verified by any reader today (decisions 59, 62) |
+| memo and file keys `(cons (node-pubkey node) …)` (about 23: `*kept-claims*`, `*rebuild-misses*`, `*drive-last*`, `*prepared-confiscations*`, watch stats …) | local to the process, always our started key on both sides |
+| node.lisp taproot key-path negation, `lot:key-path-spk`, courier key, `:info` | the full point, or our own identity outside any ledger |
+| `round-add`, `solicit-cosignatures` (an answer's `cosigner_pubkey` among the signers, 33 bytes) | the operator's count of others' answers, not self-recognition; a member that writes its seat's form is counted. Not converted: an answer under a member's other form is still dropped |
+| `cosign-refusal` (`:by` among members), ledger.lisp thresholds and `new_custodian` = disputant | rules of validity, not ours to change |
+
+Handed to acdb85 (not edited): the fork ingest path `ingest-member-update` / `catch-up-fork` / node.lisp 2889, 3025, 3318 (`update-operator-id` = `record-fork-operator` by 33 bytes); `dispute-view`, `armers-of`, `pick-round-arms`, `manifest-arms`, `tier-cosignatures`, the recovery voters, `accused-operates-p`.
+
+**What a member seated in its other form does now** (gates `self-by-x` and `self-by-x-odd`, whole nodes): holds the ledger, cosigns under its seat's key, enters and arms at the lapse under that key, is one armer to every other member, finds its fork, entry and arm after a restart and after a read of the relay alone, wins the lottery, names itself `new_custodian` in the seat's form, forms a new quorum and credits a wallet's deposit as the ledger's operator; and where another wins, follows it.
+
+**Found on the way.**
+- A node seated without having been asked holds no replica, and the cosign requests it heard before the QuorumBegin make it note the ledger as not its own for six hours (`node-not-ours`). Only after that does a request make it look. In either parity; the tests clear the note. (RUN)
+- Once a member named in its other form is custodian, the ledger's operator key is that form for good: every later rule that takes the operator's 33 bytes takes it, among them the change of a respectful confiscation, paid to hash160 of the operator's 33 bytes (lottery.lisp:440). The node can sign for that with its negated key, but nothing in it looks for coins there. (READ, not tried)
+- The form a node writes is the current seat's. `key-forms` gives a party the first form in chain order. They differ only for a party seated again later in the other form; then a restored update names it otherwise than the quorum in force does. (READ)
+- A party seated in both forms (decision 60) has two seats and one node: it cosigns under the first in the quorum's order only. (READ; the vector fixes "the first")

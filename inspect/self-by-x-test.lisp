@@ -176,6 +176,18 @@
                      (return)))))
              finally (check (format nil "a world where ~a wins was found in 40" want) nil))))
 
+(with-gate ("self by x: the form a node writes its key in (self_key_form.json, shared with deposits-rust)")
+  (let ((cases (w:parse-json (uiop:read-file-string (vector-path "self_key_form.json")))))
+    (check "the vector has cases" (> (length cases) 10))
+    (map nil (lambda (c)
+               (flet ((keys (k) (map 'list #'u:hex->bytes (w:jget c k))))
+                 (check (w:jget c "name")
+                        (equalp (nd::self-key-form (u:hex->bytes (w:jget c "own_key"))
+                                                   (let ((o (w:jget c "operator"))) (and (stringp o) (u:hex->bytes o)))
+                                                   (keys "quorum_members") (keys "next_quorum_members"))
+                                (u:hex->bytes (w:jget c "expect"))))))
+         cases)))
+
 ;; every cl node's key is 02 unless CLD_TEST_ODD_Y=1; then both a 03 node seated as 02 and a 02 node seated as 03
 (if w::*odd-y-keys* (progn (sx-seated-gate 3) (sx-seated-gate 2)) (sx-seated-gate nil))
 (let ((p (and w::*odd-y-keys* 3))) (sx-acquired-gate p :m1) (sx-acquired-gate p :other))
