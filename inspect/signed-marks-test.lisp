@@ -227,6 +227,46 @@
             (format t "~&  the same, a process later: ~a~%" (or refusal "signed"))
             (check "nor a process later, the file now there" (and refusal (search "begun from the data dir" refusal)))))))))
 
+;;; What marks kept inside the data dir cannot do.  The daemon's default is node.key.signed beside node.key, and
+;;; node.key is in the data dir: a backup of the whole dir brings the marks back as old as the ledgers.  The mark
+;;; is then the backup's tip, made by a signature; with no quorum and the relay without the last update nothing
+;;; else says the sequence is used, and it is signed again: a valid Equivocation.  The start says where the
+;;; marks are.
+(with-gate ("signed marks: marks as old as the backup vouch for the used sequence")
+  (multiple-value-bind (w a ms la) (sm-world (format nil "sm-old-marks-~a" (scratch-id)))
+    (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir)))
+           (inside (format nil "~anode.key.signed" dir)))
+      ;; the marks inside the data dir from here on, as the daemon keeps them by default
+      (let ((lines (sm-call "USE-SIGNED-MARKS" a inside)))
+        (format t "~&  the start, the marks inside the data dir: ~{~a~^ | ~}~%" lines)
+        (check "the start says the marks are inside the data dir, and what a backup of it must never do"
+               (find-if (lambda (l) (and (search "inside the data dir" l) (search "CLD_SIGNED_MARKS" l))) lines)))
+      (check "marks kept elsewhere say no such thing"
+             (notany (lambda (l) (search "inside the data dir" l)) (sm-call "USE-SIGNED-MARKS" a (sm-marks w))))
+      (sm-call "USE-SIGNED-MARKS" a inside)
+      (sm-copy dir bak)                                       ; the whole dir, its marks with it
+      (check "the backup holds the marks file" (probe-file (format nil "~anode.key.signed" bak)))
+      (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (let ((lost (sm-lose-last w a la)))
+        (check "the mark was at the sequence of the last signature" (eql (car (sm-call "SIGNED-MARK" a id)) (up:update-seq lost)))
+        (nd:stop-node a) (sm-copy bak dir)
+        (let ((a2 (w-node w (gen-priv w 0) :dir t)))
+          (sm-call "USE-SIGNED-MARKS" a2 inside)
+          (check "the restored marks are the backup's: one behind what the key signed"
+                 (eql (car (sm-call "SIGNED-MARK" a2 id)) (1- (up:update-seq lost))))
+          (let* ((refusal (sm-try-add a2 id (fifth ms)))
+                 (tip (first (nd:record-history (nd:find-record a2 id)))))
+            (format t "~&  an older backup of the whole dir, its marks with it, the relay behind, no quorum: ~a~%" (or refusal "signed"))
+            (check "NOT PROTECTED: it signs" (null refusal))
+            (check "NOT PROTECTED: at the used sequence, another update" (and (= (up:update-seq tip) (up:update-seq lost))
+                                                                              (not (equalp (up:content-hash tip) (up:content-hash lost)))))
+            (let* ((judge (first ms))
+                   (proof (fr:make-equivocation-proof (up:update-operator-id lost) (u:hex->bytes id) lost tip))
+                   (verdict (multiple-value-list
+                             (nd::verify-proof-here judge proof :history (reverse (nd:record-history (nd:find-record judge id)))))))
+              (format t "~&  a member's verdict on the two as an Equivocation proof: ~s~%" verdict)
+              (check "NOT PROTECTED: the pair is a valid Equivocation" (first verdict)))))))))
+
 ;;; A mark and no data dir: the operator opens its ledger again; it reads back, then signs only above the mark.
 (with-gate ("signed marks: a mark and an empty dir, the relay behind")
   (multiple-value-bind (w a ms la) (sm-world (format nil "sm-empty-~a" (scratch-id)))
