@@ -99,5 +99,7 @@ CLD_TEST_TWINS=1 lisp_gate twins-custodian-cycle inspect/custodian-cycle-test.li
 CLD_TEST_TWINS=1 lisp_gate twins-winner-residue inspect/winner-residue-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-accused-form inspect/accused-form-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-repeat-proof inspect/repeat-proof-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-hex-case inspect/hex-case-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-partial-set inspect/partial-set-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

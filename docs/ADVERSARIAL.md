@@ -1475,7 +1475,7 @@ Looked suspect and is not: cl accusations (lower-cased, chain hashes); `original
 
 Not determined: whether Rust's row 5 draws a second DisputeEnter; whether upper-case evidence ids make Rust walk the relay once per spelling and at what cost; cl's dormancy, migration and rearm files line by line. The sweep found no `same_fault` in this Rust tree (it is on the Rust list).
 
-RUN (`kept/ju/upper-scan.py`): the recorded relays hold no upper-case hex in any quoted string of 16 digits or more, plain or inside an event's content: regtest 853 ledgers, 2,751,364 such strings, 0; signet 85 ledgers, 44,971,305, 0. Not scanned: a proof carried inside an update (a DisputeEnter's `fraud_proof`), which is under base64.
+RUN (`kept/ju/upper-scan.py`): the recorded relays hold no upper-case hex in any quoted string of 16 digits or more, plain or inside an event's content: regtest 853 ledgers, 2,751,364 such strings, 0; signet 85 ledgers, 44,971,305, 0. And inside what the updates carry under base64 (`kept/ju/upper-scan2.py`: every kind-9100 event's content decoded, a DisputeEnter's `fraud_proof` among it): regtest 298,154 updates, 16,901 holding such strings, 65,084 strings, 0; signet 8,956,053 updates, 460 holding, 1,629 strings, 0. The scan sees hex as a quoted string of 16 digits or more: not a key inside a descriptor, nor shorter hex.
 
 ### Fixed in cl, what is under no hash (2026-12-23; gate `hex-case`)
 
