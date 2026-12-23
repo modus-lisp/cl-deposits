@@ -41,7 +41,9 @@
    custodian's own (the disputes it lost before it won)."
   (and (not (equalp (up:update-operator-id u) (custody-operator custody))) (not (custody-on-chain-p custody u))))
 
-(defun %enter-lvs (u) (and (eq (%op-type u) :dispute-enter) (op:field (op:update-op u) :last-valid-sequence)))
+(defun %enter-lvs (u)
+  ;; one that does not decode is no entry (review 2026-12-23)
+  (and (eq (%op-type u) :dispute-enter) (let ((o (ignore-errors (op:update-op u)))) (and o (op:field o :last-valid-sequence)))))
 
 ;;; Which QuorumBegin governs.  It was the operator's latest by signer and sequence, so one the accused
 ;;; signed afterwards, cosigned by nobody and seating keys of its own, governed the dispute: a key of its own
@@ -288,6 +290,13 @@
   (or (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u (up:update-ledger-id u)))) updates)
       (and *synthetic-origin* (find-if (lambda (u) (zerop (up:update-seq u))) updates))))
 
+(defun decodable-updates (updates)
+  "UPDATES without those whose operation does not decode: anyone signs one, under any key of its own, and it is
+   no entry, arm, QuorumBegin or anything else (review 2026-12-23).  UPDATES itself when all decode."
+  (if (every (lambda (u) (ignore-errors (op:update-op u))) updates)
+      updates
+      (remove-if-not (lambda (u) (ignore-errors (op:update-op u))) updates)))
+
 (defun custody-of (updates &key (binds (constantly t)))
   "The custody of the ledger UPDATES (any order, every signer's) belong to; NIL without
    its LedgerOpen.  A custody change counts once it is complete (%COMPLETES-P); before that the
@@ -297,7 +306,8 @@
    else: anyone can sign an update at sequence 0 under any ledger's id and publish it, and taking
    the first operator from that one judged honest confiscation signers by a stranger's chain
    (found by review 2026-12-16; inspect/reader-poison-test.lisp)."
-  (let ((open (ledger-open-in updates)))
+  ;; one whose operation does not decode is no acquire, QuorumBegin or anything else (review 2026-12-23)
+  (let* ((updates (decodable-updates updates)) (open (ledger-open-in updates)))
     (when open
       (let ((custody (list (make-span :custodian (up:update-operator-id open))))
             (acquires (sort (copy-list (remove-duplicates (remove-if-not (lambda (u) (eq (%op-type u) :dispute-acquire)) updates) :test #'equalp :key #'up:content-hash))
@@ -327,6 +337,98 @@
 
 (defvar *authentic-memo* (make-hash-table :test #'equalp :synchronized t)
   "Whole encodings of updates found authentic (never a hash: PARITY-COPIES).")
+
+;;; A key is its x-coordinate (DEP-02 "A hash does not name one update", review 2026-12-22).  The parity byte of
+;;; an update's operator_id and of its cosigners' keys is under no hash and no signature, so anyone makes a copy
+;;; with one flipped from public data, and it verifies.  It is the update it copies, by the same party: never a
+;;; second author, a second update or a second disputant.  One such copy on the relay made the judge convict an
+;;; honest confiscation's signer (22 of 34 copies), and on the recorded regtest relay it excused a confiscation
+;;; refused rightly.  As deposits-rust, which compares parties by x.
+(defun same-party-p (a b)
+  "Whether the 33-byte keys A and B are one party's: the same x-coordinate, whatever their parity bytes."
+  (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
+
+(defun %seating-keys (o)
+  "The keys a decoded operation O seats or names as a party, in field order: a LedgerOpen's or QuorumJoin's
+   operator_id, a QuorumAddMember's or QuorumRemoveMember's quorum_member, a QuorumBegin's quorum_members and
+   migration_receiver, a DisputeAcquire's new_custodian (the same fields as deposits-rust's seating_keys)."
+  (case (and o (op:operation-type o))
+    ((:ledger-open :quorum-join) (list (op:field o :operator-id)))
+    ((:quorum-add-member :quorum-remove-member) (list (op:field o :quorum-member)))
+    (:quorum-begin (remove nil (append (op:field o :quorum-members) (list (op:field o :migration-receiver)))))
+    (:dispute-acquire (list (op:field o :new-custodian)))))
+
+(defun key-forms (updates &optional seed)
+  "x-only key -> the 33-byte form the ledger's own records give that party (DEP-02 \"Keys are compared by x\").  The
+   parties known are the operator of the LedgerOpen the ledger's id derives from (FR:UPDATE-OPENS-LEDGER-P) and,
+   as far as that goes, every key an operation signed by a known party seats.  Each x takes the form it is first
+   given in chain order (sequence, then encoding; the id's LedgerOpen first), never by arrival.  A stranger names
+   nothing: it signs for no known key.  SEED, the keys the reader's own state seats, are known first and keep their
+   forms: a read that need not hold the LedgerOpen (a window, a catch-up from a mark) restores as a whole one does."
+  (let ((known (make-hash-table :test #'equalp)) (forms (make-hash-table :test #'equalp))
+        (open (ledger-open-in updates)))
+    (dolist (k seed) (setf (gethash (up:x-only k) known) t) (unless (gethash (up:x-only k) forms) (setf (gethash (up:x-only k) forms) k)))
+    (when (or open seed)
+      (when open (setf (gethash (up:x-only (up:update-operator-id open)) known) t))
+      ;; the seating updates only, by signer, walked from the known outwards
+      (let ((by-signer (make-hash-table :test #'equalp)) (todo (loop for k being the hash-keys of known collect k)))
+        (dolist (u updates)
+          (let ((ks (and (member (%op-type u) '(:ledger-open :quorum-join :quorum-add-member :quorum-remove-member :quorum-begin :dispute-acquire))
+                         (%seating-keys (ignore-errors (op:update-op u))))))
+            (when ks (push ks (gethash (up:x-only (up:update-operator-id u)) by-signer)))))
+        (loop while todo
+              do (dolist (ks (gethash (pop todo) by-signer))
+                   (dolist (k ks)
+                     (unless (gethash (up:x-only k) known)
+                       (setf (gethash (up:x-only k) known) t)
+                       (push (up:x-only k) todo))))))
+      (when (and open (not (gethash (up:x-only (up:update-operator-id open)) forms)))
+        (setf (gethash (up:x-only (up:update-operator-id open)) forms) (up:update-operator-id open)))
+      ;; only updates that seat someone matter, and each is encoded once (chain order: sequence, then encoding)
+      (dolist (e (sort (loop for u in updates
+                             for ks = (and (member (%op-type u) '(:ledger-open :quorum-join :quorum-add-member :quorum-remove-member :quorum-begin :dispute-acquire))
+                                           (gethash (up:x-only (up:update-operator-id u)) known)
+                                           (%seating-keys (ignore-errors (op:update-op u))))
+                             when ks collect (list (up:update-seq u) (up:encode-update u) ks))
+                       (lambda (a b) (or (< (first a) (first b)) (and (= (first a) (first b)) (bytes< (second a) (second b)))))))
+        (dolist (k (third e))
+          (unless (gethash (up:x-only k) forms) (setf (gethash (up:x-only k) forms) k)))))
+    forms))
+
+(defun %even-form (k) (let ((c (copy-seq k))) (setf (aref c 0) 2) c))
+
+(defun restored-update (u forms)
+  "U with each header key in its party's one form: the form FORMS gives its x, else the even one.  The operator key
+   is under no hash; a cosigner key only through the cosignatures' order, so those are restored only where the
+   order stays as it is.  U itself when nothing changes."
+  (flet ((form (k) (or (gethash (up:x-only k) forms) (%even-form k))))
+    (let* ((op (form (up:update-operator-id u)))
+           (cs (up:update-cosignatures u))
+           (new (mapcar (lambda (c) (form (up:cosig-pubkey c))) cs))
+           (same-order (let ((old-order (sort (loop for c in cs for i from 0 collect (cons (up:cosig-pubkey c) i)) #'bytes< :key #'car))
+                             (new-order (sort (loop for k in new for i from 0 collect (cons k i)) #'bytes< :key #'car)))
+                         (equal (mapcar #'cdr old-order) (mapcar #'cdr new-order))))
+           (cs-change (and same-order (notevery #'equalp new (mapcar #'up:cosig-pubkey cs)))))
+      (if (and (equalp op (up:update-operator-id u)) (not cs-change))
+          u
+          (let ((r (up::copy-signed-update u)))
+            (setf (up:update-operator-id r) op)
+            (when cs-change
+              (setf (up:update-cosignatures r)
+                    (loop for c in cs for k in new collect (let ((d (up::copy-cosignature c))) (setf (up:cosig-pubkey d) k) d))))
+            r)))))
+
+(defun one-per-update (updates &key seed)
+  "UPDATES with every header key restored to its party's one form (KEY-FORMS, RESTORED-UPDATE) and each update then
+   once, in the order given: a parity copy is the update it copies, byte for byte, so no reader can pick the copy and
+   which copy came is of no account (review 2026-12-23).  Every judge's set goes through it (JUDGED-UPDATES), and the
+   relay read (LEDGER-UPDATES-FROM-RELAYS, SEED the replica's seats: HELD-SEATS)."
+  (let* ((forms (key-forms updates seed)) (seen (make-hash-table :test #'equalp)) (out '()))
+    (dolist (u updates (nreverse out))
+      (let* ((r (restored-update u forms)) (e (up:encode-update r)))
+        (unless (gethash e seen)
+          (setf (gethash e seen) t)
+          (push r out))))))
 
 (defconstant +authentic-at-least+ 200000)
 
@@ -473,7 +575,8 @@
 (defun updates-of-spent-vault (updates tx tip)
   "UPDATES-UNDER-VAULT from the vault TX spends, as they stood before custody left it
    (UPDATES-AS-OF-VAULT); UPDATES when they hold no such vault."
-  (let* ((in (first (coerce (btx:tx-inputs tx) 'list)))
+  (let* ((updates (decodable-updates updates)) ; DECODABLE-UPDATES (review 2026-12-23)
+         (in (first (coerce (btx:tx-inputs tx) 'list)))
          (then (if in (updates-as-of-vault updates (btx:txin-prev-hash in) (btx:txin-prev-index in)) updates))
          (qb (and in (spent-vault-quorum-begin then tx))))
     (cosigned-updates (if qb (updates-under-vault then qb tip) then) :tip tip)))

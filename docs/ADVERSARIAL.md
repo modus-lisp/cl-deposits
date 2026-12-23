@@ -902,6 +902,10 @@ A deposit is credited and cosigned at `D` confirmations (6 mainnet, 3 signet, 1 
 | The wallet calls deposits up to date that nobody answered for | **fixed (Rust, 2026-12-17)** | `sync` counts the offers that got no answer, and says so |
 | A stranger's events hide a ledger from the recovery commands | **fixed (Rust, 2026-12-17)** | Each read one page: some 500 events under the tag, and the ledger's own were not in it. They read to the end, or refuse. `recovery confiscate` kept the first 64 bytes offered in a signer's name, so junk kept the member's signature out; each is verified first |
 | A stranger's branch is archived as the ledger | **fixed (Rust, 2026-12-17)** | The archive walked links, preferring any branch with a `DisputeAcquire` or the deepest. It keeps the verified chain as the ledger and the rest as forks |
+| One stranger's `DisputeEnter` stops a lottery | **fixed (Rust `fork-point-read`, 2026-12-17); release condition, with `short-reads-node`** | An entry that names an update nobody signed, or an arm on none, made every lottery pass of `deposits-rust` read the whole ledger: 1,209 updates instead of 8 on a ledger of 1,209. The claim, confiscation and reveal passes are cut off after 10 s. Worse, the whole read took the place of the one by operation, and it ends after 50 pages, newest first: on a longer ledger the `LedgerOpen` was gone and the winner's claim failed ("No LedgerOpen found"). Now exactly the updates named are asked for, a bounded number each pass, members' first, and a whole read is added to what was read. A node that armed on a ledger it holds no chain of (an outsider) read everything every pass with no stranger at all. cl works from the forks it holds: the same entries, one or a thousand, cost its lottery no read (`inspect/strange-entries-test.lisp`). *Open until `short-reads-node`:* the strangers' dispute events themselves are all read, so ten thousand still take too long |
+| A stranger's advertisement takes a web wallet's seed | **fixed (Rust `explorer-markup-main`, `gateway-no-post`, 2026-12-17); release condition** | The gateway served the explorer's pages on the web wallet's host, and the wallet on every other; the wallet's seed is in `localStorage`, readable by every page of its origin; and the explorer put an advertisement's `fee_period_blocks`, and the `length` of its `quorum_members`, into the page as markup. Run for real through the gateway of `main` with a throwaway seed: opening `wallet.<base>/ledger#ledger=…&relay=…` sent the seed to the relay the link named. Each fix alone stops it: every value is escaped and each page's Content-Security-Policy names its one script; the explorer has a host of its own (`LNURL_EXPLORER_HOST`), and every name that had the wallet serves no page but the paused wallet's, which saves the stored wallet to a file (`explorer-own-host`; run with a wallet stored through the old gateway and the new one put in its place). *Remains:* with wildcard DNS the old gateway answered under any name; a seed stored over `http` is out of reach behind a proxy that turns all into `https`; it lies unencrypted in the browser's profile until its owner removes it |
+| The request-payment page says "paid" to whoever says so | **fixed (Rust `explorer-markup-main`, 2026-12-17); release condition for the explorer** | Any event with the invoice's payment hash, or only its amount, turned the page to "paid": unsigned, and the payer has the hash. It now says that a credit was published and is not verified. With `sweep-6` (Rust `explorer-markup`) it says "paid" of a credit on the ledger's chain, verified from its first update before the invoice was asked for and followed from that tip (`deposits_audit::follow`), with the invoice's payment hash, to the deposit asked for, of at least its amount; not when the operator signed two updates at a sequence or a seated member disputes. A chain not read within 8 s says neither. *Remains:* the relay can hold a dispute back |
+| Members cosign a deposit offer after their quorum has expired | **open, decision 35** | Neither implementation looks at `quorum_expiry` there. An operator that understates the height to a wallet with no explorer gets a fully cosigned offer out, and no member may cosign the credit until a new quorum sits |
 | A prefix of a ledger id that two ledgers share | **fixed (Rust, 2026-12-17)** | The wallet took the first advertised ledger whose id starts with what the user typed, and its advertised fees: an id with the same first 8 digits takes some 4 billion tries. Two matches are now a question to the user; the advertisement is the operator's own; a whole id is looked up nowhere |
 | An operator's offer carries a stranger's fees | **fixed (Rust, 2026-12-17)** | `deposit offer` read the newest advertisement by anyone and signed an offer with its fees. It reads the operator's own |
 | The rest of the Rust list (picks by sequence, first or last among everybody's updates), read 2026-12-17 | **sound or low, as given** | *Sound:* a Rust `fork_point_update` that falls back to whoever signed at that sequence (its judges have refused by then: no collateral basis without the genuine `LedgerOpen`); `chain_through` without a check of its origin (only a proof against oneself gets through, and it is dropped); the event store's key, the yield verdict and the migration watch (closed by earlier branches). *Fixed on the way:* a confiscation's obligations over a ledger not read from its start are an error, not none; the search for a landed confiscation starts no lower than its vault (an arm signed at height 0 sent a bitcoind scan to the genesis block). *Open, cost only:* a stranger's `DisputeEnter` naming a sequence that does not exist makes each lottery pass read the whole chain (`missing_fork_points`). *Open, by nature:* the price feed is anybody's: a false height makes a wallet's requests refused, or hides from `open` that a quorum has expired, after which no member cosigns the offer; `wallet spread` deposits with whoever advertises, so one person with many ledgers gets many shares |
@@ -1062,6 +1066,8 @@ Run on whole nodes in both implementations, each failing without its fix: cl gat
 | A `DisputeEnter` signed after a confiscation confirmed unmakes it, in cl | **fixed (cl; older than `sweep-3`)** | DEP-03 §When the set is final: an entry signed above the spend's block takes no part. deposits-rust dropped them before it judged a confirmed spend and cl's `rebuilds-p` did not (its reading by manifest did). 0225e213, in the lottery of regtest c5d4449f's confiscation c5143ec6 (block 62185), entered again at 62200, at the sequence of its first entry and on a proof, which puts it first: its arm went with the entry it stood on, and cl did not excuse the spend. Any member of a lottery could do that to the others on purpose, where no manifest was published. Nobody was accused over it: the relay holds no proof or challenge of it. Vector `confiscation_entered_after.txt`. |
 | cl loses an entry made at or below the sequence it names | **fixed (cl)** | A member whose node was behind entered at 10 naming 12. `dispute-scope` and `dispute-view` kept only what is past the sequence named, so its entry went and its arm had no grounds; deposits-rust counts both, as DEP-03 has it (the counted entry is the signer's, whatever its sequence). The one confiscation of that ledger was built from exactly that arm: excused by Rust, never by cl, at any version tried. Vector `confiscation_appended_entry.txt`. |
 | Anyone republishes the chain's updates with a cosigner's parity byte flipped, so that they count as uncosigned | **fixed (both) before it was released** | A fault in the first form of the rule above, found by testing it: the copy verifies and has the genuine update's chain hash, and took it off the chain. Cosigners are counted by x-only key. Same vector (`parity_copies`, which failed in both, in cl only with the copy read first; and `parity_copies_of_the_entries`) |
+| A parity copy of any update on the relay, older or newer, the operator's or a cosigner's key flipped, reaches a judge | **fixed (both); review 2026-12-22, branch `judge-undecodable`** | Neither judge's recorded verdicts held. cl's dispute view kept the last update of a chain hash and keyed operators by 33 bytes: one copy convicted an honest signer (22 of the reader-poison gate's 199), and on the 13 recorded ONLY ledgers 0045ffa8's honest spend at 3196 was lost and 94b054a5's rightly refused one at 27769 excused. Rust's funnels deduped by 33-byte operator and content hash: a newer copy with a cosigner key flipped dropped the update itself (no verdict on all 17), and the import walk brought a fraud proof's fault ledger in without its update. Now one helper per program (`same-party-p` / `acceptance::same_party`, x-only) and one collapse (`one-per-update` / `one_per_update`) wherever a relay's updates come in: of a set with one x-only operator and chain hash, the copy naming most keys as the ledger's records do; between equals, the least encoding; all of them where the records name none. DEP-02 "Keys are compared by x". Tests: the reader-poison gate (every copy, alone), `a_parity_copy_on_the_relay_convicts_no_signer`, `confiscation_parity.txt` (shared: 18 copies, alone and all at once, before, after and in three shuffled orders; a guard, it passes before the fix too), and `drivers/recorded-verdicts.sh COPIES=older\|newer\|cosigner`, which must equal the accepted verdicts. **Open:** the census of 33-byte comparisons off the judge's path (seating self-checks, consent to a QuorumBegin naming a flipped member key, `handle-vault-spend-fraud`'s targets, `accused-operates-p`, manifests) |
+| A judge's verdict turns on the order the relay gives same-sequence updates | **fixed (cl); review 2026-12-23** | Found while writing the funnel above: handed the relay's updates in arrival order instead of the old order, cl's rebuild came out NIL with an update that does not decode, signed by a member at the sequence of its own `DisputeArmed` beside another member's entry. That member's arm was left out. The gate had tried the undecodable update only beside the first update of each kind. `judged-updates` now leaves out updates whose operation does not decode (they are no entry, arm or QuorumBegin). Gate: beside every update of each kind, in five orders (307 checks; 2 fail without the fix). Rust holds (`an_update_that_does_not_decode_is_nothing_to_a_judge`, a guard). The recorded harnesses in both programs take `SHUFFLE=<seed>` (one xorshift Fisher-Yates): the 13 ledgers in three orders, clean and with copies, give the clean verdicts in both, and each vector sibling is judged in three shuffled orders. **Open:** custody's fallback order (abdee8's sibling) is not covered by these |
 | The accused signs an update past the fork point that nobody cosigned, and one seated member enters on it | **fixed (both; same rule)** | Found while fixing the row above. The entry named a higher fork point, and in about two runs of three the honest confiscation no longer rebuilt. Same gate and vector (`member_on_an_update_past`, `stranger_on_an_update`) |
 | A consent request carries the asker's own chain under another ledger's id | **fixed (cl)** | `operator_ledger_id` is the asker's word, and its `ledger_history` was installed, and saved, as our replica of that ledger; everything that reads "our replica if held" then trusted it. The history must now open that id. Gate `sweep-3`, "a consent request plants no replica". In deposits-rust by reading only: its consent handler imports a linked chain from the `LedgerOpen` |
 | A stranger advertises an operator's ledger with its own delegate key, fees and reserves address | **fixed (deposits-rust)** | At every start the operator refreshed "its" ad from the newest one anyone had published and signed that, so wallets took the stranger's answers as the operator's. The same read set the operator's fee floors for new deposits. It now reads only ads its own key signed, and who answers and where the reserves are come from its ledger. Node test `an_operator_signs_no_strangers_ad_for_its_ledger`. An operator that takes over a ledger now starts from its own terms, not its predecessor's. cl builds its ad from its own state: sound |
@@ -1496,6 +1502,65 @@ custody then took every update of its author's from 9 up for the chain's, the fi
 too where another update stands at the number below (a number with nothing at it CHAIN-LACKS asks for already).
 Vector `acquire_branches.json`, from the recorded ledger, gaps by hand.
 
+**What the arm check found (2026-12-23).** The first whole recorded run after "whole means every arm reaches its
+entry" had no verdict on 10 spends the accepted file has as "no confiscation". Three causes, each fixed in both:
+1. deposits-rust took only an entry of the current dispute for one an arm reaches; an arm of an earlier dispute
+   reaches that one's (2fea4c6b: arm at 217 on an entry at 216, before a later acquire). cl took any entry.
+2. An acquire whose fork the read breaks fell back to its author's latest entry and every update of its from there,
+   and put first whichever of its updates at the entry's number came last (cl) or first (Rust) in the list: custody
+   moved or not by that order (0f8ead80). The entry is first now.
+3. A window asked for a gap's signers took a number as read once any one of theirs came, and asked nobody else
+   there. On 1445c7f2 neither disputant publishes under its own key: 02a417's QuorumAddMembers at 14..22 are under
+   a8114066, 02c1e295's under b8333211, whose 1,925 copies are the newest. Logged at each step: asked by author for
+   13..22, nothing; asked anyone, every page all copies of 02c1e295's (the read stops at pages of copies), so ten
+   updates, all 02c1e295's; each number then counted as read, 02a417's never asked for; its arm at 23 reached no
+   entry, no verdict (also 3f2f6377, 697a7998, aa4e8f85). Now a number of a fork's gap is read of anyone until every
+   signer whose gap spans it has an update there (a chain's custodians: until any has, as before).
+   The 600 s gap mark was not the first cause: a fresh process had no verdict on its first call. It made it last:
+   the window said the gap was read, the mark was set, and no call in the next 600 s (wall clock, also in a replay)
+   asked again, so every spend of the ledger judged within ten minutes was "no verdict"; with the mark at 0 the
+   second call read whole and judged "no confiscation". On a live node, the same: a judge whose gap read came back
+   short in this way says no verdict on that ledger for ten minutes, then asks again and, before this fix, came
+   back short the same way. The mark is keyed by the gap (the update above, the first lacking), not by whose updates
+   were asked for; with the window's answer right that is enough, but a mark set on a wrong "all read" keeps the
+   wrong answer for ten minutes.
+   Vector `judge_read_publishers.json` (the ledger's events, copies cut to the newest 3, a relay giving a filter its
+   newest 10): both fail without the fix. Rust also `a_window_reads_each_signer_whoever_published`. 1445c7f2 and
+   2fea4c6b are in the fixed recorded comparison. Before the arm check the same reads were taken as whole, and the
+   spends judged without the arm.
+4. A number read alone, not to the end (the read stopped at pages of copies or at its page limit), and still lacking
+   an update of a gap's signer counted as read: the gap was marked, and no question in the next ten minutes asked
+   again. Now such a window says it is not all the relays have: no verdict, no mark, and the next question asks
+   again. A mark is set only on a window read whole for every signer asked. Test: copies that hide 02a417's update
+   at 18 (600 in each second it was published in, before it in the relay's order) give no verdict, and once gone
+   the next question reads it whole; without this, the mark kept it unread (cl gate, Rust
+   `copies_that_hide_an_update_mark_no_gap_read`; both fail without). Each question reads for 30 s at most.
+
+**Copies of one signer's updates in front of a judge (measured 2026-12-23, after 3 and 4; open).** A stranger
+republishes copies of 02c1e295's updates at 13..23 of 1445c7f2 (judge_read_publishers.json), all newer than the rest,
+on a relay giving a filter its newest `page`. Requests to a verdict, cl / Rust:
+
+| copies | in | page | cl | Rust |
+|---|---|---|---|---|
+| 5,000 | 5,000 seconds | 100 | whole, 144 | whole, 145 |
+| 5,000 | 5,000 seconds | 500 | whole, 100 | whole, 101 |
+| 5,000 | one second | 100 | whole, 118 | whole, 119 |
+| 5,000 | one second | 500 | whole, 109 | whole, 110 |
+| 20,000 | 20,000 seconds | 500 | whole, 141 | whole, 142 |
+| 20,000 | one second | 500 | whole, 129 | whole, 130 |
+| 100,000 | 100,000 seconds | 500 | whole, 339 | no verdict in 5 calls (261) |
+| 5,000 | 5,000 seconds | 10 | | no verdict in 5 calls (262) |
+
+The read gets past copies page by page, about copies / page requests at the numbers they fill. Each call starts again
+from the newest and reads for 30 s, so a flood that takes longer than that to page through is never read past: no
+verdict for as long as it stays on the relay (cl's in-process bus answered faster; on a real relay cl's budget is the
+same). Nothing a stranger publishes makes a verdict wrong here, but enough copies hold every verdict on the ledger.
+No relay filter excludes a publisher, and an update event carries no tag naming its signer, so a read cannot ask for
+one signer's updates past another's copies. That needs a tag naming the update's signer on every update event (a
+wire change: a ruling), or a read that keeps its place in the pages between questions (bounded, but every question
+still pays for the copies once).
+
+
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
 
 A confiscation is judged by rebuilding it from the ledger's whole chain up to the fork point. A real relay gives its
@@ -1883,6 +1948,131 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A fault the member never disputed (2026-12-22)
+
+Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
+hidden-challenge tests beside them. The cause was the node, not the fixture: `handle_ledger_update` handed a
+cosigned update to the ledger's actor and only then read the ledger to judge it, at the next sequence alone. When
+the actor applied it first, the check found it applied and passed over it. The member never disputed a fault its
+quorum had cosigned, and that is what dereliction convicts.
+
+| Way in | Rust before | Rust now | cl (run) |
+|---|---|---|---|
+| Live, the check reads the ledger first | disputed | disputed | disputed |
+| Live, the actor applies it first | **not disputed** | disputed | the refusal is the apply: no such order |
+| Read off the relay (`deliver_update`: catch-up, a cosign request's history) | **not disputed** | disputed | disputed |
+| A catch-up (`apply_updates_to_ledger`, the re-import) | **not disputed, not even noted** | disputed | disputed (`catch-up-all` after missing it) |
+| A gap before it that closes | disputed (the update came again through `handle_ledger_update`) | disputed | disputed |
+| A header that breaks DEP-02 §Block height and hash (a height below its predecessor's) | **noted, not disputed** | disputed | disputed |
+| Noted, then a restart before the dispute | **not disputed**: the replica is past it and nothing applies it again | disputed when the node starts (`faults_not_disputed`, from `<id>.rulebreak`) | disputed: cl never applies the update, so the catch-up after the restart refuses it again and reports it |
+
+Rust now judges where the replica applies an update (`DepositsHandler::found_cosigned_fault`, called by the actor
+and by `apply_updates_to_ledger`) and the node disputes what it sends (`Node::dispute_cosigned_fault`); the check
+in `handle_ledger_update` is gone. Tests: `batch_rules_tests::a_fault_*` and `a_header_fault_is_disputed`, five of them fail without the change;
+cl's `dispute-on-fault` gate (its header case needs `:cosign-blind` to sign a header too, which it now does).
+
+Review of the first version (2026-12-22), Rust only (cl never applies a fault, so it keeps no notes):
+
+| Attack | Before | Now |
+|---|---|---|
+| One note per ledger, the lowest ever, never cleared: a wrong note at an honest sequence hid a real fault above it from the start sweep, and the member refused every cosign above it for good (`cosign.rs`, run by the reviewer) | **open** | **fixed**: every fault is noted with its update's hash, judged from the history before anything is done; a note the history does not prove is dropped and logged, the replica repaired, its other notes judged again. `a_wrong_note_below_a_real_fault_hides_nothing` |
+| A replica with holes notes faults (`apply_updates_to_ledger` noted before its damage check) | **open** | **fixed**: a damaged replica notes nothing |
+| The start's skips read the replica as it is now: colluders cosign a theft, then a rotation that leaves the member out (or confirm it, spending the vault), and a member that restarts in between never disputes | **open** | **fixed**: membership is that of the QuorumBegin the fault was signed under (`a_member_left_out_after_the_fault_still_disputes_it_at_start`); a spent vault, a lottery over or custody changed since stop only the arming and pledging, never the proof and the contagion (`stale_faults_noted_before_a_restart_are_proven_and_not_armed`) |
+| `.rulebreak` files of builds that only noted (one sequence, no hash) | | judged on the first start like any other note; the file's old form still loads (`a_flagged_rule_break_survives_a_restart`) |
+
+| A note whose update has left the replica's history was kept unjudged and still stopped cosigning above it, for good | **open** | **fixed**: looked for in the log on disk, then on the relays by sequence and hash (three tries); found, judged like any other; the relays answering without it, dropped and logged; the relays not answering, kept for the next start. `a_noted_fault_gone_from_the_history_is_judged_off_the_relays`, `a_noted_fault_nobody_holds_is_dropped` |
+
+How an update leaves the history, read: the in-memory history is capped at 50,000 updates (`history_retain`), so on
+a busy ledger every fault that old is gone from memory, though not from the log on disk; a ledger we stop holding,
+or a log rewritten (a repair from the relay), takes it from disk too; and a custody change puts the winner's
+updates at the sequences past the fork point, where the fault was, so the note's hash no longer matches what we
+hold. The operator moves the first by publishing; the dispute's winner, another member, the last, but only after a
+dispute, and cosign.rs stops refusing on a note once the ledger is forked. A stranger cannot take a noted update out
+of our history. So no one but the operator, or our own wrong note, could stop our cosigning for an honest operator
+this way, and that now has an end: the relay still holds the deposed operator's update by its hash.
+
+| A real fault made to vanish: its update off our disk, then relays (the operator's and its colluders' to run) that answer without it, and the note dropped with no dispute and no proof | **open** with the relay search alone | **closed**: the update's bytes are kept beside the note when it is found (`ledgers/<id>.faults/<seq>-<hash>`), judged from that copy first; only our own copy failing to prove a fault drops the note. `a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed` (history without it, every relay event lost, a restart: disputed) |
+
+Read, not found: a path by which a relay's answers remove an applied update from our history. Repairs from the relay
+fill holes (and a damaged replica now notes nothing); the re-import appends. The copy makes it moot. Notes of older
+builds have no copy and still rest on the relay search.
+
+## The line of spends whose outcomes are tried (2026-12-22)
+
+When a spend of a vault turns on grounds a judge cannot judge yet, the judge tries what they can come to (up to 256
+rebuilds) on a thread of its own, one spend at a time, and has no verdict until then. Both programs kept one line
+for the whole process: at most 64 waiting, and a 65th of anybody's was refused a place and got "no verdict" until a
+place freed. What a spend is judged by (the entries, their grounds, the arm manifests, the tip until six deep) was the
+key, so one spend took a new place for every entry published on its ledger and every block: measured (Rust, the old
+code, `named_dispute_tests` world), one spend held 10 places after 10 rounds of two entries and a block, 30 after 30,
+one a round, without end. The open questions beside it (64, the one longest not asked making way) let others push a
+judge's question about our own vault out, so that it was asked anew on what came since.
+
+| Who | What they could do | Now |
+|---|---|---|
+| A party to any ledger we judge (its operator, a member, an entrant), with entries we cannot judge | fill the 64 with one or two spends, a new place per entry and per block | **one place for one spend (both)**: a newer question of a spend takes the older one's place where it waits |
+| Someone running throwaway ledgers of their own | fill the 64 with their spends; a theft of a vault we are seated on then has no verdict for as long as they keep asking | **at most 4 of one ledger, 64 of strangers' in all; a spend of a vault we are seated on goes before every stranger's and is never refused a place (both)**; its open question is never the one that makes way |
+| A stranger who seats us on a vault of theirs, to jump the line | (new with the priority) | **refused (both)**: seated is read off our own replica only (its quorum names us and the spend takes its vault's outpoint), never a relay's copy |
+
+Tests: Rust `outcome_queue_tests.rs` (three, each fails with its part of the change taken out) and
+`a_member_is_seated_on_the_vault_spent_and_a_reader_is_not`; cl `outcome-queue` gate (the same three, each fails so
+too, and who is seated on a confiscated vault: a member, not a reader, not the operator that holds the ledger; the
+last fails without the membership test).
+
+Review of the first version (2026-12-22):
+
+| Attack | Before | Now |
+|---|---|---|
+| A stranger sends its own evidence (a proof built on what it chose) for the spend of our vault: it took our question's place where it waited, inherited "seated", ran as ours, and ours was never tried; repeated before each turn, our vault's verdict starved (cl run by the reviewer, `vq-attack.lisp`: our evidence's verdict NIL, the attacker's THEFT) | **open (both)** | **fixed (both)**: a question gives way only to a newer one of the same kind (ours, from the vault watch; a stranger's, from a proof), only once before it is tried, and only our own question of a vault we are seated on goes first. Rust `a_strangers_question_of_our_spend_takes_neither_our_place_nor_our_turn`, `a_question_gives_way_once_before_it_is_tried`; cl `outcome-queue` gate |
+| "Seated" read the latest QuorumBegin's quorum: a member left out of a rotation was not seated on a theft of the old vault before the rotation confirmed (both); one added in the rotation was seated on it (cl) | **open** | **fixed (both)**: a member of the QuorumBegin whose vault (or rung) the spend takes. Rust `seated_is_the_quorum_of_the_vault_spent_not_the_latest`; cl the same gate, over a real rotation |
+
+Still open, and to go in the release notes: strangers' spends still wait behind each other, so 64 junk ledgers, each
+spend needing 256 slow rebuilds, refuse an honest stranger's spend a place and hold its theft without a verdict for
+that long. Only our own vaults have priority.
+
+## A key is its x-coordinate: what still compares 33 bytes (2026-12-23; decision 61 open)
+
+The rule, DEP-02 "Keys are compared by x": two keys with the same x-coordinate are one party, and a copy of an update with a key's parity byte flipped is that update. The relay funnels of both programs now keep one copy of each update (`one-per-update` / `one_per_update`, branch `judge-undecodable`). The keys are named from the LedgerOpen the ledger id derives from. A stranger's own LedgerOpen under the id used to name flipped forms for every key, and an honest confiscation in deposits-rust lost its excuse (reviewer's test `a_stranger_naming_the_flipped_forms_changes_no_verdict`, fails on 0838239). Which copy is kept still matters, though.
+
+**The twin test.** `drivers/recorded-verdicts.sh COPIES=twin TWIN_SEED=n` puts the operator-flipped copy in the place of about half the recorded updates. On the 13 ONLY regtest ledgers, with seeds 1 and 2, both judges excuse 0 of the 5 they excuse without it. A census found the comparisons that make the difference. In the field the twin world is a relay that holds only the copy, the original lost there or never delivered. The verdict there was **wrong, not missing**: a definite "no confiscation" (deposits-rust: "not its confiscation rebuilt from public state (no DisputeEnter)"). The honest signers' excuse was refused, and a vault-spend proof against them stood. **Fixed (both), 2026-12-23, by restoring.** `one-per-update` / `one_per_update` now rewrite every header key, in memory, to its party's one form, then keep each update once by its encoding. The form (`key-forms` / `key_forms`) is the one the ledger's records first give that x in chain order, starting from the LedgerOpen the id derives from; otherwise it is the even form. A cosigner key is rewritten only where the cosignatures' order stays as it is. A copy becomes the update it copies byte for byte, so which copy a relay holds is of no account and nothing is picked. Twin: 5 of 5 in both programs, seeds 1 and 2. The vector loaders also judge each case with three twin substitutions (132 checks fail in cl without the restore).
+
+**The census.** Party keys are compared or keyed by all 33 bytes at 176 places in cl and 203 in deposits-rust (about 60 and 70 of them on a judge's path). `acceptance::same_party` is called nowhere yet. The worst, in both programs:
+- One armer's two forms are two armers, with two MAX_ARMS budgets and two lottery entrants (`armers-of`, `pick-round-arms`, `manifest-arms`; `collect_armers_in`, `pick_round_arms`, `manifest_arms`).
+- One disputant's fork splits in two (`dispute-view` by-operator, `fork-key` with the parity byte, `dispute-scope`, `entries-under`; `dispute_view`, `dispute_scope_of`, `entries_of`).
+- A rotation answer's cosignatures are deduplicated by 33 bytes (`tier-cosignatures` / `tier_cosignatures`).
+- An operator listed under the other form stays a recovery voter (`%recovery-voters`, `lottery_recovery_voters`, `voters_n`).
+- A true proof naming the accused in the other form is refused: `accused-operates-p` and the entry ground compare hex exactly, as does fraud.rs `accused != hex(serialize)`.
+- About half the sites are "seat-form": an operation names a member's key (QuorumBegin, QuorumAdd, new_custodian) in the parity its owner does not use. No collapse of copies reaches those sites, and the 17 cl and about 45 Rust places where a node recognises itself as seated are among them.
+
+**Open:** convert the judge-path sites to `same-party-p` / `same_party` until the twin test is clean. Then the kept copy can be any one (least encoding) and the naming can go. After that come the seat-form sites, and a cl world with odd-y keys (every cl test so far has had only 02 keys).
+
+**Decision 61 (the user's): normalise keys to their even form when decoding?** These facts were read, not tried:
+- A header key is in no hash as bytes. But both programs sort cosignatures by the full 33-byte key before hashing (cl `sorted-cosignatures`; Rust updates.rs:170-178). A cosigner key normalised from 03 to 02 reorders them, changes `content_hash` and the operator digest, and breaks the next update's link. On the recorded data this would hit 286 regtest updates (19 ledgers) and 5,053,647 of 8,956,053 signet updates (76 of 85 ledgers). So DEP-02's "a parity copy has the same hashes" holds only where the flip does not reorder the cosignatures: always for the operator key, not for a cosigner's.
+- Operation fields are inside `content_hash`, so they can only be normalised in memory, keeping the raw bytes. Each field derives something:
+  - the ledger id is SHA256 over the 33-byte operator (genuine 03 openers: regtest 2fea4c6b8c2082dc, signet 5408419cc25fcf40 and 5effb9e8465b4e02);
+  - `proof_hash` covers the accused as hex;
+  - `deposit_id` covers descriptor text.
+  In-memory normalisation is therefore "compare normalised, keep the bytes", which is `same_party` again by another route.
+- The full point matters for:
+  - ECDSA deposit witnesses under descriptor keys (`dep17`; dep16 authorizer.rs:155-205);
+  - P2WPKH change to hash160(operator33) (lottery.lisp:440; tapscript_reserves.rs:1038; the splice-in to P2WPKH(operator));
+  - DEP-13 PTLC points and the DEP-15 key image;
+  - cl's own taproot key-path negation (node.lisp:12745).
+  There is no MuSig2. Tapscript is x-only throughout.
+- Recorded 03 keys:
+  - regtest: in the header of 12,545 updates on 25 ledgers, and in operation fields of 31,495 updates on 539 ledgers (mostly quorum_member);
+  - signet: in all 85 ledgers (7,162,815 updates with a header 03).
+  None has its 02 twin in the same ledger, so these are genuine keys, not copies.
+- **The v10 alternative:** keys as 32-byte x-only on the wire. That touches:
+  - the header (tags 0 and 22) and about 9 operation fields;
+  - about 15 off-ledger message fields;
+  - the ledger id derivation (every existing id becomes underivable);
+  - the `o` tag;
+  - DEP-02, 03, 04, 05, 06, 13, 16, 17, 18, 19 and 20;
+  - every vector with a TLV update (45 cl, 25 Rust, 38 spec).
+  It keeps 33 bytes where the full point is used: P2WPKH (or P2TR instead), DEP-16/17 descriptors and ECDSA, and DEP-13 points.
+- **Recommendation:** no normalisation at decode in v9, because it breaks hashes on most of signet. Instead, `same_party` at the comparison sites, measured by the twin test, and 32-byte x-only keys on the wire for v10.
 
 ## A verdict on a long ledger costs the whole ledger, every time (2026-12-23)
 

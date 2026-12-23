@@ -60,6 +60,18 @@
 (defun recorded-events (path)
   (loop for line in (uiop:read-file-lines path) when (plusp (length line)) collect (cl-nostr.event:json->event (w:parse-json line))))
 
+(defun shuffled (events)
+  "EVENTS in another order with SHUFFLE=<seed> (a judge gives the same verdicts in any order: DEP-02; review
+   2026-12-22), else as they are.  The xorshift Fisher-Yates of deposits-rust's recorded_spends.rs."
+  (let ((seed (uiop:getenv "SHUFFLE")))
+    (if (null seed)
+        events
+        (let ((v (coerce events 'vector)) (x (logior (ldb (byte 64 0) (* (parse-integer seed) #x9E3779B97F4A7C15)) 1)))
+          (loop for i from (1- (length v)) downto 1
+                do (setf x (logxor x (ldb (byte 64 0) (ash x 13))) x (logxor x (ash x -7)) x (logxor x (ldb (byte 64 0) (ash x 17))))
+                   (rotatef (aref v i) (aref v (mod x (1+ i)))))
+          (coerce v 'list)))))
+
 (defun full-id (short events)
   (loop for e in events
         do (when (= (cl-nostr.event:event-kind e) 9100)
@@ -122,7 +134,7 @@
   (loop for line in (uiop:read-file-lines (merge-pathnames "needs.txt" relay)) for i from 0
         do (let ((ids (uiop:split-string line :separator " ")))
              (when (and (if only (some (lambda (o) (uiop:string-prefix-p o (first ids))) only) t) (= (mod i (second part)) (first part)))
-               (let* ((events (loop for id in ids append (recorded-events (merge-pathnames (format nil "~a.jsonl" id) relay))))
+               (let* ((events (shuffled (loop for id in ids append (recorded-events (merge-pathnames (format nil "~a.jsonl" id) relay)))))
                       (id (full-id (first ids) events)) (node (recorded-node tip events))
                       (vaults (and id (loop for u in (nd::ledger-updates-from-relays node id)
                                             when (eq (ignore-errors (op:update-type u)) :quorum-begin) append (nd::quorum-begin-vaults u))))
