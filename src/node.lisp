@@ -3179,7 +3179,8 @@
                      (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
-      (sort out #'< :key #'up:update-seq))))
+      ;; a parity copy is the update it copies (ONE-PER-UPDATE): no reader picks the copy
+      (sort (one-per-update out) #'< :key #'up:update-seq))))
 
 (defun chains-on-p (rec u)
   "U continues REC's chain: the LedgerOpen that derives its id, or an update
@@ -11335,7 +11336,10 @@
   "UPDATES without those whose signatures do not verify.  A judge reads nothing else, whoever
    handed it the set (a relay read, a peer's challenge answers, a caller yet to be written): an
    update naming an honest key as its signer under a junk signature convicted that key's owner."
-  (if (every #'authentic-memo-p updates) updates (remove-if-not #'authentic-memo-p updates)))
+  ;; and without those whose operation does not decode (review 2026-12-23): anyone signs one, under any key of
+  ;; its own, and it is no entry, arm, QuorumBegin or anything else.  One of a member's, at the sequence of its
+  ;; own arm, beside another member's entry, left that member's arm out of the rebuild.
+  (one-per-update (remove-if-not (lambda (u) (and (authentic-memo-p u) (ignore-errors (op:update-op u)) t)) updates)))
 
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every
@@ -13688,10 +13692,12 @@
               ok))))))
 
 (defun distinct-updates (updates)
-  "UPDATES without repeats (by chain hash), first occurrence kept."
+  "UPDATES without repeats, first occurrence kept; of parity copies of one update, the one ONE-PER-UPDATE keeps.  By
+   chain hash alone the first was kept, and a copy on the relay stood in for our replica's update (review
+   2026-12-22)."
   (let ((seen (make-hash-table :test #'equalp)))
-    (remove-if-not (lambda (u) (let ((k (up:chain-hash u))) (unless (gethash k seen) (setf (gethash k seen) t))))
-                   updates)))
+    (one-per-update (remove-if-not (lambda (u) (let ((k (up:encode-update u))) (unless (gethash k seen) (setf (gethash k seen) t))))
+                                   updates))))
 
 (defparameter *answers-per-member* 64
   "How many challenge answers we read, and keep, of each key seated on or operating a ledger: a
