@@ -587,11 +587,14 @@
                   (t (rs:tier-threshold tier))))))
 
 (defun tier-cosignatures (update keys)
-  "How many distinct, valid cosignatures on UPDATE are by KEYS (x-only)."
-  (let ((checks (up:cosignature-checker update)))
-    (count-if checks (remove-duplicates (remove-if-not (lambda (c) (member (up:x-only (up:cosig-pubkey c)) keys :test #'equalp))
-                                                       (up:update-cosignatures update))
-                                        :key #'up:cosig-pubkey :test #'equalp))))
+  "How many distinct, valid cosignatures on UPDATE are by KEYS (x-only): one per party, by x.  The same signature
+   under both parity forms verifies twice and counted twice towards a tier (review 2026-12-23, a QuorumBegin
+   seating one party in both forms)."
+  (let ((checks (up:cosignature-checker update)) (seen (make-hash-table :test #'equalp)))
+    (count-if (lambda (c) (let ((x (up:x-only (up:cosig-pubkey c))))
+                            (and (member x keys :test #'equalp) (not (gethash x seen)) (funcall checks c)
+                                 (setf (gethash x seen) t))))
+              (up:update-cosignatures update))))
 
 (defun challenge-op (update)
   "UPDATE's QuorumChallenge operation, when it is one and its operator's signature verifies."

@@ -330,6 +330,10 @@
     (:quorum-begin (remove nil (append (op:field o :quorum-members) (list (op:field o :migration-receiver)))))
     (:dispute-acquire (list (op:field o :new-custodian)))))
 
+(defun %opener (open)
+  "The operator_id OPEN, a LedgerOpen, names in its operation (inside the hash), else its header's."
+  (or (ignore-errors (op:field (op:update-op open) :operator-id)) (up:update-operator-id open)))
+
 (defun key-forms (updates &optional seed)
   "x-only key -> the 33-byte form the ledger's own records give that party (DEP-02 \"Keys are compared by x\").  The
    parties known are the operator of the LedgerOpen the ledger's id derives from (FR:UPDATE-OPENS-LEDGER-P) and,
@@ -338,10 +342,18 @@
    nothing: it signs for no known key.  SEED, the keys the reader's own state seats, are known first and keep their
    forms: a read that need not hold the LedgerOpen (a window, a catch-up from a mark) restores as a whole one does."
   (let ((known (make-hash-table :test #'equalp)) (forms (make-hash-table :test #'equalp))
-        (open (ledger-open-in updates)))
+        ;; the LedgerOpen whose fields derive the id, by its signer as a party: a copy with the header's parity
+        ;; byte flipped is that LedgerOpen (a relay holding only the copy of a 03 opener's lost the origin)
+        (open (or (ledger-open-in updates)
+                  (find-if (lambda (u) (and (zerop (up:update-seq u)) (eq (%op-type u) :ledger-open)
+                                            (let ((c (restored-update u (let ((h (make-hash-table :test #'equalp)) (k (%opener u)))
+                                                                          (setf (gethash (up:x-only k) h) k) h))))
+                                              (fr:update-opens-ledger-p c (up:update-ledger-id c)))))
+                           updates))))
     (dolist (k seed) (setf (gethash (up:x-only k) known) t) (unless (gethash (up:x-only k) forms) (setf (gethash (up:x-only k) forms) k)))
     (when (or open seed)
-      (when open (setf (gethash (up:x-only (up:update-operator-id open)) known) t))
+      ;; the opener's form is the one its LedgerOpen names inside the hash, not the header's
+      (when open (setf (gethash (up:x-only (%opener open)) known) t))
       ;; the seating updates only, by signer, walked from the known outwards
       (let ((by-signer (make-hash-table :test #'equalp)) (todo (loop for k being the hash-keys of known collect k)))
         (dolist (u updates)
@@ -354,8 +366,8 @@
                      (unless (gethash (up:x-only k) known)
                        (setf (gethash (up:x-only k) known) t)
                        (push (up:x-only k) todo))))))
-      (when (and open (not (gethash (up:x-only (up:update-operator-id open)) forms)))
-        (setf (gethash (up:x-only (up:update-operator-id open)) forms) (up:update-operator-id open)))
+      (when (and open (not (gethash (up:x-only (%opener open)) forms)))
+        (setf (gethash (up:x-only (%opener open)) forms) (%opener open)))
       ;; only updates that seat someone matter, and each is encoded once (chain order: sequence, then encoding)
       (dolist (e (sort (loop for u in updates
                              for ks = (and (member (%op-type u) '(:ledger-open :quorum-join :quorum-add-member :quorum-remove-member :quorum-begin :dispute-acquire))
