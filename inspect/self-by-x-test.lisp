@@ -12,13 +12,20 @@
   (let ((f (find-symbol name '#:cl-deposits.node))) (and f (fboundp f) (ignore-errors (apply f args)))))
 (defun sx-h8 (k) (subseq (u:bytes->hex k) 0 10))
 
-(defun flipped-seat-world (name &key (honest 4))
+(defun sx-index (w parity &optional (from 1))
+  "The first key index from FROM whose node key in W starts with PARITY (2 or 3); FROM when PARITY is NIL."
+  (if parity
+      (loop for i from from when (= parity (aref (up:compressed-pubkey (tk (w:even-y-privkey (tk (gen-priv w i))))) 0)) return i)
+      from))
+
+(defun flipped-seat-world (name &key (honest 4) parity dirs)
   "Node 0's ledger with HONEST members seated as they name themselves and one more, M1, seated only in the
    other parity of its key (a QuorumAddMember the operator wrote itself).  M1 keeps a data dir.
    (values world operator m1 others record)."
   (let* ((w (make-world :name name :bus (bus:make-mock-bus)))
-         (a (w-node w (gen-priv w 0))) (m1 (w-node w (gen-priv w 1) :dir t))
-         (others (loop for i from 2 below (+ 2 honest) collect (w-node w (gen-priv w i)))))
+         (i1 (sx-index w parity))
+         (a (w-node w (gen-priv w 0) :dir dirs)) (m1 (w-node w (gen-priv w i1) :dir t))
+         (others (loop for i from (1+ i1) below (+ 1 i1 honest) collect (w-node w (gen-priv w i) :dir dirs))))
     (setf (w-nodes w) (list* a m1 others) *height* 1000)
     (dolist (m (cons m1 others))
       (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
@@ -32,18 +39,23 @@
                                       :member-signature (sx-zero64)))
       (let* ((r (nd:prepare-quorum a la :expiry-blocks 100)) (txid (w-fund w (hx "aa") (floor (+ *res* *col*) 1000) (rs:reserves-spk r))))
         (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats *res* :collateral-msats *col*))
-      (values w a m1 others la))))
+      (values w a m1 others la i1))))
 
 (defun sx-seat (rec x) (find x (lg:ledger-quorum-members (nd:record-ledger rec)) :key (lambda (m) (up:x-only (lg:member-pubkey m))) :test #'equalp))
 
-(with-gate ("self by x: a member seated in the other parity of its key")
-  (multiple-value-bind (w a m1 others la) (flipped-seat-world (format nil "self-by-x-~a" (scratch-id)))
+(defun sx-seated-gate (parity)
+ (with-gate ((format nil "self by x: a member whose key is 0~a, seated as 0~a" (or parity 2) (if (eql parity 3) 2 3)))
+  (multiple-value-bind (w a m1 others la i1) (flipped-seat-world (format nil "self-by-x-~a" (scratch-id)) :parity parity)
     (let* ((id (w-id w)) (own (nd:node-pubkey m1)) (seat (sx-flip own)) (x (up:x-only own)))
       (format t "~&  m1 is ~a, seated as ~a~%" (sx-h8 own) (sx-h8 seat))
       (check "the ledger seats m1's x once, in the other form"
              (and (sx-seat la x) (equalp (lg:member-pubkey (sx-seat la x)) seat)
                   (not (member own (lg:ledger-quorum-members (nd:record-ledger la)) :key #'lg:member-pubkey :test #'equalp))))
-      ;; (a) it knows its seat
+      ;; (a) it knows its seat.  It was never asked for its consent, so it holds no replica yet; the cosign
+      ;; requests before the QuorumBegin made it note the ledger as not its own for six hours (whatever the
+      ;; parity).  That note gone, the next request makes it look (REFOLLOW-IF-MEMBER).
+      (remhash id (nd::node-not-ours m1))
+      (nd::refollow-if-member m1 id)
       (let ((r (nd:find-record m1 id)))
         (check "(a) m1 holds the ledger it is seated on" (and r (plusp (up:update-seq (first (nd:record-history r))))))
         (check "(a) m1 knows that it is seated" (and r (sx-call "SEATED-P" m1 (nd:record-ledger r))))
@@ -54,6 +66,7 @@
           (error (e) (format t "~&  the credit: ~a~%" e)))
         (let* ((tip (first (nd:record-history la))) (cs (up:update-cosignatures tip))
                (mine (find x cs :key (lambda (c) (up:x-only (up:cosig-pubkey c))) :test #'equalp)))
+          (format t "~&  m1's log: ~{~%    ~a~}~%" (reverse (subseq (nd::node-log m1) 0 (min 12 (length (nd::node-log m1))))))
           (format t "~&  the credit (~a) cosigned by ~a~%" (ignore-errors (op:update-type tip)) (mapcar (lambda (c) (sx-h8 (up:cosig-pubkey c))) cs))
           (check "(b) m1 cosigned the credit" (and (eq (ignore-errors (op:update-type tip)) :onchain-credit) mine t))
           (check "(b) under the key the ledger names for it" (and mine (equalp (up:cosig-pubkey mine) seat)))
@@ -80,7 +93,7 @@
                  (and theirs ours (equalp (first theirs) (first ours)) (equalp (first ours) seat)))
           (check "(e) m1's answer to who it is on this ledger is the seat" (equalp (sx-call "SELF-KEY" m1 id) seat)))
         ;; (d) after a restart and a re-read it still knows its fork, its entry and its arm
-        (let* ((m1b (w-restart w m1 (gen-priv w 1))) (f (sx-call "OWN-FORK" m1b id)))
+        (let* ((m1b (w-restart w m1 (gen-priv w i1))) (f (sx-call "OWN-FORK" m1b id)))
           (check "(d) after a restart m1 finds its fork" (and f t))
           (check "(d) with its entry and its arm" (and f (nd::fork-op f :dispute-enter) (nd::fork-op f :dispute-armed) t))
           (ignore-errors (nd:drive-disputes m1b))
@@ -88,10 +101,15 @@
                  (= 1 (count x (ignore-errors (nd::%all-arms m1b id)) :key (lambda (e) (up:x-only (first e))) :test #'equalp)))
           (check "(d) nor entered a second fork" (= 1 (count x (nd::forks-of m1b id) :key (lambda (r) (up:x-only (nd::record-fork-operator r))) :test #'equalp)))
           ;; a replica rebuilt from the relay alone (the readers restore each key to the ledger's form)
-          (let* ((fresh (w-node w (gen-priv w 1))))
+          (let* ((fresh (w-node w (gen-priv w i1))))
             (ignore-errors (nd::follow-ledger fresh id))
             (let ((r (ignore-errors (nd:find-record fresh id))))
               (check "(d) a fresh process of m1's key, reading the relay, knows that it is seated" (and r (sx-call "SEATED-P" fresh (nd:record-ledger r))))
-              (ignore-errors (nd:drive-disputes fresh))
-              (check "(d) and finds its fork there" (and (sx-call "OWN-FORK" fresh id) t)))))))))
+              (handler-case (nd::fork-from-relays fresh r (nd:node-pubkey fresh)) (error (e) (format t "~&  the fork from the relay: ~a~%" e)))
+              (let ((f (sx-call "OWN-FORK" fresh id)))
+                (check "(d) and finds its fork there, as its own" (and f (nd:record-owned-p f)))
+                (check "(d) with its entry and its arm" (and f (nd::fork-op f :dispute-enter) (nd::fork-op f :dispute-armed) t)))))))))))
+
+;; every cl node's key is 02 unless CLD_TEST_ODD_Y=1; then both a 03 node seated as 02 and a 02 node seated as 03
+(if w::*odd-y-keys* (progn (sx-seated-gate 3) (sx-seated-gate 2)) (sx-seated-gate nil))
 (report)
