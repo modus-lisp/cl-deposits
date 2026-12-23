@@ -135,7 +135,7 @@
   (let* ((v (w:parse-json (uiop:read-file-string (vector-path "dereliction.json"))))
          (case (find "rebutted: the accused disputed within its window" (coerce (gethash "cases" v) 'list) :key (lambda (c) (gethash "name" c)) :test #'string=))
          (proof (fr:json->proof (gethash "proof" case)))
-         (dec (lambda (h) (up:decode-update (u:hex->bytes h)))) (relay (make-relay (scratch-id) 1)) (dead (free-port)) (buses '()))
+         (dec (lambda (h) (up:decode-update (u:hex->bytes h)))) (relay (make-relay (scratch-id) 1)) (held nil) (dead (multiple-value-bind (port s) (dead-port) (setf held s) port)) (buses '()))
     (unwind-protect
          (flet ((bus (&rest urls) (first (push (cl-deposits.nostr-bus:make-nostr-bus urls :timeout 2) buses))))
            (relay-faults relay (format nil "[~{{\"drop\":true,\"once\":true,\"op\":\"~a\",\"names\":\"~a\"}~^,~}]" (list 54 (getf proof :accused) 57 (getf proof :accused))))
@@ -156,7 +156,15 @@
                             do (setf height tip) collect (multiple-value-list (nd::dereliction-verdict judge proof rec hob)))
                  (nd:stop-node judge)))))
       (dolist (b buses) (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus b)))
+      (ignore-errors (sb-bsd-sockets:socket-close held))
       (ignore-errors (relay-down relay)) (uiop:delete-directory-tree (pathname (dir relay)) :validate t))))
+
+(with-gate ("a dead port is refused, and nobody else can take it while it is held")
+  (multiple-value-bind (port s) (dead-port)
+    (unwind-protect
+         (progn (check "refused" (not (listening-p port)))
+                (check "nobody else can listen on it" (handler-case (progn (usocket:socket-close (usocket:socket-listen "127.0.0.1" port)) nil) (error () t))))
+      (sb-bsd-sockets:socket-close s))))
 
 (with-gate ("an entry the relay refused once convicts nobody")
   (let ((once (first (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e))))))
