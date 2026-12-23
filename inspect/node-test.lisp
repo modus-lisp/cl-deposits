@@ -443,6 +443,7 @@
                    (every (lambda (m) (not (nd::authorised-spend-p m (nd:find-record m id) theft :spend-height *height*)))
                           (list b c d)))))
         ;; --- Confiscation, built by b, signed by the recovery quorum over the relay.
+        (past-arm-window b id)
         (multiple-value-bind (ctx lottery)
             (handler-case (nd::confiscate b id)
               (error (e) (format t "      confiscate failed: ~a~%      c log: ~{~a~^ | ~}~%      d log: ~{~a~^ | ~}~%" e (reverse (nd:node-log c)) (reverse (nd:node-log d))) (error e)))
@@ -1438,6 +1439,7 @@
         (check "respectful proof type" (fr:respectful-p (fr:make-quorum-expired-proof (nd:node-pubkey a) (u:hex->bytes id) (make-array 32) expiry)))
         ;; Run the lottery through (respectful: obligations to the lottery, change back to the operator).
         (dolist (m (list b c d)) (nd:arm-dispute m (nd:find-fork m id (nd:node-pubkey m)) :replacement (list (u:sha256 (nd:node-pubkey m)) 0 10000000)))
+        (past-arm-window b id)
         (multiple-value-bind (ctx lottery) (nd:confiscate b id :respectful t)
           (declare (ignore lottery))
           (check-equal "respectful confiscation: lottery output + operator change + anchor" (length (btx:tx-outputs ctx)) 3)
@@ -1505,7 +1507,9 @@
         ;; A too-small declaration is refused by the cosigners' rebuild.
         (let ((short (nd:make-node :priv (tk 88888888888888888888) :bus bus :height-fn hf :chain-fn cf)))
           (declare (ignore short)))
-        (multiple-value-bind (ctx lottery) (nd::confiscate b id)
+        ;; This gate reads the pledges at one height throughout; its members' arm window is none, so its
+        ;; voters sign here (DEP-03 §Signing: after the window closes; gate sign-window).
+        (multiple-value-bind (ctx lottery) (let ((nd::*default-dispute-arm-blocks* 0)) (nd::confiscate b id))
           (declare (ignore lottery))
           (check "confiscation signed with collateral checks passing" (and ctx t))
           (dolist (m (list b c d)) (nd:publish-reveal m id))
@@ -2080,6 +2084,7 @@
         ;; Only b and c dispute and arm; d stays out.  A majority of four voters is
         ;; out of reach, the Tier-1 minority (one) is not.
         (dolist (m (list b c)) (nd:dispute-expired-quorums m :grace 3) (nd:arm-dispute m (nd:find-fork m id (nd:node-pubkey m)) :replacement (list (u:sha256 (nd:node-pubkey m)) 0 10000000)))
+        (past-arm-window b id)
         (multiple-value-bind (ctx lottery) (nd:confiscate b id :respectful t)
           (declare (ignore lottery))
           (check-equal "nLockTime is Tier 1's CLTV" (btx:tx-locktime ctx) (+ expiry 720))

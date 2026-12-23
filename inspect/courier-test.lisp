@@ -7,7 +7,7 @@
 
 (defvar *courier-height* 100)
 
-(defstruct cw bus a e la le ida ide w1 w2 d1 d2 ka ke kn dir k)
+(defstruct cw bus a e la le ida ide w1 w2 w3 d1 d2 d3 ka ke kn dir k)
 
 (defun courier-up (w)
   "The courier's process, started (again) on its data dir: node, wallets, replicas, routes."
@@ -42,9 +42,11 @@
                                      :amount-msats 1560000000 :collateral-msats 2340000000))
     (let* ((ida (nd:record-id-hex la)) (ide (nd:record-id-hex le))
            (w1 (nd:make-wallet :priv (tk 55555555555555555577) :bus bus)) (w2 (nd:make-wallet :priv (tk 66666666666666666677) :bus bus))
-           (d1 (nd:wallet-open-deposit w1 ida)) (d2 (nd:wallet-open-deposit w2 ide)))
+           (d1 (nd:wallet-open-deposit w1 ida)) (d2 (nd:wallet-open-deposit w2 ide))
+           (w3 (nd:make-wallet :priv (tk 88888888888888888877) :bus bus)) (d3 (nd:wallet-open-deposit w3 ida)))   ; a stranger
       (nd:credit-onchain a la d1 50000000 :txid (u:sha256 (hx "c2")))
-      (courier-up (make-cw :bus bus :a a :e e :la la :le le :ida ida :ide ide :w1 w1 :w2 w2 :d1 d1 :d2 d2
+      (nd:credit-onchain a la d3 50000000 :txid (u:sha256 (hx "c3")))
+      (courier-up (make-cw :bus bus :a a :e e :la la :le le :ida ida :ide ide :w1 w1 :w2 w2 :w3 w3 :d1 d1 :d2 d2 :d3 d3
                            :dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-courier-test-~a" (scratch-id))))))))
 
 (defmacro with-courier-world ((w) &body body)
@@ -59,20 +61,14 @@
                  when (and (eq (op:operation-type o) :transfer-lock) (equalp (op:field o :source-deposit-id) (cw-ke w)))
                    collect (list (op:field o :transfer-id) (op:field o :amount) (op:field o :timeout-height)))))
 
-(defun courier-asked (w hash &key (to (cw-d2 w)) (amount 1000000))
-  (nd:wallet-request (cw-w1 w) (make-string 64 :initial-element #\0) "request_route"
+(defun courier-asked (w hash &key (to (cw-d2 w)) (amount 1000000) (by (cw-w1 w)))
+  (nd:wallet-request by (make-string 64 :initial-element #\0) "request_route"
                      (w:json-object "source_ledger" (cw-ida w) "dest_ledger" (cw-ide w) "dest_deposit_id" (u:bytes->hex to)
                                     "amount_msats" amount "hash" (u:bytes->hex hash))
                      :extra-tags (list (list "p" (subseq (nd:node-pubkey-hex (cw-kn w)) 2)))))
 
-(defun leg1 (w hash &key (amount 1000000) (blocks 144))
-  (nd:wallet-lock-to (cw-w1 w) (cw-ida w) (cw-d1 w) (cw-ka w) amount hash :height *courier-height* :timeout-blocks blocks))
-
-(defun past-the-wallet (w hash amount blocks)
-  "LEG1 without the wallet's own rule, which locks nothing twice behind a hash."
-  (nd::wallet-send-lock (cw-w1 w) (cw-ida w)
-                        (nd::sign-lock (cw-w1 w) (cw-ida w) (cw-d1 w) (cw-ka w) amount hash :timeout-height (+ *courier-height* blocks)
-                                                                                            :nonce amount :expiry (+ *courier-height* 100))))
+(defun leg1 (w hash &key (amount 1000000) (blocks 144) stranger)
+  (nd:wallet-lock-to (if stranger (cw-w3 w) (cw-w1 w)) (cw-ida w) (if stranger (cw-d3 w) (cw-d1 w)) (cw-ka w) amount hash :height *courier-height* :timeout-blocks blocks))
 
 (defun route-state (w hash) (getf (gethash hash (cr:courier-routes (cw-k w))) :state))
 (defun courier-has (w) (nd:wallet-balance (nd:make-wallet :priv (tk 1) :bus (cw-bus w)) (cw-ida w) (cw-ka w)))
@@ -107,7 +103,7 @@
         (cr:courier-tick (cw-k w))
         (check "sent again after a restart, it is the same lock" (equalp (mapcar #'first (leg2s w)) (list signed))))
       (cr:courier-tick (cw-k w))
-      (leg1 w hash)                        ; a second leg 1 behind the hash
+      (leg1 w hash :stranger t)            ; a second leg 1 behind the hash
       (check-equal "one leg 2" (length (leg2s w)) 1)
       (setf (nd:node-ignore-actions (cw-a w)) '("transfer_complete"))
       (nd:wallet-complete-transfer (cw-w2 w) (cw-ide w) (first (first (leg2s w))) s)
@@ -117,6 +113,26 @@
       (setf (nd:node-ignore-actions (cw-a w)) '())
       (cr:courier-tick (cw-k w))
       (check-equal "and lands" (list (courier-has w) (route-state w hash)) '(1000000 :done)))))
+
+;;; The hash of a route is public once it is asked for.
+(with-gate ("courier: a stranger's route for the same hash takes nobody's place")
+  (with-courier-world (w)
+    (let* ((s (u:sha256 (hx "7a"))) (hash (u:sha256 s)) (other (u:sha256 (u:sha256 (hx "7b")))))
+      (flet ((hers (h) (courier-asked w h :to (make-array 16 :element-type '(unsigned-byte 8) :initial-element #x66) :by (cw-w3 w))))
+        (check "the sender asks" (courier-asked w hash))
+        (check "a stranger behind it is refused" (not (hers hash)))
+        (leg1 w hash)
+        (check-equal "leg 2 goes where the sender said"
+                     (loop for p being the hash-values of (lg:ledger-pending-transfers (nd:record-ledger (cw-le w))) collect (u:bytes->hex (getf p :destination)))
+                     (list (u:bytes->hex (cw-d2 w))))
+        (nd:wallet-complete-transfer (cw-w2 w) (cw-ide w) (first (first (leg2s w))) s)
+        (cr:courier-tick (cw-k w))
+        (check-equal "and the courier is paid" (courier-has w) 1000000)
+        (check "a hash that has been used is refused before anything is locked" (not (hers hash)))
+        (check "a stranger asks first" (hers other))
+        (check "the sender is refused" (not (courier-asked w other)))
+        (check-equal "with nothing locked" (nth-value 1 (nd:wallet-balance (cw-w1 w) (cw-ida w) (cw-d1 w))) 0)
+        (check "and asks with a new secret" (courier-asked w (u:sha256 (u:sha256 (hx "7c")))))))))
 
 (with-gate ("courier: a claim does not wait for the disk")
   (with-courier-world (w)
@@ -140,10 +156,9 @@
       (courier-asked w (h 1)) (leg1 w (h 1) :amount 999999)
       (courier-asked w (h 2)) (leg1 w (h 2) :blocks (+ 36 11))
       (leg1 w (h 3))                       ; no one asked for this route
-      (courier-asked w (h 4) :amount 1000000)
-      (past-the-wallet w (h 4) 1 144)
+      (courier-asked w (h 4) :amount 1000000) (leg1 w (h 4) :amount 1 :blocks 144 :stranger t)
       (check-equal "too little, too short, unasked: no leg 2" (leg2s w) '())
-      (past-the-wallet w (h 4) 1000000 (+ 36 12))
+      (leg1 w (h 4) :blocks (+ 36 12))
       (check-equal "a stranger's 1 msat behind the same hash does not stand in its way" (length (leg2s w)) 1)
       ;; Its leg 1 in time, but seen when the route is long over: the receiver has gone.
       (courier-asked w (h 5))

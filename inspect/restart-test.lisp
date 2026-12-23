@@ -188,6 +188,7 @@
                                (not (equalp seed (nd::fork-lottery-seed priv id lvs point 2)))))))
                   (check-equal "armers visible after the restart" (mapcar (lambda (m) (length (nd:armers-of m id))) (list b c d)) '(3 3 3))
                   ;; --- Confiscation, then restart before revealing.
+                  (past-arm-window b id)
                   (multiple-value-bind (ctx lottery)
                       (handler-case (nd:confiscate b id)
                         (error (e) (format t "      confiscate failed: ~a~%" e) (dolist (m (list b c d)) (format t "      log: ~{~a~^ | ~}~%" (reverse (nd:node-log m)))) (error e)))
