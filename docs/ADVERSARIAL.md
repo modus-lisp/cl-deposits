@@ -1313,3 +1313,27 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## The line of spends whose outcomes are tried (2026-12-22)
+
+When a spend of a vault turns on grounds a judge cannot judge yet, the judge tries what they can come to (up to 256
+rebuilds) on a thread of its own, one spend at a time, and has no verdict until then. Both programs kept one line
+for the whole process: at most 64 waiting, and a 65th of anybody's was refused a place and got "no verdict" until a
+place freed. What a spend is judged by (the entries, their grounds, the arm manifests, the tip until six deep) was the
+key, so one spend took a new place for every entry published on its ledger and every block: measured (Rust, the old
+code, `named_dispute_tests` world), one spend held 10 places after 10 rounds of two entries and a block, 30 after 30,
+one a round, without end. The open questions beside it (64, the one longest not asked making way) let others push a
+judge's question about our own vault out, so that it was asked anew on what came since.
+
+| Who | What they could do | Now |
+|---|---|---|
+| A party to any ledger we judge (its operator, a member, an entrant), with entries we cannot judge | fill the 64 with one or two spends, a new place per entry and per block | **one place for one spend (both)**: a newer question of a spend takes the older one's place where it waits |
+| Someone running throwaway ledgers of their own | fill the 64 with their spends; a theft of a vault we are seated on then has no verdict for as long as they keep asking | **at most 4 of one ledger, 64 of strangers' in all; a spend of a vault we are seated on goes before every stranger's and is never refused a place (both)**; its open question is never the one that makes way |
+| A stranger who seats us on a vault of theirs, to jump the line | (new with the priority) | **refused (both)**: seated is read off our own replica only (its quorum names us and the spend takes its vault's outpoint), never a relay's copy |
+
+Tests: Rust `outcome_queue_tests.rs` (three, each fails with its part of the change taken out) and
+`a_member_is_seated_on_the_vault_spent_and_a_reader_is_not`; cl `outcome-queue` gate (the same three, each fails so
+too).
+
+Still open: strangers' spends still wait behind each other, so 64 of them each needing 256 slow rebuilds hold one
+stranger's real theft for that long. Only our own vaults have priority.
