@@ -6221,7 +6221,12 @@
                                                     (fail "~a is not a participant" (subseq h 0 8)))))
                                   (coerce (w:jget params "subset") 'list)))
                    (asked (sort (copy-list asked) #'<)))
-              (unless (equal asked idx) (fail "subset ~a is not the reveals we hold ~a" asked idx))
+              (unless (equal asked idx)
+                ;; a reveal we hold and the subset omits: whoever asked lacks it.  Passed on now, so that it
+                ;; holds it and claims the leaf that is right
+                (hand-reveals-over node id (loop for i in idx unless (member i asked)
+                                                 collect (lot:participant-pubkey (nth i (lot:lottery-participants lottery)))))
+                (fail "subset ~a is not the reveals we hold ~a" asked idx))
               (when (= (length idx) (length (lot:lottery-participants lottery))) (fail "everyone revealed: the full-set leaf needs no attestation"))
               (let ((winner (nth (lot:subset-winner idx pre) (lot:lottery-participants lottery))))
                 (let* ((proposed (btx:parse-tx (bw:make-reader (hex->bytes (w:jget params "unsigned_tx")))))
@@ -11800,6 +11805,48 @@
                         collect (let ((end (position #\" text :start (1+ start)))) (setf pos (1+ end)) (subseq text (1+ start) end)))))
     (loop for (m pre) on strings by #'cddr do (note-reveal node id-hex (hex->bytes m) (hex->bytes pre)))))
 
+;;; A reveal one node holds and another lacks (run 2026-12-23, condition 115: three honest armers, one reveal
+;;; that reached one fellow and no relay; the member the draw over all three picked lacked it, could not claim
+;;; the full-set leaf, and its subset claim was refused by both others, who held it: round 1 was lost to a
+;;; re-arm).  Whoever holds a reveal passes it on: to a relay that lacks it (FILL-REVEALS, relay-gaps.lisp), and
+;;; at once when it refuses a subset attestation that omits it.  A copy is the armer's own content, word for
+;;; word, under the copier's key and labelled as re-sent; it proves itself, the armer's signature over
+;;; (ledger, preimage) and the commitment the preimage opens, whoever carried it (HANDLE-REVEAL never looked
+;;; at the event's author).
+
+(defvar *reveal-contents* (make-hash-table :test #'equal :synchronized t)
+  "(node key, ledger, member, preimage) -> the content of the reveal as its armer signed it, to pass on.")
+(defparameter *reveal-handover* t "NIL: a held reveal is passed on to nobody, as until 2026-12-23 (to compare).")
+
+(defun reveal-content-key (node id-hex member33 preimage)
+  (list (node-pubkey-hex node) id-hex (bytes->hex (up:x-only member33)) (bytes->hex preimage)))
+
+(defun reveal-copy (node id-hex member33 preimage)
+  "MEMBER33's reveal of PREIMAGE as an event of ours to pass on: its own again when it is ours, else its armer's
+   content under our key, labelled re-sent.  NIL when we hold the preimage without the armer's signed content
+   (heard as a request, which carries none)."
+  (if (equalp (up:x-only member33) (up:x-only (node-pubkey node)))
+      (w:reveal-event (node-keypair node) (node-pubkey-hex node) id-hex preimage
+                      (schnorr:schnorr-sign (node-priv node) (w:reveal-message id-hex preimage) (random-aux)))
+      (let ((content (gethash (reveal-content-key node id-hex member33 preimage) *reveal-contents*)))
+        (and content
+             (ev:build-event (node-keypair node) w:+kind-lottery-reveal+ content
+                             :tags (list (list "l" id-hex) (list "member" (bytes->hex member33))
+                                         (list "t" (w:resent-label w:+kind-lottery-reveal+))))))))
+
+(defun hand-reveals-over (node id-hex members)
+  "Publish again the reveals we hold of MEMBERS (their keys, x-only or 33 bytes) for ID-HEX.  => how many."
+  (let ((n 0))
+    (when *reveal-handover*
+      (dolist (r (reveals-of node id-hex) n)
+        (when (member (up:x-only (car r)) members :key (lambda (k) (if (= (length k) 33) (up:x-only k) k)) :test #'equalp)
+          (let ((copy (reveal-copy node id-hex (car r) (cdr r))))
+            (when copy
+              (bus:bus-publish (node-bus node) copy)
+              (incf n)
+              (log! node "dispute ~a: passed on the reveal of ~a" (subseq id-hex 0 8) (subseq (bytes->hex (car r)) 0 10)))))))
+    n))
+
 (defun handle-reveal (node event)
   (let* ((j (w:parse-json (ev:event-content event)))
          (id (w:jget j "ledger_id")) (member (hex->bytes (w:jget j "member_pubkey")))
@@ -11811,6 +11858,7 @@
                ;; own, whichever copy made it the winner, never opening its own.
                (find-if (lambda (a) (and (equalp (first a) member) (equalp (second a) (lot:commitment-of preimage))))
                         (%all-arms node id)))
+      (setf (gethash (reveal-content-key node id member preimage) *reveal-contents*) (ev:event-content event))
       (note-reveal node id member preimage))))
 
 (defun reveals-of (node id-hex) (gethash id-hex (node-reveals node)))

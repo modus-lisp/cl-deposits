@@ -403,6 +403,61 @@
                    (when pass (push (list* (car key) url pass) did)))))
     did))
 
+;;; Reveals (DEP-04 "A dispute under way"; node.lisp, "A reveal one node holds and another lacks"): fork fill's
+;;; sibling.  While a lottery we hold reveals of is unclaimed, each relay is asked, by the armer's name and by
+;;; ours, for each reveal we hold; one it does not give is sent to it: our own at once, another's as a labelled
+;;; copy once its armer has had *MEMBER-FILL-WAIT* and those ranked before us *MEMBER-FILL-STEP* each.
+
+(defvar *reveal-fill* (make-hash-table :test #'equal :synchronized t)
+  "(node key, ledger, member, preimage, relay url) -> (missing since . not sent again before, the wait after).")
+
+(defun relay-gives-reveal-p (bus relay id-hex authors preimage)
+  "Whether RELAY gives, under one of AUTHORS (x-only hex), a reveal of PREIMAGE for ID-HEX: T, NIL, or :CUT."
+  (multiple-value-bind (events cut)
+      (bus:bus-held bus relay (flt:make-filter :kinds (list w:+kind-lottery-reveal+) :authors authors :limit *reveals-of-one*
+                                               :tags (list (cons "l" (list id-hex)))))
+    (cond ((eq events :cut) :cut)
+          (cut :cut)
+          (t (let ((hex (bytes->hex preimage)))
+               (and (some (lambda (e) (and (ev:valid-event-p e)
+                                           (equal (ignore-errors (w:jget (w:parse-json (ev:event-content e)) "preimage_hex")) hex)))
+                          events)
+                    t))))))
+
+(defun fill-reveals (node now)
+  "Send each relay the reveals we hold that it does not give, of every lottery still unclaimed.  => what was sent."
+  (let ((did '()) (bus (node-bus node)))
+    (when (and *reveal-handover* bus)
+      (loop for id being the hash-keys of (node-reveals node) using (hash-value reveals)
+            for rec = (find-record node id)
+            when (and rec reveals (ignore-errors (fork-lottery node id)))
+              do (dolist (r reveals)
+                   (let* ((ours (equalp (up:x-only (car r)) (up:x-only (node-pubkey node))))
+                          (l (record-ledger rec))
+                          (rank (or (member-rank l (node-pubkey node))
+                                    (length (append (lg:ledger-quorum-members l) (lg:ledger-next-quorum-members l)))))
+                          (wait (if ours 0 (+ *member-fill-wait* (* rank *member-fill-step*)))))
+                     (dolist (relay (bus:bus-relays bus))
+                       (let* ((url (bus:bus-relay-url bus relay))
+                              (key (append (reveal-content-key node id (car r) (cdr r)) (list url)))
+                              (state (gethash key *reveal-fill*))
+                              (there (relay-gives-reveal-p bus relay id
+                                                           (list (bytes->hex (up:x-only (car r))) (k:public-hex (node-keypair node)))
+                                                           (cdr r))))
+                         (cond ((eq there t) (remhash key *reveal-fill*))
+                               ((eq there :cut))                      ; no answer is no absence
+                               ((null state) (setf state (list now (+ now wait) (car *gap-again*)) (gethash key *reveal-fill*) state)))
+                         (when (and state (null there) (>= now (second state)))
+                           (let ((copy (reveal-copy node id (car r) (cdr r))))
+                             (when copy
+                               (multiple-value-bind (took why) (bus:bus-publish-to bus relay copy)
+                                 (setf (second state) (+ now (third state))
+                                       (third state) (min (cdr *gap-again*) (* 2 (third state))))
+                                 (log! node "~a gave no reveal of ~a for ledger ~a: sent~a~@[; not taken: ~a~]" url
+                                       (subseq (bytes->hex (car r)) 0 10) (subseq id 0 8) (if ours "" " as a copy") (and (not took) why))
+                                 (push (list id url (bytes->hex (car r)) took) did)))))))))))
+    did))
+
 (defun fill-relay-gaps (node &key (now (get-universal-time)))
   "Check every relay for every ledger we operate or are seated in.  One pass at a time."
   (let ((checks (relay-checks-of node)) (did '()))
@@ -447,7 +502,8 @@
                        (handler-case (write-relay-checks node (relay-checks-known checks))
                          (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
                      (when pass (push (list* id url pass) did))))))
-             (when *fork-fill* (setf did (append (fill-fork-acts node checks now) did))))
+             (when *fork-fill* (setf did (append (fill-fork-acts node checks now) did)))
+             (setf did (append (fill-reveals node now) did)))
         (bt:release-lock (relay-checks-lock checks))))
     did))
 

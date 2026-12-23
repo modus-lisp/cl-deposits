@@ -1711,3 +1711,53 @@ lower id first), about 16 MB at most: `*reveals-of-one*` / `*reveal-bytes-of-one
   own heap, by name: claimed; stray key, the exception: not claimed, same words; stray key, by name: claimed
   over the two. The six rows as here. Not run there: what follows once the relay lets the burst go.
 
+### Two nodes hold different reveals at the claim (condition 115, 2026-12-23)
+
+Three honest armers; one reveal (X's) reaches one fellow (the holder) and no relay; the third (the lacker) has
+two. Probes kept/watch/split-reveal.lisp and split-reveal-v9.lisp; gate `reveal-handover`; deposits-rust
+`handover_world` (named_dispute_tests.rs).
+- The draw over all three picks X or the holder: it claims at once through the full-set leaf, which needs no
+  attestation (RUN, both).
+- It picks the lacker: the lacker cannot claim that leaf. Past the deadline its own draw over its two is either
+  its own, and its `lottery_subset_attest` is refused by X and the holder, who hold three ("subset (0 2) is not
+  the reveals we hold (0 1 2)" here; "everyone revealed: the full-set leaf needs no attestation" in
+  deposits-rust), or its fellow's, and it asks nobody. Either way round 1 is not claimed (RUN, both). Nothing
+  passed the reveal on: the lacker held two of three to the end.
+- Under yield-evidence-v9 nobody yields on a computed draw (here `:awaiting-claim`; deposits-rust the same,
+  READ and its world RUN): the lottery goes to a re-arm round after 144 blocks ("lottery round 1 unclaimed;
+  armed round 2", RUN here; in deposits-rust the output was spent by a re-arm round in 3 runs of 4, and in one
+  was still unspent after 12 passes: not reproduced, cause not found).
+- Under a ruleset before v9 each node yields at once on a lost computed draw: in that world all three yielded
+  and the output stayed unspent 320 blocks on, nobody left to re-arm (RUN here under balance-anchor-v6;
+  deposits-rust READ: the same path). Recorded ledgers by the ruleset their highest update names
+  (kept/watch/ruleset-count.py, approximate: a name is taken where an update carries one): signet 202 of 264
+  under strict-lottery-v8 (63 of them disputed), 62 under v9, last activity 2026-12-15; regtest 1,343 v8, 962
+  v9, 21 cltv-offset-v2, 5 grounded-arms-v7. So ledgers under pre-v9 rules do exist on the recorded signet, and
+  stay so until their quorums move.
+- A re-arm must pay its fee out of the lottery output: `rearm-spend` wants the output less feerate x vsize to
+  stay at 330 sats or more, 376 sats a round at the default feerate. The respectful confiscation pays the
+  lottery output max(obligations, 330): a ledger that owes less than 706 sats cannot be re-armed once, and
+  each further round costs as much again (READ; RUN: "a re-arm spend of 330 sats cannot pay its 376-sat fee" in
+  the probe's world, which owes nothing). Nothing found that guarantees more. The smallest lottery output on
+  the recorded chains was not measured (it is not in the relays' logs). Open.
+**Fixed (RUN, both): whoever holds a reveal passes it on.** (a) A voter that refuses a subset omitting a reveal
+it holds publishes that reveal at once (`hand-reveals-over`; deposits-rust `hand_reveals_over`, also where the
+voter holds every reveal). (b) A relay that does not give a reveal, asked by its armer's name and the node's
+own, is sent it: by its armer at once, by a fellow as a copy after the armer's turn (`fill-reveals` /
+`fill_reveals`, in the relay-gap pass). A copy is the armer's content under the copier's key, `t` = `r9106`.
+- Here, gate `reveal-handover` (17 checks): without it, both shapes: nothing claimed, the lacker at two of
+  three, nobody yielded. With it: refused, the lacker holds three and claims past the deadline before any
+  relay was looked at; where it asks nobody, its armer sends the relay the reveal at once (no copy), or, the
+  armer gone, a fellow sends a copy; the lacker then holds three and takes custody.
+- deposits-rust: without it, both shapes: not claimed, two of three. With it: the copy reaches the relay and
+  the lacker claims the full-set leaf.
+What remains:
+- An armer that reveals to nobody but itself until after the deadline has not revealed.
+- Both keep what an armer signed in memory only: after a restart a node can pass on its own reveal, and
+  another's only once it has read it again. deposits-rust hands a preimage it holds without its armer's
+  signature over as a `lottery_reveal` request, which is not kept by relays.
+- NOT RUN: a quorum of five or more, where those who lack a reveal reach the attestation threshold alone and a
+  subset claim can win while a node holds the omitted armer's valid reveal. With (a) the holder is not asked
+  unless the claimant needs its signature; with (b) the relay gets the reveal after the armer's or a fellow's
+  turn, which may be later than the claim.
+

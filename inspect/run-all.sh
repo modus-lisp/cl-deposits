@@ -57,6 +57,7 @@ lisp_gate member-fill-verdict inspect/relay-process.lisp inspect/member-fill-ver
 lisp_gate late-quorum-begin inspect/late-quorum-begin-test.lisp
 lisp_gate live-fork-fill inspect/live-fork-fill-test.lisp
 lisp_gate hidden-reveal inspect/hidden-reveal-test.lisp
+lisp_gate reveal-handover inspect/reveal-handover-test.lisp
 lisp_gate gate-deadline inspect/gate-deadline-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate arms-exchange inspect/arms-exchange-test.lisp
