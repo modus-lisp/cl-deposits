@@ -1606,3 +1606,20 @@ Gate `relay-deletion` (its own file) runs eight attacks with a fault rule on kin
 Only read, not run:
 - Members hold replicas and are not hurt by this.
 - On merge9 a member puts back nothing of another's ledger. The member fill (`member-fill`, not landed) puts it back after 30 minutes as a member's event.
+
+### A reveal under no party's key, in a crowded second (2026-12-23, open)
+
+deposits-rust publishes its `CustodyLotteryReveal` under its transport's messaging key (`sign_with_keys(&self.keys)`
+in `publish_signed_custody_lottery_reveal`), which no record binds to the member; cl-deposits publishes under the
+node's own key. So no read by a party's name finds a deposits-rust reveal: it is read only with everyone's.
+**Run** (kept/watch/cl-hidden-reveal.lisp after gate `missed`): one reveal-kind event under a key that is no
+party's, and 1,200 of a stranger's in the same second, the relay giving 500: cl's read of everyone's says
+:CROWDED, saw 500 of 1,201 and not that event; `read-dispute` then reads each party by name (none has it) and says
+the dispute is read whole. A cl node would go on without that armer's reveal and count it among those that did
+not reveal. deposits-rust, the same world (`one_second_of_a_strangers_events_does_not_hold_the_reveals`): the
+read is "not finished", and an armer whose commitment no preimage in hand matches is unheard: no answer, held for
+as long as the relay keeps the burst. Neither is right: one drops an honest armer from the draw, the other can be
+held by anyone. What closes both is a deposits-rust reveal published under the member's own key (as its updates
+are), so that the read by name finds it; then cl's by-name read and deposits-rust's `finished` both hold. That
+changes under which key a record is published: a ruling, not built.
+
