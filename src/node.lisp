@@ -252,6 +252,7 @@
   (signed-rotations (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> rotation txids we signed
   (inflight-rotations (make-hash-table :test (quote equalp) :synchronized t)) ; rung-0 txid -> (:rungs signed bytes :qb-height h), rebroadcast and bumped until one confirms
   (spend-answers (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> updates answering spend challenges (Kind 9112)
+  (answer-records (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> QuorumChallengeAnswer records (decision 48)
   ;; DEP-06 §Arm manifests: ledger id hex -> ((round txid-hex arms) ...), arms ((pubkey33 seq) ...)
   (kept-manifests (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> ((round txid-hex event-json) ...), our own, on disk
   (manifest-lock (bt:make-lock "kept-manifests")) (manifests-mended 0)
@@ -1412,6 +1413,9 @@
   (run-hooks node rec update)
   update)
 
+(defvar *excused* nil
+  "Decision 48 (c′): the lapsed spends (EXCUSE-KEY) whose late rotation answers the verdict being judged
+   does not count: its accused is excused on them.  Nothing judged under it is kept for anyone else.")
 (defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
 
 ;;; A DisputeYield of ours is signed at most once per sequence.  The relays may already hold one
@@ -3102,7 +3106,7 @@
       (let ((*view-reads* (and account *view-reads*))) (funcall judge-it))
       (let ((passes (node-view-read-passes (root-node judge))) (now (funcall *view-read-clock*)))
         (destructuring-bind (&optional (at 0) ok why) (gethash (list :verdict key) passes)
-          (when (< now at) (return-from call-with-view-reads (values ok why))))
+          (when (and (< now at) (not *excused*)) (return-from call-with-view-reads (values ok why))))
         (destructuring-bind (past tries next turns) (gethash account passes '(0 0 0 ()))
           (when (>= (length turns) sharers) (setf turns '()))
           (if (or (< now next) (member key turns :test #'equalp))
@@ -3113,7 +3117,7 @@
                          (let ((over (gethash :past *view-reads*)) (wait (ash *view-read-wait* tries)))
                            (setf (gethash account passes) (list (if over (1+ past) past) (1+ tries)
                                                                 (+ now (if over wait (min wait *view-read-longest-wait*))) (cons key turns)))))
-                        (t (setf (gethash (list :verdict key) passes) (list (+ now *view-verdict-seconds*) ok why))
+                        (t (unless *excused* (setf (gethash (list :verdict key) passes) (list (+ now *view-verdict-seconds*) ok why)))
                            (if (= sharers 1)
                                (remhash account passes)
                                (setf (gethash account passes) (list past tries next (cons key turns))))))
@@ -3777,7 +3781,8 @@
                       (c (up:sign-cosignature candidate (node-priv node) (node-pubkey node) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
-                 (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node data o)))
+                 (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node data o))
+                   (when (and o (eq (op:operation-type o) :quorum-challenge-answer)) (publish-cosigned-answer node o)))
                  (respond node event t
                           :result (w:json-object "cosign_signature_hex" (bytes->hex (up:cosig-signature c))
                                                  "cosigner_pubkey" (node-pubkey-hex node)
@@ -9739,7 +9744,7 @@
     (let* ((judge (if (and (node-parent node) (find-record (node-parent node) id-hex)) (node-parent node) node))
            (key (up:chain-hash u))
            (hit (gethash key (node-grounds-verdicts judge))))
-      (when (and hit (or (null (cddr hit)) (< (get-universal-time) (cddr hit)))) (return-from arm-grounds (values (car hit) (cadr hit))))
+      (when (and hit (not *excused*) (or (null (cddr hit)) (< (get-universal-time) (cddr hit)))) (return-from arm-grounds (values (car hit) (cadr hit))))
       (let* ((base (find-record node id-hex))
              (lvs (op:field o :last-valid-sequence))
              (l (and base (ignore-errors (ledger-at base lvs))))
@@ -9764,8 +9769,9 @@
                 (values (or (cdr (assoc key *supposed-grounds* :test #'equalp)) :unknown) why)
                 ;; A lapsed challenge is rebutted by an answer however late, so it grounds an entry only as
                 ;; long as it has none.  Kept for good, the accusation outlived the answer in our own cut.
-                (progn (setf (gethash key (node-grounds-verdicts judge))
-                             (list* verdict why (and (lapsed-ground-p o) (+ (get-universal-time) *lapsed-ground-seconds*))))
+                (progn (unless *excused*
+                         (setf (gethash key (node-grounds-verdicts judge))
+                               (list* verdict why (and (lapsed-ground-p o) (+ (get-universal-time) *lapsed-ground-seconds*)))))
                        (values verdict why)))))))))
 
 (defun lapsed-ground-p (o)
@@ -11198,7 +11204,7 @@
   (let ((txid (btx:tx-txid tx)))
     (multiple-value-bind (hit found) (bt:with-lock-held (*rebuilt-confiscations-lock*) (gethash txid *rebuilt-confiscations*))
       (when found (return-from rebuilt-confiscation-p hit)))
-    (let ((miss (gethash txid *rebuilt-misses*)))
+    (let ((miss (and (not *excused*) (gethash txid *rebuilt-misses*))))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p (values nil (fourth miss)))))
     (let* ((*judged-place* (list id-hex (seated-on-spent-vault-p node id-hex tx) (not (eq *asking* :proof))))
@@ -11224,7 +11230,7 @@
         ;; it is tried on what was published when *ASKING* first asked: judged afresh each time, one message
         ;; a minute would have kept a theft without a verdict for good.  What came since can still excuse it.
         (let* ((question (list *asking* txid)) (now (get-universal-time))
-               (open (let ((q (gethash question *open-questions*))) (and q (< (- now (first q)) 600) q)))
+               (open (let ((q (and (not *excused*) (gethash question *open-questions*)))) (and q (< (- now (first q)) 600) q)))
                (unread nil)
                (manifests (let ((*cut-read* nil))
                             (prog1 (arm-manifests-of node id-hex 1 :refresh t :updates updates :spend (bytes->hex txid))
@@ -11233,7 +11239,8 @@
           (multiple-value-bind (read pending) (judge updates manifests (null open))
             (let ((late (and open (eq read :unknown))))
               (when late (multiple-value-setq (read pending) (judge (second open) (third open) t)))
-              (cond ((not pending) (remhash question *open-questions*))
+              (cond (*excused*)          ; judged for one accused: kept for nobody
+                    ((not pending) (remhash question *open-questions*))
                     (open (setf (first open) now))
                     (t (let ((oldest nil) (strangers 0))
                          ;; the stranger's longest not asked makes way; a spend of a vault we are seated on never
@@ -11248,7 +11255,8 @@
               ;; the manifest it rebuilds from may be among those we could not read
               (when (and unread (null read)) (setf read :unknown))
               ;; Only a match is final; a miss may be a relay that has not delivered every arm yet.
-              (cond ((eq read t)
+              (cond (*excused*)
+                    ((eq read t)
                      (bt:with-lock-held (*rebuilt-confiscations-lock*) (setf (gethash txid *rebuilt-confiscations*) t))
                      (remhash txid *rebuilt-misses*))
                     ;; one judged on what was published earlier is not the next asker's
@@ -11392,6 +11400,9 @@
                            (let ((held (confiscation-refusal node id))) (when held (fail "~a" held)))
                            (need-dispute-read node id :age *dispute-read-age*)   ; an arm we never received is one we refuse
                            (let ((why (arm-window-open node id))) (when why (fail "~a" why)))
+                           ;; DEP-06 §Spend challenge, decision 48 (c′): on a lapsed challenge, only from our
+                           ;; own challenge's H + w + 2t + 1
+                           (let ((why (lapse-sign-wait node id))) (when why (fail "not yet: ~a" why)))
                            (btx:parse-tx (bw:make-reader (hex->bytes (or (w:jget params "unsigned_tx") (w:jget params "tx_hex") (fail "no unsigned_tx")))))))
                ;; DEP-03: the fee is the rule's and the shape our own dispute's reason, never the proposer's.
                (fee nil)
@@ -13363,6 +13374,265 @@
    (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (bytes->hex (op:field o :challenged-ledger-id)) (bytes->hex (op:field o :challenged-txid))
                                                              (bytes->hex (op:field o :challenged-anchor)) (base64-encode data)))))
 
+;;; ---------------------------------------------------------------------------
+;;; DEP-06 §Spend challenge, decision 48 (c′), ruled 2026-12-22: answers are dated too.  A signer of
+;;; a spend that answers its challenge records the answer on the ledger the spent ledger seats it by
+;;; (QuorumChallengeAnswer), cosigned, and publishes it as the `record` of its answer; a member that
+;;; cosigns one publishes the answer in it.  A signer of a confiscation resting on a lapsed
+;;; challenge is excused, though the spend's rotation answer came later, iff its own cosigned
+;;; QuorumChallenge of the spend is dated H, the confiscation confirmed at or after H + w + 2t + 1,
+;;; and no counted answer record is dated at or before H + w + t (FR:LAPSE-EXCUSED).  Mirrors
+;;; deposits-rust's node::lapse_excuse; vector answer_excuse.json.
+
+(defun excuse-key (spent-hex txid) (format nil "~(~a~):~a" spent-hex (bytes->hex txid)))
+
+(defun excused-here-p (spent-hex txid) (and *excused* (member (excuse-key spent-hex txid) *excused* :test #'string=) t))
+
+(defun chain-before (pool u)
+  "The chain of POOL that ends just before U, from its LedgerOpen, oldest first; NIL where it breaks."
+  (let ((by (make-hash-table :test #'equalp)) (out '()) (at (up:update-prev-hash u)))
+    (dolist (p pool) (setf (gethash (up:chain-hash p) by) p))
+    (loop (let ((p (gethash at by)))
+            (unless p (return-from chain-before nil))
+            (push p out)
+            (when (zerop (up:update-seq p)) (return out))
+            (when (> (length out) (length pool)) (return-from chain-before nil))
+            (setf at (up:update-prev-hash p))))))
+
+(defun ledger-pool (node id-hex)
+  "Every update of ID-HEX we can read: our replica's and the relays'."
+  (let ((r (find-record node id-hex)))
+    (distinct-updates (append (and r (not (record-fork-p r)) (record-history r))
+                              (ignore-errors (ledger-updates-from-relays node id-hex))))))
+
+(defun own-cosigned-update (u chain)
+  "U's operation if U is the next update of CHAIN (its ledger from the LedgerOpen, in order), signed by
+   that ledger's operator, not dated below its predecessor (DEP-02), on a ledger whose quorum is active,
+   and cosigned at the threshold it sets; else (values NIL why).  Mirrors deposits-rust's
+   vault_spend::own_cosigned_update."
+  (handler-case
+      (let ((o (op:decode-operation (up:update-message u))) (last (car (last chain))))
+        (cond ((not (up:authentic-p u)) (values nil "not authentic"))
+              ((null chain) (values nil "no chain of the answerer's"))
+              ((loop for (a b) on chain while b
+                     thereis (or (/= (up:update-seq b) (1+ (up:update-seq a))) (not (equalp (up:update-prev-hash b) (up:chain-hash a)))))
+               (values nil "the answerer's chain breaks"))
+              ((not (and (= (up:update-seq u) (1+ (up:update-seq last))) (equalp (up:update-prev-hash u) (up:chain-hash last))))
+               (values nil "not the next update of the answerer's chain"))
+              ((< (up:update-block-height u) (up:update-block-height last))
+               (values nil (format nil "dated ~a below its predecessor's ~a" (up:update-block-height u) (up:update-block-height last))))
+              (t (let ((l (lg:replay chain)))
+                   (cond ((not (equalp (up:x-only (lg:ledger-operator-key l)) (up:x-only (up:update-operator-id u))))
+                          (values nil "not the answerer's own ledger"))
+                         ((null (lg:ledger-quorum-members l)) (values nil "no quorum on the answerer's ledger"))
+                         (t (multiple-value-bind (ok why) (cosigned-p l o u)
+                              (if ok o (values nil (format nil "not cosigned at its threshold: ~a" why))))))))))
+    (error (e) (values nil (format nil "undecodable, or does not replay: ~a" e)))))
+
+(defun answer-record-date (record chain spent txid anchor signers answers-fn)
+  "RECORD's date (its block_height) if it is a QuorumChallengeAnswer of the spend TXID (anchored at
+   ANCHOR) of SPENT's vault that counts: within its bounds, by one of SIGNERS (x-only), the next
+   update of CHAIN at its threshold (OWN-COSIGNED-UPDATE), its updates answering the spend
+   (ANSWERS-FN); else (values NIL why).  Mirrors deposits-rust's vault_spend::answer_record_date."
+  (let ((o (ignore-errors (op:decode-operation (up:update-message record)))))
+    (cond ((null o) (values nil "undecodable"))
+          ((not (eq (op:operation-type o) :quorum-challenge-answer)) (values nil "not a QuorumChallengeAnswer"))
+          ((not (and (equalp (op:field o :challenged-ledger-id) spent) (equalp (op:field o :challenged-txid) txid)
+                     (equalp (op:field o :challenged-anchor) anchor)))
+           (values nil "an answer record of another spend"))
+          ((op:challenge-answer-refusal (op:field o :challenge-answer)))
+          ((not (member (up:x-only (up:update-operator-id record)) signers :test #'equalp))
+           (values nil "by a party that did not sign the spend"))
+          (t (multiple-value-bind (ok why) (own-cosigned-update record chain)
+               (cond ((not ok) (values nil why))
+                     ((not (funcall answers-fn (loop for b in (op:field o :challenge-answer)
+                                                     for u = (ignore-errors (up:decode-update b)) when u collect u)))
+                      (values nil "its updates answer nothing"))
+                     (t (up:update-block-height record))))))))
+
+(defun seated-ledgers (history gseq spent-hex)
+  "Decision 48 (c′): the ledger on which each signer (x-only) of a spend of SPENT-HEX's vault records its
+   answer, as an alist: a member's, the one the QuorumBegin at GSEQ seats it by; the operator's, the
+   spent ledger itself."
+  (let ((out '()))
+    (dolist (u history out)
+      (when (and (= (up:update-seq u) gseq) (eq (ignore-errors (op:update-type u)) :quorum-begin))
+        (push (cons (up:x-only (up:update-operator-id u)) (string-downcase spent-hex)) out)
+        (let ((o (op:update-op u)))
+          (loop for k in (op:field o :quorum-members) for l in (op:field o :quorum-member-ledger-ids)
+                when (and (stringp l) (plusp (length l))) do (push (cons (up:x-only k) (string-downcase l)) out)))))))
+
+(defun on-its-seat (r seated pool)
+  "Why the answer record R may not stand, beyond ANSWER-RECORD-DATE, if it may not: on another ledger
+   than the one SEATED names for its signer (a ledger opened afterwards, every update of it dated back,
+   would let a colluding quorum date an answer at will), or with another update of its operator's at its sequence
+   in POOL (an equivocation dates nothing)."
+  (let ((seat (cdr (assoc (up:x-only (up:update-operator-id r)) seated :test #'equalp))))
+    (cond ((not (equal seat (bytes->hex (up:update-ledger-id r)))) "not on the ledger its signer is seated by")
+          ;; the operator's own: a disputant's fork of the ledger starts at a sequence of it too
+          ((find-if (lambda (p) (and (= (up:update-seq p) (up:update-seq r)) (not (equalp (up:chain-hash p) (up:chain-hash r)))
+                                     (equalp (up:x-only (up:update-operator-id p)) (up:x-only (up:update-operator-id r)))))
+                    pool)
+           (format nil "another update at its sequence ~a" (up:update-seq r))))))
+
+(defun answer-record-dates (node ev history)
+  "The dates of the answer records of the spend EV (an UnauthorizedVaultSpend's evidence) names that
+   count, of each answerer its earliest; others it wrote are ignored.  HISTORY: the spent ledger's."
+  (let* ((spent-hex (string-downcase (getf ev :spent-ledger-id)))
+         (gseq (getf ev :governing-quorumbegin-seq))
+         (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
+         (txid (btx:tx-txid tx)) (anchor (rot:anchor-of tx)))
+    ;; read for them first: the verdict that asks may not have read the spend's answers yet
+    (ignore-errors (refresh-spend-answers node spent-hex :parties (ledger-parties node spent-hex history) :spend (bytes->hex txid)))
+    (multiple-value-bind (signers reserves tier) (fr:spend-signers-of ev history)
+      (when signers
+        (let ((seated (seated-ledgers history gseq spent-hex)) (seen '()) (dates '())
+              (records (sort (remove-if-not (lambda (r) (let ((o (ignore-errors (op:update-op r))))
+                                                          (and o (equalp (op:field o :challenged-txid) txid))))
+                                            (copy-list (gethash spent-hex (node-answer-records node))))
+                             (lambda (a b) (or (< (up:update-block-height a) (up:update-block-height b))
+                                               (and (= (up:update-block-height a) (up:update-block-height b)) (< (up:update-seq a) (up:update-seq b))))))))
+          (dolist (r records (nreverse dates))
+            (let ((by (up:x-only (up:update-operator-id r))))
+              (unless (member by seen :test #'equalp)
+                (let* ((why (on-its-seat r seated '()))
+                       (pool (and (null why) (ledger-pool node (bytes->hex (up:update-ledger-id r)))))
+                       (why (or why (on-its-seat r seated pool)))
+                       (chain (and (null why) (chain-before pool r))))
+                  (multiple-value-bind (d why2)
+                      (if chain
+                          (answer-record-date r chain (hex->bytes spent-hex) txid anchor signers
+                                              (lambda (updates) (fr:rotation-answer (append updates history) anchor txid reserves tier)))
+                          (values nil (or why "its ledger's chain is not held")))
+                    (if d
+                        (progn (push by seen) (push d dates))
+                        (log! node "an answer record of ~a skipped: ~a" (subseq spent-hex 0 8) why2))))))))))))
+
+(defun own-challenge-date (node accused-x ledger-hex ev)
+  "The date of ACCUSED-X's own cosigned QuorumChallenge of the spend EV names, on LEDGER-HEX (its own)."
+  (let* ((pool (ledger-pool node ledger-hex))
+         (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
+         (spent (hex->bytes (getf ev :spent-ledger-id))))
+    (loop for u in (sort (remove-if-not (lambda (u) (and (equalp (up:x-only (up:update-operator-id u)) accused-x)
+                                                         (let ((o (ignore-errors (op:update-op u))))
+                                                           (and o (eq (op:operation-type o) :quorum-challenge)
+                                                                (equalp (op:field o :challenged-ledger-id) spent)
+                                                                (equalp (op:field o :challenged-txid) (btx:tx-txid tx))
+                                                                (equalp (op:field o :challenged-anchor) (rot:anchor-of tx))))))
+                                        (copy-list pool))
+                         #'< :key #'up:update-seq)
+          for chain = (chain-before pool u)
+          when (and chain (own-cosigned-update u chain)) return (up:update-block-height u))))
+
+(defun lapsed-grounds-of (updates)
+  "The evidence of each UnauthorizedVaultSpend in its lapsed form that a DisputeEnter among UPDATES carries."
+  (remove-duplicates
+   (loop for u in updates
+         for o = (and (eq (ignore-errors (op:update-type u)) :dispute-enter) (ignore-errors (op:update-op u)))
+         for proof = (and o (op:field o :fraud-proof) (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof)))))
+         for ev = (and proof (getf proof :evidence))
+         when (and ev (getf ev :challenge-update) (getf ev :spend-tx-hex)) collect ev)
+   :test #'equal :key (lambda (ev) (list (getf ev :spent-ledger-id) (getf ev :spend-tx-hex)))))
+
+(defun lapse-excuses (node updates confirmed accused-x ledger-hex)
+  "The lapsed spends (EXCUSE-KEY) of the dispute in UPDATES on which ACCUSED-X (its own ledger
+   LEDGER-HEX) is excused, for a confiscation confirmed at CONFIRMED.  Only where a rotation answers the
+   spend (%VAULT-SPEND-PROOF-VERDICT under *EXCUSED*): a confiscation's answer is public state, which no
+   record dates, and convicts as before decision 48."
+  (let ((out '()))
+    (dolist (ev (lapsed-grounds-of updates) out)
+      (ignore-errors
+       (let* ((spent-hex (string-downcase (getf ev :spent-ledger-id)))
+              (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
+              (key (excuse-key spent-hex (btx:tx-txid tx)))
+              (h (and (not (member key out :test #'string=)) (own-challenge-date node accused-x ledger-hex ev))))
+         (when h
+           (let* ((r (find-record node spent-hex))
+                  (history (distinct-updates (append (and r (not (record-fork-p r)) (record-history r)) (relay-chain node spent-hex))))
+                  (w (fr:spend-window history (getf ev :governing-quorumbegin-seq))))
+             (multiple-value-bind (ok why) (fr:lapse-excused h w confirmed (answer-record-dates node ev history))
+               (if ok
+                   (progn (log! node "~a's spend ~a: excused for the signer it challenged at ~a (decision 48)" (subseq spent-hex 0 8)
+                                (subseq (bytes->hex (btx:tx-txid tx)) 0 16) h)
+                          (push key out))
+                   (log! node "~a's spend ~a: no excuse: ~a" (subseq spent-hex 0 8) (subseq (bytes->hex (btx:tx-txid tx)) 0 16) why))))))))))
+
+(defparameter *signed-from* "a confiscation on a lapsed challenge is signed from "
+  "How a voter's refusal names the height from which it signs a confiscation on a lapsed challenge.")
+
+(defun lapse-sign-wait (node id-hex)
+  "Decision 48 (c′): why we may not sign yet a confiscation of ID-HEX whose dispute we entered on a lapsed
+   challenge, if we may not: without a challenge of our own of the spend recorded, or before its
+   H + w + 2t + 1."
+  (let* ((fork (find-fork node id-hex (node-pubkey node)))
+         (o (and fork (nth-value 1 (dispute-enter-of node id-hex fork))))
+         (proof (and o (op:field o :fraud-proof) (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))
+         (ev (and proof (getf proof :evidence))))
+    (when (and ev (getf ev :challenge-update))
+      (let* ((me (up:x-only (node-pubkey node)))
+             (h (loop for r being the hash-values of (node-ledgers node)
+                      for d = (and (record-p r) (record-owned-p r) (not (record-fork-p r))
+                                   (own-challenge-date node me (record-id-hex r) ev))
+                      when d minimize d into m and count t into n finally (return (and (plusp n) m)))))
+        (if (null h)
+            "we recorded no challenge of the spend it rests on (decision 48)"
+            (let* ((spent-hex (getf ev :spent-ledger-id)) (r (find-record node spent-hex))
+                   (history (distinct-updates (append (and r (not (record-fork-p r)) (record-history r)) (relay-chain node spent-hex))))
+                   (w (fr:spend-window history (getf ev :governing-quorumbegin-seq))))
+              (unless (fr:may-sign-on-lapse h w (height node))
+                (format nil "~a~a (decision 48)" *signed-from* (+ h w (* 2 fr:+date-tolerance+) 1)))))))))
+
+(defun note-answer-record (node spent-hex record)
+  "Keep RECORD, a QuorumChallengeAnswer a Kind 9112 carried, for the judgement of SPENT-HEX's spends;
+   at most 256 a ledger, the newest."
+  (let* ((have (remove (up:chain-hash record) (gethash spent-hex (node-answer-records node)) :key #'up:chain-hash :test #'equalp)))
+    (setf (gethash spent-hex (node-answer-records node)) (subseq (cons record have) 0 (min 256 (1+ (length have)))))))
+
+(defun seat-ledger (node spent-hex)
+  "The ledger of ours SPENT-HEX's QuorumBegins seat us by (its operator: SPENT-HEX itself), with an active
+   quorum, on which we record our answers to challenges of its spends; or NIL."
+  (let* ((me (up:x-only (node-pubkey node))) (history (ledger-pool node spent-hex)))
+    (loop for u in (reverse (sort (remove-if-not (lambda (u) (eq (ignore-errors (op:update-type u)) :quorum-begin)) (copy-list history))
+                                  #'< :key #'up:update-seq))
+          for seat = (cdr (assoc me (seated-ledgers history (up:update-seq u) spent-hex) :test #'equalp))
+          for r = (and seat (find-record node seat))
+          when (and r (record-owned-p r) (not (record-fork-p r)) (record-latest r :quorum-begin)
+                    (lg:ledger-quorum-members (record-ledger r)))
+            return r)))
+
+(defun record-answer (node spent-hex txid anchor answer)
+  "Decision 48 (c′) point 1: record our answer ANSWER (updates) to the challenge of SPENT-HEX's spend TXID
+   on the ledger it seats us by, once per spend, and publish it with the record (Kind 9112).  Whether it
+   is recorded, now or before."
+  (let ((own (seat-ledger node spent-hex)))
+    (if (null own)
+        (progn (log! node "no answer record of ~a's spend: we hold no ledger it seats us by with an active quorum" (subseq spent-hex 0 8)) nil)
+        (flet ((recorded ()
+                 (find-if (lambda (u) (let ((o (and (eq (ignore-errors (op:update-type u)) :quorum-challenge-answer) (op:update-op u))))
+                                        (and o (equalp (op:field o :challenged-ledger-id) (hex->bytes spent-hex)) (equalp (op:field o :challenged-txid) txid))))
+                          (reverse (record-history own)))))
+          (let ((record (or (recorded)
+                            (handler-case (append-operation node own (list :type :quorum-challenge-answer
+                                                                           :challenged-ledger-id (hex->bytes spent-hex)
+                                                                           :challenged-txid txid :challenged-anchor anchor
+                                                                           :challenge-answer (mapcar #'up:encode-update answer)))
+                              (error (e) (log! node "recording our answer failed (retrying): ~a" e) nil)))))
+            (when record
+              (ignore-errors
+               (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) spent-hex (bytes->hex txid) (bytes->hex anchor)
+                                                                          (mapcar (lambda (u) (base64-encode (up:encode-update u))) answer)
+                                                                          :record (base64-encode (up:encode-update record)))))
+              t))))))
+
+(defun publish-cosigned-answer (node o)
+  "Decision 48 (c′) point 2: a member that cosigns a QuorumChallengeAnswer O publishes the answer in it
+   (Kind 9112) when it signs: the answerer could keep its record back, and spring it on the judges once
+   they have signed."
+  (ignore-errors
+   (bus:bus-publish (node-bus node) (w:challenge-answer-event (node-keypair node) (bytes->hex (op:field o :challenged-ledger-id))
+                                                              (bytes->hex (op:field o :challenged-txid)) (bytes->hex (op:field o :challenged-anchor))
+                                                              (mapcar #'base64-encode (op:field o :challenge-answer))))))
+
 (defun own-challenge-ledger (node)
   "The ledger of our own whose quorum has begun, on which we record our challenges (and the only kind a record
    on counts for, being cosigned); NIL when we have none."
@@ -13413,7 +13683,12 @@
          (cond (answer
                 (when (answer-challenge node id txid anchor (list (base64-encode (up:encode-update answer))))
                   (log! node "answered the challenge of ~a's spend ~a: its rotation's QuorumBegin (seq ~a)"
-                        (subseq id 0 8) (subseq (bytes->hex txid) 0 16) (up:update-seq answer))))
+                        (subseq id 0 8) (subseq (bytes->hex txid) 0 16) (up:update-seq answer)))
+                ;; decision 48 (c′): an answer to a challenge of a spend we signed is recorded, dated
+                (let ((me (up:x-only (node-pubkey node))))
+                  (when (or (equalp (up:x-only (up:update-operator-id answer)) me)
+                            (find me (up:update-cosignatures answer) :key (lambda (c) (up:x-only (up:cosig-pubkey c))) :test #'equalp))
+                    (record-answer node id txid anchor (list answer)))))
                (fork
                 ;; Every disputant's updates we hold, not only our own fork's: a judge that missed
                 ;; some arms rebuilds the same lottery from them.
@@ -13481,6 +13756,10 @@
           (arms (w:manifest-arms-of (w:jget c "arms"))))
      (when (and arms (stringp id))
        (note-arm-manifest node id (or (w:jget c "round") 1) (w:jget c "txid") arms (string-downcase (ev:event-pubkey event)) parties))
+     ;; decision 48 (c′): the answerer's record; one that does not decode is skipped, never a throw
+     (let ((r (and (stringp id) (stringp (w:jget c "record")) (ignore-errors (up:decode-update (base64-decode (w:jget c "record")))))))
+       (when (and r (ignore-errors (op:update-op r)) (up:authentic-p r))
+         (note-answer-record node (string-downcase id) r)))
      (let* ((c c) (id id)
           (updates (loop for b in (coerce (or (w:jget c "updates") #()) 'list)
                          for u = (ignore-errors (up:decode-update (base64-decode b)))
@@ -14008,7 +14287,7 @@
                  (lapsed (getf ev :challenge-update))
                  (hit (gethash key (node-vault-spend-verdicts node))))
             ;; A lapsed form is judged afresh every time: an answer, however late, rebuts it.
-            (if (and hit (not lapsed) (< (- (get-universal-time) (first hit)) *vault-spend-verdict-ttl*))
+            (if (and hit (not lapsed) (not *excused*) (< (- (get-universal-time) (first hit)) *vault-spend-verdict-ttl*))
                 (values (second hit) (third hit))
                 (let* ((srec (find-record node spent-id))
                        ;; The relay's are every signer's and unjudged: the spent vault, its operator and
@@ -14038,20 +14317,35 @@
                            ;; ... at the height our own chain holds the spend at, never one the
                            ;; proof names: the cut of a confiscation is as of the spend's block.
                            :answered-fn (lambda (txid anchor reserves tier-index spend-height)
-                                          (declare (ignore txid anchor))
-                                          (let ((*asking* :proof)) (spend-answered-p node spent-id tx gseq reserves tier-index :spend-height spend-height
-                                                            :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts))))))
-                           :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq))
+                                          (let ((*asking* :proof))
+                                            (flet ((answered ()
+                                                     (spend-answered-p node spent-id tx gseq reserves tier-index :spend-height spend-height
+                                                                       :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts))))))
+                                              (cond
+                                                ;; decision 48 (c′): judged for an accused excused on this spend, its late
+                                                ;; rotation answers count not; a confiscation's still does
+                                                ((and lapsed (excused-here-p spent-id txid))
+                                                 (and (not (fr:rotation-answer (spend-answer-updates node spent-id gseq anchor) anchor txid reserves tier-index))
+                                                      (answered)))
+                                                ((answered))
+                                                (*excused* nil)
+                                                ;; unanswered: is its accused excused on a lapsed ground its answer rests on?
+                                                (t (let ((ex (ignore-errors
+                                                              (lapse-excuses node (ledger-pool node spent-id) spend-height
+                                                                             (up:x-only (hex->bytes (getf proof :accused))) (string-downcase (or (getf proof :ledger-id) ""))))))
+                                                     (and ex (let ((*excused* ex)) (answered)))))))))
+                           :answers-readable (or (not lapsed) (excused-here-p spent-id (btx:tx-txid tx)) (answers-readable-p node spent-id gseq))
                            :output-in-block (chain-outputs node))
                         (error (e) (return-from %vault-spend-proof-verdict
                                      (values nil (format nil "not judged yet: ~a" e) :unknown))))
-                    (let ((waits (and ok lapsed (not *cut-read*) (unheard node (parked-name proof)))))
+                    (let ((waits (and ok lapsed (not *cut-read*) (not (excused-here-p spent-id (btx:tx-txid tx))) (unheard node (parked-name proof)))))
                       (when waits (return-from %vault-spend-proof-verdict (values nil (format nil "not judged yet: ~a" waits) :unknown))))
                     (if unknown
                         (values nil why :unknown)
-                        (progn (unless *cut-read* (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
+                        (progn (unless (or *cut-read* *excused*) (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
                                ;; that its challenge went unanswered is its challenger's word, at a date of its choosing
-                               (let ((until (and ok lapsed (not *cut-read*) (may-still-answer node proof tx (fr:spend-window history gseq)))))
+                               (let ((until (and ok lapsed (not *cut-read*) (not (excused-here-p spent-id (btx:tx-txid tx)))
+                                                 (may-still-answer node proof tx (fr:spend-window history gseq)))))
                                  (if until
                                      (values nil (format nil "no verdict: the spend's signers may answer until block ~a" until) :unknown until)
                                      (values ok why)))))))))))

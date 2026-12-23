@@ -34,17 +34,19 @@ Decisions by the protocol's owner, newest first. The DEP text is the rule; this 
 
 **Member policy, not a judged rule (the maintainers' call, open to objection):** once a recorded rotation completes, members wait `service_response_blocks` from its confirmation, once per recorded `QuorumBegin`, before acting on the quorum-expiry ground.
 
-## 2026-12-22: 17 to 27, 29 to 45, 47, 48 and 50, all as recommended
+## 2026-12-22: 17 to 27, 29 to 45, 47, 48, 50 and 51, all as recommended
 
 The owner accepted every recommendation in the table below except 28, 46 and 49, which are still open. Rows
-47, 48 and 50 were put to the owner in conversation and are added here:
+47, 48, 50 and 51 were put to the owner in conversation and are added here:
 
 | | Question | Ruled |
 |---|---|---|
 | 47 | A dereliction proof whose dispute the accused was never shown (`dereliction-heard`) | The judge publishes the entry and the original proof at first sight; the accused has its own `dispute_response_blocks` from then, and an entry of its own at any time before the confiscation clears it |
 | 48 | An answer to a spend challenge that comes after the confiscation | A signer is excused if its own ledger holds a `QuorumChallenge` of that spend, cosigned at height H, and the confiscation confirmed at or after H + w; whoever cosigns a `QuorumChallenge` publishes it. With it, 45's window starts at the judge's own cosigned record |
-| 48, reopened the same day | The excuse as ruled also excuses signers who ignored an answer that came in time: nothing dates an answer. Held back, not built | Proposed (c′): answers are recorded on the answerer's own ledger too, and an answer record dated at or before H + w defeats the excuse; whoever cosigns it publishes the answer. Waits for the owner |
+| 48, reopened the same day | The excuse as ruled also excuses signers who ignored an answer that came in time: nothing dates an answer. Held back, not built | Proposed (c′): answers are recorded on the answerer's own ledger too, and an answer record dated at or before H + w defeats the excuse; whoever cosigns it publishes the answer. Ruled as (c′) with the dates widened by t, below |
 | 50 | Who signs a confiscation | Any member that entered, armed or not; nobody before the arm window has closed (`sign-after-window`) |
+| 48 (c′), ruled | The same question again; replaces (c) above, which was accepted and reopened the same day. The owner: "48: c' seems right - slow but eventually correct." | Answers are recorded and dated on the answerer's own ledger (`QuorumChallengeAnswer`, DEP-02 type 48), and whoever cosigns a challenge record or an answer record publishes it. A signer of a confiscation resting on a lapsed challenge is excused iff its own cosigned `QuorumChallenge` of the spend is dated H, the confiscation confirmed at or after H + w + 2t + 1 (t = 6), and no answer record is dated at or before H + w + t. An honest judge signs such a confiscation only at a tip of H + w + 2t + 1 or later, having read no answer. Built on `hidden-challenge` (DEP-06 §Spend challenge; vector `answer_excuse.json`) |
+| 51, ruled | When a lottery winner's time to claim starts, and what a gap beneath a counted arm is. The owner: "51: no point waiting if it doesn't help." | The winner's time counts from the judge's first sight of a record beneath a counted arm, which the judge publishes: one T per winner and payment. A gap beneath a counted arm is no verdict; the winner claims regardless and keeps room for it. 33's "an honest winner should not claim until it holds the set" changes to that. The room has no cap yet (open, in the register) |
 
 ## The table as it was put (28, 46 and 49 still wait)
 
