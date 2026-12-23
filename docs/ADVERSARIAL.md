@@ -1372,3 +1372,46 @@ unless the blob carries an expiry or the seat must match a live QuorumJoin; (c) 
 now, (b) in v10.  **Options for 60:** seats upserted and compared by x (helper `same-party-p` /
 `acceptance::same_party`, branch judge-undecodable), a second QuorumAddMember of the same x replacing the first;
 or refused as rule-breaking.  Either changes the fold for a chain that already holds both parities.
+
+*Run in cl (seat-consent on merge9 85a3b7e; the script is a scratch run, not a gate yet).*  Each seat below
+carries a zero consent and a member-response blob its member never signed (zero `member_signature`): without
+a blob a seat declares no ruleset and DEP-18 refuses the QuorumBegin (RULESET-UNSUPPORTED-BY-MEMBER), and cl
+checks no blob signature, so the forged blob is all it takes.
+
+- *One party, two seats (02x and 03x), at a first QuorumBegin* of 4 honest members and the twin: staged 5, the
+  QuorumBegin is taken, cosigned by the 4 honest members (none asked about the twin).  The active quorum is
+  5 keys, 4 distinct by x.  The vault is built for 6 voters with the twin's x twice: tier 0 is 4 of 6 keys,
+  tier 1 2 of 6, tier 2 1 of 6.  On chain one x-only key in two slots of a CHECKSIGADD sum is filled by the
+  same signature twice, so the twin's party alone is tier 1 (read from the script's key list, not spent on a
+  script interpreter).  At the lapse the party disputes and arms once, from its one node; the armers are 4.
+- *A stranger seated without being asked* (zero consent, forged blob): staged, QuorumBegin taken, cosigned by
+  the 4 others, the stranger's key in the vault.  Its node holds no copy of the ledger and its log never
+  names it: it does not know it is seated.  A dereliction charge (DEP-19 §6) needs the member's own
+  cosignature on a visibility update after the disclosure, which a node that does not know never makes, so it
+  cannot be charged (read from `make-dispute-dereliction-proof`/`verify-dispute-dereliction`, not run); but
+  its key is one of the vault's and its absence counts against every tier.
+- *A real member seated only in its flipped form (03x):* the same, plus: its node checks membership by 33
+  bytes and does not see itself seated; it cosigns nothing (a credit after the QuorumBegin is cosigned by the 4
+  others) and at the lapse opens no fork, enters and arms nothing, while its x-only key is in the vault.
+- *A winner staging keys of its choosing on its chain between DisputeAcquire and QuorumBegin* (its own
+  flipped key and three strangers, zero consents, forged blobs): every one is taken.  The cl winner's own
+  rotation ignores them (it seats from the consents it collected; "only 2 of its former quorum ... consent")
+  and, once an outsider with collateral consents, unstages all four with QuorumRemoveMember before its
+  QuorumBegin (seq 21, the two former members and the outsider).  Nothing else stops it: no rule binds
+  a fork's or a winner's staging to the quorum at the fork point, the lottery reads only the `DisputeArmed`
+  keys (x-only) and the judge's voters the QuorumBegin at the fork point, neither reads a fork's
+  QuorumAddMembers, and DEP-06's "Whom it seats" is the winner's own MUST: the members it seats cosign its
+  first QuorumBegin, as for a ledger's first, and a replica replays the chain.  A winner that keeps its
+  stages seats keys it holds and cosigns its own QuorumBegin (by the text and the first run's mechanics; a
+  modified winner is not run).
+
+*Where the recorded consents that verify under nothing came from.*  All three are Rust acquirers re-seating
+after a DisputeAcquire (operators 02a417593a on f90972a6dd320cbf seq 52, 02c1e295f3 on eaa5483184a686b2 seq 31,
+026b351562 on 559bb810771084b5 seq 22; they send from delegate keys and wrote the zero arm-fork seats, which cl
+never writes), on 2026-12-16 between 07:57 and 19:01 UTC, in redteam rotation worlds ("genesis:cld1877:redteam-
+redteam-rotation-..."), before Rust ba2f785 (2026-12-16 22:24 UTC, "takes only the member's own answer").  Two
+are another party's consent: seq 52 names member 021d9694a0 under 02cdf7a7f8's consent, seq 31 names
+02e5da052c under 02a417593a's own consent, each over the right operator and ledger; the third verifies under
+no key on that ledger.  Their member-response blobs name the right operator and ledger and verify.  So an old
+Rust winner asking several members at once recorded whichever consent answered a request id: the bug ba2f785
+fixed (its consent wait now checks the signature under the asked member).  Not rerun.
