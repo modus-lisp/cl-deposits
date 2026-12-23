@@ -3324,8 +3324,12 @@
          (c (apply #'nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf (funcall backend "signet")))
          (d (apply #'nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf (funcall backend "signet" (lambda () nil))))
          (e (apply #'nd:make-node :priv (tk 55555555555555555555) :bus bus :height-fn hf (funcall backend "main")))
+         ;; F's answers name no chain; G's backend has no chain-state question at all
+         (f (apply #'nd:make-node :priv (tk 66666666666666666666) :bus bus :height-fn hf (funcall backend nil)))
+         (g (apply #'nd:make-node :priv (tk 77777777777777777777) :bus bus :height-fn hf
+                   (alexandria:remove-from-plist (funcall backend "signet") :chain-state-fn)))
          (la (nd:open-ledger a :reserves-id "genesis:noseat" :reserves 15600000 :collateral 23400000)))
-    (dolist (m (list b c d e)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (dolist (m (list b c d e f g)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
     (unwind-protect
          (progn
            (sb-posix:unsetenv "CLD_ALLOW_NO_VAULT_WATCH")
@@ -3345,6 +3349,8 @@
                                       (find-if (lambda (l) (search what l)) (nd::node-log m)) t)))))
              (check "one whose backend does not answer refuses the seat" (refused d "does not answer"))
              (check "one whose backend is on another chain refuses it" (refused e "is on main"))
+             (check "one whose backend's answer names no chain refuses it" (refused f "does not say which chain"))
+             (check "one whose backend cannot be asked its chain refuses it" (refused g "cannot say which chain"))
              ;; C's stops answering, seated
              (setf up nil)
              (dotimes (i 2) (nd:drive-vault-watch c))

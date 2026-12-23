@@ -13860,10 +13860,13 @@
    chain is our network's.  Else why not (review 2026-12-22: a CLD_BITCOIN_CLI that is set is no backend
    that answers: a wrong path, the wrong network or a bitcoind that is down took seats it could not watch)."
   (cond ((null (node-spender-fn node)) "no chain backend (CLD_BITCOIN_CLI)")
-        (t (let ((state (and (node-chain-state-fn node) (handler-case (funcall (node-chain-state-fn node)) (error (e) e)))))
+        ;; review 2026-12-22: an answer that names no chain is no pass: the network was never checked
+        ((null (node-chain-state-fn node)) "the chain backend cannot say which chain it is on")
+        (t (let ((state (handler-case (funcall (node-chain-state-fn node)) (error (e) e))))
              (cond ((typep state 'error) (format nil "the chain backend does not answer (~a)" state))
-                   ((and (node-chain-state-fn node) (null state)) "the chain backend does not answer")
-                   ((and state (getf state :chain) (string/= (getf state :chain) (bitcoind-chain-name (node-network node))))
+                   ((null state) "the chain backend does not answer")
+                   ((not (stringp (getf state :chain))) "the chain backend does not say which chain it is on")
+                   ((string/= (getf state :chain) (bitcoind-chain-name (node-network node)))
                     (format nil "the chain backend is on ~a, and we are on ~a" (getf state :chain) (node-network node)))
                    ((null (block-hash-hex-at node (height node)))
                     (format nil "the chain backend gives no hash for the tip, ~a" (height node))))))))
