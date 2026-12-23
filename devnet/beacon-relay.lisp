@@ -127,6 +127,19 @@
       (when (and (listp r) (req-rule-matches-p r filters))
         (return (beacon::json-get r "req"))))))
 
+;;; Every event refused is logged, with its id and why: a relay that refused (a fault rule, a limit, a bad event) and
+;;; said nothing but a counter lost two of signet's ledger D updates (2026-12-12), and nobody could tell which side lost
+;;; them.  Wrapped here, as below, so beacon itself is untouched.
+(defvar *beacon-send-ok* #'beacon::send-ok)
+(setf (fdefinition 'beacon::send-ok)
+      (lambda (c id-hex ok message)
+        (unless ok
+          (ignore-errors
+           (multiple-value-bind (s m h d mo y) (decode-universal-time (get-universal-time) 0)
+             (format *error-output* "~&~d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ relay: refused ~a: ~a~%" y mo d h m s id-hex message)
+             (force-output *error-output*))))
+        (funcall *beacon-send-ok* c id-hex ok message)))
+
 ;;; beacon's REQ handler, wrapped here so beacon itself (shared with the signet relay) is untouched.
 (defvar *beacon-handle-req-msg* #'beacon::handle-req-msg)
 (setf (fdefinition 'beacon::handle-req-msg)
