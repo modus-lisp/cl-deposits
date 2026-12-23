@@ -1375,3 +1375,93 @@ Only read, not tried: other indexing and arithmetic in Rust outside the decoders
 | A copy of a ledger's newest update with a cosigner key's parity byte flipped, which anyone can make and publish, made the custody reading refuse the ledger: "its newest updates are not signed by the quorum read for it; a change of custody is missing" (cosigner not in quorum). Every wallet that reads custody, cl and deposits-rust, was blinded to the ledger by one event. Found by merge9's reader-poison gate on the merged tree | **fixed in both**: such a copy (`parity-copy-p`, `acceptance::parity_copy`) is absent there, not a stranger's update (DEP-04 §custody reading) | `custody_read.json`, two new cases: a copy of the tip with cosigner key 0, then 1, flipped, first; key 1 fails on the old code in both (cl reads it unread, Rust `{"unread": true}`), and reads as without the copy with the fix. reader-poison's "no copy, first or last, changes what a reader or a wallet holds" passes |
 | merge9's judge (`%enter-lvs`, custody.lisp) reads `last_valid_sequence` off a dispute-enter that does not decode, and the verdict fails with the TLV error ("a dispute-enter that does not decode … changes nothing": 12 cases of reader-poison on the merged tree). On merge9 alone the gate passes: its world's judge never reaches `rebuilds-p` there; ours does, the wallet's deposits being of a key per ledger | **fixed by the judge's owner** (judge-undecodable f199bc3, 9fefac5, d70ddcf: the judges read only what decodes, `decodable-updates`) | RUN: reader-poison on the merged tree 0fe6e79 + the fixes above: 147 checks, 12 failures, all of them this |
 | Two lists in one package were both `+custody-ops+`: the custody reading's operation numbers (custody-read.lisp) and the judges' operation types (node.lisp, merge9's `%op-type`, which takes a custody update that does not decode for one of no type). custody-read.lisp loads after node.lisp, so on the merged tree its numbers replaced the judges' keywords: `%op-type` named a QuorumBegin that does not decode a QuorumBegin, and the judges' first defence against an undecodable custody update was gone, without a warning. The judge-undecodable guards (above) still held reader-poison at 307/0, which is why no gate saw it. Found 2026-12-23 while reading the custody reading for the seat warnings | **fixed**: the reading's list is `+custody-read-ops+` | custody-read-test "the custody reading's list of operations is its own, not the judges'": fails on the old code (an undecodable QuorumBegin is typed `:quorum-begin`, the judges' list holds numbers) |
+
+## What a depositor's wallet makes of a seat nobody consented to (2026-12-23)
+
+seat-consent's RUN 4b and RUN 5 ("A seat nobody consented to, and one party seated twice", on that branch)
+show a dispute winner seating keys it holds, former members cosigning, and the winner spending the vault
+alone; and a doubled seat (02x and 03x) letting one member meet the 2-of-6 tier alone at expiry+720.  Here,
+read only and with no rule changed, is what the depositor's wallet does in those worlds, what it can check
+from public data, and what the depositor can then do.  Decisions 59, 60 and 62 stay the user's.
+
+**What the wallet showed (cl, rig-w/tmp/wseat.lisp, log wseat2.log; the chains are in rig-w/seat-chains).**
+
+| World, moment | Quorum the wallet shows | Balance | Signs a payment / exit | Opens a deposit | Funding offer |
+|---|---|---|---|---|---|
+| doubled seat, before the QuorumBegin | none (PRE-QUORUM) | 0 | yes | yes | given, no cosigner |
+| doubled seat, after it and a credit | 5 members, 4 distinct by x | 3,000,000 | yes | yes | refused, only for its obligation limit |
+| honest dispute, armed | the old quorum, ended at 1100 | 3,000,000 | refused: quorum ended | refused (TIER0-POST-EXPIRY) | **given**, cosigned by a member of the ended quorum |
+| any dispute, acquired, no QuorumBegin yet | none | refused: "we took custody ... retry" | refused | refused | refused |
+| RUN 4b, after the winner's QuorumBegin | the stranger 024a1108d4 and 2 former members | 3,000,000 | yes | yes | given, cosigned by the unconsented stranger |
+| RUN 5, after the winner's QuorumBegin | the winner's 03 twin and two keys it holds, "3 distinct by x" | 3,000,000 | yes | yes | given, cosigned by a key the winner holds |
+| RUN 5, after an exit request | the same | 3,000,000, 1,000,000 asked out | yes | yes | given |
+| RUN 5, after the winner spent the vault to itself (tier 0, its keys alone, block 1130) | the same, ACTIVE | 3,000,000 | yes | yes | refused, only for its obligation limit |
+
+No warning anywhere, in either world: a wallet with no replica takes the ledger as it reads.  Rust's wallet
+reads the same view (deposits-wallet view.rs) and took the same; the web wallet reads no quorum at all (it
+checks a cosignature under whatever `cosigner_pubkey` the operator's answer names, and shows `quorum_size`
+from the advertisement), read, not run.  The honest dispute's funding offer, given during the dispute by a
+member of a quorum past its term, is its own finding: money paid to it is credited by nobody until a quorum
+sits, and DEP-04's pre-open check covers `deposit_open`, not the offer.
+
+**What the wallet can check today, from public data (now built: cl 9e24f76 `seat-warnings`, Rust f61f6cc
+`deposits_core::seat_warnings`, spec DEP-04 "What a wallet warns of in a quorum", vector seat_warnings.json).**
+
+| Check | doubled seat | RUN 4b | RUN 5 | RUN 5 with consents the winner signs for its own keys |
+|---|---|---|---|---|
+| `seated_twice`: two members share an x-only key | **yes** | no | no (the twin shares the *author's* x, not a member's) | no |
+| `custodian_seated`: a member has the author's x-only key | no | no | **yes** | **yes** |
+| `unconsented`: a member not of the quorum before (by x) whose latest stage by this author lacks a consent and member-response that verify for this operator and ledger | **yes** (the second seat was never asked) | **yes** (the stranger) | **yes** (the two keys it holds) | no |
+| `winner_strangers`: a winner's first QuorumBegin seats more than half keys the ledger never seated | no (not a winner) | no (2 of 3 are former members) | **yes** | **yes** |
+
+Every one of the three worlds is flagged, and RUN 5 is flagged even when the winner makes its stages carry
+consents that verify, by `custodian_seated` and `winner_strangers`.  What no check can tell: a winner that
+seats fresh keys of its own, none its own x, with consents it signs, beside one former member, is
+indistinguishable from an honest winner seating outsiders who consented (seat_warnings.json case 5, no
+warning).  That is why these are warnings and not a rule.
+
+Run over the recorded corpora (rig-w/tmp/sw-scan.lisp, off the custody reading of each ledger): regtest 853
+ledgers (1 unread): `unconsented` 3, exactly the three crossed consents already known (559bb81 seq 23,
+eaa54831 seq 33, f90972a6 seq 53); `custodian_seated` 9, every one a Rust winner seating its own 02 key
+(02a417593a on six ledgers, 026b351562 on 18dc6ef9 seq 15): these are true, the behaviour seat-consent's
+Rust commit 629e188 refuses; `winner_strangers` 16, honest outsiders of the rigs; `seated_twice` 0.
+Signet: (filled in below when its scan ends).
+
+**What a depositor can do once warned.**
+
+- *During the dispute*: nothing is signable.  The quorum's term is over (a wallet signs nothing past
+  `quorum_expiry`, DEP-04) and, once acquired, the winner answers "retry" to everything.  A depositor cannot
+  dispute: only a member's entry counts (DEP-03), and escalation goes through a member (DEP-12).
+- *After the winner's QuorumBegin*: an ExitRequest is signed and recorded (RUN 5, seq 14), but an exit is
+  settled only at a rotation (DEP-20 §3), and a winner's first QuorumBegin settles none (DEP-06).  Under
+  RUN 5 the vault is spendable at tier 0 by the winner's keys from the QuorumBegin's own block: the RUN spent
+  it 10 blocks later, but nothing made it wait.  **The window is 0 blocks.**  There is no unilateral exit
+  (WHITEPAPER).  What remains is punitive: UnauthorizedVaultSpend against members that signed, which here
+  are the winner's own keys.
+- *Under RUN 4b*: the quorum signs, so an exit is settled at the next rotation, due within the quorum's term,
+  if the operator rotates (the due-by-service_response_blocks rule is not enforced).  The unconsented
+  stranger is a vote the operator may hold; if it does, it holds a majority with one former member.
+- *Under the doubled seat*: the same, the window running to the next rotation and in any case before
+  expiry+720, when the doubled party meets the 2-of-6 tier alone.
+
+**Proposal.**
+
+Needing no ruling (built on wallet-seat-check, warnings only): the four checks above, said by both wallets
+before anything that moves or shows money (cl: `(:warning ...)` lines before balance, transfer, pay,
+invoice, exit, migrate, open, offer; Rust: on stderr wherever a ledger is read), and DEP-04's SHOULD.  The
+web wallet should read the quorum before it can say any of this; that is a separate change (it reads no
+chain today).
+
+Changing what a wallet accepts as a ledger, so the user's (listed, not built):
+
+1. Refuse to open a deposit, or ask for an offer, on a ledger whose latest QuorumBegin carries
+   `seated_twice`, `custodian_seated` or `unconsented` (decisions 59, 60, 62 decide whether these are
+   invalid at all; a wallet refusal is the weaker form).
+2. Refuse to sign payments into such a ledger (transfers to its deposits, invoices), while still signing
+   exits out of it.
+3. Refuse a funding offer from a ledger whose quorum's term is over (the honest-dispute row above), as
+   `deposit_open` already is.
+4. A protocol exit that does not wait for the winner: an ExitRequest that a winner's first QuorumBegin must
+   settle (DEP-06 now says it settles none), or a delay before a winner's vault is spendable at tier 0, so
+   that a warning has blocks to act in.  Without one of these the warning in RUN 5 tells the depositor what
+   it has lost, not what to do.
