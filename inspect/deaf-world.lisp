@@ -6,7 +6,7 @@
 (defvar *deaf* nil "The key of the node nothing is delivered to.")
 (defvar *hears* nil "The operator whose updates reach it all the same: its world forms its quorum while it is deaf.")
 (defvar *fetch-fault* nil "(filter) -> :cut for a read the relays do not finish, or NIL.")
-(defvar *page* nil "The most events a read returns, the newest, as a relay's own limit does.")
+(defvar *page* nil "The most events a read returns, the newest, as a relay's own limit does; :LIMIT, the filter's.")
 (sb-int:encapsulate 'nd::handle-event 'deaf
   (lambda (f n e)
     (unless (and *deaf* (equalp (nd:node-pubkey n) *deaf*) (<= 9100 (cl-nostr.event:event-kind e) 9112)
@@ -18,7 +18,8 @@
     (if fault
         (values '() fault)
         (let ((es (call-next-method)))
-          (if *page* (let ((new (stable-sort (reverse es) #'> :key #'cl-nostr.event:event-created-at))) (reverse (subseq new 0 (min *page* (length new))))) es)))))
+          (let ((page (if (eq *page* :limit) (cl-nostr.filter::filter-limit filter) *page*)))
+            (if page (let ((new (stable-sort (reverse es) #'> :key #'cl-nostr.event:event-created-at))) (reverse (subseq new 0 (min page (length new))))) es))))))
 
 (defun deaf-world (name then &key (deaf 3))
   "ACQUIRED-WORLD's ledger at the close of its members' arms, member DEAF having heard of no other's entry

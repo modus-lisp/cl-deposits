@@ -13467,6 +13467,10 @@
     (remove-if-not (lambda (u) (let ((k (up:chain-hash u))) (unless (gethash k seen) (setf (gethash k seen) t))))
                    updates)))
 
+(defparameter *copies-read* 2000
+  "How many of a member's events of one kind of act a judge reads, at most, to get past others' updates
+   published under its key with the plain label (DISPUTE-ACTS-ON-RELAYS): what lies below is at its loss.")
+
 (defparameter *answers-per-member* 64
   "How many challenge answers we read, and keep, of each key seated on or operating a ledger: a
    member publishes one per rung of each confiscation and re-arm spend it signs.")
@@ -13535,21 +13539,34 @@
    member's are under its own, labelled as its own acts, and what it re-sent of others' is labelled apart
    (W:+RESENT+).  Of each member only those it signed, each kind read on its own to *ANSWERS-PER-MEMBER*: what
    fills that under its key is its own doing and hides only its own (READ-BY-NAME); a read a relay did not give
-   is no answer (review 2026-12-22).  Everyone else's, re-sent ones too, are read as far as they come, or any
+   is no answer (review 2026-12-22).  Another's authentic updates under its key are read past, to *COPIES-READ*:
+   an operator republishing its ledger's chain publishes them so, the members' entries and arms among them
+   (relay-gaps.lisp; REPUBLISH-MISSED).  Everyone else's, re-sent ones too, are read as far as they come, or any
    friend of the accused's could hold the verdict off."
   (let* ((out '()) (whole t) (d (cons "d" (list (subseq id-hex 0 16))))
-         (take (lambda (&optional signer)
-                 (lambda (e) (let ((u (ignore-errors (w:event->update e))))
-                               (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)
-                                          (or (null signer) (string-equal signer (bytes->hex (up:x-only (up:update-operator-id u))))))
-                                 (push u out)))))))
+         (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                             (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u))
+                               (push u out))))))
     ;; each kind on its own: nothing honest fills either (one entry a dispute, an arm a round, and one act is
     ;; enough), so what fills one under its key is its own doing and hides only its own
     (dolist (m members)
       (dolist (kind '("54" "57"))
-        (unless (read-by-name node id-hex m w:+kind-update+ (list d (cons "t" (list kind))) (funcall take m))
-          (setf whole nil))))
-    (read-some node id-hex 400 w:+kind-update+ (list d (cons "t" (w:labels-with-resent '(54 57)))) (funcall take))
+        (let ((mine (make-hash-table :test 'equal)) (others (make-hash-table :test 'equal)) (tags (list d (cons "t" (list kind)))))
+          (flet ((sort-in (e)
+                   (let ((u (ignore-errors (w:event->update e))))
+                     (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u))
+                       (setf (gethash (ev:event-id e) (if (string-equal m (bytes->hex (up:x-only (up:update-operator-id u)))) mine others)) u)))))
+            (cond ((not (read-by-name node id-hex m w:+kind-update+ tags #'sort-in)) (setf whole nil))
+                  ;; review 2026-12-22: past another's under its key; junk is not read past
+                  (t (loop with limit = *answers-per-member*
+                           while (and (plusp (hash-table-count others)) (< (hash-table-count mine) *answers-per-member*)
+                                      (>= (+ (hash-table-count mine) (hash-table-count others)) limit) (< limit *copies-read*))
+                           do (setf limit (min *copies-read* (max (* 2 limit) (+ *answers-per-member* (hash-table-count others)))))
+                              (multiple-value-bind (finished n) (read-some node id-hex limit w:+kind-update+ tags #'sort-in m)
+                                (unless finished (setf whole nil) (return))
+                                (when (< n limit) (return)))))))
+          (loop for u being the hash-values of mine do (push u out)))))
+    (read-some node id-hex 400 w:+kind-update+ (list d (cons "t" (w:labels-with-resent '(54 57)))) take)
     (values out whole)))
 
 (defun refresh-spend-answers (node id-hex &key (parties (ledger-parties node id-hex)) spend)

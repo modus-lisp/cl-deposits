@@ -328,6 +328,26 @@
           (check "without its entry, and none of the copies as its"
                  (notany (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))))))
 
+;;; Landed code publishes others' updates under our operator key with the plain label: the relay repair
+;;; (relay-gaps.lisp) and REPUBLISH-MISSED send the whole chain of a ledger we operate, the members' entries
+;;; and arms among them.  A judge reading a member's own acts stopped at 64 of them (review 2026-12-22).
+(with-gate ("missed: another's updates republished under a member's key hide none of its own acts")
+  (deaf-world "republished-acts"
+    (lambda (w m o)
+      (let* ((b (third-member w m o)) (id (w-id w)) (ok (cl-nostr.keys:public-hex (nd::node-keypair o)))
+             (entry (find :dispute-enter (mapcar #'w:event->update (updates-of-by w b b)) :key #'op:update-type))
+             (now (nd::unix-now)))
+        (dotimes (i 600) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 100 i))))
+        (multiple-value-bind (acts whole) (let ((*page* :limit)) (nd::dispute-acts-on-relays m id (list ok)))
+          (check "the judge reads O's acts to their end" whole)
+          (check "and finds O's own entry below 600 of another's"
+                 (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))
+        (dotimes (i 2100) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1000 i))))
+        (multiple-value-bind (acts whole) (let ((*page* :limit)) (nd::dispute-acts-on-relays m id (list ok)))
+          (check "past what a judge reads: an answer all the same" whole)
+          (check "without its entry, at its own loss"
+                 (notany (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))))))
+
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
 ;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
 ;;; challenge (kind 9112), which the same flood, of updates and of answers, must not hide.  Without their
