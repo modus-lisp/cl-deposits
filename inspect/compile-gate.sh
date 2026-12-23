@@ -6,13 +6,21 @@ set -u
 cd "$(dirname "$0")/.."
 ROOT="$(pwd -P)"; SBCL="${SBCL:-sbcl}"; NODES="${CLD_SBCL:-/usr/bin/sbcl}"
 QL="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"; [ -d "$QL" ] && QL=" (:tree \"$QL\")" || QL=""
-T="$(mktemp -d "${TMPDIR:-/tmp}/cld-compile-XXXXXX")"; trap 'rm -rf "$T"' EXIT
+# Built off the root disk, which every run on the machine shares: CLD_GATE_TMP, else /mnt/lisp/tmp-suites where
+# there is one, else TMPDIR.
+BASE="${CLD_GATE_TMP:-}"; [ -n "$BASE" ] || { [ -d /mnt/lisp/tmp-suites ] && [ -w /mnt/lisp/tmp-suites ] && BASE=/mnt/lisp/tmp-suites || BASE="${TMPDIR:-/tmp}"; }
+T="$(mktemp -d "$BASE/cld-compile-XXXXXX")"; trap 'rm -rf "$T"' EXIT
+# A build that fails says why: its output is kept whole, and what is printed is the condition and what the
+# compiler said, not the stack under it.
+failed () { local keep="$BASE/cld-compile-failed-$(date +%Y%m%dT%H%M%S)-$$-$2.out"; cp "$1" "$keep" 2>/dev/null && echo "  (whole output kept: $keep)"
+            echo "  (free where it built: $(df -h --output=avail "$T" 2>/dev/null | tail -1 | tr -d ' '); load $(cut -d' ' -f1 /proc/loadavg 2>/dev/null))"
+            grep -av '^ *[0-9]\+: \|fp=0x' "$1" | tail -40; }
 load () { XDG_CACHE_HOME="$T/$2" CL_SOURCE_REGISTRY="(:source-registry (:tree \"$3\")$QL :inherit-configuration)" \
             "$1" --noinform --non-interactive --load "$3/bin/load.lisp" 2>&1; }
 bad=0; pids=(); sbcls=("$SBCL")
 [ -x "$(command -v "$NODES")" ] && [ "$("$NODES" --version)" != "$("$SBCL" --version)" ] && sbcls+=("$NODES")
 for i in "${!sbcls[@]}"; do CLD_STRICT=1 load "${sbcls[$i]}" "c$i" "$ROOT" >"$T/out$i" & pids+=($!); done
-for i in "${!sbcls[@]}"; do wait "${pids[$i]}" && echo "$("${sbcls[$i]}" --version): clean" || { bad=1; echo "$("${sbcls[$i]}" --version):"; tail -40 "$T/out$i"; }; done
+for i in "${!sbcls[@]}"; do wait "${pids[$i]}" && echo "$("${sbcls[$i]}" --version): clean" || { bad=1; echo "$("${sbcls[$i]}" --version):"; failed "$T/out$i" "$i"; }; done
 [ $bad = 0 ] || exit 1
 # The same tree with a call to what no library has, on the cache of the good build.
 mkdir "$T/tree" && cp -r bin src cl-deposits.asd "$T/tree/" && ln -s "$ROOT/deps" "$T/tree/deps"

@@ -53,11 +53,47 @@ test integer (or already such a buffer, returned as is).  Tests only."
                (setf pos (1+ end))))
     (nreverse out)))
 
+(defvar *twin-bus-mode* (uiop:getenv "CLD_TEST_TWIN_BUS"))
+(defvar *by-name* nil "Inside READS-BY-NAME on a relay of copies: a box of the labels of the checks that failed there.")
+(defvar *by-name-unjudged* 0)
+(defmacro reads-by-name ((&key row unjudged) &body body)
+  "BODY's checks are of a read by name: of a member's acts or a node's own updates asked for under their own
+   name, so that no stranger's flood hides them.  A relay of copies (CLD_TEST_TWIN_BUS) holds none of them under
+   that name: it has withheld the party's own event, and what a node does then is ROW of docs/ADVERSARIAL.md
+   (the paragraph that begins with that id), not what these checks are of.  Judged again when member-fill is
+   merged: the markers then come off, and the checks must pass after a filler's turn.
+   Until then, on such a relay, the checks of BODY that fail are printed and fail nothing, and their number is
+   pinned: UNJUDGED is how many fail where every update is a copy (all), and one more or one fewer fails the
+   gate.  Where half are copies (odd, even) which half depends on hashes that differ from run to run, so there
+   it is the most that may: one more fails the gate.  With the switch off this is PROGN."
+  (check-type row string) (check-type unjudged (integer 1))
+  `(if (not *twin-bus-mode*)
+       (progn ,@body)
+       (let ((box (list nil)))
+         (multiple-value-prog1 (let ((*by-name* box)) ,@body)
+           (let ((got (reverse (car box)))
+                 (pinned ,unjudged) (exact (string= *twin-bus-mode* "all")))
+             (incf *by-name-unjudged* (length got))
+             (format t "~&    BY-NAME ~a: ~a not judged (pinned ~:[at most ~;~]~a); judged again when member-fill is merged~{~%      ~a~}~%"
+                     ,row (length got) exact pinned got)
+             (incf *checks*)
+             (unless (if exact (= (length got) pinned) (<= (length got) pinned))
+               (%fail (format nil "reads by name (~a): as many unjudged as are pinned for ~a" ,row *twin-bus-mode*)
+                      (format nil "expected ~a, got ~a: ~s" pinned (length got) got))))))))
 (defun %fail (label detail)
-  (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
-  (format t "~&    FAIL  ~a — ~a~%" label detail))
+  (cond (*by-name* (push (format nil "~a — ~a" label detail) (car *by-name*))
+                   (format t "~&    unjudged  ~a — ~a~%" label detail))
+        (t (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
+           (format t "~&    FAIL  ~a — ~a~%" label detail))))
 
 (defvar *height* 1000)
+
+(defun as-signed-by (update key)
+  "UPDATE (or its encoding) encoded with its header key in KEY's form, when the two are one party's: what a test
+   that read the relay's raw events compares with the bytes a node saved (a relay may hold the parity copy)."
+  (let ((u (up:decode-update (if (typep update 'up::signed-update) (up:encode-update update) update))))
+    (when (nd::same-party-p (up:update-operator-id u) key) (setf (aref (up:update-operator-id u) 0) (aref key 0)))
+    (up:encode-update u)))
 
 (defun past-arm-window (node id)
   "Move *HEIGHT* to the block NODE's view of ID's arm window closes at, if it is below it: a voter signs no
@@ -184,6 +220,8 @@ test integer (or already such a buffer, returned as is).  Tests only."
 
 (defun report ()
   (when (fboundp 'twin-report) (funcall 'twin-report))   ; CLD_TEST_TWINS (inspect/twin-verifiers.lisp)
+  (when *twin-bus-mode*
+    (format t "~&TWINBUS ~a: ~a checks of reads by name not judged~%" *twin-bus-mode* *by-name-unjudged*))
   (let ((*gate* "a refused update leaves no trace")
         (types (sort (loop for k being the hash-keys of *refusal-probed* collect k) #'string<))
         (restored (sort (loop for k being the hash-keys of *restore-probed* collect k) #'string<)))

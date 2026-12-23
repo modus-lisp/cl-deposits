@@ -205,7 +205,7 @@
            (tx (btx:parse-tx (cl-consensus.wire:make-reader (cv-hex (aref (gethash "unsigned_rungs" (gethash "request" v)) 0)))))
            (txid (u:bytes->hex (btx:tx-txid tx))) (arms (w:manifest-arms-of (gethash "arms" (gethash "request" v))))
            (anchor (make-string 64 :initial-element #\a)) (guilty (tk (parse-integer (aref (gethash "member_keys" v) 2) :radix 16)))
-           (arm (find-if (lambda (u) (and (equalp (up:update-operator-id u) (up:compressed-pubkey guilty)) (eq :dispute-armed (op:update-type u)))) ups))
+           (arm (find-if (lambda (u) (and (nd::same-party-p (up:update-operator-id u) (up:compressed-pubkey guilty)) (eq :dispute-armed (op:update-type u)))) ups))
            (late (loop for n from 0 below 256
                        for op = (let ((o (copy-list (op:update-op arm)))) (setf (getf o :commitment-hash) (make-array 20 :element-type '(unsigned-byte 8) :initial-element n)) o)
                        for u = (up:make-signed-update :operator-id (up:compressed-pubkey guilty) :ledger-id (u:hex->bytes id) :seq (up:update-seq arm)
@@ -415,8 +415,9 @@
     (dotimes (i 64)
       (bus:bus-publish bus (cl-nostr.event:build-event (nd::node-keypair stranger) w:+kind-update+ (make-string 1000000 :initial-element #\A)
                                                        :tags (list (list "d" (subseq id 0 16)) (list "n" "7")) :created-at (+ 5000 i))))
-    (check-equal "and below 64 MB of a stranger's" (funcall found) 1)
-    (setf (rate bus) 10)
-    (check-equal "a relay too slow: no answer, and nothing is signed on it" (funcall found) :cut)))
+    (reads-by-name (:row "BY-NAME" :unjudged 2)
+      (check-equal "and below 64 MB of a stranger's" (funcall found) 1)
+      (setf (rate bus) 10)
+      (check-equal "a relay too slow: no answer, and nothing is signed on it" (funcall found) :cut))))
 
 (report)

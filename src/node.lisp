@@ -3180,7 +3180,7 @@
         ;; anyone publishes under the tag: one event that did not decode failed every read of the ledger
         (let* ((u (ignore-errors (w:event->update e))) (k (and u (ignore-errors (up:encode-update u)))))
           (when (and k (string= (bytes->hex (up:update-ledger-id u)) id-hex) (not (gethash k seen))
-                     (or (null only) (and (not (eq only :none)) (equalp (up:update-operator-id u) only)))
+                     (or (null only) (and (not (eq only :none)) (same-party-p (up:update-operator-id u) only)))
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       ;; a parity copy is the update it copies (ONE-PER-UPDATE): no reader picks the copy
