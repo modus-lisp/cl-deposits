@@ -2016,7 +2016,7 @@
          ;; reference member insists on seeing LedgerOpen (it validates the
          ;; ledger id from it) and gap-fills the rest itself; ours catches up
          ;; from the relay to `ledger_sequence`.
-         (params (w:json-object "operator_pubkey" (node-pubkey-hex node) "operator_ledger_id" (record-id-hex rec)
+         (params (w:json-object "operator_pubkey" (bytes->hex (writing-key node rec)) "operator_ledger_id" (record-id-hex rec)
                                 "ledger_history" (coerce (let ((h (oldest-updates rec +consent-history-limit+)))
                                                            (mapcar (lambda (u) (base64-encode (up:encode-update u))) h))
                                                          'vector)
@@ -2031,7 +2031,7 @@
                          (and (w:jget r "success") res (w:jget res "consent_signature")
                               (ignore-errors
                                (schnorr:schnorr-verify (up:x-only member-pubkey)
-                                                       (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") (node-pubkey node)
+                                                       (sha256 (cat (ascii->bytes "COLLATERAL_CONSENT") (writing-key node rec)   ; the key we asked as
                                                                     (ascii->bytes (record-id-hex rec))))
                                                        (hex->bytes (w:jget res "consent_signature"))))))))
          ;; What the member SAID, when that is no: an error signed by its key, or by one whose answer
@@ -4582,7 +4582,7 @@
              (sig (schnorr:schnorr-sign (node-priv node) (lg:offer-digest id offer-id deposit-id address deadline min-sats
                                                                           (if (eq how :bad) (1+ max-sats) max-sats))
                                         (random-aux)))
-             (terms (append (list "offer_id" (bytes->hex offer-id) "operator_id" (node-pubkey-hex node)
+             (terms (append (list "offer_id" (bytes->hex offer-id) "operator_id" (bytes->hex (writing-key node rec))
                                   "deposit_id" (bytes->hex deposit-id) "funding_address" address "deadline_block" deadline
                                   "max_sats" max-sats "min_sats" min-sats)
                             (unless (eq how :none) (list "operator_signature" (bytes->hex sig)))))
@@ -5607,7 +5607,7 @@
                                                  (random-aux)))
              (result (w:json-object "invoice" bolt11 "amount_msat" amount "amount_sats" (floor amount 1000)
                                     "deposit_id" (bytes->hex deposit-id) "payment_hash" (bytes->hex hash)
-                                    "operator_pubkey" (node-pubkey-hex node)
+                                    "operator_pubkey" (bytes->hex (writing-key node rec))
                                     "operator_ledger_hash" (bytes->hex operator-hash)
                                     "operator_signature" (bytes->hex operator-sig))))
         (when (eq (lg:ledger-quorum-state ledger) :active)
@@ -8468,7 +8468,7 @@
     (when (and fork (fork-op fork :dispute-enter)
                (some (lambda (f) (and (not (eq f fork)) (>= (dispute-fork-point-of f) ours))) (forks-of node id-hex)))
       (let ((r (nth-value 1 (dispute-in-force node id-hex))))
-        (and r (reading-supported-p r) (not (find us (reading-updates r) :key #'up:update-operator-id :test #'equalp)) r)))))
+        (and r (reading-supported-p r) (not (find us (reading-updates r) :key #'up:update-operator-id :test #'same-party-p)) r)))))
 
 (defun enter-again (node rec fork)
   "DEP-03 §\"Where a dispute starts\": our FORK owes less than the ledger does at the dispute's fork
@@ -8694,7 +8694,7 @@
          (claim (let ((b (make-array 32 :element-type '(unsigned-byte 8))))
                   (dotimes (i 32 b) (setf (aref b i) (random 256))))))
     (unless (fork-op fork :dispute-armed) (arm-dispute node fork))
-    (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (node-pubkey node)
+    (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (writing-key node fork)
                                                          :claim-txid claim :new-reserves-address "")))
     claim))
 
@@ -11497,10 +11497,11 @@
   (let* ((fork (or (find-fork node id-hex (node-pubkey node)) (fail "no fork")))
          (preimage (or (record-preimage fork) (fail "not armed")))
          (sig (schnorr:schnorr-sign (node-priv node) (w:reveal-message id-hex preimage) (random-aux))))
-    (note-reveal node id-hex (node-pubkey node) preimage)
+    ;; under the key we armed with (our fork's): a reveal is matched to its armer by that key
+    (note-reveal node id-hex (record-fork-operator fork) preimage)
     (bus:bus-publish (node-bus node) (w:request-event (node-keypair node) id-hex "lottery_reveal"
                                                       (w:json-object "ledger_id" id-hex "preimage" (bytes->hex preimage))))
-    (bus:bus-publish (node-bus node) (w:reveal-event (node-keypair node) (node-pubkey-hex node) id-hex preimage sig))))
+    (bus:bus-publish (node-bus node) (w:reveal-event (node-keypair node) (bytes->hex (record-fork-operator fork)) id-hex preimage sig))))
 
 (defun handle-lottery-reveal-request (node event params)
   "The reference's reveal: {ledger_id, preimage}, authored by the node's Nostr
@@ -11656,7 +11657,7 @@
               (fail "claim ~a refused by the network" (txid-hex (btx:tx-txid signed))))
             (unless (node-broadcast-fn node) (broadcast node signed))
             (signing-on-fork (node fork)
-              (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (node-pubkey node)
+              (commit-update node fork (new-update node fork (list :type :dispute-acquire :new-custodian (writing-key node fork)
                                                                    :claim-txid (btx:tx-txid signed) :new-reserves-address target
                                                                    ;; DEP-06: the confiscation whose residue we now owe
                                                                    :confiscation-txid txid))))
@@ -12193,7 +12194,7 @@
                 (note-dispute node id-hex "ADVERSARY: late re-arm of round ~a at ~a, after its window closed" round h))))
           (when (and (> round 1) participant (eq (lg:ledger-dispute-state (record-ledger fork)) :armed))
             (let ((pre (record-preimage fork)))
-              (when (and pre (not (find-if (lambda (r) (and (equalp (car r) me) (equalp (cdr r) pre))) (reveals-of node id-hex))))
+              (when (and pre (not (find-if (lambda (r) (and (same-party-p (car r) me) (equalp (cdr r) pre))) (reveals-of node id-hex))))
                 (publish-reveal node id-hex)
                 (note-dispute node id-hex "re-arm round ~a's lottery on chain; revealed" round)))
             (when (or (= (length (revealed-indices node id-hex lottery)) (length (lot:lottery-participants lottery)))
@@ -12583,8 +12584,8 @@
       (loop for f in (forks-of node id-hex)
             for (u o) = (multiple-value-list (fork-op f :dispute-acquire))
             when (and o (not (eq f except))
-                      (not (equalp (up:update-operator-id u) us))
-                      (not (equalp (op:field o :new-custodian) us))
+                      (not (same-party-p (up:update-operator-id u) us))
+                      (not (same-party-p (op:field o :new-custodian) us))
                       (> (up:update-seq u) enter-seq)
                       (equalp (first (first (fork-acquire-vaults f u))) vault)
                       (acquire-confirmed-p node f))
@@ -14298,10 +14299,10 @@
          ;; outside it and no one disputed (regtest 2026-10-14); the base replica holds it.
          (base (find-record node id))
          (members (or (lg:ledger-disputing-quorum l) (and base (lg:ledger-disputing-quorum (record-ledger base))))))
-    (cond ((equalp accused us) nil)
+    (cond ((same-party-p accused us) nil)
           ((not (equalp accused (lg:ledger-operator-key l)))
            (log! node "unhonoured-obligation proof on ~a names ~a, not its operator" (subseq id 0 8) (subseq (bytes->hex accused) 0 8)) nil)
-          ((not (member us members :key #'lg:member-pubkey :test #'equalp))
+          ((not (member us members :key #'lg:member-pubkey :test #'same-party-p))
            (log! node "unhonoured-obligation proof on ~a: not a member of its quorum; not disputing" (subseq id 0 8)) nil)
           ;; already disputing it: our fork holds the custody change
           ((let ((own (find-fork node id us)))

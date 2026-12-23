@@ -400,7 +400,7 @@
           do (let ((k (lg:ledger-operator-key (record-ledger r)))) (when k (pushnew k held :test #'equalp))))
     (dolist (a (advertised-ledgers node))
       (unless (member (car a) held :test #'equalp) (pushnew (car a) leads :test #'equalp)))
-    (flet ((ok (k) (not (member k barred :test #'equalp))))
+    (flet ((ok (k) (not (member k barred :test #'same-party-p))))   ; ourselves and the deposed, in either parity
       (flet ((outside (keys) (shuffled (remove-if-not (lambda (k) (and (ok k) (not (member k former :test #'equalp)))) keys))))
         (values (remove-if-not #'ok former) (append (outside held) (outside leads)))))))
 

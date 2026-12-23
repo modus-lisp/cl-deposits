@@ -110,6 +110,73 @@
                 (check "(d) and finds its fork there, as its own" (and f (nd:record-owned-p f)))
                 (check "(d) with its entry and its arm" (and f (nd::fork-op f :dispute-enter) (nd::fork-op f :dispute-armed) t)))))))))))
 
+(defun sx-acquired-gate (parity want)
+  "The dispute through to its winner and the winner's rotation.  WANT :m1, a world where the flipped member wins;
+   :other, one where another does."
+  (with-gate ((format nil "self by x: through the lottery, ~a wins (m1's key 0~a)" want (or parity 2)))
+    (loop for attempt from 1 to 40
+          do (multiple-value-bind (w a m1 others la) (flipped-seat-world (format nil "self-by-x-acq-~a" (scratch-id)) :parity parity)
+               (declare (ignorable a))
+               (let* ((id (w-id w)) (x (up:x-only (nd:node-pubkey m1))) (ms (cons m1 others)))
+                 (remhash id (nd::node-not-ours m1))
+                 (nd::refollow-if-member m1 id)
+                 (dolist (m ms) (w-fund w (u:cat (nd:node-pubkey m) (hx "02")) 60000 (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+                 (setf *height* (+ (lg:ledger-quorum-expiry (nd:record-ledger la)) 4))
+                 (dolist (m ms) (nd:dispute-expired-quorums m :grace 3))
+                 (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
+                 (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first others) (nd:find-record (first others) id)))))
+                 (loop repeat 8 until (winner w) do (dolist (m ms) (ignore-errors (nd:drive-disputes m))) (mine w 1))
+                 (mine w 1)
+                 (loop repeat 2 do (dolist (m ms) (ignore-errors (nd:drive-disputes m))))
+                 (let* ((win (winner w)) (m1-won (eq win m1)))
+                   (format t "~&  attempt ~a: winner ~a (m1 ~a)~%" attempt (and win (sx-h8 (nd:node-pubkey win))) (sx-h8 (nd:node-pubkey m1)))
+                   (when (or (null win) (eq m1-won (eq want :m1)))
+                     (check "the dispute has a winner" (and win t))
+                     (when win
+                       (let* ((f (winner-fork w win)) (acq (nd::fork-op f :dispute-acquire)))
+                         (check "five armers by x, each once"
+                                (let ((xs (mapcar (lambda (e) (up:x-only (first e))) (nd::armers-of (first others) id))))
+                                  (and (= 5 (length xs)) (= 5 (length (remove-duplicates xs :test #'equalp))) (member x xs :test #'equalp) t)))
+                         (when m1-won
+                           (check "m1 names itself new_custodian as the ledger named it" (equalp (op:field (op:update-op acq) :new-custodian) (sx-flip (nd:node-pubkey m1))))
+                           (check "m1 holds its winning fork as its own" (nd:record-owned-p f)))
+                         (drive-all w 14)
+                         (dolist (n (w-nodes w))
+                           (check (format nil "~a holds the ledger under the winner's active quorum" (sx-h8 (nd:node-pubkey n))) (ignore-errors (settled-p w n))))
+                         (unless (ignore-errors (settled-p w win))
+                           (format t "~&  the winner's log: ~{~%    ~a~}~%" (reverse (subseq (nd::node-log win) 0 (min 16 (length (nd::node-log win))))))
+                           (format t "~&  a member's log: ~{~%    ~a~}~%" (let ((o (find win others :test-not #'eq))) (reverse (subseq (nd::node-log o) 0 (min 10 (length (nd::node-log o))))))))
+                         (check "every node at one tip" (ignore-errors (followers-agree-p w)))
+                         (let* ((b (base win w)) (l (nd:record-ledger b)))
+                           (format t "~&  operator ~a; quorum ~a~%" (sx-h8 (lg:ledger-operator-key l)) (mapcar (lambda (m) (sx-h8 (lg:member-pubkey m))) (lg:ledger-quorum-members l)))
+                           (check "the winner operates it (owned)" (nd:record-owned-p b))
+                           (check "the new quorum seats no party twice, and not its own operator"
+                                  (let ((xs (mapcar (lambda (m) (up:x-only (lg:member-pubkey m))) (lg:ledger-quorum-members l))))
+                                    (and (= (length xs) (length (remove-duplicates xs :test #'equalp)))
+                                         (not (member (up:x-only (lg:ledger-operator-key l)) xs :test #'equalp)))))
+                           (when m1-won
+                             ;; (e) the custodian it is now: its replica, a wallet and the others name one key
+                             (check "the ledger names m1 its operator in the form it was seated in" (equalp (lg:ledger-operator-key l) (sx-flip (nd:node-pubkey m1))))
+                             (check "m1 signs as that key" (equalp (sx-call "WRITING-KEY" m1 b) (lg:ledger-operator-key l)))
+                             (let* ((wallet (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+                                    (dep (ignore-errors (nd:wallet-open-deposit wallet id))))
+                               (check "a wallet opens a deposit with it" (and dep t))
+                               (handler-case (nd:credit-onchain m1 b dep *credit* :txid (u:sha256 (hx "c1")))
+                                 (error (e) (format t "~&  the custodian's credit: ~a~%" e)))
+                               (let ((tip (first (nd:record-history b))))
+                                 (check "it credits the deposit, cosigned by its quorum"
+                                        (and (eq (ignore-errors (op:update-type tip)) :onchain-credit) (up:authentic-p tip)
+                                             (equalp (up:update-operator-id tip) (lg:ledger-operator-key l))
+                                             (>= (length (up:update-cosignatures tip)) 2)))
+                                 (check "a wallet with no replica takes the whole ledger" (and (ignore-errors (nd::verified-ledger (reverse (nd:record-history b)) id)) t))
+                                 (check "the others hold that credit" (every (lambda (n) (equalp (lg:ledger-chain-tip (nd:record-ledger (base n w))) (up:chain-hash tip))) (w-nodes w))))))
+                           (unless m1-won
+                             (let ((seat (sx-call "SEAT-KEY" m1 (nd:record-ledger (base m1 w)))))
+                               (format t "~&  m1 in the winner's quorum: ~a~%" (and seat (sx-h8 seat))))))))
+                     (return)))))
+             finally (check (format nil "a world where ~a wins was found in 40" want) nil))))
+
 ;; every cl node's key is 02 unless CLD_TEST_ODD_Y=1; then both a 03 node seated as 02 and a 02 node seated as 03
 (if w::*odd-y-keys* (progn (sx-seated-gate 3) (sx-seated-gate 2)) (sx-seated-gate nil))
+(let ((p (and w::*odd-y-keys* 3))) (sx-acquired-gate p :m1) (sx-acquired-gate p :other))
 (report)

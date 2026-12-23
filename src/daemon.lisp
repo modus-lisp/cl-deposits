@@ -343,7 +343,7 @@
                                                    ;; Every non-defaulted field of the reference's
                                                    ;; LedgerAdvertisement, or its wallet drops the event.
                                                    (w:json-object "ledger_id" (nd:record-id-hex rec)
-                                                                  "operator_pubkey" (nd:node-pubkey-hex node)
+                                                                  "operator_pubkey" (bytes->hex (nd::writing-key node rec))
                                                                   "delegate_pubkey" ""
                                                                   "reserves_address" (lg:ledger-reserves-key l)
                                                                   "operator_name" "cl-deposits"
