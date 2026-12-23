@@ -1855,6 +1855,52 @@
 
 (defvar *crediting-offers* nil "True while this thread is crediting what our offers were paid.")
 
+;;; An operator restored from an older backup, or from nothing, must not sign where it signed before: a second
+;;; update of the ledger's operator at one sequence is an Equivocation anyone who holds both proves, and its
+;;; collateral is lost for an ordinary disaster recovery (inspect/operator-restore-test.lisp: an Equivocation
+;;; proof of the pair verified, from an older backup before any quorum and from an empty dir).  So before the
+;;; first signature a process gives on a ledger it operates, it reads what the relays hold of that ledger
+;;; under its key, takes what follows its tip, and refuses to sign while they show anything it does not hold.
+;;; What no relay holds (an update only its members took) it cannot learn this way: under a quorum the members
+;;; refuse to cosign beside it; where no cosignature is needed nothing stops it (see docs/ADVERSARIAL.md).
+(defvar *own-ledgers-read* (make-hash-table :test 'eq :weakness :key :synchronized t)
+  "node -> (ledger id -> T): the ledgers we operate that this process has read back from the relays.")
+
+(defun relay-shows-ours-past (node rec)
+  "The highest sequence above REC's tip of an update the relays hold under its ledger's operator key, or NIL;
+   the relays' own update at our tip's sequence as second value when it is not the one we hold."
+  (let* ((ledger (record-ledger rec)) (tip (lg:ledger-sequence ledger)) (key (lg:ledger-operator-key ledger))
+         (*cut-read* nil)
+         (updates (ledger-updates-from-relays node (record-id-hex rec) :from tip :to (+ tip 200)))
+         (ours (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) key)) updates))
+         (held (tip rec)))
+    (when *cut-read* (fail "the relays could not be read: not signing on ~a before we know what they hold of it" (subseq (record-id-hex rec) 0 8)))
+    (values (let ((past (remove-if-not (lambda (u) (> (up:update-seq u) tip)) ours))) (and past (reduce #'max past :key #'up:update-seq)))
+            (and held (find-if (lambda (u) (and (= (up:update-seq u) tip) (not (equalp (up:operator-digest u) (up:operator-digest held)))
+                                                (up:verify-operator-signature u)))
+                               ours)))))
+
+(defun read-own-ledger-back (node rec)
+  "Once per process and ledger we operate, before we sign on it: catch REC up with what the relays hold under
+   our key, and fail when they still show an update of ours we do not hold (the data dir is older than the
+   ledger: restore it, never sign from it)."
+  (let ((seen (or (gethash node *own-ledgers-read*) (setf (gethash node *own-ledgers-read*) (make-hash-table :test 'equal :synchronized t)))))
+    (unless (or (gethash (record-id-hex rec) seen) (record-fork-p rec) (null (lg:ledger-operator-key (record-ledger rec))))
+      (let ((before (lg:ledger-sequence (record-ledger rec))))
+        (ignore-errors (catch-up node rec))
+        (multiple-value-bind (past rival) (relay-shows-ours-past node rec)
+          (when rival
+            (fail "the relays hold another update of ours at seq ~a of ~a than this data dir: not signing (an older or foreign backup)"
+                  (up:update-seq rival) (subseq (record-id-hex rec) 0 8)))
+          (when past
+            (fail "the relays hold our own update at seq ~a of ~a and we are at seq ~a and cannot follow them: not signing from this data dir"
+                  past (subseq (record-id-hex rec) 0 8) (lg:ledger-sequence (record-ledger rec)))))
+        (when (> (lg:ledger-sequence (record-ledger rec)) before)
+          (log! node "our own ledger ~a read back from the relays: seq ~a to ~a (this data dir was behind)"
+                (subseq (record-id-hex rec) 0 8) before (lg:ledger-sequence (record-ledger rec)))
+          (save-record node rec)))
+      (setf (gethash (record-id-hex rec) seen) t))))
+
 (defun append-operation (node rec op &key (height nil height-p) op-fn tier-floor staged-floor)
   "The operator's one entry point: chain OP onto REC's ledger with whatever
    cosignatures DEP-05 requires at HEIGHT.  With OP-FN, OP is (funcall OP-FN tip-chain-hash),
@@ -1867,6 +1913,7 @@
    HEIGHT defaults to our tip read under the append lock; a defaulted draft whose height falls out
    of the cosigners' window before its cosignatures are in is re-stamped (DRAFT-STALE-P)."
   (unless (record-owned-p rec) (fail "not our ledger"))
+  (read-own-ledger-back node rec)       ; a process's first signature on a ledger: never beside one the relays hold
   (credit-before-signing node rec)      ; before the append lock: each credit takes it
   ;; Serialised per ledger, cosign round included: the control socket (a
   ;; rotation's QuorumAddMember) and the worker (a wallet's transfer) both
@@ -1982,6 +2029,23 @@
   "Genesis: LedgerOpen at sequence 0.  Returns the record."
   (let* ((id (op:compute-ledger-id (node-pubkey node) reserves-id genesis-block))
          (rec (make-record :id-hex (bytes->hex id) :ledger (lg:make-ledger) :owned-p t)))
+    ;; The ledger these parameters name may exist already: we opened it, and lost the data dir.  A second
+    ;; LedgerOpen says the same, but whatever we signed next would stand beside our sequence 1.  Take the
+    ;; ledger the relays hold instead.
+    (let ((held (ignore-errors
+                 (let ((*cut-read* nil))
+                   (find-if (lambda (u) (and (zerop (up:update-seq u)) (fr:update-opens-ledger-p u id)
+                                             (same-party-p (up:update-operator-id u) (node-pubkey node))))
+                            (ledger-updates-from-relays node (bytes->hex id) :from 0 :to 0))))))
+      (when held
+        (setf (gethash (record-id-hex rec) (node-ledgers node)) rec)
+        (unless (node-member-ledger-hex node) (setf (node-member-ledger-hex node) (record-id-hex rec)))
+        (accept-update node rec held)
+        (read-own-ledger-back node rec)
+        (log! node "ledger ~a exists on the relays under our key: taken back at seq ~a, not opened again"
+              (subseq (record-id-hex rec) 0 8) (lg:ledger-sequence (record-ledger rec)))
+        (save-record node rec)
+        (return-from open-ledger rec)))
     (setf (gethash (record-id-hex rec) (node-ledgers node)) rec)
     (unless (node-member-ledger-hex node) (setf (node-member-ledger-hex node) (record-id-hex rec)))
     (commit-update node rec (new-update node rec (list :type :ledger-open :operator-id (node-pubkey node)

@@ -2,7 +2,7 @@
 ;;;;
 ;;;;   (:info)                                   (:log)
 ;;;;   (:waiting)                                what has no verdict yet, since when and why
-;;;;   (:open-ledger :reserves-id "s" :reserves-msat N :collateral-msat M [:ruleset "name"|"none"])
+;;;;   (:open-ledger :reserves-id "s" :reserves-msat N :collateral-msat M [:ruleset "name"|"none"] [:genesis-block N])
 ;;;;   (:add-member :ledger "hex" :member "pubkey hex" [:membership-blocks N] [:dispute-response-blocks N])
 ;;;;   (:prepare-quorum :ledger "hex" [:expiry-blocks N] [:ruleset "s"])  -> :address to fund
 ;;;;   (:begin-quorum :ledger "hex" :txid "hex" :vout N :sats N :collateral-sats M)   ; a rotation's: -> :txid its rung 0
@@ -139,11 +139,14 @@
                                   (list :name (sb-thread:thread-name th) :backtrace (substitute #\Space #\Newline (get-output-stream-string out)))))
                               (sb-thread:list-all-threads))))
         (:open-ledger
-         (let ((rec (nd:open-ledger node :reserves-id (arg form :reserves-id) :reserves (arg form :reserves-msat 0)
+         (let ((rec (apply #'nd:open-ledger node :reserves-id (arg form :reserves-id) :reserves (arg form :reserves-msat 0)
+                                         ;; :genesis-block N: the block the ledger was first opened at, to take it back
+                                         ;; from the relays after the data dir was lost (the id derives from it)
+                                         (append (and (arg form :genesis-block) (list :genesis-block (arg form :genesis-block))) (list
                                          :collateral (arg form :collateral-msat 0)
                                          ;; DEP-18: the ruleset its LedgerOpen names; "none" for none
                                          :ruleset (let ((r (arg form :ruleset lg:+current-ruleset+)))
-                                                    (if (equal r "none") nil r)))))
+                                                    (if (equal r "none") nil r)))))))
            (ok :ledger (nd:record-id-hex rec))))
         (:add-member
          (let ((rec (rec! node form)))
