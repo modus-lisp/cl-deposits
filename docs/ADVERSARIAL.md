@@ -1398,9 +1398,13 @@ checks no blob signature, so the forged blob is all it takes.
   others) and at the lapse opens no fork, enters and arms nothing, while its x-only key is in the vault.
 - *A winner staging keys of its choosing on its chain between DisputeAcquire and QuorumBegin* (its own
   flipped key and three strangers, zero consents, forged blobs): every one is taken.  The cl winner's own
-  rotation ignores them (it seats from the consents it collected; "only 2 of its former quorum ... consent")
-  and, once an outsider with collateral consents, unstages all four with QuorumRemoveMember before its
-  QuorumBegin (seq 21, the two former members and the outsider).  Nothing else stops it: no rule binds
+  rotation did not seat them, but only because the strangers had no collateral (they fail
+  `outsider-collateral-floor`; "only 2 of its former quorum and 0 operators with ... collateral"): once an
+  outsider with collateral consents, it unstages all four before its QuorumBegin (seq 21, the two former members
+  and the outsider).  *Corrected 2026-12-23:* cl's `live-consents` takes a staged seat's `membership_until` as
+  its consent, as Rust's does.  RUN 4b: a winner's chain carries one stranger WITH collateral, staged with a zero
+  consent and never asked: the honest cl winner seats it (QuorumBegin seq 13: the stranger and the two former
+  members), its former members cosign, and the stranger's node never saw a consent request.  Nothing else stops it: no rule binds
   a fork's or a winner's staging to the quorum at the fork point, the lottery reads only the `DisputeArmed`
   keys (x-only) and the judge's voters the QuorumBegin at the fork point, neither reads a fork's
   QuorumAddMembers, and DEP-06's "Whom it seats" is the winner's own MUST: the members it seats cosign its
@@ -1503,7 +1507,7 @@ into it.  The first pass timed out (0 of 2 cosignatures) because the former memb
 and asked, a former member cosigns, and the winner's next pass records the QuorumBegin seating 0373d4811e, the
 stranger that never consented, cosigned by both former members.  So in Rust no modification is needed for a
 seat nobody consented to: a winner's chain that carries one is enough, and the honest members cosign it.  cl's
-winner differs (RUN 4: it seats only consents it collected in the pass, and unstages the rest).  The full sock
+winner does the same (RUN 4b; corrected 2026-12-23, an earlier line here said it differed).  The full sock
 quorum (every seat the attacker's) is not reached by the unmodified Rust winner: it fills only the seats its
 former members leave short of three.  A Rust winner whose consent collection is replaced, as cl's RUN 5, is not
 built (it needs a hook in acquire_rotation.rs).
