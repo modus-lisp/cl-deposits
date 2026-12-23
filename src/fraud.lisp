@@ -161,6 +161,11 @@
 ;;; LedgerOpen derives the ledger id, and a later update's previous_hash names
 ;;; the update it follows.  (The reference's bedabe0 and f581dba, fraud.rs.)
 
+(defun same-x-p (a b)
+  "Whether the 33-byte keys A and B are one party's (DEP-02 \"Keys are compared by x\"): as CUSTODY's SAME-PARTY-P,
+   for the verifiers here, which are handed sets nobody need have restored."
+  (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
+
 (defun update-opens-ledger-p (u ledger-id)
   "U is a seq-0 LedgerOpen, by its own signer, that derives LEDGER-ID."
   (and (zerop (up:update-seq u))
@@ -208,7 +213,7 @@
    Binding to the ledger's chain is a separate test (UPDATE-BINDS-TO-LEDGER-P)."
   (and (equalp (up:update-ledger-id ours) (up:update-ledger-id update))
        (= (up:update-seq ours) (up:update-seq update))
-       (equalp (up:update-operator-id ours) (up:update-operator-id update))
+       (same-x-p (up:update-operator-id ours) (up:update-operator-id update))
        (not (equalp (up:operator-digest ours) (up:operator-digest update)))
        (up:verify-operator-signature ours)
        (up:verify-operator-signature update)
@@ -227,8 +232,8 @@
              (bound (bound-hashes history)))
         (cond ((not (= (up:update-seq a) (up:update-seq b) (e proof :sequence))) (values nil "sequences differ"))
               ((not (equalp (up:update-ledger-id a) (up:update-ledger-id b))) (values nil "ledgers differ"))
-              ((not (equalp (up:update-operator-id a) (up:update-operator-id b))) (values nil "operators differ"))
-              ((not (string= (bytes->hex (up:update-operator-id a)) (getf proof :accused))) (values nil "accused is not the signer"))
+              ((not (same-x-p (up:update-operator-id a) (up:update-operator-id b))) (values nil "operators differ"))
+              ((not (signed-by-p a (getf proof :accused))) (values nil "accused is not the signer"))
               ((not (string= (bytes->hex (up:update-ledger-id a)) (getf proof :ledger-id))) (values nil "ledger id mismatch"))
               ((equalp (up:operator-digest a) (up:operator-digest b))
                (values nil "one operator digest: the operator signed one statement, not an equivocation"))
@@ -276,7 +281,7 @@
        (flet ((prefix-enforces-p (rule)
                 (declare (ignore rule))
                 (lg:signed-header-applies-p (or prefix-ledger (setf prefix-ledger (funcall prefix-ledger-fn prefix))) fault)))
-        (cond ((not (string= (bytes->hex (up:update-operator-id fault)) (getf proof :accused)))
+        (cond ((not (signed-by-p fault (getf proof :accused)))
                (values nil "accused is not the signer"))
               ((not (string= (bytes->hex id) (getf proof :ledger-id))) (values nil "ledger id mismatch"))
               ((not (up:verify-operator-signature fault)) (values nil "fault update is not validly signed"))
@@ -324,8 +329,8 @@
              (qb-seq (e proof :governing-quorumbegin-seq))
              (qb (find qb-seq fault-history :key #'up:update-seq))
              (qb-op (and qb (ignore-errors (op:decode-operation (up:update-message qb)))))
-             (cosig (find accused (up:update-cosignatures fault) :key #'up:cosig-pubkey :test #'equalp))
-             (operator-p (equalp accused (up:update-operator-id fault))))
+             (cosig (find accused (up:update-cosignatures fault) :key #'up:cosig-pubkey :test #'same-x-p))
+             (operator-p (same-x-p accused (up:update-operator-id fault))))
         (cond ((not (string= (bytes->hex (up:update-ledger-id fault)) (e proof :fault-ledger-id))) (values nil "fault update is not on the named fault ledger"))
               ((/= seq (e proof :fault-sequence)) (values nil "fault sequence mismatch"))
               ;; The operator: its own signature is the evidence (checked by the
@@ -363,15 +368,23 @@
       (values nil "the original proof is not a punitive fraud proof")
       (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
 
-(defun same-x-p (a b)
-  "Whether the 33-byte keys A and B are one party's (DEP-02 \"Keys are compared by x\"): as CUSTODY's SAME-PARTY-P,
-   for the verifiers here, which are handed sets nobody need have restored."
-  (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
+(defun signed-by-p (u accused-hex)
+  "U's header key is the party ACCUSED-HEX names, by x: the header's parity byte is under no hash, so whoever
+   hands U over (a relay, or a proof's maker) chooses it."
+  (same-x-p (up:update-operator-id u) (ignore-errors (hex->bytes accused-hex))))
 
 (defun acquired-ledger-p (updates operator33)
   "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it.
    Only the LedgerOpen that derives the ledger's id says who did: anybody signs an update at sequence 0."
-  (some (lambda (u) (and (not (same-x-p (up:update-operator-id u) operator33)) (update-opens-ledger-p u (up:update-ledger-id u)))) updates))
+  (some (lambda (u) (and (not (same-x-p (up:update-operator-id u) operator33))
+                         (zerop (up:update-seq u))
+                         ;; the LedgerOpen that derives the id, by its signer as a party: its copy is it
+                         (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
+                           (and o (eq (op:operation-type o) :ledger-open)
+                                (same-x-p (op:field o :operator-id) (up:update-operator-id u))
+                                (equalp (op:compute-ledger-id (op:field o :operator-id) (op:field o :reserves-id) (op:field o :genesis-block))
+                                        (up:update-ledger-id u))))))
+        updates))
 
 (defun operator-chain (updates operator33 qb)
   "The defrauded ledger's own chain: updates its operator signed, one per sequence, in order.  One
@@ -452,9 +465,9 @@
                        (eq (op:operation-type disc-op) :dispute-enter) (equalp (op:field disc-op :fraud-proof-hash) h)))
              (values nil "the disclosure is not a signed DisputeEnter on the defrauded ledger citing the proof"))
             ((not (confirmed-at-p disc)) (values nil "the disclosure's block is not on our chain at its height"))
-            ((not (and (equalp (up:update-ledger-id qb) d-id) (equalp (up:update-operator-id qb) accused-op)
+            ((not (and (equalp (up:update-ledger-id qb) d-id) (same-x-p (up:update-operator-id qb) accused-op)
                        (eq (op:operation-type qb-op) :quorum-begin)
-                       (find-if (lambda (u) (equalp (up:encode-update u) (up:encode-update qb))) chain)
+                       (find-if (lambda (u) (and (equalp (up:chain-hash u) (up:chain-hash qb)) (equalp (up:operator-digest u) (up:operator-digest qb)))) chain)
                        (<= (up:update-seq qb) (op:field disc-op :last-valid-sequence))
                        (notany (lambda (u) (and (< (up:update-seq qb) (up:update-seq u) (1+ (op:field disc-op :last-valid-sequence)))
                                                 (eq (ignore-errors (op:update-type u)) :quorum-begin)))
@@ -462,15 +475,15 @@
              (values nil "the QuorumBegin is not the one governing the defrauded ledger at the fault"))
             ((not (member mk (op:field qb-op :quorum-members) :test #'equalp))
              (values nil "the accused held no seat on the defrauded ledger's quorum"))
-            ((not (member (up:update-operator-id disc) (op:field qb-op :quorum-members) :test #'equalp))
+            ((not (member (up:update-operator-id disc) (op:field qb-op :quorum-members) :test #'same-x-p))
              (values nil "the disclosure is not by a member of that quorum"))
             ;; by x: the disclosure is the accuser's to carry, and its header's parity byte is under no hash
             ((same-x-p (up:update-operator-id disc) mk) (values nil "the accused disclosed it: it acted"))
             ((not (and (equalp (up:update-ledger-id vis) d-id) (>= (up:update-block-height vis) anchor) (confirmed-at-p vis)
-                       (find-if (lambda (c) (and (equalp (up:cosig-pubkey c) mk) (up:verify-cosignature vis c))) (up:update-cosignatures vis))))
+                       (find-if (lambda (c) (and (same-x-p (up:cosig-pubkey c) mk) (up:verify-cosignature vis c))) (up:update-cosignatures vis))))
              (values nil "no cosignature by the accused on the defrauded ledger at or after the anchor"))
             ((null active) (values nil "member-active update not in the member's history"))
-            ((not (and (equalp (up:update-operator-id active) mk) (up:verify-operator-signature active) (confirmed-at-p active)))
+            ((not (and (same-x-p (up:update-operator-id active) mk) (up:verify-operator-signature active) (confirmed-at-p active)))
              (values nil "member-active update not signed by the accused at a block on our chain"))
             (t (let* ((start (up:update-block-height vis))
                       (required (member-response-blocks chain mk (up:update-seq qb)))
@@ -836,7 +849,7 @@
   ;; The digest holds the id as text, so only the one spelling of it counts.
   (unless (equal (getf proof :ledger-id) (bytes->hex (up:update-ledger-id pu))) (error "the proof names another ledger"))
   (multiple-value-bind (operator seats) (cosigners-of-operator history (up:update-seq pu) height)
-    (unless (and operator (string-equal (getf proof :accused) (bytes->hex operator)) (equalp (up:update-operator-id pu) operator))
+    (unless (and operator (same-x-p (ignore-errors (hex->bytes (getf proof :accused))) operator) (same-x-p (up:update-operator-id pu) operator))
       (error "the accused did not operate the ledger at proof_sequence"))
     (unless (member cosigner33 seats :test #'equalp)
       (error "the cosigner was in no quorum of the accused's on this ledger then"))))
@@ -1003,13 +1016,13 @@
                  (ph (up:update-block-height pu))       ; DEP-02: dated by its signed height
                  (srb (governing-service-response-blocks history (up:update-seq au))))
             (cond
-              ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (equalp (up:update-operator-id au) accused)))
+              ((not (and (eq (op:operation-type accept) :dormancy-accept) (up:verify-operator-signature au) (same-x-p (up:update-operator-id au) accused)))
                (values nil "the notice carries no DormancyAccept of the accused's"))
               ((not (funcall ours au)) (values nil "the accept is not in the accused's history"))
               ;; docs/RULINGS.md 15: any ledger could stand for its source
               ((null (op:field accept :source-ledger-id)) (values nil "the accept names no source ledger: it is evidence against nobody"))
               ((not to-us) (values nil "the source QuorumBegin migrates nothing to the accused"))
-              ((not (and (up:verify-operator-signature pu) (equalp (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
+              ((not (and (up:verify-operator-signature pu) (same-x-p (up:update-operator-id pu) accused) (equalp (up:update-ledger-id pu) id)))
                (values nil "the proof update is not the accused's signed update on its ledger"))
               ((not (funcall ours pu)) (values nil "the proof update is not in the accused's history"))
               ((migration-credited-p qb history (max (up:update-seq pu) (or *answers-through* most-positive-fixnum)) (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
@@ -1422,7 +1435,7 @@
                              (eql (btx:txin-prev-index in0) (op:field vo :new-outpoint-vout))))
                    (values nil "confiscation_tx does not spend the ledger's vault"))
                   ((null (unpaid-in-tx entries tx)) (values nil "the confiscation paid every entry: no residue"))
-                  ((not (and (up:verify-operator-signature pu) (string-equal (bytes->hex (up:update-operator-id pu)) (getf proof :accused))
+                  ((not (and (up:verify-operator-signature pu) (signed-by-p pu (getf proof :accused))
                              (equalp (up:update-ledger-id pu) (up:update-ledger-id au)) (funcall in pu)))
                    (values nil "proof_update is not the accused's update in its history"))
                   ((< (- ph ah) srb) (values nil (format nil "the proof update is fewer than ~a blocks after the custody change" srb)))
@@ -1619,7 +1632,7 @@
               (embed-height (up:update-block-height embed-update))
               ;; content hashes of the member's ledger at and after the embed
               (later (mapcar #'up:content-hash (remove-if (lambda (u) (< (up:update-seq u) (up:update-seq embed-update))) member-history)))
-              (link (find-if (lambda (u) (some (lambda (c) (and (equalp (up:cosig-pubkey c) member)
+              (link (find-if (lambda (u) (some (lambda (c) (and (same-x-p (up:cosig-pubkey c) member)
                                                                (member (up:cosig-member-ledger-hash c) later :test #'equalp)
                                                                (up:verify-cosignature u c)))
                                                (up:update-cosignatures u)))

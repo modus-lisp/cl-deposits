@@ -145,6 +145,7 @@ test integer (or already such a buffer, returned as is).  Tests only."
             (funcall atomically ledger update)))))
 
 (defun report ()
+  (when (fboundp 'twin-report) (funcall 'twin-report))   ; CLD_TEST_TWINS (inspect/twin-verifiers.lisp)
   (let ((*gate* "a refused update leaves no trace")
         (types (sort (loop for k being the hash-keys of *refusal-probed* collect k) #'string<))
         (restored (sort (loop for k being the hash-keys of *restore-probed* collect k) #'string<)))

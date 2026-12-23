@@ -63,19 +63,24 @@
               (let ((c (twin-update u mode))) (and (not (eq c u)) (string-downcase (u:bytes->hex (up:encode-update c)))))))))
 (defun %tw-carried (x mode)
   "The proof X (a plist tree) with every update it carries replaced by its copy."
-  (cond ((stringp x) (or (%tw-hex-update x mode) x))
+  (cond ((stringp x) (let ((c (%tw-hex-update x mode)))
+                       (if (and c (prog1 (or (null *tw-only*) (eql *tw-only* *tw-count*)) (incf *tw-count*))) c x)))
         ((up:signed-update-p x) (twin-update x mode))
         ((consp x) (cons (%tw-carried (car x) mode) (%tw-carried (cdr x) mode)))
         (t x)))
 (defun %tw-proof-p (x) (and (consp x) (keywordp (car x)) (ignore-errors (getf x :evidence))))
 
-(defun %tw-args (args what mode)
-  (mapcar (lambda (a)
-            (cond ((and (member what '(:handed :both)) (%tw-update-list-p a)) (mapcar (lambda (u) (twin-update u mode)) a))
-                  ((and (member what '(:handed :both)) (up:signed-update-p a)) (twin-update a mode))
-                  ((and (member what '(:carried :both)) (%tw-proof-p a)) (%tw-carried a mode))
-                  (t a)))
-          args))
+(defvar *tw-only* nil "NIL, or the one carried update (counted from 0 in walk order) to copy.")
+(defvar *tw-count* 0)
+(defun %tw-args (args what mode &optional only)
+  "ARGS with copies: WHAT :handed (every list of updates and every update among them; ONLY: the argument at that
+   place alone), :carried (every update the proofs carry; ONLY: the one at that place in walk order alone), :both."
+  (let ((*tw-count* 0) (*tw-only* (and (eq what :carried) only)))
+    (loop for a in args for i from 0
+          collect (cond ((and (member what '(:handed :both)) (or (null only) (eql only i)) (%tw-update-list-p a)) (mapcar (lambda (u) (twin-update u mode)) a))
+                        ((and (member what '(:handed :both)) (or (null only) (eql only i)) (up:signed-update-p a)) (twin-update a mode))
+                        ((and (member what '(:carried :both)) (%tw-proof-p a)) (%tw-carried a mode))
+                        (t a)))))
 
 (defun %tw-verdict (v)
   (cond ((null (first v)) :refuses)
@@ -84,26 +89,50 @@
         ((%tw-update-list-p (first v)) (list :updates (mapcar #'up:content-hash (first v))))
         (t :accepts)))
 
-(defun %tw-note (name what mode base got gate)
+(defun %tw-note (name what mode base got gate why)
   (sb-thread:with-mutex (*twin-lock*)
     (let* ((k (list name what mode (list (if (consp base) (car base) base) '-> (if (consp got) (car got) got))))
-           (e (or (gethash k *twin-diffs*) (setf (gethash k *twin-diffs*) (cons 0 gate)))))
+           (e (or (gethash k *twin-diffs*)
+                  (setf (gethash k *twin-diffs*) (cons 0 (format nil "~a~@[ [~a]~]" gate (and why (let ((w (princ-to-string why))) (subseq w 0 (min 120 (length w)))))))))))
       (incf (car e)))))
 
-(defun %tw-again (name fn args base gate)
-  (dolist (what '(:handed :carried :both))
-    (dolist (mode *twin-modes*)
-      (let ((targs (%tw-args args what mode)))
-        (unless (every #'eq targs args)        ; nothing to copy: the same call
-          (let ((got (handler-case (%tw-verdict (multiple-value-list (apply fn targs))) (error () :signals))))
-            (unless (equalp got base) (%tw-note name what mode base got gate))))))))
+(defun %tw-again (name fn args base gate plain-why)
+  (flet ((try (what mode only)
+           (let ((targs (%tw-args args what mode only)))
+             (unless (every #'equalp targs args)        ; nothing to copy: the same call
+               (let* ((vals (handler-case (multiple-value-list (apply fn targs)) (error (e) (list :signalled e))))
+                      (got (if (eq (first vals) :signalled) :signals (%tw-verdict vals))))
+                 (unless (equalp got base)
+                   (%tw-note name what mode base got gate (if (eq got :accepts) plain-why (second vals)))))
+               t))))
+    (dolist (what '(:handed :carried :both))
+      (dolist (mode *twin-modes*) (try what mode nil)))
+    ;; one at a time: a copy that turns a refusal on can hide, behind it, one that turns an excuse off
+    ;; (reported under the same :handed / :carried: who hands what is the same)
+    (dolist (mode '(:op :all))
+      (loop for a in args for i from 0 when (or (%tw-update-list-p a) (up:signed-update-p a)) do (try :handed mode i))
+      (loop for i from 0 below 12 while (try :carried mode i)))
+    ;; and one signer at a time: in each handed list, every update of one party's as its copy, the rest as they are
+    ;; (a member's entry held only as a copy, beside a chain that is whole)
+    (loop for a in args for i from 0
+          when (%tw-update-list-p a)
+            do (let ((signers (remove-duplicates (mapcar (lambda (u) (up:x-only (up:update-operator-id u))) a) :test #'equalp)))
+                 (dolist (x (subseq signers 0 (min 8 (length signers))))
+                   (let* ((targs (loop for b in args for j from 0
+                                       collect (if (= i j)
+                                                   (mapcar (lambda (u) (if (equalp (up:x-only (up:update-operator-id u)) x) (twin-update u :op) u)) b)
+                                                   b)))
+                          (vals (handler-case (multiple-value-list (apply fn targs)) (error (e) (list :signalled e))))
+                          (got (if (eq (first vals) :signalled) :signals (%tw-verdict vals))))
+                     (unless (equalp got base)
+                       (%tw-note name :handed :signer base got gate (if (eq got :accepts) plain-why (second vals))))))))))
 
 (defun %tw-around (name fn args)
   (if *twin-inside*
       (apply fn args)
       (let ((plain (multiple-value-list (let ((*twin-inside* t)) (apply fn args)))))
         (sb-thread:with-mutex (*twin-lock*) (incf (gethash name *twin-calls* 0)))
-        (ignore-errors (let ((*twin-inside* t)) (%tw-again name fn args (%tw-verdict plain) *gate*)))
+        (ignore-errors (let ((*twin-inside* t)) (%tw-again name fn args (%tw-verdict plain) *gate* (second plain))))
         (values-list plain))))
 
 (dolist (name *twin-verifiers*)
@@ -111,18 +140,26 @@
     (let ((name name))
       (sb-int:encapsulate name 'twins (lambda (fn &rest args) (%tw-around name fn args))))))
 
-(sb-int:encapsulate
- 'report 'twins
- (lambda (fn &rest args)
-   (let ((*gate* "every verifier again with parity copies (CLD_TEST_TWINS)"))
-     (format t "~&== ~a ==~%" *gate*)
-     (dolist (name *twin-verifiers*)
-       (let ((n (gethash name *twin-calls* 0)))
-         (when (plusp n)
-           (let ((diffs (loop for k being the hash-keys of *twin-diffs* using (hash-value e) when (eq (first k) name) collect (cons k e))))
-             (format t "~&TWINS ~(~a~) calls ~a differing ~a~%" name n (length diffs))
-             (dolist (d (sort diffs #'string< :key (lambda (d) (format nil "~s" (car d)))))
-               (format t "~&TWINDIFF ~(~a ~a ~a ~{~a~^ ~}~) x~a first in: ~a~%" name (second (car d)) (third (car d)) (fourth (car d)) (cadr d) (cddr d)))
-             (check (format nil "~(~a~): ~a calls, the same verdict with copies handed, carried and both" name n) (null diffs)
-                    (format nil "~a kinds of difference (TWINDIFF lines above)" (length diffs))))))))
-   (apply fn args)))
+(defun twin-report ()
+  "The table, and a failed check per verifier whose verdict a copy changed.  Called by REPORT, once."
+  (let ((*gate* "every verifier again with parity copies (CLD_TEST_TWINS)"))
+    (format t "~&== ~a ==~%" *gate*)
+    (dolist (name *twin-verifiers*)
+      (let ((n (gethash name *twin-calls* 0)))
+        (when (plusp n)
+          (let ((diffs (loop for k being the hash-keys of *twin-diffs* using (hash-value e) when (eq (first k) name) collect (cons k e))))
+            (format t "~&TWINS ~(~a~) calls ~a differing ~a~%" name n (length diffs))
+            (dolist (d (sort diffs #'string< :key (lambda (d) (format nil "~s" (car d)))))
+              (format t "~&TWINDIFF ~(~a ~a ~a ~{~a~^ ~}~) x~a first in: ~a~%" name (second (car d)) (third (car d)) (fourth (car d)) (cadr d) (cddr d)))
+            ;; A proof whose MAKER copies what it carries and is refused for it has only refused its own proof (the
+            ;; proof hash covers the carried bytes; a fault at sequence 0 must open the ledger as it stands): printed,
+            ;; not failed.  Everything else fails: any difference on a handed set (a relay's doing, either way), and
+            ;; any refusal a copy turns into an acceptance.
+            (let ((bad (remove-if (lambda (d) (and (member (second (car d)) '(:carried :both))
+                                                   (equal (fourth (car d)) '(:accepts -> :refuses))
+                                                   (notany (lambda (o) (and (eq (second (car o)) :handed) (eq (third (car o)) (third (car d))))) diffs)))
+                                  diffs)))
+              (check (format nil "~(~a~): ~a calls, the same verdict with copies handed; no refusal turned by a copy carried~@[ (~a kinds of a maker refusing its own proof)~]"
+                             name n (and (> (length diffs) (length bad)) (- (length diffs) (length bad))))
+                     (null bad) (format nil "~a kinds of difference (TWINDIFF lines above)" (length bad))))))))
+    (clrhash *twin-calls*) (clrhash *twin-diffs*)))
