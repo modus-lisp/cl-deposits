@@ -1995,17 +1995,19 @@
 
 (defun relay-shows-ours-past (node rec)
   "The highest sequence above REC's tip of an update the relays hold under its ledger's operator key, or NIL;
-   the relays' own update at our tip's sequence as second value when it is not the one we hold."
+   the relays' own update at our tip's sequence as second value when it is not the one we hold; third, how many
+   updates under that key they hold at all from five below our tip on."
   (let* ((ledger (record-ledger rec)) (tip (lg:ledger-sequence ledger)) (key (lg:ledger-operator-key ledger))
          (*cut-read* nil)
-         (updates (ledger-updates-from-relays node (record-id-hex rec) :from tip :to (+ tip 200)))
+         (updates (ledger-updates-from-relays node (record-id-hex rec) :from (max 0 (- tip 5)) :to (+ tip 200)))
          (ours (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) key)) updates))
          (held (tip rec)))
     (when *cut-read* (fail "the relays could not be read: not signing on ~a before we know what they hold of it" (subseq (record-id-hex rec) 0 8)))
     (values (let ((past (remove-if-not (lambda (u) (> (up:update-seq u) tip)) ours))) (and past (reduce #'max past :key #'up:update-seq)))
             (and held (find-if (lambda (u) (and (= (up:update-seq u) tip) (not (equalp (up:operator-digest u) (up:operator-digest held)))
                                                 (up:verify-operator-signature u)))
-                               ours)))))
+                               ours))
+            (length ours))))
 
 (defun read-own-ledger-back (node rec)
   "Once per process and ledger we operate, before we sign on it: catch REC up with what the relays hold under
@@ -2015,7 +2017,22 @@
     (unless (or (gethash (record-id-hex rec) seen) (record-fork-p rec) (null (lg:ledger-operator-key (record-ledger rec))))
       (let ((before (lg:ledger-sequence (record-ledger rec))))
         (ignore-errors (catch-up node rec))
-        (multiple-value-bind (past rival) (relay-shows-ours-past node rec)
+        (multiple-value-bind (past rival there) (relay-shows-ours-past node rec)
+          ;; The relays hold nothing of our ledger near our tip (a wiped relay, another relay list): they
+          ;; cannot say whether this data dir is whole.  The signed mark can: at the mark nothing newer was
+          ;; ever signed.  With no mark, or the data dir behind it, nothing vouches for the data dir.
+          (when (zerop there)
+            (let ((m (signed-mark node (record-id-hex rec))) (held (tip rec)))
+              (cond ((and m held (= (car m) (up:update-seq held)) (equalp (cdr m) (up:operator-digest held)))
+                     (log! node "the relays hold nothing of our ledger ~a; the signed mark is our tip (seq ~a), so nothing newer was signed: signing, and sending the ledger to the relays again"
+                           (subseq (record-id-hex rec) 0 8) (car m))
+                     (ignore-errors (fill-relay-gaps node)))
+                    ((and m held (> (car m) (up:update-seq held)))
+                     (fail "the relays hold nothing of our ledger ~a and this data dir (seq ~a) is behind its signed mark (seq ~a): not signing; restore the data dir that holds seq ~a, or relays that hold the ledger"
+                           (subseq (record-id-hex rec) 0 8) (up:update-seq held) (car m) (car m)))
+                    (t
+                     (fail "the relays hold nothing of our ledger ~a and there is no signed mark for it~:[ (no signed-marks file is in use)~;~]: nothing says this data dir is whole, not signing; give the node relays that hold the ledger"
+                           (subseq (record-id-hex rec) 0 8) (node-marks-file node))))))
           (when rival
             (fail "the relays hold another update of ours at seq ~a of ~a than this data dir: not signing (an older or foreign backup)"
                   (up:update-seq rival) (subseq (record-id-hex rec) 0 8)))
@@ -2175,6 +2192,10 @@
         (return-from open-ledger rec)))
     (setf (gethash (record-id-hex rec) (node-ledgers node)) rec)
     (unless (node-member-ledger-hex node) (setf (node-member-ledger-hex node) (record-id-hex rec)))
+    ;; opened here and now: there is nothing of it to read back
+    (setf (gethash (record-id-hex rec) (or (gethash node *own-ledgers-read*)
+                                            (setf (gethash node *own-ledgers-read*) (make-hash-table :test 'equal :synchronized t))))
+          t)
     (commit-update node rec (new-update node rec (list :type :ledger-open :operator-id (node-pubkey node)
                                                        :reserves-id reserves-id :genesis-block genesis-block
                                                        :reserves-amount reserves :collateral-amount collateral
