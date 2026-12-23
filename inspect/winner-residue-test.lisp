@@ -37,7 +37,8 @@
       (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
       (let* ((small (mapcar (lambda (o) (apply #'offer-proof w o)) small)) (proofs (cons (apply #'offer-proof w big) (and (not unproven) small))))
         (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
-        (when told (dolist (p small) (push (w:json (fr:proof->json p)) (gethash (w-id w) (nd::node-obligation-proofs (nth told ms))))))
+        (cond ((functionp told) (funcall told w ms small))
+              (told (dolist (p small) (push (w:json (fr:proof->json p)) (gethash (w-id w) (nd::node-obligation-proofs (nth told ms)))))))
         (dolist (p proofs) (dolist (m ms) (nd::dispatch-fraud m p)))
         (dolist (m ms) (nd:drive-disputes m)) (mine w 1)
         (setf *height* (max *height* (1+ (nd:dispute-arm-closes (first ms) (nd:find-record (first ms) (w-id w))))))
@@ -59,6 +60,12 @@
   (let* ((m (find win (w-nodes w) :test-not #'eq)) (rec (chain-of w win)) (hist (reverse (copy-list (nd:record-history rec)))) (l (nd:record-ledger rec))
          (conf (first (gethash (lg:ledger-confiscation-txid l) (w-txs w))))
          (p (fr:unhonoured-obligation-proof hist (nd::record-latest rec :dispute-acquire) conf :uncredited-proof (w:json (fr:proof->json proof)) :records records)))
+    (and p (nd::verify-proof-here m p :history hist :records records))))
+(defun proof-11-of-text (w win text records)
+  "PROOF-11 of the payment as TEXT, a JSON text of its proof, has it."
+  (let* ((m (find win (w-nodes w) :test-not #'eq)) (rec (chain-of w win)) (hist (reverse (copy-list (nd:record-history rec)))) (l (nd:record-ledger rec))
+         (conf (first (gethash (lg:ledger-confiscation-txid l) (w-txs w))))
+         (p (fr:unhonoured-obligation-proof hist (nd::record-latest rec :dispute-acquire) conf :uncredited-proof text :records records)))
     (and p (nd::verify-proof-here m p :history hist :records records))))
 (defun new-update-of (w win) (nd:credit-onchain win (base win w) (w-dep w) 1000 :txid (u:sha256 (u:cat (hx "f7") (u:int->le *height* 4)))))
 
@@ -181,6 +188,57 @@
           (check-equal "a claim our chain does not show: no verdict, never no duty"
                        (handler-case (judged-records w win) (nd::chain-unread () :unread)) :unread)
           (setf (gethash claim txs) held))))))
+
+;; One payment, two honest records of it in two texts (ruled 2026-12-23).  Each member keeps the text of a proof it
+;; heard first (KEEP-OBLIGATION-PROOF), and a proof has many texts: its accused in the other form, a carried
+;; update's copy, the same JSON written again.  Two that lost and heard different ones record one payment under two
+;; texts.  The records of the counted arms are taken together (only the several arms of ONE key are intersected),
+;; so both texts are on record; the winner owes the payment once, by its outpoint, and a judge convicts a winner
+;; that withholds it on either text.
+(defun other-form-text (proof)
+  "PROOF's JSON text with its accused in the other parity form."
+  (let* ((a (getf proof :accused)) (flipped (format nil "~a~a" (if (string= (subseq a 0 2) "02") "03" "02") (subseq a 2))))
+    (w:json (fr:proof->json (list* :accused flipped (loop for (k v) on proof by #'cddr unless (eq k :accused) append (list k v)))))))
+(defun two-texts-world (name second-text)
+  "RESIDUE-WORLD whose dust the two members that did not win each have on record, the first as its proof is made
+   and the other as SECOND-TEXT of the proof gives it: (values world winner dust texts)."
+  (loop for i below 12
+        do (let ((texts nil))
+             (multiple-value-bind (w win dust)
+                 (residue-world (format nil "~a-~a" name i) :unproven t :other t
+                                :told (lambda (w ms small)
+                                        (let ((a (w:json (fr:proof->json (first small)))) (b (funcall second-text (first small))))
+                                          (setf texts (list a b))
+                                          (push a (gethash (w-id w) (nd::node-obligation-proofs (nth (mod i 3) ms))))
+                                          (push b (gethash (w-id w) (nd::node-obligation-proofs (nth (mod (1+ i) 3) ms)))))))
+               (let ((ms (rest (w-nodes w))))
+                 (unless (or (eq win (nth (mod i 3) ms)) (eq win (nth (mod (1+ i) 3) ms))) (return (values w win dust texts))))))))
+
+(with-gate ("one payment on record in two texts is owed once, and is on record under both")
+  (multiple-value-bind (w win dust texts) (two-texts-world "two-forms" #'other-form-text)
+    (let ((rec (chain-of w win)))
+      (check "the two texts differ and prove one fault"
+             (and (string/= (first texts) (second texts))
+                  (equalp (fr:same-fault-key (fr:json->proof (w:parse-json (first texts)))) (fr:same-fault-key (fr:json->proof (w:parse-json (second texts)))))))
+      (check-equal "a judge counts both records" (length (intersection texts (judged-records w win) :test #'string=)) 2)
+      (check-equal "the winner owes the payment once, as its duty"
+                   (length (remove-if-not (lambda (i) (and (eq (getf i :kind) :payment) (getf i :duty)))
+                                          (nd::residue-owed win rec (nd::record-latest rec :dispute-acquire) (nd::residue-confiscation win rec (nd::record-latest rec :dispute-acquire)))))
+                   1)
+      (drive-all w 10)
+      (check "and credits it" (credited-p w win (first dust)))
+      (drive-all w 3)
+      (check-equal "once" (count :onchain-credit (types-since w win)) 1)
+      (mine w 90) (new-update-of w win)
+      (check "credited, neither text convicts it" (notany (lambda (text) (proof-11-of-text w win text (judged-records w win))) texts))))
+  ;; the same JSON written again: another text of the same proof, byte for byte the same once read
+  (multiple-value-bind (w win dust texts) (two-texts-world "two-texts" (lambda (p) (format nil " ~a~%" (w:json (fr:proof->json p)))))
+    (declare (ignorable dust))
+    (check-equal "written again: a judge counts both records" (length (intersection texts (judged-records w win) :test #'string=)) 2)
+    (setf (getf (nd::node-adversary win) :withhold-residue) t)
+    (drive-all w 10) (mine w 90) (new-update-of w win)
+    (check "left uncredited, the winner is convicted on the one text" (proof-11-of-text w win (first texts) (judged-records w win)))
+    (check "and on the other" (proof-11-of-text w win (second texts) (judged-records w win)))))
 
 ;; One that armed and did not reveal is not named by the claim, so what it alone has on record binds nobody.  The
 ;; depositor of that payment did nothing wrong: our own winner pays it.
