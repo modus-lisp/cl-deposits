@@ -1550,6 +1550,14 @@
                       (say "SIGNED-MARKS FILE ~a cannot be read (~a): this node signs nothing as an operator until it is repaired, or removed by hand" path e)
                       (cons :unreadable (princ-to-string e))))
                   (make-hash-table :test #'equal :synchronized t)))
+        ;; inside the data dir the marks share its backups: one restored as old as the ledgers vouches for
+        ;; the sequence used since (RUN, gate signed-marks)
+        (let* ((real (lambda (d) (namestring (or (ignore-errors (truename d)) d))))
+               (dir (and (node-data-dir node) (funcall real (uiop:ensure-directory-pathname (node-data-dir node)))))
+               (at (funcall real (uiop:pathname-directory-pathname path))))
+          (when (and dir (>= (length at) (length dir)) (string= dir at :end2 (length dir)))
+            (say "the signed marks are inside the data dir (~a): a backup of this data dir must never bring this file back older than it is, or an update signed since can be signed again.  Keep them on other storage with CLD_SIGNED_MARKS=/path"
+                 path)))
         (when (hash-table-p (node-marks node))
           (when (and (not present) operated)
             (say "NO SIGNED-MARKS FILE at ~a, and the data dir holds ~a ledger~:p we operate: a first start with marks, or the file is lost.  Begun from the data dir; if that is a backup, it does not know what this key signed after it was taken"

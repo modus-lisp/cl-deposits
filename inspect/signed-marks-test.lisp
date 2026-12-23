@@ -244,9 +244,13 @@
       (check "marks kept elsewhere say no such thing"
              (notany (lambda (l) (search "inside the data dir" l)) (sm-call "USE-SIGNED-MARKS" a (sm-marks w))))
       (sm-call "USE-SIGNED-MARKS" a inside)
-      (sm-copy dir bak)                                       ; the whole dir, its marks with it
-      (check "the backup holds the marks file" (probe-file (format nil "~anode.key.signed" bak)))
+      ;; one signature first: the mark in the backup is made by a signature, not begun from the data dir
       (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (sm-copy dir bak)                                       ; the whole dir, its marks with it
+      (check "the backup holds the marks file, its mark an ordinary one"
+             (and (probe-file (format nil "~anode.key.signed" bak))
+                  (not (search "begun" (uiop:read-file-string (format nil "~anode.key.signed" bak))))))
+      (nd:add-member a la (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 1000)
       (let ((lost (sm-lose-last w a la)))
         (check "the mark was at the sequence of the last signature" (eql (car (sm-call "SIGNED-MARK" a id)) (up:update-seq lost)))
         (nd:stop-node a) (sm-copy bak dir)
@@ -254,7 +258,8 @@
           (sm-call "USE-SIGNED-MARKS" a2 inside)
           (check "the restored marks are the backup's: one behind what the key signed"
                  (eql (car (sm-call "SIGNED-MARK" a2 id)) (1- (up:update-seq lost))))
-          (let* ((refusal (sm-try-add a2 id (fifth ms)))
+          (let* ((refusal (handler-case (progn (nd:add-member a2 (nd:find-record a2 id) (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 900) nil)
+                            (error (e) (princ-to-string e))))
                  (tip (first (nd:record-history (nd:find-record a2 id)))))
             (format t "~&  an older backup of the whole dir, its marks with it, the relay behind, no quorum: ~a~%" (or refusal "signed"))
             (check "NOT PROTECTED: it signs" (null refusal))
