@@ -1831,6 +1831,18 @@ READ, other reads of several named authors in one bounded request (this batch): 
 
 Before the ruling, what stayed undecidable without an assumption: a filter that matches only n events, all in one second, from a relay that gives it no more than n in this read, cannot be told from one that caps it at n: NIP-01 has no cursor in a second, and caps may differ per filter. The commonest case is a single event; its read says "not finished". Callers that take a read by name past its bound as the author's own loss (challenge answers, reveals) are unaffected; those that need finished (an answer of nobody's name, `updates_at_seq`, recovery's checks) say "cannot tell" for it.
 
+## The reviewer's third pass of receive-bound (Rust d247dd0, cl c5dc631): a second asked alone given less (2026-12-23)
+
+Held (reviewer, RUN): cl and Rust agree case by case on 36 boundary cases, adjacent crowded seconds, a 4,800-event honest history (finishes in both), `sign_as_operator`; their 5f9e6a6 run is the failing-first evidence for the co-disputant test.
+
+Break, Rust only (RUN on d247dd0): `read_whole` called the oldest second, asked alone, crowded only when `c >= 20 && c >= gave` (the most the relay gave earlier in this read). A relay within the MUST whose answer to one second alone is smaller than an earlier page (25 a page, 20 with `since`), or whose cap drops mid-read (25, then 20): "got 31/46 finished=true", 15 events missing and called whole; cl: :CROWDED on both. Fixed (Rust next head), as cl: crowded iff that second alone holds 20 or more, or fewer than we already hold of it; nothing remembered from earlier in the read decides. Tests: `a_smaller_answer_to_one_second_alone_is_crowded` (both layouts), `no_read_within_the_least_cap_is_called_whole_short` (the reviewer's sweep, caps 20-25 x crowds 19-30, adjacent seconds); both layouts added to `relay_gives_at_least.json` (now 10 cases, fields `newer`, `cap_alone`, `cap_after_two`), cl's gate passes them (cl never asks with `since`).
+
+The look for any other value remembered from earlier in a read or the process deciding "whole" (grep of gave/learned/max-seen/caps, both programs): Rust `read_whole`'s `gave` removed; its `too_small` mark only ever makes reads NOT whole; `too_many`/`ceiling` size pages only. But two more copies of the old assumption were found: Rust `missed.rs` `LEAST_CAP` 100 (the walk of missed proofs, cl's `read-pages` port) and `heal.rs` `RELAY_CAP` 100, cl `relay-gaps.lisp` `*gap-relay-cap*` 100: all now the one number (Rust `RELAY_GIVES_AT_LEAST`, cl 20; the cl gate checks `*gap-relay-cap*` against the vector's `least_cap`). Rust's missed walk also gains cl's two checks (a short page under 20 followed by anything new: :Crowded; a one-second answer with fewer than held of it: :Crowded), and cl's `read-pages` the second (`of-second`). Rust missed 11/11, heal 16/16 after.
+
+Cost, no change: Rust at cap 20 takes about 45 s for 4,800 events (the reviewer's measure).
+
+`sign_as_operator` with no operator set signs with the transport key (wallets, tools, test transports): now said in its doc, with test `sign_as_operator_tests`; with an operator set to another key and no signer it is an error.
+
 ## A publisher withdraws what is on a ledger's record (2026-12-23)
 
 | What goes wrong | Now | How it is held |

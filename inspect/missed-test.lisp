@@ -398,21 +398,30 @@
     (check-equal "and holds every event of both" n 71)))
 
 ;;; vectors/relay_gives_at_least.json (deposits-rust relay_gives_at_least_vector): what a reader may call
-;;; whole from a relay that gives CAP at once, at most the filter's limit.
-(defclass capped-bus (bus:mock-bus) ((cap :initarg :cap :reader cap)))
+;;; whole from a relay that gives CAP at once, at most the filter's limit (CAP-ALONE: to an ask with SINCE, which
+;;; READ-PAGES never makes; CAP-AFTER-TWO: to every answer after its first two).
+(defclass capped-bus (bus:mock-bus)
+  ((cap :initarg :cap :reader cap) (alone :initarg :alone :reader alone) (after :initarg :after :reader after) (answers :initform 0 :accessor answers)))
 (defmethod bus:bus-fetch ((bus capped-bus) filter)
   (let ((es (sort (copy-list (call-next-method)) (lambda (a b) (or (> (cl-nostr.event:event-created-at a) (cl-nostr.event:event-created-at b))
                                                                     (and (= (cl-nostr.event:event-created-at a) (cl-nostr.event:event-created-at b))
-                                                                         (string< (cl-nostr.event:event-id a) (cl-nostr.event:event-id b))))))))
-    (subseq es 0 (min (length es) (cap bus) (or (cl-nostr.filter::filter-limit filter) most-positive-fixnum)))))
+                                                                         (string< (cl-nostr.event:event-id a) (cl-nostr.event:event-id b)))))))
+        (cap (min (cap bus) (if (cl-nostr.filter::filter-since filter) (or (alone bus) most-positive-fixnum) most-positive-fixnum)
+                  (if (>= (shiftf (answers bus) (1+ (answers bus))) 2) (or (after bus) most-positive-fixnum) most-positive-fixnum))))
+    (subseq es 0 (min (length es) cap (or (cl-nostr.filter::filter-limit filter) most-positive-fixnum)))))
 (with-gate ("missed: a relay gives at least *least-cap* at once (relay_gives_at_least.json)")
   (let ((v (json-simple:parse (uiop:read-file-string (vector-path "relay_gives_at_least.json")))) (kp (cl-nostr.keys:generate-keypair)))
     (check-equal "the same number" nd::*least-cap* (gethash "least_cap" v))
+    (check-equal "and in what finds a relay's gaps" nd::*gap-relay-cap* (gethash "least_cap" v))
     (loop for c across (coerce (gethash "cases" v) 'vector)
-          do (let ((bus (make-instance 'capped-bus :cap (gethash "cap" c))) (n 0))
+          do (let ((bus (make-instance 'capped-bus :cap (gethash "cap" c) :alone (gethash "cap_alone" c) :after (gethash "cap_after_two" c)))
+                   (n 0) (all (+ (gethash "newer" c 0) (gethash "in_one_second" c) (gethash "older" c))))
+               (dotimes (i (gethash "newer" c 0)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "n~a" i) :created-at (- 100090 i))))
                (dotimes (i (gethash "in_one_second" c)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "s~a" i) :created-at 100000)))
                (dotimes (i (gethash "older" c)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "o~a" i) :created-at (- 99000 i))))
+               (setf (answers bus) 0)
                (let ((end (nd::read-pages bus (lambda (es) (incf n (length es))) '(9100) '())))
                  (check-equal (gethash "name" c) (eq end t) (and (gethash "whole" c) t))
                  (when (gethash "whole" c)
-                   (check-equal (format nil "~a: every event" (gethash "name" c)) n (+ (gethash "in_one_second" c) (gethash "older" c)))))))))
+                   (check-equal (format nil "~a: every event" (gethash "name" c)) n all)))))))
+

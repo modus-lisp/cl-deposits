@@ -64,7 +64,9 @@
   (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page *first-page*) (ceiling *largest-page*) (growing nil) (bytes 0)
         ;; the last page was shorter than asked and than *LEAST-CAP*: all the relay holds there, if it gives
         ;; what it must; a page after it with anything new shows it did not
-        (short nil))
+        (short nil)
+        ;; how many of each second we hold: a one-second answer with fewer is a relay giving less than it has
+        (of-second (make-hash-table)))
     (loop repeat pages
           do (let ((asked page) (start (get-internal-real-time)))
                (multiple-value-bind (events cut)
@@ -83,7 +85,7 @@
                        (setf short (and new (< n asked) (< n *least-cap*) n))
                        (when (< (* 8 (- (get-internal-real-time) start)) (* bus:*fetch-timeout* internal-time-units-per-second))
                          (setf page (min ceiling (* 4 asked))))
-                       (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
+                       (dolist (e new) (setf (gethash (ev:event-id e) seen) t) (incf (gethash (ev:event-created-at e) of-second 0)))
                        ;; a fetch, unlike a subscription, hands over what the relay said unchecked
                        (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
                          (when first-seen (funcall take (remove-if-not #'ev:valid-event-p first-seen))))
@@ -95,7 +97,7 @@
                              ((and one-second (>= n asked) (< asked *largest-page*))
                               (setf page (min *largest-page* (* 4 asked)) growing t))
                              ((and one-second (> n 1) (plusp until))
-                              (when (>= n *least-cap*) (setf end :crowded))
+                              (when (or (>= n *least-cap*) (< n (gethash until of-second 0))) (setf end (worse-read end :crowded)))
                               (decf until))
                              (t (return end)))))))
           finally (return :more))))
