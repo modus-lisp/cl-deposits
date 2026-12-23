@@ -1646,3 +1646,38 @@ in its second, heard live by nobody, the relay giving 500.
   every armer's reveal is in hand: stricter than the rule, harmless, left for the merge with `receive-bound`.
 - Gates after the change: missed 140/0, node-test 1,211/0, hidden-reveal 16/0.
 
+**The rule finished (coordinator's ruling, 2026-12-23; RUN, gate `hidden-reveal`, 36 checks).** A reveal is
+authored by its armer's own key, so the read of an armer by name decides for it alone; the read of everyone's
+decides nothing. Per armer with no reveal in hand: its read by name reached the end: it did not reveal; its own
+events past the cap per author, or more in one second than a relay gives: its own heap, its own loss, it did not
+reveal; the relay did not answer its read: unheard, no claim and no attestation over a subset. A read of
+everyone's that reached the end still answers for every armer.
+The one exception, while the ledger's ruleset lacks `:reveals-by-name` (no ruleset carries it yet: every ledger
+today is under the exception; a ruleset that carries it is a ruling, not built): reveals under a key that is not
+the armer's (deposits-rust's, under its messaging key) are still read, and an armer with no reveal in hand is
+unheard while everyone's read has not reached the end. So the price stated above stands for every ledger until
+its quorum moves to such a ruleset, and ends there.
+The world four ways, 1,200 events in one second, the relay giving 500 (RUN):
+| what there is of the second armer's | ruleset | behind the burst |
+|---|---|---|
+| its reveal under its own key | either | read by name; claimed over both with the burst still on the relay; nobody unheard |
+| nothing: it withheld | `:reveals-by-name` | past the deadline the revealer claims over the revealers and takes custody; nobody unheard |
+| nothing: it withheld | the exception | held ("1 armer unheard") until the relay lets the burst go, then claimed over the revealer |
+| nothing, the 1,200 are its own | `:reveals-by-name` | its own heap: the revealer claims over the revealers |
+| its reveal under no party's key | the exception | unheard, held; read and claimed over both once the relay gives the reveals to the end |
+| its reveal under no party's key | `:reveals-by-name` | not read for: the revealer claims over the reveals under the armers' own keys |
+deposits-rust (RUN): `read_custody_lottery_reveals_by_name` says per author Finished / Capped / Cut
+(`each_armers_read_by_name_says_how_it_ended`: revealed, withheld, own heap, unanswered behind a stranger's
+second give Finished, Finished, Capped, Cut; unheard 1 by name, 3 under the exception); the node and the CLI
+recovery decide by `armers_unheard`; `ruleset_reveals_by_name` is false for every ruleset. The vector
+reveals_read.json has 13 cases, byte-identical in the three repositories. Not run in deposits-rust: the world to
+the claim (only the read and the function).
+
+**Open: the cap per author is not the same in the two programs (READ).** cl-deposits reads up to 10,000 events
+/ 32 MB of one author (`*most-of-one*`, the same for dispute acts and reveals); deposits-rust 64 events / 16 MB
+(`ANSWERS_PER_MEMBER`, `ANSWER_BYTES_PER_MEMBER`). An armer that publishes its reveal and then 65 to 10,000
+events of the kind under its own key is "revealed" to a cl node and "capped: did not reveal" to a deposits-rust
+node (its reveal older than the newest 64): the voters of a mixed quorum then attest different subsets. It can
+decide to do so after seeing the others' reveals. Under the exception, behind a
+burst, the cl node has the reveal in hand and goes on while the deposits-rust node says unheard and waits. One number in the spec, the same in both, closes it: not chosen here.
+
