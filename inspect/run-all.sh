@@ -32,6 +32,7 @@ lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
+lisp_gate equivocation-accused inspect/acquire-world.lisp inspect/equivocation-accused-test.lisp
 lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate expiry-wait inspect/expiry-wait-test.lisp

@@ -1678,18 +1678,17 @@
 
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence (DEP-03 §Lottery): its accused, plus the
-   signers of the faulty update (non-conforming update or cosignature), the keys that signed both
-   updates (equivocation), or the spend's witness signers (unauthorised vault spend).  An omission
-   (uncredited payment, unhonoured obligation) or an expiry convicts only its accused."
+   signers of the faulty update (non-conforming update or cosignature) or the spend's witness signers
+   (unauthorised vault spend).  An equivocation, an omission (uncredited payment, unhonoured
+   obligation) or an expiry convicts only its accused.  An equivocation's cosigners are not convicted
+   by it (decision 57): a re-stage asks every member to cosign a second draft at one sequence, the
+   operator signs neither until it chooses, and convicting the members who cosigned both let an
+   operator alone empty its own dispute's lottery."
   (let ((accused (ignore-errors (up:x-only (hex->bytes (getf proof :accused)))))
         (more (ignore-errors
                (case (getf proof :type)
                  ((:non-conforming-update :non-conforming-cosignature)
                   (update-signer-keys (up:decode-update (hex->bytes (e proof :fault-update-hex)))))
-                 (:equivocation
-                  (let ((a (update-signer-keys (up:decode-update (hex->bytes (e proof :update-a-hex)))))
-                        (b (update-signer-keys (up:decode-update (hex->bytes (e proof :update-b-hex))))))
-                    (intersection a b :test #'equalp)))
                  (:unauthorized-vault-spend
                   (witness-signer-keys (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))
                                        (parse-prevouts (e proof :prevouts))))))))

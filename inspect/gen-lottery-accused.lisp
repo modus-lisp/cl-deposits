@@ -10,14 +10,14 @@
 (defvar *la-soak-accused* nil)
 (defun la-key-hex (k) (u:bytes->hex k))
 
-(defun la-update (operator-k cosigner-ks &key (seq 7) (ledger (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x42)))
+(defun la-update (operator-k cosigner-ks &key (seq 7) (ledger (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x42)) (height 100))
   "An update by OPERATOR-K cosigned by COSIGNER-KS.  The operator's signature is a placeholder
    (accused keys are read from a proof that has already verified); the cosignatures are real, for
    only one that verifies names a signer."
   (let ((u (up:make-signed-update
    :operator-id (up:compressed-pubkey (tk operator-k)) :ledger-id ledger :seq seq
    :prev-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element seq)
-   :message (u:hex->bytes "0000") :block-height 100
+   :message (u:hex->bytes "0000") :block-height height
    :block-hash (make-array 32 :element-type '(unsigned-byte 8) :initial-element #x77)
    :operator-sig (make-array 64 :element-type '(unsigned-byte 8) :initial-element 1))))
     (setf (up:update-cosignatures u)
@@ -83,6 +83,9 @@
              (fr:make-non-conforming-cosignature-proof (up:compressed-pubkey (tk 3)) target (la-update 1 '(2 3)) 5))
     (accused "equivocation-common-signers"
              (fr:make-equivocation-proof (up:compressed-pubkey (tk 1)) ledger (la-update 1 '(2 3 4)) (la-update 1 '(3 4 5))))
+    ;; Decision 57: one draft re-staged, every member cosigning both, the operator signing both.
+    (accused "equivocation-re-dated-every-member"
+             (fr:make-equivocation-proof (up:compressed-pubkey (tk 1)) ledger (la-update 1 '(2 3 4)) (la-update 1 '(2 3 4) :height 101)))
     (dolist (c '(("vault-spend-witness-signers") ("vault-spend-slot-filled-by-another" 7)))
       (accused (first c)
                (fr:make-unauthorized-vault-spend-proof (up:compressed-pubkey (tk 6)) target ledger 3
