@@ -17,7 +17,7 @@
 
 (in-package #:cl-deposits.node)
 
-(defparameter +custody-ops+ '(1 12 43 44 45 46 54 55 56 57 60 106)
+(defparameter +custody-read-ops+ '(1 12 43 44 45 46 54 55 56 57 60 106)
   "The operations a custody reading asks a relay for (DEP-04, tag t).  QuorumJoin is among them because a
    custodian that has seated no quorum yet may write one, and up to its QuorumBegin every update must link.")
 (defparameter +custody-newest+ 100 "How many of a ledger's newest updates are read with them.")
@@ -93,7 +93,7 @@
             (setf (gethash k seen) t (gethash (up:update-prev-hash u) stood-on) t)
             (unless (gethash h known) (setf (gethash h known) u))
             (push u (gethash (up:update-operator-id u) of-author))
-            (let ((op (and (member (%update-kind u) +custody-ops+) (ignore-errors (op:decode-operation (up:update-message u))))))
+            (let ((op (and (member (%update-kind u) +custody-read-ops+) (ignore-errors (op:decode-operation (up:update-message u))))))
               (when op
                 (let ((row (make-custody-row :u u :op op :hash h)))
                   (push row rows)
@@ -386,7 +386,7 @@
                                  ((<= (+ size one) *custody-aside*) (incf size one) (push s aside))
                                  (t (setf spilled t)))
                            nil))
-                       :ops +custody-ops+ :since since)
+                       :ops +custody-read-ops+ :since since)
           (relays-flooded () (setf flooded t)))
         (loop
           (dolist (s kept)
@@ -401,7 +401,7 @@
     (loop while flooded
           do (let ((before (length (cv-read view))) (keys (%seated-by (cv-read view) id)))
                (%view-keep view (%walk-pages bus id-hex (lambda (s) (or (gethash (up:update-operator-id (sent-u s)) keys) (%sent-opens-p s id)))
-                                             :ops +custody-ops+ :authors (%known-senders view id)))
+                                             :ops +custody-read-ops+ :authors (%known-senders view id)))
                (when (= before (length (cv-read view))) (return))))))
 
 (defun %known-senders (view id)

@@ -119,3 +119,13 @@
         (let ((text (uiop:read-file-string f))) (with-open-file (o f :direction :output :if-exists :supersede) (write-string (substitute #\1 #\2 text :count 3 :start 100) o)))
         (check "and altered, not used" (null (nd::%kept-chain (wallet) id)))
         (check "the ledger is read again" (same (whole (wallet)) (length chain)))))))
+
+(with-gate ("the custody reading's list of operations is its own, not the judges'")
+  ;; Both were +CUSTODY-OPS+ in one package: custody-read.lisp loads after node.lisp, so its numbers replaced the
+  ;; judges' keywords, and %OP-TYPE took a QuorumBegin that does not decode for one (found 2026-12-23).
+  (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey (w:even-y-privkey (tk 4242))) :ledger-id (u:sha256 (hx "aa")) :seq 3
+                                  :prev-hash (u:sha256 (hx "bb")) :block-height 1 :block-hash (u:sha256 (hx "01"))
+                                  :message (coerce '(0 1 12 2 8 0) '(vector (unsigned-byte 8))))))
+    (check "a QuorumBegin that does not decode is of no type to a judge" (null (nd::%op-type u)))
+    (check "the judges' list names operations" (member :quorum-begin nd::+custody-ops+))
+    (check "the reading's names their numbers" (member 12 nd::+custody-read-ops+))))

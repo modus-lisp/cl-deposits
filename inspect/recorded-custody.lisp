@@ -16,7 +16,7 @@
 
 (defun relay-custody (relay id)
   "CUSTODY-OF-LEDGER as a wallet gets it of RELAY: the custody updates, each writer's newest, what those want."
-  (let ((got (remove-if-not (lambda (u) (member (nd::%update-kind u) nd::+custody-ops+)) relay)) (asked '()) (have (make-hash-table :test #'eq))
+  (let ((got (remove-if-not (lambda (u) (member (nd::%update-kind u) nd::+custody-read-ops+)) relay)) (asked '()) (have (make-hash-table :test #'eq))
         (of (make-hash-table :test #'equalp)))
     (dolist (u relay) (push u (gethash (up:update-operator-id u) of)))
     (dolist (u got) (setf (gethash u have) t))
