@@ -42,6 +42,7 @@ lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate receive-witness inspect/receive-witness-test.lisp
 lisp_gate count-bounds inspect/count-bounds-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
+lisp_gate outcome-queue inspect/outcome-queue-test.lisp
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp
 lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
@@ -73,6 +74,7 @@ lisp_gate repeat-proof inspect/repeat-proof-test.lisp
 lisp_gate strange-entries inspect/strange-entries-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
+lisp_gate dispute-on-fault inspect/dispute-on-fault-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
