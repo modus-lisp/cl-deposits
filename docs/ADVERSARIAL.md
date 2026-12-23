@@ -1263,6 +1263,53 @@ an honest ledger to expiry; N and a margin past the deadline absorb a slow opera
 window past the deadline; (2) after the release; (1) only with a shared deadline vector, and knowing it does not
 reach an operator's own socks. Nothing is built.
 
+**Decision 57 (for the user): a member that cosigns a re-staged draft can be convicted of equivocation.** DEP-03
+accuses, of an Equivocation, its operator "and every key that signed both updates". Re-staging (cl `draft-stale-p` /
+`check-restampable`, deposits-rust `cosign_restage.rs`) asks members to cosign a second draft at a sequence they
+cosigned before: the old one re-dated, its cosignatures "dead". Nothing kills them. *Run (2026-12-22), on merge9, an
+in-process member (cl 85a3b7e; Rust f6cfd62, a member not behind deposits-signer):* asked in turn for two drafts at
+sequence n, the member cosigns both (cl `handle-cosign` and Rust `process_cosign_request` judge a request against
+committed history only; no race is needed, and the apply lock changes nothing). The operator puts the member's
+cosignature on each and signs both; the Equivocation proof verifies (cl `fr:verify-proof`, Rust
+`verify_equivocation`); its accused keys (`proof-accused-keys`, `accused_keys`) are the operator and the member; in
+the dispute the member's arm is cut (`accused-cut`; Rust `strict_voters` leaves the other two members, threshold 2).
+The same holds for an honest re-stage, one operation re-dated (cl by 3 blocks, Rust 97 to 100): both cosigned, and
+the operator signing the dead draft later convicts the member. The operator's signature covers the cosignatures
+(`operator-digest`), so no member ever sees it before cosigning, and `check-restampable` re-stages only a draft the
+operator has not signed: a re-stage commits the operator to nothing, and the cosignatures it holds of the dead draft
+are enough, at any later time. *Who gains:* the operator is convicted all the same; the members not on both versions
+keep their arms and share the recovery without the framed one. Only this dispute counts it (`dispute-accused-keys`;
+cl's contagion broadcast follows non-conforming updates only). A member behind deposits-signer cannot be framed (its
+`anti_equivocation.json` refuses a repeated sequence) and, by that code, refuses every re-stage. *Signet:* the Rust
+members ref2 to ref7 keep their key in the data dir (`seed.hex`), not behind deposits-signer, so they re-stage and can
+be framed; the deployment has been down since 2026-12-15 (no processes; the logs end then).
+
+*Options, and who can frame whom:*
+(a) *A member cosigns one draft per (ledger, sequence), remembered durably* (deposits-signer's rule, in every member).
+Nobody frames an honest member; a cosigner on two versions signed twice on purpose. Re-staging stops working: a draft
+that falls behind the window holds its sequence until the operator gets the old draft through, and a member that
+lost its memory can be framed again.
+(b) *An Equivocation accuses only the operator.* Nobody frames a member. Members that do cosign two histories on
+purpose are never convicted for it; the operator still is.
+(c) *Cosigners are accused only when both versions carry the threshold.* It does not hold. With n members and t of
+n, 2(t - 1) colluders split into two sets of t - 1, each completes one version with m's cosignature, and m is the
+only member key on both (run in Rust, n = 3, t = 2: each version 2 cosignatures, accused the operator and m, not the
+two colluders). Worse, no colluder is needed: the operator alone decides when a draft is stale, so it asks t members
+to cosign draft X, re-stages it as X', has them cosign that, and signs both; both carry the threshold and all t are
+convicted. A member cannot tell such a re-stage from an honest one.
+(d) *A re-stage names what it replaces.* The re-dated draft carries the digests of every draft the operator sent at
+that sequence before (inside what members cosign), and a member cosigns a version only if it names every version
+the member cosigned at that sequence before, from its durable memory (that of (a), used to check, not to refuse).
+An Equivocation does not accuse a cosigner whose signature on one version names the other as replaced. Any two
+versions a member cosigned are then ordered, the later naming the earlier, for a chain of re-stages of any length
+and for branches (a version that names X1 but not X2 is refused by a member that cosigned X2). The operator, who
+signs both, stays convicted; a member that cosigns two versions neither of which names the other stays convicted;
+nobody frames an honest member, and re-staging keeps working. *Wire cost:* a new field of the update inside
+`cosign_data` and a new reading in both Equivocation verifiers: a v10 rule, not expressible now (today's verifier
+ignores the field and still accuses), with a shared vector of pairs (replaced, not replaced, a chain, a branch).
+*Recommendation:* (d) in v10; until then (b), since framing an honest member is worse than leaving colluders that
+the operator's own conviction already exposes. Nothing is built.
+
 ## A false conviction on regtest (2026-11-25, explained 2026-12-16)
 
 Two cl faults above (a view with no relay; an entry made below the sequence it names, lost) left honest
