@@ -90,7 +90,7 @@
 (defun w-node (w priv &key dir)
   (let* ((spk (lot:key-path-spk (up:x-only (up:compressed-pubkey (tk (w:even-y-privkey (tk priv)))))))
          (n (nd:make-node :priv (tk priv) :bus (w-bus w) :height-fn (lambda () *height*)
-                          :data-dir (and dir (format nil "/tmp/cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
+                          :data-dir (and dir (scratch "cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
                           :chain-fn (lambda (txid vout &optional (mempool t)) (declare (ignore mempool)) (w-utxo w txid vout))
                           :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
                           :tx-confs-fn (lambda (txid) (confs w txid)) :output-in-block (w-output w)

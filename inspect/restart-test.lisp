@@ -9,7 +9,7 @@
 
 (defun dir-for (priv)
   (or (gethash priv *dirs*)
-      (setf (gethash priv *dirs*) (format nil "/tmp/cl-deposits-restart-~a/~a/" *run* priv))))
+      (setf (gethash priv *dirs*) (scratch "cl-deposits-restart-~a/~a/" *run* priv))))
 
 (defun boot (priv bus hf)
   "A fresh node (process) for PRIV, reloading whatever its data dir holds."
@@ -410,7 +410,7 @@
          (cheight (gethash "confiscation_height" chain))
          (tip 35000) (confs (1+ (- tip cheight)))
          (final (gethash "final" c)) (control (gethash "control" c))
-         (dir (uiop:ensure-directory-pathname (format nil "/tmp/cl-deposits-restart-~a/late-enter/" *run*)))
+         (dir (uiop:ensure-directory-pathname (scratch "cl-deposits-restart-~a/late-enter/" *run*)))
          (dec (loop for h across (gethash "updates" c) for b = (u:hex->bytes h) collect (cons b (up:decode-update b))))
          (origin (up:update-operator-id (cdr (find 0 dec :key (lambda (x) (up:update-seq (cdr x)))))))
          (by (make-hash-table :test #'equalp)))

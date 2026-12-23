@@ -6,7 +6,7 @@
 (in-package #:cl-deposits.test)
 
 (defvar *hrun* (random 1000000000 (make-random-state t)))
-(defun hdir (tag) (format nil "/tmp/cl-deposits-history-~a/~a/" *hrun* tag))
+(defun hdir (tag) (scratch "cl-deposits-history-~a/~a/" *hrun* tag))
 
 (defun enc (u) (and u (up:encode-update u)))
 

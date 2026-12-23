@@ -7,7 +7,7 @@
 (in-package #:cl-deposits.test)
 
 (defvar *dof-run* (scratch-id))
-(defun dof-dir (tag) (format nil "/tmp/cl-deposits-dof-~a/~a/" *dof-run* tag))
+(defun dof-dir (tag) (scratch "cl-deposits-dof-~a/~a/" *dof-run* tag))
 
 (defun dof-boot (priv bus hf tag)
   (let ((n (nd:make-node :priv (tk priv) :bus bus :height-fn hf :data-dir (dof-dir tag))))

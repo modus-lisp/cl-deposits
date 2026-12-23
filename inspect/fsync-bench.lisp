@@ -19,7 +19,7 @@
             do (nd::record-push rec u)
                (let ((nd::*durable* durable)) (delete-file (nd::write-ahead node rec u))))
       (/ (- (get-internal-real-time) start) (float internal-time-units-per-second) n))))
-(let ((r (loop for d in '(nil t nil t) collect (cons d (bench d 300 (or (uiop:getenv "FSYNC_BENCH_DIR") "/tmp/cl-deposits-fsync-bench/"))))))
+(let ((r (loop for d in '(nil t nil t) collect (cons d (bench d 300 (or (uiop:getenv "FSYNC_BENCH_DIR") (scratch "cl-deposits-fsync-bench/")))))))
   (flet ((avg (d) (let ((v (mapcar #'cdr (remove d r :key #'car :test-not #'eq)))) (/ (reduce #'+ v) (length v)))))
     (format t "~&CLBENCH per update: no fsync ~,3f ms, fsync ~,3f ms (~@d%)~%" (* 1000 (avg nil)) (* 1000 (avg t))
             (round (* 100 (- (/ (avg t) (avg nil)) 1))))))

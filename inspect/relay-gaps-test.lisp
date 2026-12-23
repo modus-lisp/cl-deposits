@@ -151,7 +151,7 @@
     (check-equal "no more than so many" (box:waiting-count b "s") box:*most*)))
 
 (with-gate ("gaps: a node whose relay lost and refused events for a while makes it whole")
-  (let* ((bus (bus:make-mock-bus)) (hf (constantly 1000)) (dir (format nil "/tmp/cl-deposits-gaps-~a/" (scratch-id)))
+  (let* ((bus (bus:make-mock-bus)) (hf (constantly 1000)) (dir (scratch "cl-deposits-gaps-~a/" (scratch-id)))
          (boot (lambda () (let ((n (nd:make-node :priv (tk 424242) :bus bus :height-fn hf :data-dir dir))) (nd:load-data-dir n) n)))
          (n (funcall boot)) (rec (nd:open-ledger n :reserves-id "genesis:gaps")) (id (nd:record-id-hex rec))
          (others (loop for i from 1 to 12 collect (nd:make-node :priv (tk (+ 700000 i)) :bus bus :height-fn hf)))
