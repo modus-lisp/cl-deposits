@@ -3173,7 +3173,17 @@
                      (authentic-memo-p u))
             (setf (gethash k seen) t) (push u out))))
       ;; a parity copy is the update it copies (ONE-PER-UPDATE): no reader picks the copy
-      (sort (one-per-update out) #'< :key #'up:update-seq))))
+      ;; a window (FROM..TO) need not hold the LedgerOpen: what the replica seats names the forms, as a whole read's
+      (sort (one-per-update out :seed (held-seats node id-hex)) #'< :key #'up:update-seq))))
+
+(defun held-seats (node id-hex)
+  "The keys NODE's own record of ID-HEX seats (its operator, its quorum and the next), none when it holds none: what
+   names the forms of a read that need not hold the LedgerOpen (ONE-PER-UPDATE's SEED; deposits-rust's held_seats)."
+  (let ((r (find-record node id-hex)))
+    (when r
+      (let ((l (record-ledger r)))
+        (remove nil (cons (lg:ledger-operator-key l)
+                          (mapcar #'lg:member-pubkey (append (lg:ledger-quorum-members l) (lg:ledger-next-quorum-members l)))))))))
 
 (defun chains-on-p (rec u)
   "U continues REC's chain: the LedgerOpen that derives its id, or an update
