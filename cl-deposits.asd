@@ -24,6 +24,7 @@
      (:file "conformance") ; DEP-16: expiry, nonce window, depositor authorization — ledger rules
      (:file "reserves") ; DEP-03: the Taproot reserves output and its tapscript tiers
      (:file "rotation") ; DEP-03: spending the reserves — rotation, recovery, anchors
+     (:file "onevault") ; DEP-23: one multisig vault, removal, succession by draw
      (:file "lottery")  ; DEP-03/06: the custody lottery scripts, claims, armer shares
      (:file "wire")     ; DEP-04: ledger updates, requests, responses, ads as Nostr events
      (:file "bus")      ; where events go: in-process bus (gates), Nostr relays (devnet)
