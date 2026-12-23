@@ -1397,8 +1397,10 @@ from public data, and what the depositor can then do.  Decisions 59, 60 and 62 s
 | RUN 5, after an exit request | the same | 3,000,000, 1,000,000 asked out | yes | yes | given |
 | RUN 5, after the winner spent the vault to itself (tier 0, its keys alone, block 1130) | the same, ACTIVE | 3,000,000 | yes | yes | refused, only for its obligation limit |
 
-No warning anywhere, in either world: a wallet with no replica takes the ledger as it reads.  Rust's wallet
-reads the same view (deposits-wallet view.rs) and took the same; the web wallet reads no quorum at all (it
+No warning anywhere, in either world: a wallet with no replica takes the ledger as it reads.  Rust's wallet,
+given the same chains (a scratch test feeding rig-w/seat-chains/{twin,run4b,run5}.txt to `LedgerView::of`,
+not kept), verified each through its newest update, showed the same quorums and took each ledger to pay into
+(`require` Ok); since f61f6cc it says the same warnings as cl, and still takes them; the web wallet reads no quorum at all (it
 checks a cosignature under whatever `cosigner_pubkey` the operator's answer names, and shows `quorum_size`
 from the advertisement), read, not run.  The honest dispute's funding offer, given during the dispute by a
 member of a quorum past its term, is its own finding: money paid to it is credited by nobody until a quorum
