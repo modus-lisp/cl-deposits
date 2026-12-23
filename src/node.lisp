@@ -11996,6 +11996,8 @@
                    (and view (forks-of view id-hex) (rebuild-verdict view id-hex tx))))
             latest))))
 
+(defvar *span-begins* nil) ; custody.lisp, which loads after this file
+
 (defun rebuilt-confiscation-p (node id-hex tx &key spend-height updates updates-fn)
   "DEP-06: TX (a spend of ID-HEX's vault, confirmed at SPEND-HEIGHT) is the confiscation the
    rules build from public state.  UPDATES (or what UPDATES-FN returns, called only when needed)
@@ -12008,7 +12010,8 @@
     (let ((miss (gethash txid *rebuilt-misses*)))
       (when (and miss (< (- (get-universal-time) (third miss)) *rebuilt-miss-seconds*))
         (return-from rebuilt-confiscation-p (values nil (fourth miss)))))
-    (let* ((part nil)                   ; the relays did not give all of them: no miss is a verdict
+    (let* ((*span-begins* (make-hash-table :test #'equal)) ; one reading's QuorumBegins, asked for again and again
+           (part nil)                   ; the relays did not give all of them: no miss is a verdict
            (updates (judged-updates (or updates
                                         (let ((*cut-read* nil))
                                           (prog1 (or (and updates-fn (funcall updates-fn)) (updates-for-judge node id-hex))

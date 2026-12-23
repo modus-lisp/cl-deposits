@@ -90,7 +90,14 @@
         (t (null (up:update-cosignatures u)))))
 
 (defun %by-chain-hash (updates)
-  (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u))))
+  "UPDATES by their chain hash (a table not to be changed).  Within *SPAN-BEGINS*, once for one list."
+  (flet ((make () (let ((by (make-hash-table :test #'equalp))) (dolist (u updates by) (setf (gethash (up:chain-hash u) by) u)))))
+    (if *span-begins*
+        (let* ((n (length updates)) (kept (gethash :by-chain-hash *span-begins*)))
+          (if (and kept (eq (first kept) updates) (= (second kept) n))
+              (third kept)
+              (let ((by (make))) (setf (gethash :by-chain-hash *span-begins*) (list updates n by)) by)))
+        (make))))
 
 (defun %entry-paths (updates by begins)
   "Where each DisputeEnter of UPDATES stands, as (signer . ats): the operator's updates its links pass at
@@ -141,18 +148,19 @@
         (remove-if (lambda (u) (gethash (up:chain-hash u) gone)) updates))))
 
 (defvar *span-begins* nil
-  "While bound to a table, %SPAN-QUORUM-BEGINS's answers, by (span tip) for one list of updates: a caller that asks
+  "While bound to a table (CHAIN-LACKS, and a verdict: REBUILT-CONFISCATION-P), %SPAN-QUORUM-BEGINS's answers, by (span tip) for one list of updates: a caller that asks
    for the QuorumBegin of many sequences of one list (CHAIN-LACKS: for each DisputeEnter) walked the whole list for
    each, every one of signet's ledger D's 794,553 updates.  Bound around such a loop only, where the list does not
    change.")
 
 (defun %span-quorum-begins (span updates &optional tip)
   (if *span-begins*
-      (let* ((key (list span tip)) (kept (gethash key *span-begins*)))
-        (if (and kept (eq (first kept) updates))
-            (values-list (rest kept))
+      (let* ((key (list span tip)) (kept (gethash key *span-begins*)) (n (length updates)))
+        ;; (what it answers is of the set of UPDATES, whatever its order: one list, of as many, is that set)
+        (if (and kept (eq (first kept) updates) (= (second kept) n))
+            (values-list (cddr kept))
             (let ((answer (multiple-value-list (%span-quorum-begins-1 span updates tip))))
-              (setf (gethash key *span-begins*) (cons updates answer))
+              (setf (gethash key *span-begins*) (list* updates n answer))
               (values-list answer))))
       (%span-quorum-begins-1 span updates tip)))
 

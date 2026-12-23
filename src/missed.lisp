@@ -183,7 +183,7 @@
             (let ((ours (custody-on-chain-p custody u)))
               (setf (gethash (up:chain-hash u) on) (if ours :chain :fork))
               (when ours (setf (gethash (up:update-seq u) have) t last (max last (up:update-seq u))))))
-          (let ((*span-begins* (make-hash-table :test #'equal)))
+          (let ((*span-begins* (or *span-begins* (make-hash-table :test #'equal))))
           (dolist (u updates)
             (let ((lvs (%enter-lvs u)))
               (when (and lvs (or (not (custody-changed-p custody)) (and (custody-disputant-p custody u) (>= lvs (custody-start custody)))))
