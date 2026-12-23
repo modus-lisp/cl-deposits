@@ -297,7 +297,7 @@ Unit evidence:
 | Attack | Status | Notes |
 |---|---|---|
 | An operator walks away; the quorum expires; a lottery winner holds custody and never rotates | **have (node gate); live check not yet run** | Ruled 2026-12-16: the winner rotates, within `service_response_blocks` (DEP-06 §Phase 4 "The acquirer's rotation"). `src/acquire.lisp`, gate `inspect/acquire-test.lisp`, vector `acquisition_quorum.json`, live `check-quorum-freeze.sh`. Signet 2026-12: A C E F G I K frozen in cl winners' custody. Open: a winner that simply keeps the funds (next row) |
-| A lottery winner withholds its rotation (adversary switch `:withhold-acquisition-rotation`) | **known-open; needs a ruling** | Nothing punishes it: the claim output is under its key alone, so there is no vault to confiscate. The old quorum may still dispute it (DEP-06 proof 11's rule), which moves the record but not the funds |
+| A lottery winner withholds its rotation (adversary switch `:withhold-acquisition-rotation`) | **known-open; needs a ruling** (RUN 6, 2026-12-23: run, and sized on the record; decision 62 option (g)) | Nothing punishes it: the claim output is under its key alone, so there is no vault to confiscate. The old quorum may still dispute it (DEP-06 proof 11's rule), which moves the record but not the funds |
 | A winner's first QuorumBegin names a vault its quorum does not control | **fixed 2026-12 on the second attempt, cl and Rust (node gates); live check not yet run** | The first fix only asked the outpoint to pay `reserves_id`, which the winner writes itself: its own claim output, under its own key, passed. Members now rebuild the vault script from the custodian, the declared members, the expiry, ledger_hash and ruleset (DEP-05 §QuorumBegin), for ordinary rotations too, and for an acquirer's first one also want the claim moved whole (the vault descends from output 0 of `claim_txid`) and reserves at least the obligations (DEP-06 §Phase 4). What the chain view cannot tell refuses for now |
 | **An accused operator freezes its ledger in the winner's hands for 300 sats**: it leaves one payment uncredited that is too small for the confiscation to pay out. The winner credited it right after its acquire, as DEP-06 §Residue had it; §Phase 4 has members refuse a QuorumBegin on a chain that credited anything before it, and by then the claim was spent into the vault | **fixed 2026-12, cl and Rust (node gates); live check not yet run** | The winner credits residue after its QuorumBegin, cosigned by the new quorum, within a deadline that leaves it half of `service_response_blocks` from there; its reserves are sized for it and members hold them to it. A chain an earlier release credited early is still begun a quorum over. `inspect/winner-residue-test.lisp`, `winner_residue.json`, live `check-quorum-freeze.sh residue`. Signet: no ledger stuck by it; regtest: one, 56e4d915, of a withholding adversary |
 | A winner that stops right after its acquire never credits the residue, and proof 11 convicts it | **fixed 2026-12, cl and Rust (node gates)** | The credit had one call site. It is a step driven from the ledger and the chain, taken until nothing is left; the gates kill the winner after every update |
@@ -1620,6 +1620,146 @@ Recommendation (the ruling is the user's):
   cheap forms.
 - The claim output put under the former members' tier before the seat rules are made validity, since
   until then the winner needs no seat to steal.
+
+**Decision 62, the claim output (2026-12-23): a winner that never rotates.**
+
+*RUN 6* (`inspect/seat-run6.lisp`, cl, not a gate). The world:
+- The ledger lapses. Its vault holds 15,600 + 23,400 sats, and the depositor is owed 3,000 sats, 1,000 of them
+  asked out as an exit.
+- Its two former members confiscate it, respectfully. The lottery output is the obligations, 3,000 sats; the
+  rest goes back to the deposed operator.
+- One former member, the winner, claims it, with the adversary switch `:withhold-acquisition-rotation`.
+What happened, block by block:
+- Block 1115: the acquire.
+- Block 1116: the claim. Its inputs are the lottery output (3,000) and the winner's pledge (50,000). Output 0 is
+  V = 48,000 sats and pays the winner's key path alone (checked).
+- Block 1118: the winner spends output 0 to an address of its own (47,500 sats).
+- The rotation is due by block 1187 (service_response_blocks 72).
+- Checked at the deadline −1, +1, +144, +1,008 and +4,032 (block 5219):
+  - every node runs its dispute, rotation, expiry and watch passes;
+  - no QuorumBegin follows the acquire, and no former member opens any new fork;
+  - neither former member's log mentions the ledger after the theft;
+  - each former member holds the ledger under the winner, with a quorum of 0.
+- A depositor's wallet with no replica (`verified-ledger`):
+  - takes all 11 updates, with the winner as operator and a quorum of 0;
+  - shows 1 pending exit and a balance of 3,000,000 msat;
+  - asking the winner gives "we took custody of this ledger and are establishing its new quorum; retry",
+    from then on.
+- Which proof applies, and when: none, ever.
+  - UnhonouredObligation (proof 11) requires `proof_update` "after the accused's first `QuorumBegin` since the
+    acquire". DEP-06 says "None is due before that `QuorumBegin`, so the quorum the dispute ended never has
+    one to judge".
+  - The unpaid exit is due "by its next rotation" (DEP-20 §3), which never comes.
+  - `quorum_expired` against the custodian is barred (DEP-06: "A former member MUST NOT enter a
+    `quorum_expired` dispute against a custodian that has not yet begun a quorum").
+The thief's net in this world:
+- It keeps V = 48,000 sats, which is its own 50,000 pledge back (less the fees) and the depositors' 3,000.
+- Collateral of the winner's that anything reaches: 0. No proof exists, so its own-ledger collateral is
+  never touched.
+- Confiscated: nothing, so nobody receives anything.
+- Recovered: the depositors recover 0 of 3,000.
+- In a punitive confiscation (fraud, not a lapse) the lottery output is the whole vault less the fee (DEP-03
+  `confiscation-outputs`), and the theft is that.
+Rust: read, not run.
+- The rules are the same: no proof ground; the `quorum_expired` bar is shared through
+  `acquisition_quorum.json` `expiry_ground`; and the claim's output 0 goes to the winner's address.
+- Rust has no `withhold` adversary switch.
+
+*RUN 7* (`inspect/seat-run7.lisp`, cl): socks that do hold the floor, on ledgers with an honest quorum.
+The world:
+- The winner seats one former member and two keys of its own. Each sock has a ledger with the floor's
+  collateral, about V/3 = 16,000,000 msat, beside as much in reserves: a 32,000-sat vault each.
+- The socks' quorum is the robbed ledger's two former members and one more honest node.
+- The socks' consents and member-responses are valid, signed by their own keys, so the new cosigner check
+  passes them.
+What happened:
+- Its QuorumBegin (seq 15) seats the former member and the two socks, cosigned by the socks.
+- The new vault is 47,778 sats, tier 0 3 of 4. The winner and its two socks spend it at once to the winner's
+  address, and the interpreter verifies the spend.
+- An UnauthorizedVaultSpend proof against each sock is dispatched to its ledger's members.
+- Both sock ledgers are disputed (contagion) and confiscated punitively:
+  - each vault goes whole, 31,434 sats after the fee, to that ledger's lottery;
+  - the lottery is claimed by an honest member, who takes over the sock's ledger (025bf8b9 and 0288b4bb).
+- The robbed depositor still has 3,000,000 msat on a ledger whose vault is gone. It recovers 0.
+- Net for the attacker here: −61,000 sats. It gained 3,000 sats of depositors' money (the rest of the vault
+  was its own pledge) and lost two vaults of 32,000.
+- With quorums of its own keys on the sock ledgers, nothing is confiscated and it nets the 3,000.
+- Unexpected and not explained: `operator-collateral`, read by the winner, gave 0 for both socks. It does not
+  matter here, since the hostile winner skips that check.
+
+*What a winner put up to be in the lottery at all* (DEP-03 §Eligibility snapshot):
+- `replacement_collateral_amount ≥ obligations × collateral_ratio + claim_fee_floor`. That is relative to
+  what the ledger owes, not to V.
+- The claim then spends that pledge into output 0, the winner's own address. So at the moment of theft the
+  pledge is not at stake; it is part of what is taken.
+- Its own ledgers' collateral is reachable only by a proof, and no proof covers this.
+Recorded lotteries (`lot-scan`, read-only, every DisputeAcquire):
+- The vault is the fork-point QuorumBegin's reserves plus collateral: the most a lottery output can carry,
+  which is the punitive case.
+- The pledge is the winner's last DisputeArmed's `replacement_collateral_amount`.
+- "Own" is the collateral in the latest QuorumBegins of the winner's other ledgers.
+| | signet | regtest |
+|---|---|---|
+| acquires (ledgers, winners) | 54 (53, 17) | 683 (662, 137) |
+| vault, sats: min / median / max | 49,951,244 / 50,000,000 / 50,000,000 | 1,014,778 / 50,000,000 / 50,993,734 |
+| pledge, sats: min / median / q3 / max | 1,000,000 / 1,000,000 / 5,000,000 / 195,494,652 | 995,330 / 1,000,000 / 5,000,000 / 104,983,718 |
+| pledge / vault: median | 0.02 | 0.02 |
+| winner's own-ledger collateral: median (0 for) | 0 (29 of 54) | 24,993,000 (230 of 680) |
+| pledge + own < vault | 46 of 54 | 332 of 680 |
+| reachable from the winner by any proof if it never rotates | 0 in every case | 0 in every case |
+So a member with 1,000,000 sats pledged (2%) and no ledger collateral of its own won 50,000,000-sat vaults, and
+29 of signet's 54 winners had nothing on their own ledgers at all. Nothing relates what a winner put up to V.
+
+*Is it known, in the spec's words?*
+- DEP-06 §Phase 4, "The acquirer's rotation" (ruled 2026-12-16): "Until it rotates, the winner holds the
+  reserves alone, under one key, on a ledger with no quorum. So a custodian MUST record the `QuorumBegin` ...
+  within `service_response_blocks` of its `DisputeAcquire` ... No proof or dispute ground yet covers a
+  custodian that misses it." DEP-06 proof 11: "(None is due before that `QuorumBegin`, so the quorum the
+  dispute ended never has one to judge.)" DEP-03: "Output 0 of a lottery claim pays the winner's own address
+  but is the ledger's custody". The register here: "A lottery winner withholds its rotation ... known-open;
+  needs a ruling ... Nothing punishes it: the claim output is under its key alone, so there is no vault to
+  confiscate."
+- So the spec states the window and that nothing covers it ("yet"). It does not accept it as a trust
+  assumption.
+- The design documents say otherwise. WHITEPAPER: "theft requires a quorum majority". FAQ: "if quorum members
+  themselves are dishonest or do not reassign reserves in a timely manner, the quorums on their own ledgers
+  will find out, and confiscate their collateral and reassign their reserves". No proof type does that today,
+  and a winner with no ledger of its own has no such quorum.
+- What is new here is the size, not the hole: one key holds the whole of what the confiscation moved, for as
+  long as it likes, behind a 2% pledge it gets back.
+
+*Option (g): the claim's output 0 pays the former quorum's vault, not the winner's address.* This is a
+consensus change to the claim and to binding: a new ruleset, v10-sized.
+- Output 0's script is the DEP-03 vault script with the winner as operator and, as members, the quorum at the
+  fork point less the winner, the deposed operator and every accused key (x-only), at `quorum_expiry` = claim
+  height + the usual term. Tier 0 is a majority of the operator and those members; the minority tier opens at
+  +720, the single tier at +4032, and the operator alone at +8064.
+- The winner's first QuorumBegin spends it at tier 0, so the former members who sign it decide who is seated.
+  Outsiders and socks need their signatures, and the theft needs a majority of former members, as everywhere
+  else in the protocol.
+- When former members are gone, the tiers open as for any vault: two of them, or one after 720, or one after
+  4032; and the winner alone after 8064 (about 8 weeks).
+  - That is the same freeze-or-take trade as a lapsed vault's today. After 8064 a winner with no former member
+    left can still take it, but only after the depositors have had 8 weeks of a vault on chain that they can
+    see.
+  - A depositor-exit path before +8064 would need its own design.
+- What it breaks:
+  - the claim shape and every rule that reads output 0: "Identify the coin on chain", the pledge bar, binding
+    (§"An acquire binds once its claim confirms"), `claim_descent`, `check-claim-vault`, and the vault value
+    rules (the vault *is* output 0, or descends from it with a tier-0 spend);
+  - `acquisition_sign` (the lapsed-vault move);
+  - the residue's room;
+  - the shared vectors `acquisition_quorum.json`, `winner_residue.json` and `offer_confiscation.json`, and the
+    claim builders in both programs;
+  - every claim on record would be judged under its own ruleset.
+- What it fixes: RUN 6 (no single-key window) and RUN 5/7 (no seat without a former majority).
+- Lighter alternatives, which do not fix it:
+  - a new proof, "custodian missed its rotation", against the winner's own ledgers. It reaches only what RUN 6's
+    table shows a winner holds, often 0, and returns nothing to depositors;
+  - a pledge relative to V. It is spent into the same single-key output, so it is still at stake only if output
+    0 is bound.
+Recommendation (the ruling is the user's): (g), as the v10 change. Until then, the spec and the FAQ should say
+that a lottery winner is trusted with the vault from its claim until its QuorumBegin.
 
 ### Seat consent as node behaviour (2026-12-23; lands with decision 62)
 
