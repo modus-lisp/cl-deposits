@@ -13,8 +13,15 @@
 ;;;; - A read that was cut short is no answer.  Only an update missing from two finished reads is sent.
 ;;;; - Each relay by itself, and its word that it took the update is waited for.  Few go out in a pass,
 ;;;;   and one that does not stay is sent again less and less often.
-;;;; - Only the operator does this, for all of the ledger's chain: also what came before it took the
-;;;;   ledger over.  If every member did, each would add a copy of its own.
+;;;; - The operator first, for all of the ledger's chain: also what came before it took the ledger over.
+;;;;   Then the members, one at a time.  An operator that is gone, or that leaves a hole on purpose, or
+;;;;   a relay that lets an update go after its word that it took it, would leave the ledger with a hole
+;;;;   for ever, and every judge with no replica of it with no verdict (DEP-06).  So a seated member
+;;;;   also asks, and sends what is missing only once it has been missing for *MEMBER-FILL-WAIT* and
+;;;;   *MEMBER-FILL-STEP* for each member seated before it (by key, lowest first): the operator, and
+;;;;   those before it, have had their turn, and what one sent is there when the next looks again, so n
+;;;;   members add one copy, not n.  What a member sends of others' updates is labelled re-sent
+;;;;   (DEP-03): it is never taken for its own act.
 ;;;;
 ;;;; deposits-rust: node/heal.rs, the same rules and numbers.
 
@@ -29,6 +36,11 @@
 (defparameter *gap-owed-most* 500 "With this many known missing and not yet there, no more are looked for.")
 (defparameter *gap-again* (cons 600 (* 6 3600)) "Seconds before an update is sent a second time; it doubles, up to the CDR.")
 (defparameter *gap-first-again* 3600 "How often the first window is asked for again.")
+(defparameter *member-fill-wait* 1800
+  "Seconds a member leaves what a relay lacks to the operator: two of its passes and its first sending
+   again (*GAP-AGAIN*), with time to spare.")
+(defparameter *member-fill-step* 600
+  "And to each member seated before it: more than a pass apart, so the one before has looked.")
 
 (defstruct (checked (:constructor make-checked (&key (next 0) last owed (first 0))))
   next     ; the relay has every update below this one, but for those owed
@@ -68,10 +80,12 @@
                                       (and lacks (or (< n *gap-relay-cap*) (holds (list u) author))))
                                  collect u)))))))
 
-(defun check-relay (bus relay id-hex chain tip now known author publish)
+(defun check-relay (bus relay id-hex chain tip now known author publish &key (wait 0))
   "Check RELAY for a ledger of ours, whose updates FROM..TO are (CHAIN from to) (NIL: not to be had
    now), through sequence TIP, and send it what it lacks by PUBLISH (update -> T, or NIL and why).
-   KNOWN, what earlier passes found, is brought up to date.  => (:sent seqs :refused n :why why :cut t)"
+   KNOWN, what earlier passes found, is brought up to date.  What is first found missing is sent WAIT
+   seconds later, if it is missing still (0: the operator's, now).
+   => (:sent seqs :refused n :why why :cut t)"
   (let ((sent '()) (refused 0) (why nil) (cut nil) (to-send '())
         (end (+ (get-internal-real-time) (* *gap-reads-for* internal-time-units-per-second))))
     (symbol-macrolet ((next (checked-next known)) (last-hash (checked-last known)) (owed (checked-owed known)))
@@ -110,8 +124,8 @@
                    (when (eq lacks :cut) (setf cut t) (return))
                    (when (zerop next) (setf (checked-first known) now))
                    (let ((new (remove-if (lambda (u) (assoc (up:update-seq u) owed)) lacks)))   ; (one owed already has its time)
-                     (setf owed (sort (append owed (mapcar (lambda (u) (list (up:update-seq u) 0 now)) new)) #'< :key #'first)
-                           to-send (append to-send new)))
+                     (setf owed (sort (append owed (mapcar (lambda (u) (list (up:update-seq u) 0 (+ now wait))) new)) #'< :key #'first))
+                     (when (zerop wait) (setf to-send (append to-send new))))
                    (setf next (1+ to) last-hash (hash (car (last ours))))))
         ;; What is left over is due at the next pass.
         (loop for u in to-send repeat *gap-send-most*
@@ -172,16 +186,37 @@
         do (unless u (return nil))
         when (authentic-memo-p u) collect u))
 
+(defun member-rank (ledger pubkey)
+  "Our place among the members LEDGER seats, lowest key first; NIL: we are not one of them."
+  (flet ((x (k) (if (= (length k) 33) (subseq k 1) k)))
+    (let* ((op (x (lg:ledger-operator-key ledger)))
+           (keys (remove-duplicates
+                  (remove-if (lambda (k) (equalp k op))
+                             (mapcar (lambda (m) (x (lg:member-pubkey m)))
+                                     (append (lg:ledger-quorum-members ledger) (lg:ledger-next-quorum-members ledger))))
+                  :test #'equalp)))
+      (position (x pubkey) (sort keys (lambda (a b) (minusp (compare-octets a b)))) :test #'equalp))))
+
+(defun compare-octets (a b)
+  (loop for x across a for y across b unless (= x y) do (return (- x y)) finally (return (- (length a) (length b)))))
+
 (defun fill-relay-gaps (node &key (now (get-universal-time)))
-  "Check every relay for every ledger we operate.  One pass at a time."
+  "Check every relay for every ledger we operate or are seated in.  One pass at a time."
   (let ((checks (relay-checks-of node)) (did '()))
     (when (bt:acquire-lock (relay-checks-lock checks) nil)
       (unwind-protect
            (progn
              (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
-             (dolist (rec (loop for r being the hash-values of (node-ledgers node)
-                                when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
-                                  collect r))
+             (loop for (rec . wait)
+                     in (loop for r being the hash-values of (node-ledgers node)
+                              for l = (record-ledger r)
+                              for rank = (and (not (record-fork-p r)) (not (equalp (lg:ledger-operator-key l) (node-pubkey node)))
+                                              (member-rank l (node-pubkey node)))
+                              when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key l) (node-pubkey node)))
+                                collect (cons r 0)
+                              else when rank
+                                collect (cons r (+ *member-fill-wait* (* rank *member-fill-step*))))
+                     do
                (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec)))
                       ;; what came since the last pass may still be on its way
                       (through (min tip (or (gethash id (relay-checks-tips checks)) tip))))
@@ -192,10 +227,15 @@
                                      (let ((c (make-checked))) (push (cons key c) (relay-checks-known checks)) c)))
                           (before (list (checked-next known) (checked-last known) (copy-tree (checked-owed known)) (checked-first known)))
                           (pass (check-relay (node-bus node) relay id (lambda (a b) (chain-range rec a b)) through now known (node-author node)
-                                             (lambda (u) (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u))))))
+                                             (lambda (u)
+                                               ;; a member's copy of another's update is labelled re-sent
+                                               (let ((resent (and (plusp wait) (not (equalp (up:update-operator-id u) (node-pubkey node))))))
+                                                 (bus:bus-publish-to (node-bus node) relay (w:update-event (node-keypair node) u :resent resent))))
+                                             :wait wait)))
                      (when (getf pass :sent)
-                       (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a" url (subseq id 0 8)
-                             (length (getf pass :sent)) (first (getf pass :sent))))
+                       (log! node "~a lacked updates of ledger ~a: sent ~a again, from seq ~a~a" url (subseq id 0 8)
+                             (length (getf pass :sent)) (first (getf pass :sent))
+                             (if (plusp wait) " (as a member: nobody else did)" "")))
                      (when (getf pass :refused)
                        (log! node "~a lacks updates of ledger ~a, and did not take ~a: ~a" url (subseq id 0 8) (getf pass :refused) (getf pass :why)))
                      (unless (equal before (list (checked-next known) (checked-last known) (checked-owed known) (checked-first known)))
