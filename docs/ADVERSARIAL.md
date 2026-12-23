@@ -1313,3 +1313,62 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## A seat nobody consented to, and one party seated twice (2026-12-23)
+
+Found by the reviewer (a4b3b9, run in cl on f199bc3: a QuorumAddMember whose `quorum_member_signature` is 64 zero
+bytes is cosigned by every member; a second QuorumAddMember naming the same key in its other parity, 02 against 03,
+leaves "next quorum 2 keys, distinct by x 1").  Read in both programs and the spec; the recorded data counted.  No
+fix is built: both are rule changes and wait for the user (decisions 59 and 60).
+
+**What the consent signs, and who checks it.**  No DEP says.  DEP-05 §Joining says only that "the operator takes a
+consent that carries the member's consent signature"; DEP-02's field table lists 46 under QuorumBegin
+(`quorum_member_sig`), not under QuorumAddMember, where both programs carry it.  Both programs check the consent
+once, in the operator's wait for the answer (cl node.lisp, the `consent-ok` of the request; Rust node/mod.rs
+`ConsentWait::consented`): BIP-340 under the member's x-only key over
+SHA256("COLLATERAL_CONSENT" || operator's 33-byte key || the ledger id as 64 ASCII hex).  Neither the fold, a
+cosigner nor a reader checks it, so the operator alone decides what the field holds.  The message binds the operator
+and the ledger, not the terms, not `membership_until`, no expiry, no nonce: it is the same message every time.  It
+does not replay across ledgers or to a custodian (another operator key), but it replays onto any QuorumAddMember the
+same operator writes on the same ledger, with any terms, for ever: **under (a) an operator that once held a member's
+consent on a ledger can seat it again after its membership ended or after it was removed, without asking.**  The
+member's own QuorumJoin, which runs out, is not consulted by anyone who reads the seat.
+
+A second signed object exists: the optional `member_response` (288) with `member_signature` (290), BIP-340 over the
+tagged hash "deposits/quorum-member-response/v1" of a blob that binds member key, operator key, operator ledger id,
+chosen ruleset, `member_ledger_id` and the terms.  Rust has `validate_quorum_add_member_blob` (deposits-core
+operation_validation.rs) checking the blob against the loose fields, but only its unit tests call it, and it passes
+when the blob is absent.  cl stores the blob and checks nothing.
+
+**On record** (cl scan of every QuorumAddMember in /mnt/lisp/wt/gates-next/recorded, deduplicated by chain hash):
+
+| | QuorumAddMember | consent verifies | 64 zero bytes | other, not verifying | blob present / verifies |
+|---|---|---|---|---|---|
+| regtest, 854 ledgers | 17,730 | 7,280 | 10,447 | 3 | 7,280 / 7,280 |
+| signet, 85 ledgers | 5,928 | 5,343 | 585 | 0 | 5,343 / 5,343 |
+
+Every zero consent but 18 is written by a key that is not the ledger's opener, after a DisputeEnter on that ledger
+(regtest 10,429, signet 585): the arm forks of the lottery, where each arming member stages the others with a zero
+consent (Rust node/dispute.rs `arm_dispute`, also `recovery_rebuild_quorum_add` and acquire_rotation's helper).  17 by
+the opener after a dispute and 1 before one (regtest only).  The 3 others (regtest f90972a6dd320cbf seq 52,
+eaa5483184a686b2 seq 31, 559bb810771084b5 seq 22) verify under no operator key the ledger ever had, against neither
+the ledger id nor the member's own ledger id: not explained, read only.  So (a) as a fold rule makes every
+arm fork on record rule-breaking, 11,035 seats in all; it needs the arm fork's own seating either exempted (the fork
+is not a quorum anyone asked into) or given a real consent.
+
+**One party, two seats.**  Seats are upserted by a 33-byte compare (cl `(remove … :key #'member-pubkey :test
+#'equalp)`, Rust ledger_state.rs `find(|m| m.pubkey == *quorum_member)`), so 02x and 03x are two members of one
+party, who holds both votes.  DEP-02 asks for cosignatures "from distinct quorum members"; whether two parities of
+one x are distinct is not said.  RUN still owed: a QuorumBegin promoting the doubled seat (thresholds, voter count,
+the vault script's key list, the lottery), and a member seated without consent or under its flipped form (does its
+node know it is seated, can it be charged with dereliction).
+
+**Options for 59 (the consent):** (a) a QuorumAddMember is rule-breaking unless 46 verifies under `quorum_member`
+over the COLLATERAL_CONSENT message, checked by fold, cosigner and reader: what both programs already collect, but
+it breaks the 11,035 arm-fork seats on record unless they are exempted, and leaves the terms and re-seat replay
+open; (b) the blob (288/290) required and checked against the loose fields: binds the terms, but every
+QuorumAddMember without one becomes non-conforming, so it needs a ruleset version, and the re-seat replay stays
+unless the blob carries an expiry or the seat must match a live QuorumJoin; (c) both.  Coordinator recommends (a)
+now, (b) in v10.  **Options for 60:** seats upserted and compared by x (helper `same-party-p` /
+`acceptance::same_party`, branch judge-undecodable), a second QuorumAddMember of the same x replacing the first;
+or refused as rule-breaking.  Either changes the fold for a chain that already holds both parities.
