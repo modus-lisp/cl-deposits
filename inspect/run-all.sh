@@ -39,6 +39,7 @@ lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
+lisp_gate outcome-queue inspect/outcome-queue-test.lisp
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp
 lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
@@ -47,6 +48,7 @@ lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate relay-gaps inspect/relay-gaps-test.lisp
 lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
+lisp_gate gate-deadline inspect/gate-deadline-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate arms-exchange inspect/arms-exchange-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
@@ -67,8 +69,10 @@ lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
+lisp_gate strange-entries inspect/strange-entries-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
+lisp_gate dispute-on-fault inspect/dispute-on-fault-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
