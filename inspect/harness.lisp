@@ -12,6 +12,9 @@
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
            #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id))
 (in-package #:cl-deposits.test)
+;; The gates' nodes run with no chain backend, as only test rigs may (src/node.lisp VAULT-WATCH-WAIVED-P); the gate
+;; that refuses a seat without one unsets it.
+(sb-posix:setenv "CLD_ALLOW_NO_VAULT_WATCH" "1" 1)
 
 ;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
 (setf nd::*require-chain-view* nil)

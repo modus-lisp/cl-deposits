@@ -3898,6 +3898,11 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    ;; A member watches the vault it guards: with no chain backend it can see no theft, so it takes no seat
+    ;; (policy 2026-12-22; CLD_ALLOW_NO_VAULT_WATCH=1 for test rigs)
+    (unless (or (node-spender-fn node) (vault-watch-waived-p))
+      (log! node "consent refused: no chain backend: this node can't watch a vault")
+      (return-from handle-consent (respond node event nil :error "no chain backend: this node can't watch a vault")))
     ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
     ;; write for askers is bounded.  Anyone's word would use that up in others' names.
     (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
@@ -13784,22 +13789,104 @@
           (setf (node-vault-scanned node) (getf plist :scanned) (node-vault-scan-marks node) (getf plist :marks))
           (dolist (e (getf plist :spends)) (setf (gethash (car e) (node-reported-vault-spend node)) (cdr e))))))))
 
+(defparameter *vault-unread-blocks* 288
+  "How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.")
+
 (defun vault-watch-targets (node)
-  "((rec qb-seq txid vout) ...): for every base ledger we hold, the vaults of its latest two
-   QuorumBegins."
+  "((rec qb-seq txid vout) ...): for every base ledger we hold, the vault of each of its QuorumBegins: output
+   VOUT of every rung (DEP-03 §Fee ladder, only one can confirm).  Every one, not the latest two: a vault the
+   later QuorumBegins pass over still holds its money until it is spent, and the old quorum could take it
+   unseen (review 2026-12-22)."
   (let ((out '()))
     (loop for rec being the hash-values of (node-ledgers node)
           unless (record-fork-p rec)
             do (ignore-errors
-                (let ((qbs (mapcar #'up:update-seq (record-updates-of rec :quorum-begin))))
-                  (dolist (seq (subseq qbs 0 (min 2 (length qbs))))
-                    ;; DEP-03 §Fee ladder: output 0 of every rung (only one can confirm)
-                    (multiple-value-bind (reserves rungs vout) (fr:spent-vault (spent-vault-updates rec) seq)
-                      (when reserves (dolist (txid rungs) (push (list rec seq txid vout) out))))))))
+                (dolist (u (record-updates-of rec :quorum-begin))
+                  (let ((qb (op:update-op u)))
+                    (dolist (txid (fr::rotation-rungs qb))
+                      (push (list rec (up:update-seq u) txid (op:field qb :new-outpoint-vout)) out))))))
     out))
 
-(defparameter *vault-unread-blocks* 288
-  "How far back the vault watch waits for a block its chain does not give: what a pruned node keeps.")
+(defun vault-watch-waived-p ()
+  "CLD_ALLOW_NO_VAULT_WATCH=1: a node with no chain backend may take a seat (test rigs and regtest only)."
+  (equal (uiop:getenv "CLD_ALLOW_NO_VAULT_WATCH") "1"))
+
+(defun vault-op-key (txid vout) (format nil "~a:~a" (bytes->hex txid) vout))
+
+(defparameter *vault-header-slack* 6 "DEP-02: how far below the chain's tip an update's signed height may lie.")
+
+(defun vault-outpoint-check (node targets)
+  "The watch's truth is the outpoint, not the scan (review 2026-12-22): a reorganisation deeper than the scan
+   goes back, a chain shorter than the scan height, a backend that once answered an empty block, and a
+   QuorumBegin that reached us after its vault's block was read all end the same way: the output is spent,
+   and we hold no spend of it.
+   A vault first learned of has its blocks read from its QuorumBegin's height (less DEP-02's slack): a new
+   member, or one the QuorumBegin reached late, never saw it unspent, and may join after it was spent.
+   Then per ledger, newest QuorumBegin first: a rung the chain gives is SEEN, at our tip and at its
+   confirmation; one whose spend we read is settled, and the next QuorumBegin's vault existed from that
+   spend's block if the spend is one of its rungs; a vault we saw and the chain no longer gives is spent
+   unread.  The walk stops below a QuorumBegin only where its vault is the read spend of the one before (the
+   rotation, authorised); a vault an operator funded otherwise leaves the one before it still to be asked
+   about.  The lowest block to read again from, or NIL."
+  (let* ((chain (node-chain-fn node)) (tip (height node)) (marks (node-vault-scan-marks node))
+         (settled (getf marks :settled)) (by (getf marks :spent-by)) (seen (getf marks :seen)) (known (getf marks :known))
+         (ledgers (make-hash-table :test #'eq)) (back nil) (now-seen '()) (tip-hash :unread) (learned '()))
+    (flet ((from (h why op)
+             (log! node "VAULT WATCH: ~a ~a; reading the blocks from ~a again" op why h)
+             (setf back (min (or back h) h)))
+           (bound (e)
+             ;; just above the tip we saw it unspent at, if that block is still the chain's; else from its
+             ;; confirmation, if that one is; else further back than any reorganisation we wait for
+             (destructuring-bind (op at at-hash conf conf-hash) e
+               (declare (ignore op))
+               (cond ((equal (block-hash-hex-at node at) at-hash) (1+ at))
+                     ((and conf (equal (block-hash-hex-at node conf) conf-hash)) conf)
+                     (t (max 0 (- (or conf at) *vault-unread-blocks*)))))))
+      (loop for (rec seq txid vout) in targets
+            for key = (vault-op-key txid vout)
+            do (push (list key txid vout) (getf (gethash rec ledgers) seq))
+               (unless (or (member key known :test #'string=) (member key learned :test #'string=))
+                 (push key learned)
+                 (let ((h (ignore-errors (up:update-block-height (record-update-at rec seq)))))
+                   (from (max 0 (- (or h 0) *vault-header-slack*)) "is a vault we had not watched" key))))
+      (when chain
+        (loop for qbs being the hash-values of ledgers
+              do (let ((seqs (sort (loop for (seq) on qbs by #'cddr collect seq) #'>)))
+                   (loop for (seq older) on seqs
+                         for rungs = (getf qbs seq)
+                         ;; the read spend of the vault before, where it is one of this vault's rungs: its rotation
+                         for made = (let* ((before (and older (getf qbs older)))
+                                           (r (find-if (lambda (r) (assoc (first r) settled :test #'string=)) before))
+                                           (spender (and r (cdr (assoc (first r) by :test #'string=)))))
+                                      (and spender (find spender rungs :key (lambda (x) (bytes->hex (second x))) :test #'string=) r))
+                         do (let ((alive (loop for r in rungs
+                                               ;; one ledger's unanswered question costs that ledger's look this pass, and is
+                                               ;; never taken for "spent" or "unspent"
+                                               for info = (handler-case (funcall chain (second r) (third r))
+                                                            (error (e)
+                                                              (log! node "VAULT WATCH: vault ~a was not read (~a); asked again next pass" (first r) e)
+                                                              (return :unread)))
+                                               when info return (cons r info))))
+                              (when (eq alive :unread) (return))
+                              (cond (alive
+                                     (let* ((c (or (getf (cdr alive) :confirmations) 0)) (conf (and (plusp c) (- tip c -1))))
+                                       (when (eq tip-hash :unread) (setf tip-hash (block-hash-hex-at node tip)))   ; once a pass
+                                       (push (list (first (car alive)) tip tip-hash conf
+                                                   ;; its confirmation's hash once, while that block stands
+                                                   (let ((old (assoc (first (car alive)) seen :test #'string=)))
+                                                     (if (and old (eql (fourth old) conf) (fifth old)) (fifth old) (and conf (block-hash-hex-at node conf)))))
+                                             now-seen)))
+                                    ((find-if (lambda (r) (assoc (first r) settled :test #'string=)) rungs))   ; read and judged
+                                    (made (from (second (assoc (first made) settled :test #'string=))
+                                                "was made by the read spend of the vault before, is spent, and no spend of it was read" (first (first rungs))))
+                                    (t (let ((e (find-if (lambda (r) (assoc (first r) seen :test #'string=)) rungs)))
+                                         (when e (from (bound (assoc (first e) seen :test #'string=)) "is spent, and no spend of it was read" (first e))))))
+                              ;; below this one only if it is the read rotation of the one before
+                              (when made (return))))))))
+    (setf (getf (node-vault-scan-marks node) :seen)
+          (append now-seen (remove-if (lambda (e) (or (assoc (first e) now-seen :test #'string=) (assoc (first e) settled :test #'string=))) seen))
+          (getf (node-vault-scan-marks node) :known) (append learned known))
+    back))
 
 (defun spends-in-blocks (node from to outpoints tip)
   "(values spends hold blind): the spends of OUTPOINTS in blocks FROM..TO; the lowest of those blocks that was
@@ -13849,8 +13936,20 @@
    (re)publishes an UnauthorizedVaultSpend against each signer on each ledger that signer
    operates, until every target found has its proof and the publish window has passed.  A spend
    we could not judge holds the scan height below its block, so the next pass retries it."
+  (unless (node-spender-fn node)
+    ;; a node with no bitcoind reads no vault's spend: say so at start and once a day
+    (let ((said (getf (node-vault-scan-marks node) :said-blind)) (now (get-universal-time)))
+      (when (or (null said) (> (- now said) 86400))
+        (setf (getf (node-vault-scan-marks node) :said-blind) now)
+        (log! node "VAULT WATCH OFF: no chain backend (CLD_BITCOIN_CLI): no theft of a vault is seen but by another's proof~:[~;; seated in ~:*~a quorum~:p, which it cannot watch~]"
+              (let ((k (count-if (lambda (r) (and (not (record-fork-p r)) (not (record-owned-p r)))) (alexandria:hash-table-values (node-ledgers node)))))
+                (and (plusp k) k))))))
   (when (node-spender-fn node)
     (recheck-vault-marks node)
+    (let ((back (handler-case (vault-outpoint-check node (vault-watch-targets node))
+                  (error (e) (log! node "VAULT WATCH: the vaults' outputs were not read (~a)" e) nil))))
+      (when (and back (or (null (node-vault-scanned node)) (> (node-vault-scanned node) (1- back))))
+        (setf (node-vault-scanned node) (1- back))))
     (let* ((to (- (height node) *vault-spend-grace-blocks*))
            (from (or (and (node-vault-scanned node) (1+ (node-vault-scanned node))) (max 0 (- to *vault-scan-depth*))))
            (watched (make-hash-table :test #'equalp)) (outpoints '()) (hold nil) (dirty nil))
@@ -13875,7 +13974,10 @@
               (let ((op (format nil "~a:~a" (bytes->hex (getf spend :txid)) (getf spend :vout))))
                 (setf (getf (node-vault-scan-marks node) :settled)
                       (cons (list* op h (if (stringp b) b (bytes->hex b)))
-                            (remove op (getf (node-vault-scan-marks node) :settled) :key #'first :test #'string=))))))
+                            (remove op (getf (node-vault-scan-marks node) :settled) :key #'first :test #'string=))
+                      (getf (node-vault-scan-marks node) :spent-by)
+                      (cons (cons op (or (ignore-errors (bytes->hex (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (getf spend :tx))))))) ""))
+                            (remove op (getf (node-vault-scan-marks node) :spent-by) :key #'car :test #'string=))))))
           (dolist (w (gethash (cons (getf spend :txid) (getf spend :vout)) watched))
             (destructuring-bind (rec . qb-seq) w
             (handler-case (when (note-vault-spend node rec spend qb-seq) (setf dirty t))
@@ -13888,6 +13990,12 @@
               (at (block-hash-hex-at node (node-vault-scanned node))))
           (setf (getf (node-vault-scan-marks node) :settled)
                 (remove-if-not (lambda (e) (member (first e) ops :test #'string=)) (getf (node-vault-scan-marks node) :settled))
+                (getf (node-vault-scan-marks node) :spent-by)
+                (remove-if-not (lambda (e) (member (car e) ops :test #'string=)) (getf (node-vault-scan-marks node) :spent-by))
+                (getf (node-vault-scan-marks node) :seen)
+                (remove-if-not (lambda (e) (member (first e) ops :test #'string=)) (getf (node-vault-scan-marks node) :seen))
+                (getf (node-vault-scan-marks node) :known)
+                (remove-if-not (lambda (k) (member k ops :test #'string=)) (getf (node-vault-scan-marks node) :known))
                 (getf (node-vault-scan-marks node) :at) (and at (cons (node-vault-scanned node) at))))
         (setf dirty t))
       (when (publish-owed-vault-spends node) (setf dirty t))

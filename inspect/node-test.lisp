@@ -3165,6 +3165,161 @@
         (check-equal "and survives a restart" (nd::node-vault-scan-marks again) (nd::node-vault-scan-marks n))))
     (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore)))
 
+;;; The watch's truth is the outpoint, not the scan (review 2026-12-22, /mnt/lisp/wt/scratch-review/wal/vw-attack.lisp):
+;;; each of these thefts went unjudged, the scan's height past its block.  A world of one ledger whose vault V1
+;;; (QuorumBegin 1, confirmed at 900) is rotated by R into V2 (QuorumBegin 2); the chain and the backend are ours.
+(defun spend-of (txid)
+  "A transaction spending output 0 of TXID, as hex, and its txid."
+  (let ((tx (btx:make-tx :version 2 :locktime 0 :segwit-p nil
+                         :inputs (list (btx:make-txin :prev-hash txid :prev-index 0 :script #() :sequence #xffffffff))
+                         :outputs (list (btx:make-txout :value 1000 :script (u:octets #x51))))))
+    (let ((bytes (btx:serialize-tx tx)))
+      (values (u:bytes->hex bytes) (btx:tx-txid (btx:parse-tx (cl-consensus.wire:make-reader bytes)))))))
+
+(defun outpoint-world (name &key (fork-at 2000) theft (theft-at 975) (tip2 1001) short-tip lie-once rotate-at late-qb (first-tip 1000)
+                                independent joined-late)
+  "Pass 1 at FIRST-TIP sees V1 unspent.  Then: the chain reorganises from FORK-AT (a chain of SHORT-TIP blocks
+   first, if given), V1 is stolen at THEFT-AT (or, ROTATE-AT, rotated into V2 there and V2 stolen at THEFT-AT;
+   LATE-QB: QuorumBegin 2 reaches us only after its block was read), LIE-ONCE: the backend answers the
+   theft's block empty once; INDEPENDENT: QuorumBegin 2's vault is a coin of its own, confirmed at 950, not V1's
+   rotation; JOINED-LATE: V1 is stolen before our first pass, whose scan starts above the theft.  Passes until
+   the watch settles.  The heights of the spends judged."
+  (let* ((v1 (u:sha256 (hx (format nil "~(~x~)" (sxhash name))))) (height first-tip) (fork 0) (judged '()) (lied nil) (knows-qb2 (not late-qb))
+         (r-hex nil) (v2 nil) (spends '()))   ; (txid height tx-hex)
+    (when rotate-at (multiple-value-setq (r-hex v2) (spend-of v1)))
+    (when independent (setf v2 (u:sha256 (hx "1d1d"))))
+    (let* ((hash-at (lambda (h) (and (<= h height) (or (null short-tip) (zerop fork) (<= h short-tip))
+                                     (u:sha256 (u:cat (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h)) (if (>= h fork-at) (u:octets fork) (u:octets 0)))))))
+           (spent-at (lambda (txid) (let ((e (find txid spends :key #'first :test #'equalp))) (and e (<= (second e) height) (second e)))))
+           (n (nd:make-node :priv (tk 66666666663) :bus (bus:make-mock-bus) :height-fn (lambda () height) :block-hash-fn hash-at
+                            :chain-fn (lambda (txid vout) (declare (ignore vout))
+                                        (let ((conf (cond ((equalp txid v1) 900) ((and v2 independent (equalp txid v2)) 950)
+                                                          ((and v2 (equalp txid v2)) (funcall spent-at v1)))))
+                                          (and conf (<= conf height) (not (funcall spent-at txid)) (list :value-sats 1000 :confirmations (- height conf -1)))))
+                            :spender-fn (lambda (from to ops)
+                                          (loop for (tx h hex) in spends
+                                                when (and (<= from h to) (<= h height) (find tx ops :key #'car :test #'equalp))
+                                                  append (if (and lie-once (not lied) (= h theft-at)) (progn (setf lied t) '())
+                                                             (list (list :txid tx :vout 0 :tx hex :height h :block-hash (funcall hash-at h))))))))
+           (rec (nd:open-ledger n :reserves-id (format nil "genesis:op-~a" name))))
+      (setf (nd::node-vault-scanned n) (if joined-late 990 900))
+      (when joined-late (push (list v1 theft-at (spend-of v1)) spends) (setf theft nil))
+      (flet ((pass ()
+               (let ((tg (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend))
+                     (rec (nd:find-record n (nd:record-id-hex rec))))
+                 (setf (fdefinition 'nd::vault-watch-targets)
+                       (lambda (node) (declare (ignore node)) (append (list (list rec 1 v1 0)) (and v2 knows-qb2 (list (list rec 2 v2 0)))))
+                       (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+                 (unwind-protect (handler-bind ((warning #'muffle-warning)) (let ((nd::*vault-spend-grace-blocks* 3)) (nd:drive-vault-watch n)))
+                   (setf (fdefinition 'nd::vault-watch-targets) tg (fdefinition 'nd::note-vault-spend) note)))))
+        (pass)
+        (when rotate-at (push (list v1 rotate-at r-hex) spends))
+        (when theft (push (list (if rotate-at v2 v1) theft-at (spend-of (if rotate-at v2 v1))) spends))
+        (setf fork 1 height (or short-tip tip2))
+        (pass)
+        (when short-tip (setf height tip2) (pass))
+        (dotimes (i 3) (incf height) (pass))
+        (when late-qb (setf knows-qb2 t) (dotimes (i 3) (incf height) (pass)))
+        judged))))
+
+(with-gate ("a vault's theft is judged however the scan missed its block: the outpoint is the truth")
+  (check-equal "control: a reorganisation at 970, the theft at 975" (member 975 (outpoint-world "c" :fork-at 970 :theft t)) '(975))
+  (check "a reorganisation 40 deep, the theft at 962" (member 962 (outpoint-world "deep" :fork-at 960 :theft t :theft-at 962)))
+  (check "a reorganisation to a chain shorter than the scan height, then longer"
+         (member 975 (outpoint-world "short" :fork-at 970 :theft t :short-tip 994 :tip2 1005)))
+  (check "the backend answers the theft's block empty once" (member 1001 (outpoint-world "lie" :theft t :theft-at 1001 :tip2 1004 :lie-once t)))
+  (check "a vault whose QuorumBegin reached us after its theft's block was read"
+         (member 990 (outpoint-world "late" :theft t :rotate-at 985 :theft-at 990 :first-tip 980 :late-qb t)))
+  (check-equal "nothing spent, nothing read twice: no theft is made up" (outpoint-world "none") '())
+  (check "the old vault stolen beside a newer vault the operator funded otherwise"
+         (member 1001 (outpoint-world "independent" :theft t :theft-at 1001 :tip2 1004 :lie-once t :independent t)))
+  (check "a member that joined after the vault was stolen, and never saw it unspent"
+         (member 950 (outpoint-world "joined" :theft-at 950 :joined-late t))))
+
+;;; The reviewer's second attack (/mnt/lisp/wt/scratch-review/wal/vo-attack.lisp): a node with no marks at all (a new
+;;; replica, a lost watch file) first holds a ledger whose only vault, confirmed at 900, was stolen at THEFT-AT, tip 1000.
+(defun first-look (name &key (theft-at 950) scanned lie-unspent fail-other)
+  (let* ((v1 (u:sha256 (hx (format nil "~(~x~)" (sxhash name))))) (v9 (u:sha256 (hx "9e9e"))) (height 1000) (judged '())
+         (spends (list (list v1 theft-at (spend-of v1))))
+         (hash-at (lambda (h) (and (<= h height) (u:sha256 (u:octets (ldb (byte 8 8) h) (ldb (byte 8 0) h))))))
+         (n (nd:make-node :priv (tk 66666666672) :bus (bus:make-mock-bus) :height-fn (lambda () height) :block-hash-fn hash-at
+                          :chain-fn (lambda (txid vout) (declare (ignore vout))
+                                      (cond ((equalp txid v9) (if fail-other (error "no answer") (list :value-sats 1 :confirmations 10)))
+                                            ((equalp txid v1) (and (or lie-unspent (> theft-at height)) (list :value-sats 1000 :confirmations (- height 900 -1))))))
+                          :spender-fn (lambda (from to ops)
+                                        (loop for (tx h hex) in spends
+                                              when (and (<= from h to) (find tx ops :key #'car :test #'equalp) (not lie-unspent))
+                                                append (list (list :txid tx :vout 0 :tx hex :height h :block-hash (funcall hash-at h)))))))
+         (rec (nd:open-ledger n :reserves-id (format nil "genesis:fl-~a" name)))
+         (other (nd:open-ledger n :reserves-id (format nil "genesis:fl2-~a" name))))
+    (setf (nd::node-vault-scanned n) scanned)
+    (dotimes (i 6)
+      (let ((tg (fdefinition 'nd::vault-watch-targets)) (note (fdefinition 'nd::note-vault-spend)))
+        (setf (fdefinition 'nd::vault-watch-targets) (lambda (node) (declare (ignore node)) (list (list rec 1 v1 0) (list other 1 v9 0)))
+              (fdefinition 'nd::note-vault-spend) (lambda (node rec spend &optional qb) (declare (ignore node rec qb)) (push (getf spend :height) judged) nil))
+        (unwind-protect (handler-bind ((warning #'muffle-warning)) (let ((nd::*vault-spend-grace-blocks* 3)) (nd:drive-vault-watch n)))
+          (setf (fdefinition 'nd::vault-watch-targets) tg (fdefinition 'nd::note-vault-spend) note)))
+      (incf height))
+    (values judged (mapcar #'first (getf (nd::node-vault-scan-marks n) :seen)) (nd::vault-op-key v1 0) (nd::vault-op-key v9 0))))
+
+(with-gate ("a vault never seen unspent is read from its QuorumBegin: a node with no marks, a theft below its first scan")
+  (check "the theft at 990, inside the first scan" (member 990 (first-look "990" :theft-at 990)))
+  (check "the theft at 960, below it" (member 960 (first-look "960" :theft-at 960)))
+  (check "the theft at 950" (member 950 (first-look "950")))
+  (check "control: a saved scan height of 900" (member 950 (first-look "950s" :scanned 900)))
+  (multiple-value-bind (judged seen v1) (first-look "lie" :theft-at 1003 :lie-unspent t)
+    ;; OPEN, and the release notes say so: the outpoint check and the block scan read one backend
+    (check "a backend that always says unspent: nothing is judged, the vault is seen (the watch is as honest as its bitcoind)"
+           (and (null judged) (member v1 seen :test #'string=))))
+  (multiple-value-bind (judged seen v1 v9) (first-look "fail" :theft-at 1003 :fail-other t)
+    (declare (ignore judged))
+    (check "one ledger's unanswered vault costs only its own look" (and (member v1 seen :test #'string=) (not (member v9 seen :test #'string=))))))
+
+(with-gate ("a node with no chain backend takes no seat: it could watch no vault (policy 2026-12-22)")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf
+                          :spender-fn (lambda (from to ops) (declare (ignore from to ops)) '())))
+         (la (nd:open-ledger a :reserves-id "genesis:noseat" :reserves 15600000 :collateral 23400000)))
+    (dolist (m (list b c)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (unwind-protect
+         (progn
+           (sb-posix:unsetenv "CLD_ALLOW_NO_VAULT_WATCH")
+           (check "one with no chain backend refuses the seat"
+                  (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) nil)
+                    (error (e) (search "can't watch a vault" (princ-to-string e)))))
+           (check "and says so" (find-if (lambda (l) (search "no chain backend: this node can't watch a vault" l)) (nd::node-log b)))
+           (check "one that can watch takes it"
+                  (handler-case (progn (nd:add-member a la (nd:node-pubkey c) :member-ledger-id (nd::node-member-ledger-hex c)) t)
+                    (error (e) (print e) nil)))
+           (nd:drive-vault-watch b)
+           (check "a node with no chain backend says its watch is off" (find-if (lambda (l) (search "VAULT WATCH OFF" l)) (nd::node-log b))))
+      (sb-posix:setenv "CLD_ALLOW_NO_VAULT_WATCH" "1" 1))
+    (check "with the override, a test rig's node takes the seat"
+           (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) t)
+             (error (e) (print e) nil)))))
+
+(with-gate ("the vault watch watches every QuorumBegin's vault, not the latest two")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf))
+         (d (nd:make-node :priv (tk 44444444444444444444) :bus bus :height-fn hf))
+         (la (nd:open-ledger a :reserves-id "genesis:a3qb" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
+    (dolist (m (list b c d)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d3b")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (dotimes (i 2)
+      (dolist (m (list b c d)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+      (nd:rotate-vault a la :timeout 20)
+      (nd:begin-quorum a la))
+    (let ((qbs (nd::record-updates-of (nd:find-record b id) :quorum-begin)))
+      (check-equal "three QuorumBegins" (length qbs) 3)
+      (check-equal "the vault of each is watched"
+                   (remove-duplicates (mapcar #'second (remove-if-not (lambda (x) (string= (nd:record-id-hex (first x)) id)) (nd::vault-watch-targets b))))
+                   (reverse (mapcar #'up:update-seq qbs))))))
+
 ;;; DEP-05 §Cosign Rounds.  A member behind a burst of relay traffic answered a re-add after the
 ;;; reference operator's 10 s window, and each retry was a new request it answered just as late
 ;;; (regtest 1013-223054).  Its answer still binds the update: kept, and reused on the retry.
