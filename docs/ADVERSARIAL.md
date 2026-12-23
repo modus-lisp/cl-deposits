@@ -1494,6 +1494,15 @@ Read, not found: a path by which a relay's answers remove an applied update from
 fill holes (and a damaged replica now notes nothing); the re-import appends. The copy makes it moot. Notes of older
 builds have no copy and still rest on the relay search.
 
+Second review, of batch5a (Rust 620330f), fixed on `fault-notes-keyed` (Rust 67bccee); cl keeps no notes (it never
+applies a fault update, and its catch-up refuses it again after a restart):
+
+| Gap | Fix | Test (fails on 620330f) |
+|---|---|---|
+| Notes keyed by sequence alone: a second update noted at one sequence was never recorded (its kept copy was, and nothing judged it); the first dropped, the real fault at that sequence was forgotten | a note is (sequence, hash); a hashless one gives way to a hashed one; a start takes a note for every kept copy; a drop names its note | `two_notes_at_one_sequence_are_both_kept` (the reviewer's `review_two_notes_at_one_sequence`) |
+| A kept copy was checked against its file name, not its ledger | it must be the ledger's (a fork's notes, its parent's) | `a_kept_copy_of_another_ledgers_update_is_not_read` |
+| A hashless note (older builds) off the relays took the first authentic update at its sequence; the operator signing two there, the honest one dropped it | every authentic update there that proves a fault becomes a note with its copy; dropped only when the relays answered whole and none proves one | `a_hashless_note_is_judged_against_every_update_the_relays_hold_at_it` |
+
 ## The line of spends whose outcomes are tried (2026-12-22)
 
 When a spend of a vault turns on grounds a judge cannot judge yet, the judge tries what they can come to (up to 256
