@@ -37,9 +37,9 @@
     "# the cases hold as written (w 1) or none is excused (w 0: that member's latest entry is below the"
     "# fork point, so its arm no longer counts); `-`: not stated, since then the answer depends on which"
     "# of two arms at one sequence a judge takes. `open <name> <update,...>`: an entry nobody built the"
-    "# confiscation from, turned up later. With it no case is excused without a manifest; by its"
-    "# manifest a case holds as written where its tier needs two signers or more, and none is excused"
-    "# where one is enough (decision 17, DEP-03 §Arm manifests; docs/ADVERSARIAL.md)."))
+    "# confiscation from, turned up later, of another shape. With it no case is excused, by its manifest"
+    "# or without, at any tier: every counted entry gives the shape (decision 17, the middle form;"
+    "# DEP-03 §Arm manifests; docs/ADVERSARIAL.md)."))
 
 (defun ge-entries ()
   (let* ((lines (uiop:read-file-lines (vector-path "authorised_confiscation.txt")))
@@ -130,7 +130,7 @@
             (format o "#   late_punitive_unproven: it enters for a fault it does not prove.~%")
             (format o "#   late_punitive (open): the same with a proof, of an update the accused signs for it, and an arm~%")
             (format o "#     pledging a coin confirmed long before the window closed. Every grounded entry gives the~%")
-            (format o "#     shape, so without its manifest the respectful confiscation is not the rebuild.~%")
+            (format o "#     shape, so the respectful confiscation is not the rebuild, by its manifest or without.~%")
             (format o "network signet~%ledger ~a~%spend_height ~a~%" id *height*)
             (dolist (u ups) (format o "update ~a~%" (ge-hex u)))
             (dolist (m in) (format o "pledge ~a 0 10000000 1~%" (u:bytes->hex (u:sha256 (nd:node-pubkey m)))))
@@ -143,5 +143,67 @@
             (format o "open late_punitive ~a,~a~%" (ge-hex e2) (ge-hex arm2)))
           (format t "~&NEWCOMER written: ~a arms, outputs ~a~%" (length arms) (mapcar #'btx:txout-value (btx:tx-outputs tx))))))))
 
-(ge-entries)
-(ge-newcomer)
+;;; Decision 17, the middle form (the user, 2026-12-22): a proof against an armer that turns up later
+;;; does not cut that armer from the draw a judge rebuilds, where the spend's tier needs two signers.
+(defun ge-late-accused ()
+  (let* ((*height* 1000) (bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (pf (lambda (txid vout from) (declare (ignore txid vout from)) (list :created 1 :value-sats 10000000 :spend :unspent)))
+         (mk (lambda (k) (nd:make-node :priv (tk k) :bus bus :height-fn hf :pledge-fn pf)))
+         (a (funcall mk 11111111111111111117))
+         (ms (mapcar mk '(22222222222222222227 33333333333333333337 44444444444444444447 12121212121212121217 13131313131313131317)))
+         (in (subseq ms 0 3)) (new (fourth ms)) (armer (second in))
+         (la (nd:open-ledger a :reserves-id "genesis:late-accused" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (w1 (nd:make-wallet :priv (tk 55555555555555555557) :bus bus)))
+    (dolist (m ms)
+      (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "f00d8")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000 :expiry-blocks 100)
+    (nd:credit-onchain a la (nd:wallet-open-deposit w1 id) 2000000 :txid (u:sha256 (hx "c8")))
+    (let* ((tip (lg:ledger-sequence (nd:record-ledger la))) (at (nd::record-update-at la tip))
+           ;; skips: each claims a later sequence than the update it chains onto
+           (skip (lambda (n &rest cosigners)
+                   (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (up:update-ledger-id at) :seq (+ tip n) :prev-hash (up:chain-hash at)
+                                                   :block-height (up:update-block-height at) :block-hash (up:update-block-hash at) :message (op:encode-operation (op:update-op at)))))
+                     (setf (up:update-cosignatures u)
+                           (mapcar (lambda (m) (up:sign-cosignature u (nd::node-priv m) (nd:node-pubkey m) (u:sha256 (u:ascii->bytes "member ledger")))) cosigners))
+                     (up:sign-operator u (nd::node-priv a)) u)))
+           (proof (fr:make-non-conforming-update-proof (nd:node-pubkey a) (up:update-ledger-id at) (funcall skip 5)))
+           ;; the late one's fault is cosigned by an armer: its proof convicts that armer too
+           (late-proof (fr:make-non-conforming-update-proof (nd:node-pubkey a) (up:update-ledger-id at) (funcall skip 6 armer)))
+           (*height* (+ 5 (up:update-block-height at))))
+      (assert (member (up:x-only (nd:node-pubkey armer)) (fr:proof-accused-keys late-proof) :test #'equalp))
+      (assert (not (member (up:x-only (nd:node-pubkey armer)) (fr:proof-accused-keys proof) :test #'equalp)))
+      (dolist (m in)
+        (nd:enter-dispute m (nd:find-record m id) tip :reason "non_conforming_update" :anchor-block-hash (u:sha256 (hx "01")) :anchor-block-height *height*
+                          :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)
+        (nd:arm-dispute m (nd:find-fork m id (nd:node-pubkey m)) :replacement (list (u:sha256 (nd:node-pubkey m)) 0 10000000)))
+      (let* ((b (first in)) (tx (nd:build-confiscation b id :respectful nil))
+             (ups (nd::ledger-updates-from-relays b id)) (key (nd::node-priv new))
+             (arms (remove :dispute-armed ups :key #'ge-type :test-not #'eq))
+             (enter (find-if (lambda (u) (and (eq (ge-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey b)))) ups))
+             (e2 (ge-update enter key :seq (1+ tip) :prev (up:chain-hash at) :height (up:update-block-height enter)
+                            :op (list :type :dispute-enter :last-valid-sequence tip :reason "non_conforming_update"
+                                      :fraud-proof-hash (fr:proof-hash late-proof) :fraud-proof (w:json (fr:broadcast->json late-proof)))))
+             (arm2 (ge-update enter key :seq (+ 2 tip) :prev (up:chain-hash e2) :height (up:update-block-height enter) :op (ge-arm-op (first arms) "late accuser"))))
+        (with-open-file (o "inspect/vectors/confiscation_late_accused.txt" :direction :output :if-exists :supersede)
+          (format o "# DEP-06 \"Authorised confiscation\" (shared cl-deposits / deposits-rust), generated by cl-deposits~%")
+          (format o "# (inspect/gen-confiscation-entries.lisp): an expired five-member quorum, three of whose members~%")
+          (format o "# entered naming sequence ~a for a skip the operator signed, and confiscated (punitive).~%~{~a~%~}" tip *ge-format*)
+          (format o "# `late <name> <update,...>`: an entry nobody built the confiscation from, turned up later, of~%")
+          (format o "# the dispute's shape. Its proof convicts one of the manifest's armers. Without a manifest no case~%")
+          (format o "# is excused; by its manifest the accused are read from the manifest's own entries (decision 17,~%")
+          (format o "# the middle form), so a case holds as written where its tier needs two signers or more, and none~%")
+          (format o "# is excused where one is enough.~%")
+          (format o "#   late_accuses_armer: a fourth member enters for another skip, cosigned by an armer, and arms.~%")
+          (format o "network signet~%ledger ~a~%spend_height ~a~%" id *height*)
+          (dolist (u ups) (format o "update ~a~%" (ge-hex u)))
+          (dolist (m in) (format o "pledge ~a 0 10000000 1~%" (u:bytes->hex (u:sha256 (nd:node-pubkey m)))))
+          (format o "pledge ~a 0 10000000 1~%" (u:bytes->hex (u:sha256 (u:ascii->bytes "late accuser"))))
+          (format o "case exact 1 ~a~%" (u:bytes->hex (nd::unsigned-bytes tx)))
+          (format o "arms exact ~a~%" (ge-manifest arms))
+          (format o "late late_accuses_armer ~a,~a~%" (ge-hex e2) (ge-hex arm2)))
+        (format t "~&LATE-ACCUSED written: ~a arms, outputs ~a~%" (length arms) (mapcar #'btx:txout-value (btx:tx-outputs tx)))))))
+
+;; (defvar cl-user::*ge-only* '(ge-late-accused)) before loading writes only those
+(dolist (f (if (boundp 'cl-user::*ge-only*) (symbol-value 'cl-user::*ge-only*) '(ge-entries ge-newcomer ge-late-accused)))
+  (funcall f))

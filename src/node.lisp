@@ -9283,32 +9283,37 @@
 
 (defun named-views (node id-hex updates manifest &key closes)
   "The views (READING-VIEW) of each reading of the dispute MANIFEST names among UPDATES, the rule's
-   first; then, for a judge, each reading again by the manifest's own entries only (MANIFEST-ONLY-READING),
-   where that leaves out an entry."
+   first; then, for a judge, each reading again with the accused read from the manifest's own entries
+   (MANIFEST-ONLY-ACCUSERS), where another's entry is counted."
   (let ((readings (dispute-readings (judged-updates updates) :manifest manifest :closes closes :tip (or closes (height node))
                                                              :held (%held-chain node id-hex))))
     (append (mapcar (lambda (r) (reading-view node id-hex r :closes closes)) readings)
             (loop for r in readings
-                  for only = (manifest-only-reading r manifest)
-                  when only
-                    collect (let ((view (reading-view node id-hex only :closes closes)))
-                              (setf (gethash :manifest-only (node-dispute-notes view)) t)
+                  for accusers = (manifest-only-accusers r manifest)
+                  when accusers
+                    collect (let ((view (reading-view node id-hex r :closes closes)))
+                              (setf (gethash :manifest-only (node-dispute-notes view)) t
+                                    (gethash :accusers (node-dispute-notes view)) accusers)
                               view)))))
 
-(defun manifest-only-reading (reading manifest)
-  "Decision 17 (option 3b): READING with its counted entries those MANIFEST's armers signed, or NIL when it
-   leaves out none.  The shape and the accused are then read from the manifest's own entries, and from an entry
-   of its own an armer left out, since it plainly held that one; another's entry plays no part, whenever it
-   was signed.  It excuses only at a tier of two signers or more (REBUILD-MATCHES-P), or a guilty member could
-   leave out the entry that convicts it and take the vault alone.  As deposits-rust's manifest_only."
-  (let* ((armers (mapcar #'first manifest))
-         (theirs (remove-if (lambda (u) (and (eq (%op-type u) :dispute-enter)
-                                             (not (member (up:update-operator-id u) armers :test #'equalp))))
-                            (reading-counted reading))))
-    (when (< (length theirs) (length (reading-counted reading)))
-      (let ((only (copy-reading reading)))
-        (setf (reading-counted only) theirs)
-        only))))
+(defun manifest-only-accusers (reading manifest)
+  "Decision 17, the middle form (the user, 2026-12-22): the keys whose counted DisputeEnters give the accused
+   when MANIFEST's arms are judged by its own entries, MANIFEST's armers; NIL when READING counts no entry of
+   another.  The shape is still read from every counted entry, as before option 3b: only the accused set is
+   relieved of another's entry, whenever it was signed, so a proof against an armer that turned up later does
+   not cut it from the draw.  An entry of its own an armer left out still accuses, since it plainly held it.
+   It excuses only at a tier of two signers or more (REBUILD-MATCHES-P), or a guilty member could leave out
+   the entry that convicts it and take the vault alone.  As deposits-rust's manifest_only."
+  (let ((armers (mapcar #'first manifest)))
+    (when (some (lambda (u) (and (eq (%op-type u) :dispute-enter) (not (member (up:update-operator-id u) armers :test #'equalp))))
+                (reading-counted reading))
+      armers)))
+
+(defun accuses-p (view u)
+  "Whether the DisputeEnter U gives VIEW's accused: every counted one, but in a view of a manifest by its own
+   entries (MANIFEST-ONLY-ACCUSERS) only its armers'."
+  (let ((accusers (gethash :accusers (node-dispute-notes view))))
+    (or (null accusers) (member (up:update-operator-id u) accusers :test #'equalp))))
 
 (defun named-view (node id-hex updates manifest &key closes)
   "The view a builder or a voter reads the dispute MANIFEST names from: the first of NAMED-VIEWS."
@@ -9873,7 +9878,7 @@
     (dolist (view (remove nil (list node (counted-view node))) (remove-duplicates keys :test #'equalp))
       (dolist (fork (member-forks view id-hex))
         (multiple-value-bind (u o) (dispute-enter-of view id-hex fork)
-          (when (and u (op:field o :fraud-proof)
+          (when (and u (op:field o :fraud-proof) (accuses-p node u)
                      (or (not (lg:ruleset-rule-p ruleset :grounded-arms))
                          (eq (ignore-errors (arm-grounds view id-hex fork)) :grounded)))
             (let ((proof (ignore-errors (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))
@@ -11012,14 +11017,18 @@
 
 (defun unjudged-entries (view id-hex)
   "The members' DisputeEnters VIEW counts whose grounds cannot be judged yet, ((chain-hash punitive-p
-   accused-keys) ...)."
+   accused-keys) ...).  Every counted one, in a view of a manifest by its own entries too (decision 17, the
+   middle form): each still gives the shape, so a judge waits for an honest punitive entry it cannot judge
+   yet before it excuses a respectful spend; only another's accused keys are left out there (ACCUSES-P)."
   (when (lg:ruleset-rule-p (ruleset-at-fork-point view id-hex) :grounded-arms)
     (remove-duplicates (loop for v in (remove nil (list view (counted-view view)))
                              append (loop for f in (member-forks v id-hex)
                                           for (u o) = (multiple-value-list (dispute-enter-of v id-hex f))
                                           when (and u (eq (arm-grounds v id-hex f) :unknown))
+                                            ;; of another's, by a manifest's own entries, only the shape (decision 17)
                                             collect (list (up:chain-hash u) (not (expiry-reason-p (op:field o :reason)))
-                                                          (fr:proof-accused-keys (fr:json->broadcast (w:parse-json (op:field o :fraud-proof)))))))
+                                                          (and (accuses-p view u)
+                                                               (fr:proof-accused-keys (fr:json->broadcast (w:parse-json (op:field o :fraud-proof))))))))
                        :key #'first :test #'equalp)))
 
 (defun unjudged-strangers (view id-hex)

@@ -465,9 +465,10 @@
                                                 (list (u:hex->bytes k) (parse-integer q) (u:hex->bytes d))))))
                          ;; what a member signs after the spend: the fork point of the manifest's
                          ;; dispute, the one every entry gives, and the updates
-                         ((member (first w) '("entry" "open") :test #'string=)
-                          (let ((open (string= (first w) "open")))
-                            (push (list (second w) (if open :open (parse-integer (third w)))
+                         ;; `late`: of the dispute's shape, convicting an armer (decision 17, the middle form)
+                         ((member (first w) '("entry" "open" "late") :test #'string=)
+                          (let ((open (member (first w) '("open" "late") :test #'string=)))
+                            (push (list (second w) (if open (if (string= (first w) "late") :late :open) (parse-integer (third w)))
                                         (if open nil (parse-integer (fourth w) :junk-allowed t))
                                         (mapcar (lambda (u) (up:decode-update (u:hex->bytes u)))
                                                 (uiop:split-string (if open (third w) (first (last w))) :separator ","))
@@ -522,14 +523,15 @@
                         (views (nd::named-views proto id with m :closes h)) (view (first views)))
                    (when (integerp fork)
                      (check-equal (format nil "the fork point of the manifest's dispute, with ~a" which) (nd::dispute-last-valid-seq view id) fork))
-                   ;; decision 17 (option 3b): an entry nobody built it from, turned up later (an `open` hole), still
-                   ;; stands where one signature is enough; where two are needed the confiscation is right for its
-                   ;; own manifest's arms
+                   ;; decision 17, the middle form (the user, 2026-12-22): an entry nobody built it from, turned
+                   ;; up later, still gives the shape (`open`: its shape is another, so nothing is excused); where
+                   ;; two signers are needed it no longer gives the accused (`late`), and the confiscation is right
+                   ;; for its own manifest's arms
                    (check-equal (format nil "~a, by its manifest, with ~a" (first c) which)
                                 (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
                                 (and (string= (second c) "1")
-                                     (or (not (eq fork :open)) (>= (spend-tier-threshold view id (third c)) 2))))
-                   (when (and (eq fork :open) (string= (second c) "1"))
+                                     (case fork (:open nil) (:late (>= (spend-tier-threshold view id (third c)) 2)) (t t))))
+                   (when (and (member fork '(:open :late)) (string= (second c) "1"))
                      ;; the same spend at each tier: a judge that holds the late entry and one that does not
                      ;; agree wherever two signers are needed
                      (let ((plain (nd::named-views proto id held m :closes h)))
@@ -538,21 +540,25 @@
                            (let ((at (with-locktime (third c) (rs:tier-locktime tier))) (n (rs:tier-threshold tier)))
                              (check (format nil "~a at the tier of ~a, holding nothing more" (first c) n)
                                     (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) plain) t))))
-                             ;; OPEN COST of option 3b (review 2026-12-22): at the tier of 2 or more the respectful
-                             ;; spend is excused over a grounded punitive entry, whether it turned up later or was
-                             ;; left out on purpose (`exact`: 8,000 sats to the lottery, 30,314 of 38,314 back to the
-                             ;; operator)
-                             (check-equal (format nil "~a at the tier of ~a, with ~a~:[~; (the open cost: respectful, over a grounded punitive entry)~]"
-                                                  (first c) n which (>= n 2))
+                             ;; the reviewer's case (2026-12-22), refused under the middle form: at no tier is the
+                             ;; respectful spend excused over a grounded punitive entry (`exact`: 8,000 sats to the
+                             ;; lottery, 30,314 of 38,314 back to the operator); a proof against an armer that turned
+                             ;; up later (`late`) cuts it from no draw where two signers are needed
+                             (when (eq fork :open)
+                               (check-equal (format nil "~a at the tier of ~a pays the operator 30,314" (first c) n)
+                                            (btx:txout-value (second (btx:tx-outputs (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes at))))))
+                                            30314))
+                             (check-equal (format nil "~a at the tier of ~a, with ~a" (first c) n which)
                                           (funcall judge (list (first c) "1" at) (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) views) t)))
-                                          (>= n 2)))))
+                                          (and (eq fork :late) (>= n 2))))))
                        ;; had the late entry's signer been one of the manifest's armers, it plainly held its entry:
                        ;; left out, it still gives the shape and the accused
                        (let* ((authors (mapcar (lambda (u) (list (up:update-operator-id u) 0)) late))
                               (theirs (loop for r in (nd::dispute-readings (nd::judged-updates with) :manifest m :closes h :tip h)
-                                            for only = (nd::manifest-only-reading r (append m authors))
-                                            collect (let ((v (nd::reading-view proto id (or only r) :closes h)))
-                                                      (setf (gethash :manifest-only (nd::node-dispute-notes v)) t) v))))
+                                            collect (let ((v (nd::reading-view proto id r :closes h)))
+                                                      (setf (gethash :manifest-only (nd::node-dispute-notes v)) t
+                                                            (gethash :accusers (nd::node-dispute-notes v)) (mapcar #'first (append m authors)))
+                                                      v))))
                          (check (format nil "~a, with ~a signed by one of its own armers" (first c) which)
                                 (not (funcall judge c (lambda (tx) (and (some (lambda (v) (nd::rebuild-matches-p v id tx :manifest m)) theirs) t)))))))))))))))
      (dolist (sib (cons nil (reverse siblings)))
@@ -589,6 +595,8 @@
   (authorised-confiscation-vector "confiscation_entries.txt"))
 (with-gate ("DEP-03 arm manifests: nor does one that had not entered")
   (authorised-confiscation-vector "confiscation_newcomer.txt"))
+(with-gate ("vectors: a proof against an armer that turns up later cuts it from no draw where two sign (confiscation_late_accused.txt)")
+  (authorised-confiscation-vector "confiscation_late_accused.txt"))
 (with-gate ("DEP-03 only a member's entry counts: a stranger's, on a proof nobody can judge, changes no verdict")
   (authorised-confiscation-vector "confiscation_unjudgeable.txt"))
 

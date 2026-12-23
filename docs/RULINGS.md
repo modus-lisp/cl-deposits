@@ -2,6 +2,16 @@
 
 Decisions by the protocol's owner, newest first. The DEP text is the rule; this is the record of what was decided and where it lands. A change marked "proposed" in a DEP or in ADVERSARIAL.md that is listed here is confirmed.
 
+## 2026-12-22, later: decision 17 again, the middle form
+
+The owner's words: "let's try the 17 middle". This replaces decision 17 as accepted earlier the same day (option 3b, in the table below: "Yes, only at tiers of two or more signers").
+
+- **Ruled:** the manifest-only reading gives relief for the accused set only. A judge reads each valid arm manifest a second time with the accused taken from the entries its own armers signed; the shape (punitive or respectful) comes from every counted entry, as before option 3b. That reading excuses only where the spend's tier needs two signers or more.
+- **What it closes:** the reviewer's case. A pair at the tier of 2 that leaves out an honest grounded punitive entry and builds the respectful spend is not excused. Option 3b excused it, and the operator got 30,314 of the vault's 38,314 sats back.
+- **What it keeps:** decision 17's main case. A proof against an armer that turns up later doesn't cut that armer from the draw a judge rebuilds (vector `confiscation_late_accused.txt`).
+- **What stays open:** a backdated punitive entry still turns an honest respectful confiscation into one no judge rebuilds. That is option (a) of the register's side-by-side table (docs/ADVERSARIAL.md, "The two harms of decision 17"), left open until entries are dated (v10).
+- **Built on:** branch `option-3b`, in both implementations.
+
 ## 2026-12-16 (sixteen decisions, all as recommended)
 
 **This release (under the current ruleset):**
@@ -53,7 +63,7 @@ before the ruling.  "v10" means it would come with the next ruleset, `confirmed-
 
 | | Question | Recommended |
 |---|---|---|
-| 17 | Is an honest confiscation still right for its own manifest's arms if a proof turns up later? | Yes, only at tiers of two or more signers |
+| 17 | Is an honest confiscation still right for its own manifest's arms if a proof turns up later? | Yes, only at tiers of two or more signers (replaced the same day by the middle form, above) |
 | 18 | Who may take part in the lottery for a vault? (v10) | Members of the governing quorum, each pledging its own coin, counted once |
 | 19 | What dates an unpaid Lightning credit? (`lightning-anchor`) | A Bitcoin anchor |
 | 20 | Are Lightning depositors repaid from a confiscation? (v10) | Yes |
