@@ -203,6 +203,30 @@
           (format t "~&  the data dir behind the mark, the relays empty: ~a~%" refusal)
           (check "behind its mark it does not sign, and says that" (and refusal (search "behind its signed mark" refusal))))))))
 
+;;; An older backup, the marks file lost with it, the relays empty: the node begins its marks from the data
+;;; dir, and such a mark is at the tip by construction.  It says nothing about what the key signed.
+(with-gate ("signed marks: a mark begun from the data dir vouches for nothing")
+  (multiple-value-bind (w a ms la) (sm-world (format nil "sm-begun-~a" (scratch-id)))
+    (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir))))
+      (sm-copy dir bak)
+      (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (let ((used (lg:ledger-sequence (nd:record-ledger la))))
+        (nd:stop-node a) (sm-copy bak dir) (sm-wipe w id) (delete-file (sm-marks w))
+        (let ((a2 (w-node w (gen-priv w 0) :dir t)))
+          (sm-call "USE-SIGNED-MARKS" a2 (sm-marks w))
+          (check "the missing file is said loudly" (sm-log a2 "NO SIGNED-MARKS FILE"))
+          (let ((refusal (sm-try-add a2 id (fifth ms))))
+            (format t "~&  an older backup, no marks file, the relays empty: ~a~%" (or refusal "signed"))
+            (check "the node does not sign on a mark it began itself" (and refusal (search "begun from the data dir" refusal)))
+            (check "the used sequence is not signed again" (< (lg:ledger-sequence (nd:record-ledger (nd:find-record a2 id))) used)))
+          (nd:stop-node a2))
+        ;; the file now exists; a new process must still know its mark was only begun
+        (let ((a3 (w-node w (gen-priv w 0) :dir t)))
+          (sm-call "USE-SIGNED-MARKS" a3 (sm-marks w))
+          (let ((refusal (sm-try-add a3 id (fifth ms))))
+            (format t "~&  the same, a process later: ~a~%" (or refusal "signed"))
+            (check "nor a process later, the file now there" (and refusal (search "begun from the data dir" refusal)))))))))
+
 ;;; A mark and no data dir: the operator opens its ledger again; it reads back, then signs only above the mark.
 (with-gate ("signed marks: a mark and an empty dir, the relay behind")
   (multiple-value-bind (w a ms la) (sm-world (format nil "sm-empty-~a" (scratch-id)))
