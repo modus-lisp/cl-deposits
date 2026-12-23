@@ -1356,3 +1356,9 @@ hold. The operator moves the first by publishing; the dispute's winner, another 
 dispute, and cosign.rs stops refusing on a note once the ledger is forked. A stranger cannot take a noted update out
 of our history. So no one but the operator, or our own wrong note, could stop our cosigning for an honest operator
 this way, and that now has an end: the relay still holds the deposed operator's update by its hash.
+
+| A real fault made to vanish: its update off our disk, then relays (the operator's and its colluders' to run) that answer without it, and the note dropped with no dispute and no proof | **open** with the relay search alone | **closed**: the update's bytes are kept beside the note when it is found (`ledgers/<id>.faults/<seq>-<hash>`), judged from that copy first; only our own copy failing to prove a fault drops the note. `a_fault_whose_update_is_gone_from_history_and_relays_is_still_disputed` (history without it, every relay event lost, a restart: disputed) |
+
+Read, not found: a path by which a relay's answers remove an applied update from our history. Repairs from the relay
+fill holes (and a damaged replica now notes nothing); the re-import appends. The copy makes it moot. Notes of older
+builds have no copy and still rest on the relay search.
