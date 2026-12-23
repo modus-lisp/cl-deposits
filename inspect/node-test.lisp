@@ -4780,6 +4780,21 @@
                               (and (gethash "accepted" c) t))))
       (check-equal "update_acceptance: every case read" n 17))))
 
+;;; fork_cosign.json (shared with deposits-rust, whose verified_inbound_tests.rs writes it, and the spec): what
+;;; an operation needs on a member's fork.  A fork has no active quorum (DEP-06 §Phase 4), entered, armed or yielded.
+(with-gate ("fork cosign: the shared fork_cosign vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "fork_cosign.json"))))
+         (chain (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "chain" v))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for ledger = (lg:replay (subseq chain 0 (gethash "after" c)))
+          for op = (op:decode-operation (hx (gethash "op" c)))
+          do (incf n)
+             (multiple-value-bind (required signers tier alone allowed) (lg:cosign-requirement ledger op (gethash "height" c))
+               (declare (ignore signers tier alone))
+               (check-equal (format nil "fork_cosign: ~a" (gethash "name" c))
+                            (list required (and allowed t)) (list (gethash "required" c) (and (gethash "allowed" c) t)))))
+    (check-equal "fork_cosign: every case read" n 14)))
+
 ;;; verified_chain.json (shared with deposits-rust, whose wallet_verify_tests.rs writes it, and the
 ;;; spec): what a reader with no replica makes of everything a relay returns under a ledger's tag.
 (with-gate ("wallet reads: the shared verified_chain vector")
