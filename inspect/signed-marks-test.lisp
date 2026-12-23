@@ -227,6 +227,71 @@
             (format t "~&  the same, a process later: ~a~%" (or refusal "signed"))
             (check "nor a process later, the file now there" (and refusal (search "begun from the data dir" refusal)))))))))
 
+;;; Signed, the mark written, and never kept: a crash between NOTE-SIGNED-MARK and the write-ahead, and a start
+;;; a block later.  The mark is at N with the digest signed there, the data dir at N-1, no relay holds N, and a
+;;; draft made now is of another block: another digest, refused for good.  The update as signed is kept with
+;;; its mark (one file, one write), and the node completes that very update before it signs anything else.
+(defun sm-crashed-world (name)
+  "A world whose operator signed one update more than its data dir and its relay hold, a block ago.
+   (values world members id the lost update, the restored operator not yet started: a thunk)."
+  (multiple-value-bind (w a ms la) (sm-world name)
+    (let* ((id (w-id w)) (dir (sm-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir))))
+      (sm-copy dir bak)
+      (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (let ((lost (sm-lose-last w a la)))
+        (nd:stop-node a) (sm-copy bak dir)
+        (incf *height*)
+        (values w ms id lost)))))
+(defun sm-relay-holds (w id update)
+  (some (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                      (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (equalp (up:content-hash u) (up:content-hash update)))))
+        (bus::mock-bus-events (w-bus w))))
+
+(with-gate ("signed marks: signed and never kept, a start a block later: the very update is completed")
+  (multiple-value-bind (w ms id lost) (sm-crashed-world (format nil "sm-crash-~a" (scratch-id)))
+    (let ((a2 (w-node w (gen-priv w 0) :dir t)) (n (up:update-seq lost)))
+      (sm-call "USE-SIGNED-MARKS" a2 (sm-marks w))
+      (check "the data dir is one behind the mark" (and (= (lg:ledger-sequence (nd:record-ledger (nd:find-record a2 id))) (1- n))
+                                                       (eql (car (sm-call "SIGNED-MARK" a2 id)) n)))
+      (let* ((refusal (sm-try-add a2 id (fifth ms)))
+             (hist (reverse (nd:record-history (nd:find-record a2 id))))
+             (at-n (find n hist :key #'up:update-seq)))
+        (format t "~&  signed and never kept, a block later, the next operation: ~a~%" (or refusal "signed"))
+        (check "the next operation is served" (null refusal))
+        (check "the update signed before the crash is in the history, its very bytes"
+               (and at-n (equalp (up:encode-update at-n) (up:encode-update lost))))
+        (check "and on the relay" (sm-relay-holds w id lost))
+        (check "the next operation is at the sequence after it" (= (lg:ledger-sequence (nd:record-ledger (nd:find-record a2 id))) (1+ n)))
+        (check "nothing else was signed at the mark's sequence"
+               (= 1 (count-if (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                                            (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (= (up:update-seq u) n))))
+                              (remove-duplicates (bus::mock-bus-events (w-bus w))
+                                                 :test #'equalp :key (lambda (e) (let ((u (ignore-errors (w:event->update e)))) (and u (up:content-hash u)))))))))))
+  ;; the marks file without the update (a file written before drafts were kept), and with another update there
+  (dolist (how '(:gone :another))
+    (multiple-value-bind (w ms id lost) (sm-crashed-world (format nil "sm-crash-~(~a~)-~a" how (scratch-id)))
+      (let* ((path (sm-marks w)) (n (up:update-seq lost))
+             (table (sm-call "PARSE-SIGNED-MARKS" (uiop:read-file-string path))))
+        (with-open-file (out path :direction :output :if-exists :supersede)
+          (write-string (ecase how
+                          (:gone (sm-call "SIGNED-MARKS-TEXT" table))
+                          (:another (let ((drafts (make-hash-table :test #'equal)) (other (up:decode-update (up:encode-update lost))))
+                                      (setf (up:update-block-height other) (1+ (up:update-block-height other))
+                                            (gethash id drafts) (up:encode-update other))
+                                      (sm-call "SIGNED-MARKS-TEXT" table nil drafts))))
+                        out))
+        (let ((a2 (w-node w (gen-priv w 0) :dir t)))
+          (sm-call "USE-SIGNED-MARKS" a2 path)
+          (let ((refusal (sm-try-add a2 id (fifth ms))))
+            (format t "~&  signed and never kept, the update ~(~a~) from the marks file: ~a~%" how (or refusal "signed"))
+            (check (format nil "the update ~(~a~): nothing is signed, and the refusal says what to restore" how)
+                   (and refusal (search "restore" refusal) (search "seq" refusal)))
+            (check "the ledger is where it was" (= (lg:ledger-sequence (nd:record-ledger (nd:find-record a2 id))) (1- n)))
+            (check "and the relay holds nothing at the mark's sequence"
+                   (notany (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                                         (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (= (up:update-seq u) n))))
+                           (bus::mock-bus-events (w-bus w))))))))))
+
 ;;; What marks kept inside the data dir cannot do.  The daemon's default is node.key.signed beside node.key, and
 ;;; node.key is in the data dir: a backup of the whole dir brings the marks back as old as the ledgers.  The mark
 ;;; is then the backup's tip, made by a signature; with no quorum and the relay without the last update nothing
