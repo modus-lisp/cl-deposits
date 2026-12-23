@@ -32,6 +32,8 @@
 (load (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname)))
 (let ((*compile-verbose* nil)) (funcall (intern "QUICKLOAD" "QL") :beacon :silent t))
 
+(load (merge-pathnames "update-key.lisp" *load-truename*))   ; which update an event carries (copies, below)
+
 (defpackage #:devnet-relay (:use #:cl))
 (in-package #:devnet-relay)
 
@@ -98,6 +100,98 @@
     (cond (drop '(:drop "policy"))
           (dup (list :dup dup))
           ((plusp delay) delay))))
+
+;;; ---- copies of an update this relay holds --------------------------------------------
+;;;
+;;; A stranger can publish copies of anyone's updates, each a new event (another date, another tag), and a reader
+;;; that pages through a ledger pages through all of them: 100,000 copies of one signer's updates held a judge's
+;;; verdict at "no verdict" (deposits-rust judge_read_tests, flood_of_one_signers_copies).  An update is one update
+;;; whoever publishes it: by its ledger and number, its signer's x-only key and its chain hash (a copy whose key
+;;; has the other parity, 02 for 03, is the same update, and verifies).  So the relay keeps the first event that
+;;; carries it, and RELAY_COPIES_RESENT (3) more labelled re-sent (DEP-03, t = r<op>) from as many other
+;;; publishers; any other copy it refuses, and says so (the refusal log).  The first may be a stranger's: it is the
+;;; update all the same, and a reader takes it as the update.  What a member fills in or the operator heals is sent
+;;; only where the relay lacks the update, so it is the first there; the re-sends kept are for those who read a
+;;; member's re-sends by its key.
+;;;
+;;; What is remembered: of each update seen lately, the publishers kept (*COPIES*, at most RELAY_COPIES_KEPT updates,
+;;; 200,000); one that fell out is looked up in the store again, by its d and n tags, when a copy comes.
+
+(defparameter *copies-resent* (parse-integer (env "RELAY_COPIES_RESENT" "3")))
+(defparameter *copies-kept* (parse-integer (env "RELAY_COPIES_KEPT" "200000")))
+(defvar *copies* (make-hash-table :test #'equal) "update key -> (first-publisher resent-publishers . when-seen)")
+(defvar *copies-order* (make-array 0 :adjustable t :fill-pointer t) "keys, oldest first, to forget the oldest")
+(defvar *copies-lock* (sb-thread:make-mutex :name "copies"))
+(defvar *relay* nil)
+(defvar *copies-refused* 0)
+
+(defun update-key (e)
+  "The update kind 9100 event E carries, as a key, and whether E is labelled re-sent; NIL: no update in it, or
+   its d and n tags are not the update's (a reader asking by them would not take it anyway)."
+  (let ((bytes (devnet-update-key:base64-octets (beacon:event-content e))))
+    (multiple-value-bind (id seq op chain) (and bytes (devnet-update-key:update-key-of bytes))
+      (when id
+        (let ((d (subseq (beacon:hex-encode id) 0 16)) (n (princ-to-string seq)))
+          (when (and (equal (tag-values e "d") (list d)) (equal (tag-values e "n") (list n)))
+            (values (format nil "~a ~a ~a ~a" d n (beacon:hex-encode (subseq op 1)) (beacon:hex-encode chain))
+                    (let ((tv (first (tag-values e "t")))) (and tv (plusp (length tv)) (char= (char tv 0) #\r)))
+                    d n)))))))
+
+(defun stored-copies (d n key)
+  "(first . resent-publishers) of KEY among what the store holds at D and N, or NIL."
+  (when *relay*
+    (let* ((store (beacon::relay-store *relay*))
+           (filter (beacon::parse-filter `(("kinds" . #(9100)) ("#d" . ,(vector d)) ("#n" . ,(vector n)))))
+           (first nil) (resent '()))
+      (dolist (serial (reverse (beacon::store-query store (list filter))) (and first (cons first resent)))
+        (let ((e (ignore-errors (beacon:parse-event-json (beacon::read-event-json store serial)))))
+          (when e
+            (multiple-value-bind (k r) (update-key e)
+              (when (equal k key)
+                (let ((by (beacon:hex-encode (beacon:event-pubkey e))))
+                  (cond ((null first) (setf first by))
+                        (r (pushnew by resent :test #'string=))))))))))))
+
+(defun copy-policy (e)
+  "NIL to take E; (:drop why) for a copy of an update kept often enough already."
+  (when (= (beacon:event-kind e) 9100)
+    (multiple-value-bind (key resent d n) (update-key e)
+      (when key
+        (let ((by (beacon:hex-encode (beacon:event-pubkey e))))
+          (sb-thread:with-mutex (*copies-lock*)
+            (let ((held (let ((h (gethash key *copies*)))
+                          ;; what was taken in some seconds ago, the store holds by now, or it never did (its
+                          ;; signature failed, the relay was busy): then the store says, not memory
+                          (if (and h (< (- (get-internal-real-time) (cddr h)) (* 10 internal-time-units-per-second)))
+                              h
+                              (let ((s (stored-copies d n key)))
+                                (if s
+                                    (setf (gethash key *copies*) (list* (car s) (cdr s) (get-internal-real-time)))
+                                    (remhash key *copies*))
+                                (and s (gethash key *copies*)))))))
+              (flet ((keep (h)
+                       (unless (gethash key *copies*) (vector-push-extend key *copies-order*))
+                       (setf (gethash key *copies*) h)
+                       (when (> (hash-table-count *copies*) *copies-kept*)
+                         ;; forget the oldest half: what comes for them is looked up in the store
+                         (let ((half (floor (length *copies-order*) 2)))
+                           (loop for i below half do (remhash (aref *copies-order* i) *copies*))
+                           (setf *copies-order* (let ((v (make-array 0 :adjustable t :fill-pointer t)))
+                                                  (loop for i from half below (length *copies-order*)
+                                                        do (vector-push-extend (aref *copies-order* i) v))
+                                                  v))))
+                       nil))
+                (cond ((not (beacon::verify-event-signature e)) nil)   ; beacon refuses it; nothing to remember
+                      ((null held) (keep (list* by '() (get-internal-real-time))))
+                      ((and resent (not (string= by (car held))) (not (member by (cadr held) :test #'string=))
+                            (< (length (cadr held)) *copies-resent*))
+                       (keep (list* (car held) (cons by (cadr held)) (cddr held))))
+                      (t (incf *copies-refused*)
+                         (list :drop (format nil "a copy of update ~a/~a, which this relay holds~a" d n
+                                             (if resent (format nil " and ~a re-sends of" *copies-resent*) "")))))))))))))
+
+(defun event-policy (e)
+  (or (fault-policy e) (ignore-errors (copy-policy e))))
 
 ;;; ---- REQ refusal -------------------------------------------------------------------
 
@@ -207,9 +301,10 @@
                                     :reqs-per-second 1000000 :req-burst 1000000
                                     :io-threads 4 :verify-threads 4 :query-threads 8
                                     :name "cl-deposits devnet"
-                                    :event-policy #'fault-policy
+                                    :event-policy #'event-policy
                                     :retain-ephemeral (lambda (e) (/= (beacon:event-kind e) 20101))
                                     :ephemeral-ttl 600))))
+    (setf *relay* relay)
     (faults)
     (loop (sleep (parse-integer (env "RELAY_STATS_EVERY" "60")))
           (ignore-errors (say-unlogged))
