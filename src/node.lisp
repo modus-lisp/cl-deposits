@@ -3897,6 +3897,11 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    ;; A member watches the vault it guards: with no chain backend it can see no theft, so it takes no seat
+    ;; (policy 2026-12-22; CLD_ALLOW_NO_VAULT_WATCH=1 for test rigs)
+    (unless (or (node-spender-fn node) (vault-watch-waived-p))
+      (log! node "consent refused: no chain backend: this node can't watch a vault")
+      (return-from handle-consent (respond node event nil :error "no chain backend: this node can't watch a vault")))
     ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
     ;; write for askers is bounded.  Anyone's word would use that up in others' names.
     (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
@@ -13524,6 +13529,10 @@
                       (push (list rec (up:update-seq u) txid (op:field qb :new-outpoint-vout)) out))))))
     out))
 
+(defun vault-watch-waived-p ()
+  "CLD_ALLOW_NO_VAULT_WATCH=1: a node with no chain backend may take a seat (test rigs and regtest only)."
+  (equal (uiop:getenv "CLD_ALLOW_NO_VAULT_WATCH") "1"))
+
 (defun vault-op-key (txid vout) (format nil "~a:~a" (bytes->hex txid) vout))
 
 (defparameter *vault-header-slack* 6 "DEP-02: how far below the chain's tip an update's signed height may lie.")
@@ -13650,10 +13659,13 @@
    operates, until every target found has its proof and the publish window has passed.  A spend
    we could not judge holds the scan height below its block, so the next pass retries it."
   (unless (node-spender-fn node)
-    ;; a member with no bitcoind reads no vault's spend: say so, once
-    (when (and (plusp (hash-table-count (node-ledgers node))) (not (getf (node-vault-scan-marks node) :said-blind)))
-      (setf (getf (node-vault-scan-marks node) :said-blind) t)
-      (log! node "VAULT WATCH OFF: no bitcoind (CLD_BITCOIN_CLI), so no theft of a vault we guard is seen but by another's proof")))
+    ;; a node with no bitcoind reads no vault's spend: say so at start and once a day
+    (let ((said (getf (node-vault-scan-marks node) :said-blind)) (now (get-universal-time)))
+      (when (or (null said) (> (- now said) 86400))
+        (setf (getf (node-vault-scan-marks node) :said-blind) now)
+        (log! node "VAULT WATCH OFF: no chain backend (CLD_BITCOIN_CLI): no theft of a vault is seen but by another's proof~:[~;; seated in ~:*~a quorum~:p, which it cannot watch~]"
+              (let ((k (count-if (lambda (r) (and (not (record-fork-p r)) (not (record-owned-p r)))) (alexandria:hash-table-values (node-ledgers node)))))
+                (and (plusp k) k))))))
   (when (node-spender-fn node)
     (recheck-vault-marks node)
     (let ((back (handler-case (vault-outpoint-check node (vault-watch-targets node))

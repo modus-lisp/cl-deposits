@@ -3275,6 +3275,31 @@
     (declare (ignore judged))
     (check "one ledger's unanswered vault costs only its own look" (and (member v1 seen :test #'string=) (not (member v9 seen :test #'string=))))))
 
+(with-gate ("a node with no chain backend takes no seat: it could watch no vault (policy 2026-12-22)")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
+         (b (nd:make-node :priv (tk 22222222222222222222) :bus bus :height-fn hf))
+         (c (nd:make-node :priv (tk 33333333333333333333) :bus bus :height-fn hf
+                          :spender-fn (lambda (from to ops) (declare (ignore from to ops)) '())))
+         (la (nd:open-ledger a :reserves-id "genesis:noseat" :reserves 15600000 :collateral 23400000)))
+    (dolist (m (list b c)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (unwind-protect
+         (progn
+           (sb-posix:unsetenv "CLD_ALLOW_NO_VAULT_WATCH")
+           (check "one with no chain backend refuses the seat"
+                  (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) nil)
+                    (error (e) (search "can't watch a vault" (princ-to-string e)))))
+           (check "and says so" (find-if (lambda (l) (search "no chain backend: this node can't watch a vault" l)) (nd::node-log b)))
+           (check "one that can watch takes it"
+                  (handler-case (progn (nd:add-member a la (nd:node-pubkey c) :member-ledger-id (nd::node-member-ledger-hex c)) t)
+                    (error (e) (print e) nil)))
+           (nd:drive-vault-watch b)
+           (check "a node with no chain backend says its watch is off" (find-if (lambda (l) (search "VAULT WATCH OFF" l)) (nd::node-log b))))
+      (sb-posix:setenv "CLD_ALLOW_NO_VAULT_WATCH" "1" 1))
+    (check "with the override, a test rig's node takes the seat"
+           (handler-case (progn (nd:add-member a la (nd:node-pubkey b) :member-ledger-id (nd::node-member-ledger-hex b)) t)
+             (error (e) (print e) nil)))))
+
 (with-gate ("the vault watch watches every QuorumBegin's vault, not the latest two")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
