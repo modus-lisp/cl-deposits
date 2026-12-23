@@ -1515,7 +1515,17 @@
   "UPDATE, which we signed as operator on REC, into the marks file, before it leaves the process."
   (when (and (node-marks-file node) (marked-record-p rec) (hash-table-p (node-marks node)))
     (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq update) (up:operator-digest update)))
-    (write-signed-marks node)))
+    (handler-case (write-signed-marks node)
+      (error (e)
+        ;; An update without its mark must not leave this process, and this one is applied in memory already:
+        ;; nothing of it is kept or sent (the caller stops here), and no operator signature is given again
+        ;; until the process is started anew from its disk, where the update is not.
+        (setf (node-marks node) (cons :unreadable (format nil "it could not be written at seq ~a of ~a: ~a; start the node again once the file can be written"
+                                                          (up:update-seq update) (subseq (record-id-hex rec) 0 8) e)))
+        (log! node "SIGNED-MARKS FILE ~a could not be written (~a): seq ~a of ~a is not kept and not published, and this process signs nothing more as an operator; start it again once the file can be written"
+              (node-marks-file node) e (up:update-seq update) (subseq (record-id-hex rec) 0 8))
+        (fail "the signed-marks file ~a could not be written (~a): seq ~a of ~a is neither kept nor published, and this process signs nothing more as an operator until it is started again"
+              (node-marks-file node) e (up:update-seq update) (subseq (record-id-hex rec) 0 8))))))
 
 (defun use-signed-marks (node path)
   "Keep NODE's marks in the file PATH from now on.  Called once its data dir is loaded: what the file and the

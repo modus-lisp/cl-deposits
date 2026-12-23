@@ -105,6 +105,46 @@
                  (not (nth-value 1 (ignore-errors (nd:add-member c (nd:find-record c id) (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)))))
           (check "and the mark follows" (= (car (sm-call "SIGNED-MARK" c id)) (1+ (up:update-seq tip)))))))))
 
+;;; The mark cannot be written: the update it would cover must not be kept, must not be published, and the
+;;; process signs nothing more as an operator.
+(with-gate ("signed marks: the file cannot be written")
+  (let* ((w (make-world :name (format nil "sm-ro-~a" (scratch-id)) :bus (bus:make-mock-bus)))
+         (a (w-node w (gen-priv w 0) :dir t)) (ms (loop for i from 1 to 3 collect (w-node w (gen-priv w i))))
+         (mdir (format nil "/tmp/cl-deposits-acquire-~a/~a-marks/" *acq-run* (w-name w))) (path (format nil "~anode.key.signed" mdir)))
+    (setf (w-nodes w) (cons a ms) *height* 1000)
+    (ensure-directories-exist mdir)
+    (sm-call "USE-SIGNED-MARKS" a path)
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (let* ((la (nd:open-ledger a :reserves-id "genesis:ro" :genesis-block 1000 :reserves *res* :collateral *col*)) (id (nd:record-id-hex la)))
+      (nd:add-member a la (nd:node-pubkey (first ms)) :member-ledger-id (nd::node-member-ledger-hex (first ms)) :membership-blocks 1000)
+      (let* ((tip (first (nd:record-history la))) (seq (up:update-seq tip)) (file-before (uiop:read-file-string path))
+)
+        (uiop:run-program (list "chmod" "555" mdir))                      ; the marks' storage stops taking writes
+        (unwind-protect
+             (let ((refusal (handler-case (progn (nd:add-member a la (nd:node-pubkey (second ms)) :member-ledger-id (nd::node-member-ledger-hex (second ms)) :membership-blocks 1000) nil)
+                              (error (e) (princ-to-string e)))))
+               (format t "~&  with the marks' directory read-only: ~a~%" refusal)
+               (check "the operation fails and says the mark could not be written" (and refusal (search "could not be written" refusal)))
+               (check "the update is not in our history" (= (up:update-seq (first (nd:record-history la))) seq))
+               (check "nor published: the relay holds no update of the ledger past the last marked one"
+                      (notany (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                                            (and u (string= (u:bytes->hex (up:update-ledger-id u)) id) (> (up:update-seq u) seq))))
+                              (bus::mock-bus-events (w-bus w))))
+               (check "the file is as it was" (string= (uiop:read-file-string path) file-before))
+               (uiop:run-program (list "chmod" "755" mdir))
+               (let ((again (handler-case (progn (nd:add-member a la (nd:node-pubkey (second ms)) :member-ledger-id (nd::node-member-ledger-hex (second ms)) :membership-blocks 1000) nil)
+                              (error (e) (princ-to-string e)))))
+                 (format t "~&  the same process, the directory writable again: ~a~%" again)
+                 (check "this process signs nothing more as an operator" (and again (search "cannot be read" again))))
+               ;; a new process, from its disk: the update is not there, and it signs at that sequence once
+               (nd:stop-node a)
+               (let* ((a2 (w-node w (gen-priv w 0) :dir t)) (r (nd:find-record a2 id)))
+                 (sm-call "USE-SIGNED-MARKS" a2 path)
+                 (check "a new process holds the ledger at the last marked update" (= (lg:ledger-sequence (nd:record-ledger r)) seq))
+                 (nd:add-member a2 r (nd:node-pubkey (second ms)) :member-ledger-id (nd::node-member-ledger-hex (second ms)) :membership-blocks 1000)
+                 (check "and signs the next sequence, marked" (= (car (sm-call "SIGNED-MARK" a2 id)) (1+ seq)))))
+          (uiop:run-program (list "chmod" "755" mdir)))))))
+
 ;;; A mark and no data dir: the operator opens its ledger again; it reads back, then signs only above the mark.
 (with-gate ("signed marks: a mark and an empty dir, the relay behind")
   (multiple-value-bind (w a ms la) (sm-world (format nil "sm-empty-~a" (scratch-id)))
