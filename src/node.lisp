@@ -13590,7 +13590,7 @@
     (mapc take (sort (copy-list es) #'< :key #'ev:event-created-at))   ; what is heard last is kept
     (values (not *cut-read*) (length es) (and (some (lambda (e) (> (length (ev:event-content e)) *large-answer*)) es) t))))
 
-(defun dispute-acts-on-relays (node id-hex members)
+(defun dispute-acts-on-relays (node id-hex members &key (fillers (ignore-errors (ledger-parties node id-hex))))
   "The DisputeEnters and DisputeArmeds the relays hold of ID-HEX; second value T when they finished giving
    those published under the keys of MEMBERS (x-only hex), whose absence is held against them: an honest
    member's are under its own, labelled as its own acts, and what it re-sent of others' is labelled apart
@@ -13599,7 +13599,13 @@
    is no answer (review 2026-12-22).  Another's authentic updates under its key are read past, to *COPIES-READ*:
    an operator republishing its ledger's chain publishes them so, the members' entries and arms among them
    (relay-gaps.lisp; REPUBLISH-MISSED).  Everyone else's, re-sent ones too, are read as far as they come, or any
-   friend of the accused's could hold the verdict off."
+   friend of the accused's could hold the verdict off.
+   A member's act that its own key's copy is missing for is filled by another seated key (relay-gaps.lisp's
+   member fill, the operator's heal), labelled re-sent: so each of FILLERS (x-only hex; by default every key the
+   ledger has seated or been operated by) is read by name for the re-sent labels too, keeping what MEMBERS
+   signed; a filler's read not finished, or full, is no answer (review 2026-12-23: 450 junk events labelled r54
+   by a stranger hid the act a member had filled, and the read said it had finished).  The read of everyone's
+   is best effort: WHOLE says nothing of it, and nothing may take an absence from it."
   (let* ((out '()) (whole t) (d (cons "d" (list (subseq id-hex 0 16))))
          (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
                              (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u))
@@ -13623,6 +13629,19 @@
                                 (unless finished (setf whole nil) (return))
                                 (when (< n limit) (return)))))))
           (loop for u being the hash-values of mine do (push u out)))))
+    (let ((signers (mapcar #'string-downcase members)) (resent (cons "t" (list (w:resent-label 54) (w:resent-label 57)))))
+      (dolist (f (remove-duplicates (mapcar #'string-downcase fillers) :test #'string=))
+        (progn
+          (flet ((filled (e)
+                   (let ((u (ignore-errors (w:event->update e))))
+                     (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex)
+                                (member (bytes->hex (up:x-only (up:update-operator-id u))) signers :test #'string=)
+                                (authentic-memo-p u))
+                       (push u out)))))
+            (multiple-value-bind (finished got) (read-some node id-hex *answers-per-member* w:+kind-update+ (list d resent) #'filled f)
+              (when (or (not finished) (>= got *answers-per-member*)) (setf whole nil)))))))
+    ;; everyone's: best effort, capped, and no part of WHOLE: an absence rests on the reads by name alone (a cap
+    ;; reached here is no absence, and a short read here holds no verdict off: ruling 2026-12-22)
     (read-some node id-hex 400 w:+kind-update+ (list d (cons "t" (w:labels-with-resent '(54 57)))) take)
     (values out whole)))
 

@@ -1436,3 +1436,10 @@ for good (DEP-06).
 Only read: a hostile relay that drops a member's fill too can keep the hole open. Each member sends again at
 growing waits (10 minutes, doubling to 6 hours), so it costs that relay nothing more to keep dropping. A judge that
 reads two relays gets past it if either is honest. Nothing here helps a judge that reads only the hostile one.
+
+## A stranger's flood hides a member-filled act from the read of who acted (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A's DisputeEnter is not on the relay under A's key; seated member B filled it, labelled re-sent (`t r54`). A member's own acts were read by its key and plain label, so the fill was read only in the read of everyone's (cl 400, Rust 500), and that read also counted junk. **Run by the reviewer** (scratch-review/wal/mf-flood.out): 450 junk events labelled r54 (or 54) from a stranger, and the read gave "acts 0, finished". `dereliction-verdict` and the derelict accuser use this read, so a judge without its own copy would have found A derelict. | **fixed** in both programs | Every party of the ledger (each key it seated or was operated by: `ledger-parties` / `ledger_parties`) is read by name for r54/r57, keeping what the accused signed. A filler's read that is not finished, or comes back full, is no answer. The read of everyone's is best effort and is no part of "finished" (ruling 2026-12-22 stands: a cap reached there holds no verdict off). Gates: cl `member-fill-flood` (behind 450 junk labelled r54 or 54, the fill is found); Rust `a_filled_act_is_read_by_name_behind_a_strangers_flood` (behind 600 junk: not found with no filler named, found with the filler named). |
+| A hostile filler fills A's act, then heaps junk under its own key over the fill. The relay holds the fill, so the next filler sends none, and a judge cannot read past the heap. | **no verdict**, never "A did not act" | Run in both gates (600 junk): no answer. That filler can hold the verdict on A off; it cannot convict A. **Open** for a ruling. |
