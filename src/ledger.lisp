@@ -1169,7 +1169,8 @@
          (:armed)
          (:tombstoned
           (unless (and (ledger-arm-round ledger) (ledger-disputant ledger)
-                       (equalp (f :new-custodian) (ledger-disputant ledger)))
+                       (= (length (f :new-custodian)) (length (ledger-disputant ledger)) 33)
+                       (equalp (up:x-only (f :new-custodian)) (up:x-only (ledger-disputant ledger))))   ; by party, as CUSTODY-OF
             (fail :dispute-acquire (if (ledger-arm-round ledger)
                                        "on a yielded fork only its own disputant's acquire is taken"
                                        "a yielded fork that never armed takes no acquire"))))

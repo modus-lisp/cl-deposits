@@ -290,7 +290,9 @@
                                         (let ((at (remove-if-not (lambda (u) (and (= (up:update-seq u) lvs) (custody-on-chain-p custody u))) updates)))
                                           (or (null at) (find (up:update-prev-hash (first fork)) at :key #'up:chain-hash :test #'equalp))))
                                (let ((qb (custody-quorum-begin-at custody updates lvs)) (o (op:update-op a)))
-                                 (when (and qb (equalp (op:field o :new-custodian) (up:update-operator-id a))
+                                 ;; by party: a custodian the ledger seats nowhere is read back in its even form, and names itself in its own
+                                 ;; (an odd-key stranger that won moved no custody for any reader of the whole ledger, 2026-12-23)
+                                 (when (and qb (same-party-p (op:field o :new-custodian) (up:update-operator-id a))
                                             (some (lambda (u) (%completes-p updates a u)) updates)
                                             (funcall binds a (quorum-begin-vaults qb) (op:field o :claim-txid)))
                                    (return (list a fork lvs))))))))))
