@@ -1467,3 +1467,62 @@ Changing what a wallet accepts as a ledger, so the user's (listed, not built):
    settle (DEP-06 now says it settles none), or a delay before a winner's vault is spendable at tier 0, so
    that a warning has blocks to act in.  Without one of these the warning in RUN 5 tells the depositor what
    it has lost, not what to do.
+
+### Rulings and what was built after them (2026-12-23)
+
+The coordinator ruled on proposal 3 and has sent 1, 2 and 4 to the user.
+
+**3, built as a fault: no funding offer once the quorum's term is over or the ledger is in dispute.**
+
+The shared rule is `offer-term-refusal` in cl and `deposits_core::offer_term` in Rust (vector
+offer_term.json, 10 cases). It answers, in this order: in dispute; nothing before any quorum (an
+unvouched offer, as before); no quorum (a custodian that has seated none since its acquire); term over
+(height >= quorum_expiry). Each program applies it in three places: the operator's make_offer, a
+member's cosign_offer, and the wallet's check of an offer at the height it goes by.
+
+RUN of what the code did before the fix:
+- cl 8542df4, offer-term-test 2/8: at the expiry block the operator gave an offer, a member cosigned it,
+  and the wallet took an offer given earlier.
+- Rust f61f6cc, offer_term_tests: at the expiry block every member cosigned. The operator went on to
+  make the offer, both at expiry and with a dispute open; it got as far as its wallet sync, which the
+  harness cannot do. The wallet's `offer_vouched` had no height to judge by. It also took an offer from
+  a custodian with no quorum as "unvouched".
+
+Since the fix (cl 32fa7de, Rust 18a7a6d) each program refuses in all three places.
+
+A dispute that has not ended in an acquire is left out of the custody reading. So the wallet cannot
+refuse for one; the operator and its members do.
+
+**1 and 2, a switch off until ruled.** `CLD_REFUSE_FLAGGED_QUORUM=1` (cl) and
+`DEPOSITS_REFUSE_FLAGGED_QUORUM=1` (Rust).
+- When on, a deposit, an offer or an invoice is refused if the QuorumBegin in force carries
+  `seated_twice`, `custodian_seated` or `unconsented`.
+- An exit is never refused.
+- `winner_strangers` stays a warning: the 16 regtest hits are honest.
+- Built in cl 0e8c828 and Rust 9477596.
+
+**4, joins decision 62's option (g).** The wallet warning that RUN 6's world calls for needs no ruling
+and is built: `custodian_alone`. When the chain ends in a DisputeAcquire that no QuorumBegin followed,
+the wallet says "this ledger's custodian (key) has not formed a quorum since block N, M blocks ago: your
+balance is held by one key". M is counted from the height the wallet goes by. Built in cl 053f3ec and
+Rust 0c17700; seat_warnings.json now has 7 cases.
+
+**What the depositor's wallet showed in RUN 6's world.** The RUN is rig-w/tmp/wseat6.lisp, log
+wseat6.log: an acquired world with an exit, where the winner never seats a quorum.
+
+- **What it reads.** At the acquire (block 1115, the quorum's term having ended at 1100), and at
+  144, 1008 and 4032 blocks on, the wallet reads the same thing every time: 8 updates up to seq 10.
+  The operator is the winner, the state ACTIVE, the quorum empty, and 0 pending exits in the wallet's
+  reading.
+- **What the operator answers.** It refuses the balance, deposit_open and make_offer, each with "we
+  took custody of this ledger and are establishing its new quorum; retry", forever.
+- **What the wallet signs.** Nothing: "the quorum ended at block 1100". A new exit cannot be signed.
+- **The warning** is the one sentence that tells the depositor what happened. It counts up with the
+  chain: 2, 146, 1010 and 4034 blocks ago.
+
+**The regtest `custodian_seated` hits.** All 9 date from 2026-11-15 to 2026-12-13. That is before Rust
+e398aaf (2026-12-15), which added the `pk != us` filter to the winner's `candidates`, so current Rust
+does not seat its own key. That filter compares 33 bytes, so the winner's own key in the other parity
+still passes it. a1a263 has recorded this as an open item on seat-consent (8df3cb8). Its scan agrees:
+86 regtest and 8 signet winner first QuorumBegins seat the winner's own key, all from before
+2026-12-15.
