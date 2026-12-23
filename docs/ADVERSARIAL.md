@@ -1802,6 +1802,19 @@ What stays open: the author-scoped update walks and wallet history (rows 6, 8, 9
 - Subkeys: cl has no Kind 10301 revocation (`speaks-for-p`, `requester-owns-p`); Rust's subkey list read is now whole-or-no-answer. Not RUN yet: a revoked subkey accepted after a lagged read (branch `subkey-revocation`).
 - Harvest: cl keeps no harvest cursor; Rust's moves only on a finished page. READ only.
 
+## The reviewer's break of receive-bound f2c5211: reveals no one read by name, a stranger's reveal in our name, a relay capping below 100 (2026-12-23)
+
+| Break (reviewer, RUN on f2c5211) | Fix (Rust 5f9e6a6) | Failing first, RUN |
+|---|---|---|
+| B1: Rust's 9106 was signed with its messaging key ("author=719a… operator_x=0390… same=false"); by-name reads never found it, and the tag-wide page capped at 500 under 600 junk came back "finished": the revealer counted as a non-revealer. A wrong answer from a stranger, not a stall | authored by the operator key (DEP-06 §Phase 3, vector `reveal_author.json`, cl gate "a reveal is authored by its member's key"); each disputant read by name, by `d` and `l`, and by the delegate its own 39100 ads name; the coordinator's rule: the read by name decides; unheard only if everyone's read is not whole and (its read by name failed, or messaging-key reveals honoured, `DEPOSITS_LEGACY_REVEALS`) | `a_rust_reveal_is_read_by_its_disputants_name_below_a_flood`, `a_delegate_signed_reveal_is_read_by_the_delegate_its_ads_name`: fail on f2c5211, pass on 5f9e6a6 |
+| B2 (on merge9): a stranger's 9106 naming our member key made `have_revealed_lottery` true; we never published ours | only our own counts: our key, our content signature, our preimage (`CustodyLotteryReveal::is_own`) | `a_strangers_reveal_in_our_name_does_not_stop_ours`: fails on f2c5211, passes |
+| G4: `read_whole` assumed every relay gives 100 at once ("cap 99: finished=true has-target=false") | a short page ends a read only if this relay gave more before (learned per URL; NIP-11 is not compiled into our nostr-relay-pool); else the oldest second is asked alone and what is older read on; `fetch_whole`/`fetch_best_effort` through it | `read_whole_does_not_assume_a_relay_cap` (caps 1, 20, 99, 100, 500): fails on f2c5211 (cap 1), passes; `a_page_a_relay_capped_is_not_whole` |
+| small: per-author reveal errors at debug; `publish_subkey_list` dated after a short read of the previous list | warn; the previous list read whole (replaceable: EOSE) or nothing published | `a_subkey_list_is_dated_past_the_previous_one` passes on f2c5211 too: the tie needs a short read the test does not make (a guard, not a failing-first) |
+
+READ, "have we already…" in Rust (anything taking a stranger's event naming us as proof we acted): `have_revealed_lottery` (fixed, B2); yield backfill adopts only an update of ours whose signature verifies (`yield_backfill.rs`); `not_signed_on_relay` decodes with `decode_authentic` and matches our operator id; `updates_held_by` asks by our own keys; DisputeEnter/Armed/Acquire "already" checks are of our local forks and journal. cl: `reveals-of` is filled only by `handle-reveal`, which verifies the content signature and the member's own commitment; it does not look at the event's author (a genuine reveal of ours relayed by another counts as ours in cl, not in Rust, which republishes: harmless, recorded).
+
+G3 (a configured relay that is down drops out of a "whole" read), READ, not built: cl `bus-fetch` reads the relays connected when it starts (cut only when none is, or one drops during); `bus-held` asks one connected relay. Rust `read_whole`/`fetch_answered`/`fetch_dispute_whole` likewise skip a relay not connected and say "not finished" only when none is. The two agree: ruling 42's "whole" was built as "of the relays connected". Sent to the coordinator with the availability count before building.
+
 ## A publisher withdraws what is on a ledger's record (2026-12-23)
 
 | What goes wrong | Now | How it is held |
