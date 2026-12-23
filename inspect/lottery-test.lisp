@@ -433,6 +433,26 @@
 ;;; inspect/vectors/authorised_confiscation.txt: DEP-06 "Authorised confiscation", shared with
 ;;; deposits-rust (deposits-node/tests/vectors): a vault spend is excused iff it is the rebuild from
 ;;; public state.  A node that never saw the dispute judges from the relay's updates alone.
+(defun shuffled-by (list seed)
+  "LIST in another order: the xorshift Fisher-Yates of deposits-rust's vector test and the recorded harnesses."
+  (let ((v (coerce list 'vector)) (x (logior (ldb (byte 64 0) (* seed #x9E3779B97F4A7C15)) 1)))
+    (loop for i from (1- (length v)) downto 1
+          do (setf x (logxor x (ldb (byte 64 0) (ash x 13))) x (logxor x (ash x -7)) x (logxor x (ldb (byte 64 0) (ash x 17))))
+             (rotatef (aref v i) (aref v (mod x (1+ i)))))
+    (coerce v 'list)))
+
+(defun twinned-by (list seed)
+  "LIST with about half its updates (by SEED and the update's chain hash, as drivers/recorded-copies.lisp's twin
+   mode) replaced by the copy with the operator key's parity byte flipped, where that copy verifies."
+  (mapcar (lambda (u)
+            (if (oddp (aref (u:sha256 (concatenate '(vector (unsigned-byte 8)) (up:chain-hash u) (vector (ldb (byte 8 0) seed)))) 0))
+                (let ((c (up:decode-update (up:encode-update u))))
+                  (setf (up:update-operator-id c) (let ((k (copy-seq (up:update-operator-id c)))) (setf (aref k 0) (logxor 1 (aref k 0))) k))
+                  (let ((c (up:decode-update (up:encode-update c))))
+                    (if (and (ignore-errors (up:authentic-p c)) (equalp (up:chain-hash c) (up:chain-hash u))) c u)))
+                u))
+          list))
+
 (defun authorised-confiscation-vector (file)
   (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()) (arms (make-hash-table :test #'equal)))
     (with-open-file (in (vector-path file))
@@ -526,9 +546,16 @@
                  (nd::*judged-spend* (and known (list tx (cons (second known) nil)))))
             (check-equal (format nil "~a: ~:[not excused~;excused~]" name (string= verdict "1"))
                          ;; as a judge reads them (REBUILT-CONFISCATION-P): from the vault TX spends
-                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault ups tx h) h) t))
-                                             (list (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))))))
-                           (if (eq (first each) (second each)) (first each) :by-the-order))
+                         ;; before the updates, after them, and three orders more (review 2026-12-22: a judge
+                         ;; gives the same verdict in any order)
+                         ;; through ONE-PER-UPDATE, as JUDGED-UPDATES hands them to every judge
+                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault (nd::one-per-update ups) tx h) h) t))
+                                             (list* (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))
+                                                    (append (loop for seed from 2 to 4 collect (shuffled-by (append (reverse updates) (cdr sib)) seed))
+                                                            ;; and with about half the updates in their parity copy's place: which
+                                                            ;; copy a relay holds changes no verdict (review 2026-12-23)
+                                                            (loop for seed from 1 to 3 collect (twinned-by (append (reverse updates) (cdr sib)) seed)))))))
+                           (if (every (lambda (v) (eq v (first each))) each) (first each) :by-the-order))
                          (string= verdict "1")))))))
     (length siblings)))
 
@@ -599,6 +626,11 @@
 
 (with-gate ("DEP-06 authorised confiscation: what the accused signs beside its chain changes no verdict")
   (check-equal "nine siblings and the stranger's entry" (authorised-confiscation-vector "confiscation_sibling.txt") 10))
+;;; inspect/vectors/confiscation_parity.txt (shared with deposits-rust): every parity copy of the dispute's updates,
+;;; alone and all at once, before the updates and after them.  A key is its x-coordinate (DEP-02): a copy is the
+;;; update it copies, and every case holds as written (review 2026-12-22).
+(with-gate ("vectors: a parity copy of any update, before it or after it, changes no verdict (confiscation_parity.txt)")
+  (check-equal "eighteen copies, all of them, and the stranger's entry" (authorised-confiscation-vector "confiscation_parity.txt") 20))
 
 (with-gate ("DEP-06 authorised confiscation: a QuorumBegin the accused signs beside its chain governs nothing")
   (check-equal "nineteen and the stranger's entry" (authorised-confiscation-vector "confiscation_strange_quorum.txt") 20)
