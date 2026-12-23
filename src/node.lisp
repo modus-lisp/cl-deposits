@@ -10801,7 +10801,10 @@
   "UPDATES without those whose signatures do not verify.  A judge reads nothing else, whoever
    handed it the set (a relay read, a peer's challenge answers, a caller yet to be written): an
    update naming an honest key as its signer under a junk signature convicted that key's owner."
-  (one-per-update (if (every #'authentic-memo-p updates) updates (remove-if-not #'authentic-memo-p updates))))
+  ;; and without those whose operation does not decode (review 2026-12-23): anyone signs one, under any key of
+  ;; its own, and it is no entry, arm, QuorumBegin or anything else.  One of a member's, at the sequence of its
+  ;; own arm, beside another member's entry, left that member's arm out of the rebuild.
+  (one-per-update (remove-if-not (lambda (u) (and (authentic-memo-p u) (ignore-errors (op:update-op u)) t)) updates)))
 
 (defun dispute-view (node id-hex updates &key confiscated-at every-enter)
   "A scratch node holding ID-HEX's ledger and its dispute forks as UPDATES (the relay's, every

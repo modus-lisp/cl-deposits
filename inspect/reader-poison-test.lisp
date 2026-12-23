@@ -28,6 +28,13 @@
 (defun publish-as-stranger (w u &optional (at 1000))
   (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair (tk 424242424242424242)) u :created-at at)))
 
+(defun rp-shuffled (list seed)
+  "LIST in another order: the xorshift Fisher-Yates of the recorded harnesses (SHUFFLE=)."
+  (let ((v (coerce list 'vector)) (x (logior (ldb (byte 64 0) (* seed #x9E3779B97F4A7C15)) 1)))
+    (loop for i from (1- (length v)) downto 1
+          do (setf x (logxor x (ldb (byte 64 0) (ash x 13))) x (logxor x (ash x -7)) x (logxor x (ldb (byte 64 0) (ash x 17))))
+             (rotatef (aref v i) (aref v (mod x (1+ i)))))
+    (coerce v 'list)))
 (defun flip33 (k) (let ((c (copy-seq k))) (setf (aref c 0) (logxor 1 (aref c 0))) c))
 (defun copy-up (u) (up:decode-update (up:encode-update u)))
 (defun parity-copies-of (u)
@@ -389,7 +396,10 @@
           ;; the fields of these.  One made every judge fail, which left the challenge unanswered.
           (let ((relay (nd::ledger-updates-from-relays judge id)))
             (dolist (type '(:dispute-enter :quorum-begin :dispute-armed :dispute-acquire :dispute-yield :deposit-open))
-              (let* ((like (find type relay :key #'op:update-type)) (m (up:update-message like)))
+              ;; beside each update of the type (the first alone hid a member's arm chained to another's
+              ;; entry, which depended on the relay's order: review 2026-12-23)
+              (dolist (like (remove type relay :key #'op:update-type :test-not #'eq))
+               (let ((m (up:update-message like)))
                 (loop for (name by priv) in (list (list "a stranger" me k) (list "a member" (nd:node-pubkey honest) (nd::node-priv honest))
                                                   (list "the accused" (nd:node-pubkey op) (nd::node-priv op)))
                       do (let ((u (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq (up:update-seq like) :prev-hash (up:update-prev-hash like)
@@ -399,15 +409,24 @@
                            (try (format nil "a ~(~a~) that does not decode, signed by ~a, changes nothing" type name) u)
                            ;; and the rebuild itself, which the verdict above may not reach (review 2026-12-22: in a
                            ;; world with per-ledger keys it did, and failed on a TLV error)
-                           (check-equal (format nil "the rebuild, with a ~(~a~) by ~a that does not decode" type name)
+                           (check-equal (format nil "the rebuild, with a ~(~a~) by ~a that does not decode, beside seq ~a by ~a" type name (up:update-seq like) (subseq (u:bytes->hex (up:update-operator-id like)) 0 8))
                                         (handler-case (nd::rebuilds-p judge id conf (nd::updates-of-spent-vault (append relay (list u)) conf h) h)
                                           (error (e) (list :error (princ-to-string e))))
                                         t)
+                           ;; in any order (DEP-02): the same set reversed and shuffled
+                           (check-equal (format nil "the rebuild in other orders, with a ~(~a~) by ~a that does not decode" type name)
+                                        (loop for order in (list* (reverse (append relay (list u)))
+                                                                  ;; in sequence order, those at one sequence the other way round
+                                                                  (stable-sort (reverse (append relay (list u))) #'< :key #'up:update-seq)
+                                                                  (loop for seed from 1 to 3 collect (rp-shuffled (append relay (list u)) seed)))
+                                              collect (handler-case (nd::rebuilds-p judge id conf (nd::updates-of-spent-vault order conf h) h)
+                                                        (error (e) (list :error (princ-to-string e)))))
+                                        (list t t t t t))
                            ;; below its author's own: whoever looks for its first of that type finds this one
                            (let ((low (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq 1 :prev-hash (u:sha256 (hx "77"))
                                                              :block-height 1 :block-hash (u:sha256 (hx "01")) :message (up:update-message u))))
                              (up:sign-operator low priv)
-                             (try (format nil "nor one below all of its own, a ~(~a~) by ~a" type name) low)))))))
+                             (try (format nil "nor one below all of its own, a ~(~a~) by ~a" type name) low))))))))
           ;; these are the accused operator's own, signed after the confiscation: the judge's chain is
           ;; the one the dispute forked from, not "the LedgerOpen's until it forks"
           (try "the accused signing a second update at sequence 2 afterwards does not void the confiscation"
