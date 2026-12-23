@@ -54,7 +54,10 @@
      (:migration-vout 290 :u32 :optional) (:consumed-notice 344 :bytes32 :optional)
      (:rotation-rungs 358 :bytes :optional)
      ;; DEP-05 §Operation expiry window: odd, so a node that does not know it skips it
-     (:max-op-expiry-blocks 375 :u32 :optional))
+     (:max-op-expiry-blocks 375 :u32 :optional)
+     ;; DEP-23 §2, §6: the standbys in the order they fill member seats; where an absent operator's
+     ;; stake returns (odd: optional)
+     (:quorum-standbys 390 :pubkeys :optional) (:collateral-return 377 :bytes :optional))
     (20 :deposit-open
      (:deposit-id 200 :deposit-id) (:descriptor 202 :string) (:fees 12 :fees :optional)
      (:transfer-fees 226 :transfer-fees :optional) (:payment-hash 14 :bytes32 :optional)
@@ -107,17 +110,29 @@
      (:compensation-frequency-blocks 268 :u32 :optional) (:min-collateral-bps 314 :u16 :optional)
      (:dormancy-blocks 318 :u32 :optional) (:dormancy-notice-blocks 332 :u32 :optional)
      (:member-response 288 :bytes :optional)
-     (:member-signature 290 :bytes64 :optional))
+     (:member-signature 290 :bytes64 :optional)
+     ;; DEP-23 §2, §8.2: 0 member, 1 standby; the most collateral the key will bring as successor
+     (:role 376 :u8 :optional) (:succession-max 378 :u64 :optional))
     (44 :quorum-remove-member (:quorum-member 44 :pubkey) (:operator-signature 48 :bytes64))
     (45 :quorum-upgrade (:new-protocol-version 286 :string))
     (46 :quorum-join (:operator-id 56 :pubkey) (:ledger-id 58 :string) (:membership-expires 82 :u32))
     (47 :quorum-challenge
      (:challenged-ledger-id 360 :bytes32) (:challenged-txid 362 :bytes32) (:challenged-anchor 364 :bytes32))
-    ;; DEP-06 §Spend challenge, decision 48 (c′): the answerer's own dated record of its answer, the
-    ;; answering updates' TLVs in it (vector answer_excuse.json)
-    (48 :quorum-challenge-answer
-     (:challenged-ledger-id 360 :bytes32) (:challenged-txid 362 :bytes32) (:challenged-anchor 364 :bytes32)
-     (:challenge-answer 376 :challenge-answer))
+    ;; DEP-23 §5: a removal, recorded by a vault key.  The vault fields are QuorumBegin's, for the
+    ;; vault §6 builds; an empty list of keys is an absent field.
+    (48 :quorum-removal
+     (:reserves-id 58 :string) (:spending-txid 90 :bytes32) (:new-outpoint-txid 84 :bytes32)
+     (:new-outpoint-vout 92 :u32) (:amount 2 :u64) (:ledger-hash 42 :bytes32)
+     (:quorum-members 6 :pubkeys) (:collateral-amount 88 :u64)
+     (:quorum-member-ledger-ids 276 :ledger-ids :optional)
+     (:splice-in-outpoint 282 :bytes :optional) (:splice-in-amount 284 :u64 :optional)
+     (:rotation-rungs 358 :bytes :optional)
+     (:removed-keys 380 :pubkeys :optional) (:removal-proofs 382 :string :optional)
+     (:vacate-reason 384 :u8 :optional) (:vacate-height 386 :u32 :optional)
+     (:uncredited 388 :bytes :optional) (:quorum-standbys 390 :pubkeys :optional))
+    ;; DEP-23 §8.4: the drawn key takes the seat
+    (49 :operator-seat
+     (:removal-hash 394 :bytes32) (:deciding-block-hash 396 :bytes32) (:deciding-block-height 398 :u32))
     (50 :fee-collect
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:block-height 36 :u32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))

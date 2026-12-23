@@ -196,4 +196,28 @@
     (check-equal "one that has, and has not rotated, at D + 2s + w" (ov:round-end 1000 :winner t :seated-and-staged t) 1432)
     (check-equal "one that rotated ends the succession" (ov:round-end 1000 :winner t :seated-and-staged t :rotated t) nil)))
 
+(with-gate ("onevault: the records on the wire")
+  (let* ((pubs (mapcar #'up:compressed-pubkey (ov-keys 5))) (h (u:sha256 (hx "aa")))
+         (removal (list :type :quorum-removal :reserves-id "tb1pexample" :spending-txid h :new-outpoint-txid h
+                        :new-outpoint-vout 0 :amount 25000000000 :ledger-hash h :quorum-members (subseq pubs 0 3)
+                        :collateral-amount 0 :rotation-rungs (u:cat h h) :removed-keys (list (fourth pubs))
+                        :removal-proofs "[]" :vacate-reason 1
+                        :uncredited (u:cat (u:int->be 7 16) (u:int->be 5000 8)) :quorum-standbys (list (fifth pubs))))
+         (seat (list :type :operator-seat :removal-hash h :deciding-block-hash (u:sha256 (hx "bb")) :deciding-block-height 900000)))
+    (flet ((round-trip (o) (let* ((b (op:encode-operation o)) (d (op:decode-operation b)))
+                             (and (equalp (op:encode-operation d) b) d))))
+      (let ((d (round-trip removal)))
+        (check "a QuorumRemoval round-trips" d)
+        (check-equal "its discriminant is 48" (op:discriminant :quorum-removal) 48)
+        (check-equal "it names the reason" (op:field d :vacate-reason) 1)
+        (check "and the keys removed and left" (and (equalp (op:field d :removed-keys) (list (fourth pubs)))
+                                                   (equalp (op:field d :quorum-standbys) (list (fifth pubs))))))
+      (let ((d (round-trip seat)))
+        (check "an OperatorSeat round-trips" d)
+        (check-equal "its discriminant is 49" (op:discriminant :operator-seat) 49)
+        (check-equal "it names the deciding block" (op:field d :deciding-block-height) 900000))
+      (let ((d (round-trip (list :type :quorum-add-member :quorum-member (first pubs) :quorum-member-signature (u:cat h h)
+                                 :member-ledger-id "ledger" :role 1 :succession-max 5000000000))))
+        (check "a QuorumAddMember carries a role and a limit" (and d (= (op:field d :role) 1) (= (op:field d :succession-max) 5000000000)))))))
+
 (report)
