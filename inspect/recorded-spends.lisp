@@ -124,5 +124,5 @@
                             (finish-output)))
                  (when (uiop:getenv "MEMBER")
                    (said "what a builder makes of the dispute, and a voter checks: ~a"
-                         (handler-case (length (nth-value 1 (nd::dispute-to-confiscate node id))) (error (e) (princ-to-string e))))))))))
+                         (handler-case (length (nth-value 1 (nd::dispute-to-confiscate node id))) (error (e) (princ-to-string e)))))))))
   (format t "~&~a disputed ledgers, ~a spends of their vaults, ~a confiscations excused~%" n judged excused))
