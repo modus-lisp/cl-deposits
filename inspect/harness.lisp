@@ -80,10 +80,48 @@ test integer (or already such a buffer, returned as is).  Tests only."
 (defmacro check-signals (label condition &body body)
   `(check ,label (handler-case (progn ,@body nil) (,condition () t)) "did not signal"))
 
+;;; No gate waits for ever.  One that sat an hour on a busy host (lasting-events, 2026-12-22) hid every gate behind
+;;; it.  Past *GATE-SECONDS* a gate is stopped and fails with what each thread was doing; one that will not even
+;;; unwind in another minute ends its process, which fails the gate file.
+(defvar *gate-seconds* (let ((s (uiop:getenv "CL_GATE_SECONDS"))) (if s (parse-integer s) 1800)))
+
+(define-condition gate-deadline (error) ((seconds :initarg :seconds :reader gate-deadline-seconds))
+  (:report (lambda (c s) (format s "no verdict after ~a s: stopped (what each thread was doing is above)" (gate-deadline-seconds c)))))
+
+(defun print-threads (why)
+  "Each thread's backtrace but ours, for a gate that has stopped moving."
+  (format *error-output* "~&;; ~a; the threads:~%" why)
+  (dolist (th (sb-thread:list-all-threads))
+    (unless (eq th sb-thread:*current-thread*)
+      (ignore-errors
+       (sb-thread:interrupt-thread th (let ((name (sb-thread:thread-name th)))
+                                        (lambda () (format *error-output* "~&;; thread ~a:~%" name)
+                                          (sb-debug:print-backtrace :count 25 :stream *error-output*) (finish-output *error-output*))))))
+    (sleep 0.2)))
+
+(defun call-with-deadline (seconds fn)
+  (let* ((main sb-thread:*current-thread*) (done nil) (lock (sb-thread:make-mutex)) (gate *gate*)
+         (watch (sb-thread:make-thread
+                 (lambda ()
+                   (loop repeat (* 10 seconds) until done do (sleep 0.1))
+                   (unless done
+                     (print-threads (format nil "~a: no verdict after ~a s" gate seconds))
+                     (sb-thread:with-mutex (lock)
+                       (unless done (ignore-errors (sb-thread:interrupt-thread main (lambda () (error 'gate-deadline :seconds seconds))))))
+                     (loop repeat 600 until done do (sleep 0.1))
+                     (unless done
+                       (format *error-output* "~&;; ~a: still stuck a minute after it was stopped; the gate file fails~%" gate)
+                       (finish-output *error-output*) (finish-output)
+                       (sb-ext:exit :code 3 :abort t))))
+                 :name "gate deadline")))
+    (unwind-protect (funcall fn)
+      (sb-thread:with-mutex (lock) (setf done t))
+      (ignore-errors (sb-thread:join-thread watch :default nil)))))
+
 (defmacro with-gate ((name) &body body)
   `(let ((*gate* ,name))
      (format t "~&== ~a ==~%" ,name)
-     (handler-case (progn ,@body)
+     (handler-case (call-with-deadline *gate-seconds* (lambda () ,@body))
        (error (e) (%fail "gate aborted" (princ-to-string e))))))
 
 ;;; A refused update leaves no trace, whatever its operation.  Every gate's nodes fold their live
@@ -145,6 +183,7 @@ test integer (or already such a buffer, returned as is).  Tests only."
             (funcall atomically ledger update)))))
 
 (defun report ()
+  (when (fboundp 'twin-report) (funcall 'twin-report))   ; CLD_TEST_TWINS (inspect/twin-verifiers.lisp)
   (let ((*gate* "a refused update leaves no trace")
         (types (sort (loop for k being the hash-keys of *refusal-probed* collect k) #'string<))
         (restored (sort (loop for k being the hash-keys of *restore-probed* collect k) #'string<)))
@@ -172,3 +211,33 @@ test integer (or already such a buffer, returned as is).  Tests only."
               ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (or (null b) (equalp b (hx blk)))) (values :paid h (hx spk) (parse-integer sats)))
               (beside (funcall beside tx v b))
               (t :absent))))))
+
+;; CLD_TEST_TWINS=1: every verifier call of every gate is made again with parity copies (inspect/twin-verifiers.lisp).
+(when (uiop:getenv "CLD_TEST_TWINS")
+  (load (merge-pathnames "inspect/twin-verifiers.lisp" (asdf:system-source-directory "cl-deposits"))))
+
+;; CLD_TEST_TWIN_BUS=all|odd|even: every mock relay of every gate holds, in place of each update event published to
+;; it (all; or those whose sha256(chain-hash) is odd, or even), the update's operator-flipped parity copy under a
+;; stranger's name (review 2026-12-23).  The node paths no verifier wrapper sees (which update a node takes in, what
+;; it keeps one of, what it does once a proof fails) are then exercised by every world any gate builds.  A gate that
+;; reads the relay's events byte for byte fails under it by construction; the rest must pass as on the plain relay.
+(let ((mode (uiop:getenv "CLD_TEST_TWIN_BUS")))
+  (when mode
+    (let ((pick (cond ((string= mode "all") (constantly t))
+                      ((string= mode "odd") (lambda (u) (oddp (aref (u:sha256 (up:chain-hash u)) 0))))
+                      ((string= mode "even") (lambda (u) (evenp (aref (u:sha256 (up:chain-hash u)) 0))))
+                      (t (error "CLD_TEST_TWIN_BUS is all, odd or even, not ~s" mode))))
+          (stranger nil))
+      (defmethod bus:bus-publish :around ((bus bus:mock-bus) event)
+        (let* ((u (and (eql (cl-nostr.event:event-kind event) w:+kind-update+) (ignore-errors (w:event->update event))))
+               ;; whatever a gate publishes that will not make a copy (junk that decodes and does not encode) goes as it is
+               (c (ignore-errors
+                   (and u (funcall pick u)
+                        (let ((c (up:decode-update (up:encode-update u))))
+                          (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                          (up:decode-update (up:encode-update c)))))))
+          ;; nor does the hook signal on an authentic update whose operation no event can be made of
+          (let ((e (and c (ignore-errors (up:authentic-p c))
+                        (ignore-errors (w:update-event (or stranger (setf stranger (w:nostr-keypair (tk 424242424242424241)))) c
+                                                       :created-at (cl-nostr.event:event-created-at event))))))
+            (if e (call-next-method bus e) (call-next-method))))))))

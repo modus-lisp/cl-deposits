@@ -37,8 +37,11 @@ lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate expiry-wait inspect/expiry-wait-test.lisp
 lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
+lisp_gate key-forms inspect/key-forms-test.lisp
+lisp_gate accused-form inspect/accused-form-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
+lisp_gate outcome-queue inspect/outcome-queue-test.lisp
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp
 lisp_gate spent-ledger-held inspect/spent-ledger-held-test.lisp
 lisp_gate chain-unread inspect/chain-unread-test.lisp
@@ -47,6 +50,7 @@ lisp_gate short-read inspect/short-read-test.lisp
 lisp_gate relay-gaps inspect/relay-gaps-test.lisp
 lisp_gate nostr-bus inspect/relay-process.lisp inspect/nostr-bus-test.lisp
 lisp_gate lasting-events inspect/relay-process.lisp inspect/lasting-events-test.lisp
+lisp_gate gate-deadline inspect/gate-deadline-test.lisp
 lisp_gate missed inspect/missed-test.lisp
 lisp_gate manifest-kept inspect/manifest-kept-test.lisp
 lisp_gate last-words inspect/last-words-test.lisp
@@ -66,8 +70,10 @@ lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate repeat-proof inspect/repeat-proof-test.lisp
+lisp_gate strange-entries inspect/strange-entries-test.lisp
 lisp_gate forge inspect/forge-test.lisp
 lisp_gate batch inspect/batch-test.lisp
+lisp_gate dispute-on-fault inspect/dispute-on-fault-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp
 lisp_gate ln-settle inspect/ln-settle-test.lisp
@@ -82,5 +88,20 @@ lisp_gate restore-from-nothing inspect/restore-from-nothing-test.lisp
 lisp_gate operator-restore inspect/operator-restore-test.lisp
 lisp_gate signed-marks inspect/signed-marks-test.lisp
 CLD_TEST_ODD_Y=1 lisp_gate signed-marks-odd inspect/signed-marks-test.lisp
+# Every verifier call of these gates again with parity copies (inspect/twin-verifiers.lisp; condition 92, 2026-12-23):
+# handed sets and the updates a proof carries, by operator key, cosigner key, seeded halves and all.
+CLD_TEST_TWINS=1 lisp_gate twins-vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-nodes inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-second-dispute inspect/second-dispute-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-sweep-3 inspect/sweep-3-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-offer-vectors inspect/offer-evidence-vector-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-dereliction-open inspect/dereliction-open-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-wallet-proof inspect/wallet-proof-vector-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-reader-poison inspect/reader-poison-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-batch inspect/batch-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-custodian-cycle inspect/custodian-cycle-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-winner-residue inspect/winner-residue-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-accused-form inspect/accused-form-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-repeat-proof inspect/repeat-proof-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

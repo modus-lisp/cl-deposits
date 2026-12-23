@@ -87,4 +87,66 @@
             (let ((after (rp-counts w m)))
               (dotimes (i 3) (rp-send w m one) (rp-send w m three) (rp-send w m two))
               (check-equal "and all three in turn nothing more" (rp-counts w m) after))))))))
+
+(let ((lg:+current-ruleset+ "yield-evidence-v9"))
+  ;; DEP-02 "Keys are compared by x" (review 2026-12-23): a proof that names its accused in the other parity form,
+  ;; or carries the faulty updates as parity copies, is a proof of the same fault against the same party.  It has
+  ;; another hash, and for every other purpose it is the same proof: either form alone draws the one entry and the
+  ;; one arm, and the two together, in either order, draw no more.
+  (flet ((other-form (proof)
+           (let ((q (copy-tree proof)))
+             (setf (getf q :accused) (format nil "~a~a" (if (string= (subseq (getf proof :accused) 0 2) "02") "03" "02") (subseq (getf proof :accused) 2)))
+             q))
+         (copies-carried (proof)
+           (let ((q (copy-tree proof)))
+             (dolist (k '(:update-a-hex :update-b-hex) q)
+               (let ((c (up:decode-update (hx (getf (getf q :evidence) k)))))
+                 (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                 (assert (up:authentic-p (up:decode-update (up:encode-update c))))
+                 (setf (getf (getf q :evidence) k) (u:bytes->hex (up:encode-update c))))))))
+    (loop for (name order) in '(("the named form first" (:plain :other :copies :both)) ("the other form first" (:other :plain :both :copies))
+                                ("the copies first" (:both :copies :other :plain)))
+          for i from 0
+          do (with-gate ((format nil "one fault proven under both forms of the accused's key draws one DisputeEnter and one arm: ~a" name))
+               (multiple-value-bind (w a ms seqs) (rp-world (format nil "forms-~a" i))
+                 (let* ((m (first ms)) (proof (rp-proof w a (first seqs) 1))
+                        (forms (list :plain proof :other (other-form proof) :copies (copies-carried proof) :both (copies-carried (other-form proof)))))
+                   (check-equal "four proofs of one fault, four hashes"
+                                (length (remove-duplicates (loop for (nil p) on forms by #'cddr collect (fr:proof-hash p)) :test #'equalp)) 4)
+                   (check-equal "one fault" (length (remove-duplicates (loop for (nil p) on forms by #'cddr collect (fr:same-fault-key p)) :test #'equalp)) 1)
+                   (check "another fault has another key"
+                          (not (equalp (fr:same-fault-key proof) (fr:same-fault-key (rp-proof w a (second seqs) 1)))))
+                   (rp-send w m (getf forms (first order)))
+                   (check-equal (format nil "~(~a~) alone: entered and armed" (first order)) (rp-counts w m) '(1 1))
+                   ;; and its entry stands on that proof, in everyone's reading: the proof accuses the operator at
+                   ;; the fork point, by x (GROUNDS-CLASS compared the two as text)
+                   (check-equal (format nil "~(~a~) alone: the entry is grounded" (first order))
+                                (ignore-errors (nd::arm-grounds m (w-id w) (nd:find-fork m (w-id w) (nd:node-pubkey m)))) :grounded)
+                   (dolist (k (rest order)) (rp-send w m (getf forms k)))
+                   (dotimes (j 2) (dolist (k order) (rp-send w m (getf forms k))))
+                   (check-equal "all four, and again: nothing more" (rp-counts w m) '(1 1))
+                   ;; DEP-19 §6: the watch on co-members is what our dereliction proofs are made of, and such a proof
+                   ;; cites its original by hash, as our DisputeEnter does: whatever form is heard later, by anyone,
+                   ;; the watch keeps the proof our entry cites
+                   (check "the watch on co-members holds the proof our DisputeEnter cites"
+                          (let ((watch (gethash (w-id w) (nd::node-derelict-watch m))))
+                            (and watch (equalp (fr:proof-hash (getf watch :proof))
+                                               (op:field (op:decode-operation (up:update-message (getf watch :disclosure))) :fraud-proof-hash)))))
+                   (let ((m (w-restart w m (gen-priv w 1))))
+                     (dolist (k (reverse order)) (rp-send w m (getf forms k)))
+                     (check-equal "nor after a restart" (rp-counts w m) '(1 1)))
+                   ;; among the proofs that wait for a replica to catch up, the forms of one proof take one place
+                   ;; together: with room for one fault, the second form joins the first and puts nothing out
+                   (let ((nd::*parked-proofs-per-ledger* 1) (far (rp-proof w a (second seqs) 7)))
+                     (remhash (w-id w) (nd::node-parked-proofs m))
+                     (check-equal "a proof waits" (nd::park-proof m far '()) :parked)
+                     (check-equal "its other form waits beside it" (nd::park-proof m (other-form far) '()) :parked)
+                     (check-equal "and its copies" (list (nd::park-proof m (copies-carried far) '()) (nd::park-proof m (copies-carried (other-form far)) '()))
+                                  '(:parked :parked))
+                     (check-equal "one fault waits" (length (remove-duplicates (mapcar (lambda (p) (getf p :fault)) (gethash (w-id w) (nd::node-parked-proofs m))) :test #'equalp)) 1)
+                     (check-equal "a fifth writing of it finds the place full, and another fault no room"
+                                  (list (nd::park-proof m (let ((q (copy-tree far))) (setf (getf q :accused) (string-upcase (getf q :accused))) q) '())
+                                        (nd::park-proof m (rp-proof w a (first seqs) 9) '()))
+                                  '(:full :full))
+                     (remhash (w-id w) (nd::node-parked-proofs m)))))))))
 (sb-int:unencapsulate 'nd:confiscate 'alone)
