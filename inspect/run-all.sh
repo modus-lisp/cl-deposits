@@ -26,6 +26,7 @@ bash inspect/pinned-libs.sh || exit 2   # results against other libraries are no
 echo "== cl-deposits offline gate suite =="
 run_gate compile bash inspect/compile-gate.sh
 run_gate relay-refusals bash inspect/relay-refusals-test.sh
+lisp_gate relay-withdrawal inspect/relay-withdrawal-test.lisp
 lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
