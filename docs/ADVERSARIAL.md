@@ -1487,6 +1487,15 @@ member that entered, off the chain, must chain back through what was read to an 
 (`arms-unreached`, `arms_unreached`); one that does not is no verdict, logged as "the arm at N of K reaches no entry".
 Vector `fork_branches.json` carries all three, with `unreached` stated by hand.
 
+**The same miss on the chain (0f8ead80).** The fixed recorded comparison still lost one: 0f8ead80's spend 22fe19d1 at
+34554, excused at deposits-rust 1e9d903 and lost at 48ff50f like the 59, but not repaired by the parent rule. Its
+disputant entered at 5 (armed 16, yielded 17), entered again at 9 and acquired at 21. Read by operation and windows,
+the judge lacked the second branch's QuorumAddMembers at 16 and 17, so the acquire did not chain back to its entry;
+custody then took every update of its author's from 9 up for the chain's, the first branch's arm and yield at 16 and
+17 among them, and those numbers counted as had. FORK-GAPS looked at fork updates only. It now looks at the chain's
+too where another update stands at the number below (a number with nothing at it CHAIN-LACKS asks for already).
+Vector `acquire_branches.json`, from the recorded ledger, gaps by hand.
+
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)
 
 A confiscation is judged by rebuilding it from the ledger's whole chain up to the fork point. A real relay gives its

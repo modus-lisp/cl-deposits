@@ -199,18 +199,26 @@
                   needed last (custodians custody) bases entrants)))))
 
 (defun fork-gaps (updates)
-  "Where a fork read by operation lacks an update its signer made below one we have: ((later . first lacking) numbers
+  "Where a read lacks an update its signer made below one we have: ((later . first lacking) numbers
    signer) of each, lowest first.  A fork holds whatever its disputant did meanwhile (it seats a quorum of its
    own before it arms), and an arm chains back through all of it.  It is the parent that is lacking, not a number: a
    disputant that yielded and entered again has two branches, two updates at the same sequences (regtest 023f5078: a
    DisputeYield and a QuorumAddMember at 23, the arm at 28 on the second), so the numbers asked for start at the
    highest of its own below that we have, which may hold another update too."
   (let ((custody (custody-of updates)) (by (make-hash-table :test #'equalp)) (held (make-hash-table :test #'equalp))
-        (last 0) (out '()))
+        (numbers (make-hash-table)) (last 0) (out '()))
     (when custody
       (dolist (u updates)
         (setf (gethash (up:chain-hash u) held) t)
-        (if (custody-on-chain-p custody u) (setf last (max last (up:update-seq u))) (push u (gethash (up:update-operator-id u) by))))
+        (setf (gethash (up:update-seq u) numbers) t)
+        (when (custody-on-chain-p custody u) (setf last (max last (up:update-seq u)))))
+      ;; the chain's too, where another update stands at the number below: which of a signer's updates are the chain's
+      ;; is told by what is here, and an acquire whose chain back to its entry is broken takes every update of its
+      ;; author's from that entry up (regtest 0f8ead80: the arm at 16 and the yield at 17 of the first branch stood for
+      ;; the chain's QuorumAddMembers there).  A number the chain has nothing at, CHAIN-LACKS asks for.
+      (dolist (u updates)
+        (when (or (not (custody-on-chain-p custody u)) (and (plusp (up:update-seq u)) (gethash (1- (up:update-seq u)) numbers)))
+          (push u (gethash (up:update-operator-id u) by))))
       (loop for us being the hash-values of by
             for sorted = (sort (copy-list us) #'< :key #'up:update-seq)
             do (loop for (u . below) on (reverse sorted)

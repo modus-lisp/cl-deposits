@@ -311,4 +311,15 @@
                           (list (map 'list (lambda (p) (coerce p 'list)) (gethash "gaps" c))
                                 (coerce (gethash "unreached" c) 'list))))))
 
+(with-gate ("vector acquire_branches.json: a read lacks the chain's parent too (regtest 0f8ead80's acquire)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (asdf:system-relative-pathname "cl-deposits" "inspect/vectors/acquire_branches.json"))))
+         (updates (map 'vector (lambda (h) (up:decode-update (u:hex->bytes h))) (gethash "updates" v))))
+    (check-equal "acquire_branches: updates and cases" (list (length updates) (length (gethash "cases" v))) (list 52 3))
+    (loop for c across (coerce (gethash "cases" v) 'vector)
+          for have = (map 'list (lambda (i) (aref updates i)) (gethash "has" c))
+          do (check-equal (gethash "name" c)
+                          (sort (mapcar (lambda (g) (list (first (second g)) (car (last (second g))))) (nd::fork-gaps have))
+                                #'< :key (lambda (g) (+ (* 1000000 (first g)) (second g))))
+                          (map 'list (lambda (p) (coerce p 'list)) (gethash "gaps" c))))))
+
 (report)
