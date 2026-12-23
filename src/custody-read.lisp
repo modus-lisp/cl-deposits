@@ -171,7 +171,9 @@
                                             (= (up:update-seq (first newest)) (1+ (up:update-seq u)))))
                  (let ((why (handler-case (chain-may-follow ledger (up:update-operator-id at) u) (error (e) (princ-to-string e)))))
                    (cond ((null why) (push u newest))
-                         ((and (null newest) (%strangers-signed-p ledger u)) (unless unknown (setf unknown why)))))))
+                         ;; a copy of a seated key's update with its parity byte flipped is no stranger's: absent
+                         ((and (null newest) (%strangers-signed-p ledger u) (not (parity-copy-p ledger u)))
+                          (unless unknown (setf unknown why)))))))
              (let* ((tip (car (last newest))) (top (if tip (up:update-seq tip) last)))
                (if unknown
                    (make-custody-branch :acquires acquires :top top

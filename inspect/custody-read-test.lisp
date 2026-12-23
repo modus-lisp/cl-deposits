@@ -10,7 +10,7 @@
 (defun cr-members (l) (sort (mapcar (lambda (m) (u:bytes->hex (lg:member-pubkey m))) (lg:ledger-quorum-members l)) #'string<))
 
 (with-gate ("custody_read.json: what is read of some of a ledger's updates")
-  (check-equal "every case" (length *cr-cases*) 15)
+  (check-equal "every case" (length *cr-cases*) 17)
   (dolist (c *cr-cases*)
     (let ((want (w:jget c "expect")) (us (remove-if-not #'up:authentic-p (cr-updates c))) (name (w:jget c "name")))
       (dolist (order (list us (reverse us)))

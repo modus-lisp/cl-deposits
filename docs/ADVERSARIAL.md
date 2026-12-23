@@ -1365,3 +1365,10 @@ chain differently, and a date chosen by its author could hide an update from som
 
 Only read, not tried: other indexing and arithmetic in Rust outside the decoders. Its release profile has no
 `overflow-checks`, so arithmetic there wraps in silence.
+
+## Merging merge9 into the custody reading (2026-12-22)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| A copy of a ledger's newest update with a cosigner key's parity byte flipped, which anyone can make and publish, made the custody reading refuse the ledger: "its newest updates are not signed by the quorum read for it; a change of custody is missing" (cosigner not in quorum). Every wallet that reads custody, cl and deposits-rust, was blinded to the ledger by one event. Found by merge9's reader-poison gate on the merged tree | **fixed in both**: such a copy (`parity-copy-p`, `acceptance::parity_copy`) is absent there, not a stranger's update (DEP-04 §custody reading) | `custody_read.json`, two new cases: a copy of the tip with cosigner key 0, then 1, flipped, first; key 1 fails on the old code in both (cl reads it unread, Rust `{"unread": true}`), and reads as without the copy with the fix. reader-poison's "no copy, first or last, changes what a reader or a wallet holds" passes |
+| merge9's judge (`%enter-lvs`, custody.lisp) reads `last_valid_sequence` off a dispute-enter that does not decode, and the verdict fails with the TLV error ("a dispute-enter that does not decode … changes nothing": 12 cases of reader-poison on the merged tree). On merge9 alone the gate passes: its world's judge never reaches `rebuilds-p` there; ours does, the wallet's deposits being of a key per ledger | **open, for the judge's owner** | RUN: reader-poison on the merged tree 0fe6e79 + the fixes above: 147 checks, 12 failures, all of them this |
