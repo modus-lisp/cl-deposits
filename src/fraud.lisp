@@ -396,8 +396,12 @@
     (or found +default-dispute-response-blocks+)))
 
 (defun acted-on-p (u member33 ledger-id)
-  "U is MEMBER's own signed DisputeEnter (not an expiry) or DisputeArmed on LEDGER-ID."
-  (and (equalp (up:update-operator-id u) member33) (equalp (up:update-ledger-id u) ledger-id)
+  "U is MEMBER's own signed DisputeEnter (not an expiry) or DisputeArmed on LEDGER-ID.  MEMBER by x (DEP-02 \"Keys
+   are compared by x\"): a parity copy of its entry is its entry, and whoever holds only the copy must not find it idle
+   (review 2026-12-23: with the header key compared by 33 bytes, a member that disputed stood convicted of dereliction
+   before any judge whose relay held the copy in place of the update)."
+  (and (= (length (up:update-operator-id u)) 33) (= (length member33) 33)
+       (equalp (up:x-only (up:update-operator-id u)) (up:x-only member33)) (equalp (up:update-ledger-id u) ledger-id)
        (member (ignore-errors (op:update-type u)) '(:dispute-armed :dispute-enter))
        (up:verify-operator-signature u)
        (let ((o (ignore-errors (op:update-op u))))
@@ -456,7 +460,8 @@
              (values nil "the accused held no seat on the defrauded ledger's quorum"))
             ((not (member (up:update-operator-id disc) (op:field qb-op :quorum-members) :test #'equalp))
              (values nil "the disclosure is not by a member of that quorum"))
-            ((equalp (up:update-operator-id disc) mk) (values nil "the accused disclosed it: it acted"))
+            ;; by x: the disclosure is the accuser's to carry, and its header's parity byte is under no hash
+            ((equalp (up:x-only (up:update-operator-id disc)) (up:x-only mk)) (values nil "the accused disclosed it: it acted"))
             ((not (and (equalp (up:update-ledger-id vis) d-id) (>= (up:update-block-height vis) anchor) (confirmed-at-p vis)
                        (find-if (lambda (c) (and (equalp (up:cosig-pubkey c) mk) (up:verify-cosignature vis c))) (up:update-cosignatures vis))))
              (values nil "no cosignature by the accused on the defrauded ledger at or after the anchor"))
