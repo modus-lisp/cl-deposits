@@ -1349,10 +1349,13 @@ when the blob is absent.  cl stores the blob and checks nothing.
 
 Every zero consent but 18 is written by a key that is not the ledger's opener, after a DisputeEnter on that ledger
 (regtest 10,429, signet 585): the arm forks of the lottery, where each arming member stages the others with a zero
-consent (Rust node/dispute.rs `arm_dispute`, also `recovery_rebuild_quorum_add` and acquire_rotation's helper).  17 by
-the opener after a dispute and 1 before one (regtest only).  The 3 others (regtest f90972a6dd320cbf seq 52,
+consent (Rust node/dispute.rs `arm_dispute`, also `recovery_rebuild_quorum_add` and acquire_rotation's helper); it
+stages the members of its OWN ledgers' quorums.  Of the 18 others (regtest only), 17 are the same arm-fork seats on a
+ledger the arming key itself opened: Rust 02a417593a (delegate a8114066) entering disputes on its own ledgers
+a7ce99b7e7b8dc66 (2026-11-12), 8f95a95f5d4083e3 and d4cc2d4d2e951b6f (2026-11-14), before "the accused never
+disputes itself"; 1 is by a non-opener before any DisputeEnter (not traced).  The 3 others (regtest f90972a6dd320cbf seq 52,
 eaa5483184a686b2 seq 31, 559bb810771084b5 seq 22) verify under no operator key the ledger ever had, against neither
-the ledger id nor the member's own ledger id: not explained, read only.  So (a) as a fold rule makes every
+the ledger id nor the member's own ledger id (explained below).  So (a) as a fold rule makes every
 arm fork on record rule-breaking, 11,035 seats in all; it needs the arm fork's own seating either exempted (the fork
 is not a quorum anyone asked into) or given a real consent.
 
