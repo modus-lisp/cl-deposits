@@ -265,7 +265,7 @@
              (theirs (mapcar #'w:event->update (updates-of-by w b b))))
         (check "the third member entered and armed" (find :dispute-armed theirs :key #'op:update-type))
         ;; 1: O re-sends B's entry and arm under its own key, and B's own events are gone
-        (dolist (u theirs) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) u)))
+        (dolist (u theirs) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) u :resent t)))
         (check-equal "O's copies are on the relay" (length (updates-of-by w b o)) (length theirs))
         (let ((own (updates-of-by w b b))) (setf (bus:mock-bus-events (w-bus w)) (set-difference (bus:mock-bus-events (w-bus w)) own)))
         (junk-flood w 12000)
@@ -280,7 +280,8 @@
                                                                    :created-at (+ now 20 (floor i 600))))))
         (check "2/3: the read is whole" (nd:read-dispute m (w-id w)))
         (format t "~&    (flooders after O's copies: ~a)~%" (mapcar (lambda (p) (subseq p 0 8)) (getf (nd::dispute-read-state m (w-id w)) :flooders)))
-        ;; the limit ends the reading and takes no arm away (arms-attached): whatever O re-sends, its own arm stands
+        ;; re-sent copies are labelled apart (review 2026-12-22): they count against O's re-sends, never its own acts
+        (check-equal "2: O's copies make it no flooder of its own" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)
         (check "2: O's own arm stands, whatever it re-sent" (find (nd:node-pubkey o) (nd::proposed-cut m m (w-id w)) :key #'first :test #'equalp))
         (check "3: B's arm, of which O sent the copies, stands" (find (nd:node-pubkey b) (nd::proposed-cut m m (w-id w)) :key #'first :test #'equalp))))))
 
@@ -292,9 +293,44 @@
              (named (find (nd:node-pubkey b) manifest :key #'first :test #'equalp)))
         (check "O's cut names B's arm" named)
         (let ((before (length (updates-of-by w b o))))
-          (dotimes (i 20) (nd::publish-named-chains o id held manifest (list named)))
-          (let ((sent (- (length (updates-of-by w b o)) before)))
-            (check (format nil "twenty asks, B's chain sent once (~a)" sent) (and (plusp sent) (<= sent (length (nd::named-chain held named)))))))))))
+          (dotimes (i 20)
+            ;; a restart forgets what it published: the relays still hold it
+            (when (= 4 (mod i 5))
+              (setf (gethash id (nd::node-arms-exchange o)) (remove :published (gethash id (nd::node-arms-exchange o)) :key #'car)))
+            (nd::publish-named-chains o id held manifest (list named)))
+          (let* ((copies (nthcdr before (reverse (updates-of-by w b o)))) (sent (length copies)))
+            (check (format nil "twenty asks and four restarts, B's chain sent once (~a)" sent) (and (plusp sent) (<= sent (length (nd::named-chain held named)))))
+            (check "each labelled re-sent" (every (lambda (e) (let ((v (cl-nostr.event:first-tag-value e "t"))) (and v (char= (char v 0) #\r)))) copies))))))))
+
+;;; The reviewer's review_re_sent_arms_hide_the_senders_own_entry (deposits-rust, 2026-12-22): what a member
+;;; re-sent of another's under its key was tagged as its own acts, and a judge that reads a member's newest 64
+;;; found only those.  Labelled apart, a read by author is of its own acts; and more than 64 it signed or
+;;; published as its own is no answer, never "it sat the dispute out".
+(with-gate ("missed: what a member re-sends hides no act of its own from a judge, and its own read cut short is no answer")
+  (deaf-world "resent-acts"
+    (lambda (w m o)
+      (let* ((b (third-member w m o)) (id (w-id w)) (ok (cl-nostr.keys:public-hex (nd::node-keypair o)))
+             (entry (find :dispute-enter (mapcar #'w:event->update (updates-of-by w b b)) :key #'op:update-type))
+             (now (nd::unix-now)) (stranger (cl-nostr.keys:generate-keypair)))
+        (dotimes (i 300) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :resent t :created-at (+ now 100 i))))
+        (dotimes (i 500)
+          (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (format nil "junk ~a" i)
+                                                                 :tags (list (list "d" (subseq id 0 16)) (list "t" "54")) :created-at (+ now 500 i))))
+        (multiple-value-bind (acts whole) (nd::dispute-acts-on-relays m id (list ok))
+          (check "the judge reads O's acts to their end" whole)
+          (check "and finds O's own entry under O's key"
+                 (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts)))
+        ;; a hostile member's copies tagged as its own acts: seventy, past the 64 a judge used to read, are read
+        ;; to the end; more than *DISPUTE-ACTS-OF-ONE* are no answer
+        (dotimes (i 70) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1100 i))))
+        (let ((*page* 500))
+          (multiple-value-bind (acts whole) (nd::dispute-acts-on-relays m id (list ok))
+            (check "70 newer than its entry under its key: read to the end, its own entry among them"
+                   (and whole (find-if (lambda (u) (and (eq (op:update-type u) :dispute-enter) (equalp (up:update-operator-id u) (nd:node-pubkey o)))) acts))))
+          (let ((nd::*dispute-acts-of-one* 200))
+            (dotimes (i 200) (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair o) entry :created-at (+ now 1200 i))))
+            (check "more than a judge reads of one member: no answer"
+                   (not (nth-value 1 (nd::dispute-acts-on-relays m id (list ok)))))))))))
 
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
 ;;; flood hides a whole dispute from it.  What excuses the honest signers then is what they answered to the
@@ -431,3 +467,13 @@
                            (and lottery
                                 (loop repeat 160 thereis (gethash (okey (btx:tx-txid lottery) 0) (w-spent w))
                                       do (dolist (n (list m o)) (ignore-errors (nd::drive-rearm n id))) (mine w 2)))))))))))))
+
+(with-gate ("missed: a re-sent update is labelled apart (resent_update_tags.json)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "resent_update_tags.json")))) (kp (cl-nostr.keys:generate-keypair)))
+    (dolist (c (coerce (gethash "cases" v) 'list))
+      (let ((u (up:decode-update (u:hex->bytes (gethash "update" c)))))
+        (flet ((tags (resent) (mapcar (lambda (tg) (coerce tg 'list)) (cl-nostr.event:event-tags (w:update-event kp u :resent resent))))
+               (want (k) (mapcar (lambda (tg) (coerce tg 'list)) (coerce (gethash k c) 'list))))
+          (check-equal "as its signer publishes it" (tags nil) (want "own"))
+          (check-equal "re-sent under another's key" (tags t) (want "resent")))))
+    (check-equal "what a judge reads of everyone" (w:labels-with-resent '(54 57)) (coerce (gethash "everyone" (gethash "reads" v)) 'list))))

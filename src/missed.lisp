@@ -18,7 +18,10 @@
 (defparameter +dispute-op-types+ (mapcar (lambda (op) (princ-to-string (op:discriminant op)))
                                          '(:quorum-begin :dispute-enter :dispute-acquire :dispute-yield :dispute-armed))
   "The updates read for a dispute; what its forks hold between them, CATCH-UP-FORK fetches by number.")
-(defparameter +dispute-ops+ (cons "t" +dispute-op-types+))
+(defparameter +dispute-own-ops+ (cons "t" +dispute-op-types+) "What each signed of them, under its own key.")
+(defparameter +dispute-resent-ops+ (cons "t" (mapcar #'w:resent-label +dispute-op-types+))
+  "What was re-sent of others' (DEP-03 \"When builder and voter hold different arms\"), labelled apart.")
+(defparameter +dispute-ops+ (cons "t" (w:labels-with-resent +dispute-op-types+)) "Both.")
 (defparameter *missed-pages* 400 "Most pages of one read: past it the read is not finished.")
 (defparameter *missed-pages-of-others* 20
   "Most pages read of everyone at once for one dispute.  Its parties are read by name, so past it what is
@@ -136,19 +139,27 @@
       (return-from read-dispute t))
     (let* ((d (cons "d" (list (tag-of id-hex)))) (ids (list id-hex)) (whole t) (flooders '())
            (everyone (list :pages *missed-pages-of-others*)))
-      (flet ((read-all (reader)
-               ;; READER of everyone; when that takes more pages than we read, of each party by name
+      (flet ((read-all (reader &optional resent)
+               ;; READER of everyone; when that takes more pages than we read, of each party by name.  RESENT: a
+               ;; reader of what each re-sent of others', read apart from its own and to the same limit, past which
+               ;; the reading ends and takes no arm away (an arm counts only with its whole chain, under any key)
                (case (funcall reader everyone)
                  ((t) t)
                  ;; a party's own crowd hides only its own; of one past its limit we hold what we did read
                  ((:more :crowded)
                   (every (lambda (p)
-                           (let ((end (funcall reader (list :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*))))
+                           (let* ((limit (list :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*))
+                                  (end (funcall reader limit)))
                              (when (eq end :more) (pushnew p flooders :test #'string=))
-                             end))
+                             (let ((again (if resent (funcall resent limit) t)))
+                               (when (eq again :more) (log! node "dispute ~a: more re-sent by ~a than we read" (subseq id-hex 0 8) (subseq p 0 8)))
+                               ;; a cut read of either is no whole read; past the limit of its re-sends is
+                               (and again end))))
                          (ledger-parties node id-hex))))))
         (let ((*cut-read* nil))
-          (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-ops+ keys))) (setf whole nil))
+          (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids (if (getf keys :authors) +dispute-own-ops+ +dispute-ops+) keys))
+                            (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-resent-ops+ keys)))
+            (setf whole nil))
           ;; a fork we already hold may go on past what its types name
           (dolist (f (forks-of node id-hex))
             (let ((past (cons "n" (loop with tip = (lg:ledger-sequence (record-ledger f)) for i from 1 to 200 collect (princ-to-string (+ tip i))))))

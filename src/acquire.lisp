@@ -232,7 +232,7 @@
            (bus:bus-fetch (node-bus node)
                           (flt:make-filter :kinds (list w:+kind-update+)
                                            :tags (list (cons "d" (list (subseq id-hex 0 16)))
-                                                       (cons "t" (list (princ-to-string (op:discriminant type))))))))))
+                                                       (cons "t" (w:labels-with-resent (list (op:discriminant type))))))))))
 
 (defun fork-from-relays (node base operator &optional before)
   "OPERATOR's fork of BASE's ledger rebuilt from the relays, when we hold none: the fork its newest

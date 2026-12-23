@@ -16,7 +16,7 @@
            #:+kind-fraud-proof+ #:+kind-lottery-reveal+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event #:reveal-event #:reveal-message
            #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event #:manifest-json #:manifest-arms-of
            #:event-member #:event-d-tag
-           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag
+           #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag #:+resent+ #:resent-label #:labels-with-resent
            #:request-event #:response-event #:advertisement-event
            #:event-action #:event-ledger-id #:event-request-id #:parse-json #:json
            #:jget #:json-object #:affected-deposit-ids #:hex-of #:even-y-privkey))
@@ -97,11 +97,26 @@ string is the key file's content)."
       (remove-duplicates (mapcan #'affected-deposit-ids (op:field o :ops)) :test #'equalp :from-end t)
       (remove nil (list (op:field o :deposit-id) (op:field o :source-deposit-id) (op:field o :destination-deposit-id)))))
 
-(defun update-event (keypair update &key created-at)
+(defparameter +resent+ "r"
+  "DEP-03 \"When builder and voter hold different arms\": the t tag of an update published under a key that is
+   not its signer's (another member's arm, re-sent so that a judge finds it) is its operation's number after
+   this, r57 for a re-sent DisputeArmed.  A read by author is then of that author's own acts, and the re-sent
+   are read on their own.  An older build asks for the numbers alone, and sees no re-sent update there.")
+
+(defun resent-label (discriminant) (format nil "~a~d" +resent+ discriminant))
+
+(defun labels-with-resent (discriminants)
+  "The t values of DISCRIMINANTS (integers or their strings), published by their signers and re-sent."
+  (let ((own (mapcar (lambda (d) (if (stringp d) d (princ-to-string d))) discriminants)))
+    (append own (mapcar (lambda (d) (concatenate 'string +resent+ d)) own))))
+
+(defun update-event (keypair update &key created-at resent)
+  "The Kind 9100 event of UPDATE signed by KEYPAIR; RESENT: it is another's update, re-sent under ours."
   (let* ((o (op:decode-operation (up:update-message update)))
+         (d (op:discriminant (op:operation-type o)))
          (tags (append (list (list "d" (ledger-tag (up:update-ledger-id update)))
                              (list "n" (princ-to-string (up:update-seq update)))
-                             (list "t" (princ-to-string (op:discriminant (op:operation-type o)))))
+                             (list "t" (if resent (resent-label d) (princ-to-string d))))
                        (mapcar (lambda (id) (list "i" (bytes->hex id))) (affected-deposit-ids o))
                        ;; (a Batch: one tag per credit it carries)
                        (loop for leaf in (op:leaves o)

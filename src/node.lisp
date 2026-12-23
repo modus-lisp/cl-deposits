@@ -11476,11 +11476,33 @@
     (dolist (m manifest)
       (when (and (not (equalp (first m) (node-pubkey node)))
                  (or (flooder-p node id-hex (first m)) (member (first m) attached :test #'equalp) (find m sent :test #'equalp)))
-        (dolist (u (named-chain updates m))
-          (let ((h (up:chain-hash u)))
-            (unless (find h (gethash id-hex (node-arms-exchange node)) :test (lambda (h x) (and (eq (car x) :published) (equalp h (cdr x)))))
+        (let* ((due (remove-if (lambda (u) (find (up:chain-hash u) (gethash id-hex (node-arms-exchange node))
+                                                 :test (lambda (h x) (and (eq (car x) :published) (equalp h (cdr x))))))
+                               (named-chain updates m)))
+               (held (and due (held-of-ours node id-hex due))))
+          (dolist (u due)
+            (let ((h (up:chain-hash u)))
               (push (cons :published h) (gethash id-hex (node-arms-exchange node)))
-              (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))))))))))
+              (unless (gethash h held)
+                (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u :resent t)))))))))))
+
+(defun held-of-ours (node id-hex updates)
+  "The chain hashes (a table) of UPDATES that every relay holds under our key: once is what the relays hold of
+   ours, so neither a restart nor a voter that asks again and again makes more re-sent copies (review
+   2026-12-22).  A relay that does not answer holds nothing."
+  (let ((on-all nil) (bus (node-bus node))
+        (seqs (remove-duplicates (mapcar (lambda (u) (princ-to-string (up:update-seq u))) updates) :test #'string=)))
+    (dolist (relay (if bus (bus:bus-each bus) '()))
+      (let ((here (make-hash-table :test #'equalp)))
+        (loop for part on seqs by (lambda (l) (nthcdr 64 l))
+              do (dolist (e (ignore-errors (bus:bus-fetch relay (flt:make-filter :kinds (list w:+kind-update+) :authors (list (node-author node)) :limit 500
+                                                                                  :tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "n" (subseq part 0 (min 64 (length part)))))))))
+                   (let ((u (and (ev:valid-event-p e) (ignore-errors (w:event->update e)))))
+                     (when u (setf (gethash (up:chain-hash u) here) t)))))
+        (if on-all
+            (maphash (lambda (k v) (declare (ignore v)) (unless (gethash k here) (remhash k on-all))) on-all)
+            (setf on-all here))))
+    (or on-all (make-hash-table :test #'equalp))))
 
 (defun heed-refusal (node id-hex response manifest sent voters)
   "What a refusal of our proposal over MANIFEST, to which we had attached SENT, has us do: (values again lacks),
@@ -13449,6 +13471,11 @@
   "How many challenge answers we read, and keep, of each key seated on or operating a ledger: a
    member publishes one per rung of each confiscation and re-arm spend it signs.")
 (defparameter *answers-of-others* 32 "How many of everyone else's together.")
+(defparameter *dispute-acts-of-one* 2000
+  "How many of one member's own DisputeEnters and DisputeArmeds a judge reads, newest first, before it says it
+   cannot tell whether the member acted (deposits-rust's DISPUTE_ACTS_OF_ONE): an honest one publishes an entry
+   and an arm a round in each dispute of the ledger; whoever publishes more under its own key holds off a
+   verdict on itself, at that cost.")
 
 (defun node-author (node)
   "The key our Nostr events are signed by, our operator key, as an event names it (x-only hex)."
@@ -13509,13 +13536,22 @@
 (defun dispute-acts-on-relays (node id-hex members)
   "The DisputeEnters and DisputeArmeds the relays hold of ID-HEX; second value T when they finished giving
    those published under the keys of MEMBERS (x-only hex), whose absence is held against them: an honest
-   member's are under its own.  Everyone else's are read as far as they come, or any friend of the
-   accused's could hold the verdict off."
-  (let* ((out '()) (whole t) (tags (list (cons "d" (list (subseq id-hex 0 16))) (cons "t" (list "54" "57"))))
-         (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
-                             (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)) (push u out))))))
-    (dolist (m members) (unless (read-by-name node id-hex m w:+kind-update+ tags take) (setf whole nil)))
-    (read-some node id-hex 400 w:+kind-update+ tags take)
+   member's are under its own, labelled as its own acts, and what it re-sent of others' is labelled apart
+   (W:+RESENT+).  Of each member only those it signed, and all of them: more than *DISPUTE-ACTS-OF-ONE* is no
+   answer, never \"it sat the dispute out\" (review 2026-12-22).  Everyone else's, re-sent ones too, are read as
+   far as they come, or any friend of the accused's could hold the verdict off."
+  (let* ((out '()) (whole t) (d (cons "d" (list (subseq id-hex 0 16))))
+         (take (lambda (&optional signer)
+                 (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                               (when (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (authentic-memo-p u)
+                                          (or (null signer) (string-equal signer (bytes->hex (up:x-only (up:update-operator-id u))))))
+                                 (push u out)))))))
+    (dolist (m members)
+      (let ((each (funcall take m)))
+        (unless (eq t (read-pages (relay-bus node id-hex) (lambda (es) (mapc each es)) (list w:+kind-update+) (list d (cons "t" (list "54" "57")))
+                                  :authors (list m) :most *dispute-acts-of-one* :most-bytes (* 16 1024 1024)))
+          (setf whole nil))))
+    (read-some node id-hex 400 w:+kind-update+ (list d (cons "t" (w:labels-with-resent '(54 57)))) (funcall take))
     (values out whole)))
 
 (defun refresh-spend-answers (node id-hex &key (parties (ledger-parties node id-hex)) spend)
