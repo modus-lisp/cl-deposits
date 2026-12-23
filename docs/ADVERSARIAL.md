@@ -1815,6 +1815,20 @@ READ, "have we already…" in Rust (anything taking a stranger's event naming us
 
 G3 (a configured relay that is down drops out of a "whole" read), READ, not built: cl `bus-fetch` reads the relays connected when it starts (cut only when none is, or one drops during); `bus-held` asks one connected relay. Rust `read_whole`/`fetch_answered`/`fetch_dispute_whole` likewise skip a relay not connected and say "not finished" only when none is. The two agree: ruling 42's "whole" was built as "of the relays connected". Sent to the coordinator with the availability count before building.
 
+## The reviewer's recheck of receive-bound 5f9e6a6: a co-disputant crowds out an ad; a learned relay cap that lies (2026-12-23)
+
+Held (reviewer, RUN): B2; B1's forged or stale adverts, two reveals, the cap as an attack on others; fetch_whole and fetch_best_effort through read_whole.
+
+| Break (RUN on 5f9e6a6) | Fix (Rust 7f941d3) | Test |
+|---|---|---|
+| every disputant's 39100s in ONE read bounded at 64 x authors: M's 1,000 newer ads pushed A's older one, naming A's delegate, past the bound; Ok with finished=false was not a failure; A's delegate-signed reveal below a stranger's crowded second: "legacy=0: Ok((false, true))", an honest older-node armer judged a non-revealer | each disputant's ads by themselves (64 each); an Err makes that disputant Cut, its own heap is its own loss | `a_co_disputant_cannot_crowd_out_the_ad_naming_a_delegate` |
+| `read_whole` learned the largest page a URL ever gave, process-wide, never lowered: a relay that gave 700 once and now caps at 50 or 59: "events=50 finished=true has-target=false"; the same for caps that differ per filter | nothing learned: a short page is followed by its oldest second alone, and when that is as many as this relay gave this filter in this read, by the filter's newest one more; else the second may hold more than seen (not finished). Ends on an empty page. At most 16 + 3*ceil(max_events/32) requests per relay per read; a relay never giving more than one is "cannot tell" after 16, logged | `a_relay_cap_that_changes_or_differs_per_filter_is_not_trusted`, `a_relay_giving_one_at_a_time_is_cannot_tell_quickly`, `read_whole_does_not_assume_a_relay_cap` (1, 20, 99, 100, 500) |
+| `sign_as_operator` fell back to the transport key without a signer | an error when the operator is another key (finding 110) | |
+
+READ, other reads of several named authors in one bounded request (this batch): none left. `updates_held_by` asks our two keys together (both ours); the reveals by name, the challenge answers by member, the judge's dispute acts and have_revealed_lottery ask each author by itself.
+
+What stays undecidable without an assumption (recorded, to the coordinator): a filter that matches only n events, all in one second, from a relay that gives it no more than n in this read, cannot be told from one that caps it at n: NIP-01 has no cursor in a second, and caps may differ per filter. The commonest case is a single event; its read says "not finished". Callers that take a read by name past its bound as the author's own loss (challenge answers, reveals) are unaffected; those that need finished (an answer of nobody's name, `updates_at_seq`, recovery's checks) say "cannot tell" for it.
+
 ## A publisher withdraws what is on a ledger's record (2026-12-23)
 
 | What goes wrong | Now | How it is held |
