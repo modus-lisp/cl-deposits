@@ -315,62 +315,84 @@
   "Whether the 33-byte keys A and B are one party's: the same x-coordinate, whatever their parity bytes."
   (and a b (= (length a) 33) (= (length b) 33) (equalp (up:x-only a) (up:x-only b))))
 
-(defun %op-keys (o)
-  "Every 33-byte key the decoded operation O names in its fields, at any depth."
-  (let ((out '()))
-    (labels ((walk (x) (cond ((and (typep x '(vector (unsigned-byte 8))) (= (length x) 33) (member (aref x 0) '(2 3))) (push x out))
-                             ((consp x) (walk (car x)) (walk (cdr x))))))
-      (walk o))
-    out))
+(defun %seating-keys (o)
+  "The keys a decoded operation O seats or names as a party, in field order: a LedgerOpen's or QuorumJoin's
+   operator_id, a QuorumAddMember's or QuorumRemoveMember's quorum_member, a QuorumBegin's quorum_members and
+   migration_receiver, a DisputeAcquire's new_custodian (the same fields as deposits-rust's seating_keys)."
+  (case (and o (op:operation-type o))
+    ((:ledger-open :quorum-join) (list (op:field o :operator-id)))
+    ((:quorum-add-member :quorum-remove-member) (list (op:field o :quorum-member)))
+    (:quorum-begin (remove nil (append (op:field o :quorum-members) (list (op:field o :migration-receiver)))))
+    (:dispute-acquire (list (op:field o :new-custodian)))))
 
-(defun named-key-forms (updates)
-  "The forms of the keys the ledger's own records give: the operator of the LedgerOpen the ledger's id derives from
-   (FR:UPDATE-OPENS-LEDGER-P), and every
-   key named in an operation signed by a party already known, as far as that goes.  A stranger's names count only
-   as its own: it signs for no known key."
-  (let ((named (make-hash-table :test #'equalp)) (by-x (make-hash-table :test #'equalp)) (more t))
-    (dolist (u updates)
-      (when (zerop (up:update-seq u))
-        (let ((o (ignore-errors (op:update-op u))))
-          ;; only the LedgerOpen the ledger's id derives from: a stranger's own, under the id, names itself but
-          ;; derives nothing (review 2026-12-23: its QuorumAddMembers then named every key's flipped form)
-          (when (and o (eq (op:operation-type o) :ledger-open) (fr:update-opens-ledger-p u (up:update-ledger-id u)))
-            (setf (gethash (up:update-operator-id u) named) t (gethash (up:x-only (up:update-operator-id u)) by-x) t)))))
-    (loop while more
-          do (setf more nil)
-             (dolist (u updates)
-               (when (gethash (up:x-only (up:update-operator-id u)) by-x)
-                 (dolist (k (%op-keys (ignore-errors (op:update-op u))))
-                   (unless (gethash k named)
-                     (setf (gethash k named) t more t)
-                     (setf (gethash (up:x-only k) by-x) t))))))
-    named))
+(defun key-forms (updates)
+  "x-only key -> the 33-byte form the ledger's own records give that party (DEP-02 \"Keys are compared by x\").  The
+   parties known are the operator of the LedgerOpen the ledger's id derives from (FR:UPDATE-OPENS-LEDGER-P) and,
+   as far as that goes, every key an operation signed by a known party seats.  Each x takes the form it is first
+   given in chain order (sequence, then encoding; the id's LedgerOpen first), never by arrival.  A stranger names
+   nothing: it signs for no known key."
+  (let ((known (make-hash-table :test #'equalp)) (forms (make-hash-table :test #'equalp))
+        (open (ledger-open-in updates)))
+    (when open
+      (setf (gethash (up:x-only (up:update-operator-id open)) known) t)
+      ;; the seating updates only, by signer, walked from the known outwards
+      (let ((by-signer (make-hash-table :test #'equalp)) (todo (list (up:x-only (up:update-operator-id open)))))
+        (dolist (u updates)
+          (let ((ks (and (member (%op-type u) '(:ledger-open :quorum-join :quorum-add-member :quorum-remove-member :quorum-begin :dispute-acquire))
+                         (%seating-keys (ignore-errors (op:update-op u))))))
+            (when ks (push ks (gethash (up:x-only (up:update-operator-id u)) by-signer)))))
+        (loop while todo
+              do (dolist (ks (gethash (pop todo) by-signer))
+                   (dolist (k ks)
+                     (unless (gethash (up:x-only k) known)
+                       (setf (gethash (up:x-only k) known) t)
+                       (push (up:x-only k) todo))))))
+      (setf (gethash (up:x-only (up:update-operator-id open)) forms) (up:update-operator-id open))
+      ;; only updates that seat someone matter, and each is encoded once (chain order: sequence, then encoding)
+      (dolist (e (sort (loop for u in updates
+                             for ks = (and (member (%op-type u) '(:ledger-open :quorum-join :quorum-add-member :quorum-remove-member :quorum-begin :dispute-acquire))
+                                           (gethash (up:x-only (up:update-operator-id u)) known)
+                                           (%seating-keys (ignore-errors (op:update-op u))))
+                             when ks collect (list (up:update-seq u) (up:encode-update u) ks))
+                       (lambda (a b) (or (< (first a) (first b)) (and (= (first a) (first b)) (bytes< (second a) (second b)))))))
+        (dolist (k (third e))
+          (unless (gethash (up:x-only k) forms) (setf (gethash (up:x-only k) forms) k)))))
+    forms))
+
+(defun %even-form (k) (let ((c (copy-seq k))) (setf (aref c 0) 2) c))
+
+(defun restored-update (u forms)
+  "U with each header key in its party's one form: the form FORMS gives its x, else the even one.  The operator key
+   is under no hash; a cosigner key only through the cosignatures' order, so those are restored only where the
+   order stays as it is.  U itself when nothing changes."
+  (flet ((form (k) (or (gethash (up:x-only k) forms) (%even-form k))))
+    (let* ((op (form (up:update-operator-id u)))
+           (cs (up:update-cosignatures u))
+           (new (mapcar (lambda (c) (form (up:cosig-pubkey c))) cs))
+           (same-order (let ((old-order (sort (loop for c in cs for i from 0 collect (cons (up:cosig-pubkey c) i)) #'bytes< :key #'car))
+                             (new-order (sort (loop for k in new for i from 0 collect (cons k i)) #'bytes< :key #'car)))
+                         (equal (mapcar #'cdr old-order) (mapcar #'cdr new-order))))
+           (cs-change (and same-order (notevery #'equalp new (mapcar #'up:cosig-pubkey cs)))))
+      (if (and (equalp op (up:update-operator-id u)) (not cs-change))
+          u
+          (let ((r (up::copy-signed-update u)))
+            (setf (up:update-operator-id r) op)
+            (when cs-change
+              (setf (up:update-cosignatures r)
+                    (loop for c in cs for k in new collect (let ((d (up::copy-cosignature c))) (setf (up:cosig-pubkey d) k) d))))
+            r)))))
 
 (defun one-per-update (updates)
-  "UPDATES with each set of parity copies of one update kept once (the same x-only operator and chain hash: what
-   differs is only a parity byte, which no hash covers), in the order given.  Of a set the one kept names its keys
-   as the ledger's records do (NAMED-KEY-FORMS); between copies the records name alike, the least encoding; where
-   the records name none of them (no LedgerOpen in the set), all are kept.  The choice never turns on the order.  Every judge's set goes through it
-   (JUDGED-UPDATES), and the relay read (LEDGER-UPDATES-FROM-RELAYS)."
-  (let ((groups (make-hash-table :test #'equalp)) (n 0))
-    (dolist (u updates) (push u (gethash (cons (up:x-only (up:update-operator-id u)) (up:chain-hash u)) groups)) (incf n))
-    (if (= n (hash-table-count groups))
-        updates
-        (let ((named (named-key-forms updates)) (keep (make-hash-table :test #'eq)))
-          (flet ((score (u) (+ (if (gethash (up:update-operator-id u) named) 2 0)
-                               (count-if (lambda (c) (gethash (up:cosig-pubkey c) named)) (up:update-cosignatures u)))))
-            (loop for g being the hash-values of groups
-                  for all = (reverse g)
-                  ;; nothing the records name tells them apart: all are kept, as before, for whoever knows the
-                  ;; seated keys to judge, and the choice turns on no order
-                  if (every (lambda (u) (zerop (score u))) all)
-                    do (dolist (u all) (setf (gethash u keep) t))
-                  else do (setf (gethash (reduce (lambda (a b) (let ((sa (score a)) (sb (score b)))
-                                                            (if (or (> sb sa) (and (= sb sa) (bytes< (up:encode-update b) (up:encode-update a)))) b a)))
-                                            all)
-                           keep)
-                     t)))
-          (remove-if-not (lambda (u) (gethash u keep)) updates)))))
+  "UPDATES with every header key restored to its party's one form (KEY-FORMS, RESTORED-UPDATE) and each update then
+   once, in the order given: a parity copy is the update it copies, byte for byte, so no reader can pick the copy and
+   which copy came is of no account (review 2026-12-23).  Every judge's set goes through it (JUDGED-UPDATES), and the
+   relay read (LEDGER-UPDATES-FROM-RELAYS)."
+  (let* ((forms (key-forms updates)) (seen (make-hash-table :test #'equalp)) (out '()))
+    (dolist (u updates (nreverse out))
+      (let* ((r (restored-update u forms)) (e (up:encode-update r)))
+        (unless (gethash e seen)
+          (setf (gethash e seen) t)
+          (push r out))))))
 
 (defun authentic-memo-p (u)
   "UP:AUTHENTIC-P, remembered: a whole history read off a relay is judged more than once."

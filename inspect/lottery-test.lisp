@@ -441,6 +441,18 @@
              (rotatef (aref v i) (aref v (mod x (1+ i)))))
     (coerce v 'list)))
 
+(defun twinned-by (list seed)
+  "LIST with about half its updates (by SEED and the update's chain hash, as drivers/recorded-copies.lisp's twin
+   mode) replaced by the copy with the operator key's parity byte flipped, where that copy verifies."
+  (mapcar (lambda (u)
+            (if (oddp (aref (u:sha256 (concatenate '(vector (unsigned-byte 8)) (up:chain-hash u) (vector (ldb (byte 8 0) seed)))) 0))
+                (let ((c (up:decode-update (up:encode-update u))))
+                  (setf (up:update-operator-id c) (let ((k (copy-seq (up:update-operator-id c)))) (setf (aref k 0) (logxor 1 (aref k 0))) k))
+                  (let ((c (up:decode-update (up:encode-update c))))
+                    (if (and (ignore-errors (up:authentic-p c)) (equalp (up:chain-hash c) (up:chain-hash u))) c u)))
+                u))
+          list))
+
 (defun authorised-confiscation-vector (file)
   (let ((kv (make-hash-table :test #'equal)) (updates '()) (pledges (make-hash-table :test #'equalp)) (cases '()) (siblings '()) (entries '()) (arms (make-hash-table :test #'equal)))
     (with-open-file (in (vector-path file))
@@ -536,9 +548,13 @@
                          ;; as a judge reads them (REBUILT-CONFISCATION-P): from the vault TX spends
                          ;; before the updates, after them, and three orders more (review 2026-12-22: a judge
                          ;; gives the same verdict in any order)
-                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault ups tx h) h) t))
+                         ;; through ONE-PER-UPDATE, as JUDGED-UPDATES hands them to every judge
+                         (let ((each (mapcar (lambda (ups) (and (nd::rebuilds-p proto id tx (nd::updates-of-spent-vault (nd::one-per-update ups) tx h) h) t))
                                              (list* (append (reverse updates) (cdr sib) (cdr sib)) (append (cdr sib) (reverse updates))
-                                                    (loop for seed from 2 to 4 collect (shuffled-by (append (reverse updates) (cdr sib)) seed))))))
+                                                    (append (loop for seed from 2 to 4 collect (shuffled-by (append (reverse updates) (cdr sib)) seed))
+                                                            ;; and with about half the updates in their parity copy's place: which
+                                                            ;; copy a relay holds changes no verdict (review 2026-12-23)
+                                                            (loop for seed from 1 to 3 collect (twinned-by (append (reverse updates) (cdr sib)) seed)))))))
                            (if (every (lambda (v) (eq v (first each))) each) (first each) :by-the-order))
                          (string= verdict "1")))))))
     (length siblings)))
