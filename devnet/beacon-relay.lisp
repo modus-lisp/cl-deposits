@@ -188,7 +188,7 @@
           (let ((e (ignore-errors (beacon:parse-event-json line))))
             (cond ((null e) (incf bad))
                   ((<= 20000 (beacon:event-kind e) 29999))
-                  ((and *withdrawal-rule* (withdrawal-policy e)) (incf bad))   ; no deletion, nothing permanent that expires
+                  ((and *withdrawal-rule* (safe-withdrawal-policy e)) (incf bad))   ; no deletion but of adverts, nothing permanent that expires
                   (t (push e batch) (incf n) (when (>= (length batch) 4096) (flush)))))))
       (flush))
     (format t "imported ~:d events (~:d unparseable) into ~a; store holds ~:d~%"
@@ -204,9 +204,13 @@
 ;;; replica (a judge) would read a hole.  Beacon (another project, ~/modus-lisp/beacon, not this repo's) keeps a
 ;;; deleted id against its author whether it holds it or not, and applies a deletion in its writer, after this
 ;;; policy has passed both events: so no check of what is held can be right (a deletion sent first, or at the same
-;;; time).  This relay takes no deletion at all: neither cl-deposits nor deposits-rust publishes one, so the store
-;;; never sees a kind 5.  And no event of a permanent kind that expires.  The check runs before the fault rules,
-;;; and an error inside it refuses the event.  (Beacon evicts nothing else: ephemeral kinds only.)
+;;; time).  So a deletion is taken only when nothing it names can be anything but an advertisement of its author's
+;;; (WITHDRAWN-ADVERTS-ONLY-P): deposits-rust retracts a ledger's advert so (delete_ledger_advertisement, the
+;;; advertise_retract admin request: a kind 5 with the advert's ids as "e", its coordinate as "a", and "k" 39100);
+;;; cl-deposits publishes no kind 5.  An "e" naming an id the store does not hold refuses the whole deletion, so one
+;;; sent before its event, or beside it, is refused: an id is one event's, and that event is held, an advert, or it
+;;; is not taken.  And no event of a permanent kind that expires.  The check runs before the fault rules, and an
+;;; error inside it refuses the event.  (Beacon evicts nothing else: ephemeral kinds only.)
 
 (defparameter *permanent-kinds*
   '(9100     ; a ledger update: every operation, a DisputeEnter and an arm among them (DEP-02, DEP-03)
@@ -221,14 +225,48 @@
    9115 (a responder delegation: it must expire, and is never published), not 20101/20102 (ephemeral), not
    39100/39102 (adverts, the author's to replace).")
 
+(defparameter *advert-kinds* '(39100 39102 39103 39104)
+  "An operator's, a courier's, a swapper's and a bridge's standing offer (DEP-04, DEP-13, DEP-10): its author's to
+   take back, as it is its author's to replace, and nothing on a ledger's record.  Not 39101 (the price feed: the
+   newest is read, nobody retracts one), 39106 (an endorsement) or 10301 (a subkey list, whose revocations a
+   deletion would lift): no program deletes those.")
+(defvar *relay* nil "The running relay, for what its store holds.")
+
+(defun held-event (id-hex)
+  "The event the store holds under ID-HEX, or NIL."
+  (let* ((store (beacon::relay-store *relay*))
+         (serial (first (beacon::store-query store (list (beacon::parse-filter `(("ids" . ,(vector id-hex)))))))))
+    (and serial (multiple-value-bind (buf start end) (beacon::read-event-json store serial)
+                  (beacon:parse-event-json (subseq buf start end))))))
+
+(defun withdrawn-adverts-only-p (e)
+  "Deletion E names something, and nothing but advertisements of its own author: every \"k\" an advert kind, every
+   \"a\" an advert kind's coordinate under the author's key, every \"e\" an event the store holds, of an advert
+   kind, by the author."
+  (let ((author (string-downcase (beacon:hex-encode (beacon:event-pubkey e))))
+        (es (tag-values e "e")) (as (tag-values e "a")) (ks (tag-values e "k")))
+    (flet ((advert-kind-p (text) (let ((k (and (plusp (length text)) (every #'digit-char-p text) (parse-integer text))))
+                                   (and k (member k *advert-kinds*) t))))
+      (and (or es as)
+           (every #'advert-kind-p ks)
+           (every (lambda (a) (let* ((c1 (position #\: a)) (c2 (and c1 (position #\: a :start (1+ c1)))))
+                                (and c2 (advert-kind-p (subseq a 0 c1)) (string= (string-downcase (subseq a (1+ c1) c2)) author))))
+                  as)
+           (every (lambda (id) (let ((held (and (= (length id) 64) (every (lambda (c) (digit-char-p c 16)) id)
+                                                (held-event (string-downcase id)))))
+                                 (and held (member (beacon:event-kind held) *advert-kinds*)
+                                      (string= (string-downcase (beacon:hex-encode (beacon:event-pubkey held))) author))))
+                  es)))))
+
 (setf *withdrawal-rule* (not (equal (env "RELAY_WITHDRAWAL_RULE" "1") "0")))   ; RELAY_WITHDRAWAL_RULE=0: off, to compare
 
 (defun withdrawal-policy (e)
-  "(:drop why) for an event that could withdraw one on a ledger's record: any deletion (kind 5), and an event of a
-   permanent kind that expires.  NIL otherwise."
+  "(:drop why) for an event that could withdraw one on a ledger's record: a deletion (kind 5) of anything but its
+   author's own advertisements, and an event of a permanent kind that expires.  NIL otherwise."
   (let ((kind (beacon:event-kind e)))
     (cond ((not *withdrawal-rule*) nil)
-          ((= kind 5) '(:drop "this relay takes no deletion: what it holds is on a ledger's record, not its publisher's to take back"))
+          ((and (= kind 5) (withdrawn-adverts-only-p e)) nil)
+          ((= kind 5) '(:drop "this relay takes no deletion but of its author's own advertisements: what it holds is on a ledger's record, not its publisher's to take back"))
           ((and (member kind *permanent-kinds*) (tag-values e "expiration"))
            (list :drop (format nil "a kind ~a event does not expire here" kind))))))
 
@@ -256,6 +294,7 @@
                                     :event-policy #'event-policy
                                     :retain-ephemeral (lambda (e) (/= (beacon:event-kind e) 20101))
                                     :ephemeral-ttl 600))))
+    (setf *relay* relay)
     (faults)
     (loop (sleep (parse-integer (env "RELAY_STATS_EVERY" "60")))
           (ignore-errors (say-unlogged))
