@@ -196,6 +196,8 @@
         (values events :cut)
         events)))
 
+(defmethod bus:bus-key ((bus nostr-bus)) (format nil "~{~a~^ ~}" (sort (mapcar #'r:relay-url (relays bus)) #'string<)))
+
 (defmethod bus:bus-each ((bus nostr-bus))
   ;; with none connected, BUS itself, whose reads are cut
   (or (loop for r in (connected bus) collect (make-instance 'nostr-bus :pool (pool::%make-pool :relays (list r)) :outbox (nostr-bus-outbox bus)

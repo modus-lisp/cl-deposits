@@ -5,7 +5,7 @@
 (defpackage #:cl-deposits.bus
   (:use #:cl)
   (:local-nicknames (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter))
-  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:bus-fetch-all #:bus-map-pages #:*fetch-timeout* #:bus-unsubscribe #:bus-each
+  (:export #:bus #:bus-publish #:bus-publish-heard #:bus-subscribe #:bus-fetch #:bus-fetch-all #:bus-map-pages #:*fetch-timeout* #:bus-unsubscribe #:bus-each #:bus-key
            #:bus-relays #:bus-relay-url #:bus-held #:bus-publish-to #:bus-keep #:bus-lasting #:bus-give-up #:bus-relays-gone #:mock-bus #:mock-bus-rule #:make-mock-bus
            #:mock-bus-events #:ephemeral-kind-p #:bus-async-p #:chaos-bus #:make-chaos-bus #:bus-settle #:bus-add-idle-hook))
 (in-package #:cl-deposits.bus)
@@ -41,6 +41,9 @@
   (:method ((bus t) event) (declare (ignore event)) nil))
 (defgeneric bus-relays-gone (bus) (:documentation "The urls of the relays we use that are not there now.")
   (:method ((bus t)) '()))
+(defgeneric bus-key (bus)
+  (:documentation "What names BUS's relays from one run to the next: where a read of them got to is kept by it.")
+  (:method ((bus t)) "bus"))
 (defgeneric bus-each (bus)
   (:documentation "A bus for each connected relay of BUS.  A read that pages walks each by itself: the
    oldest event of one relay's page says nothing of how far another's reached.")

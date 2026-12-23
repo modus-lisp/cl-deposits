@@ -1536,9 +1536,9 @@ entry" had no verdict on 10 spends the accepted file has as "no confiscation". T
    the next question reads it whole; without this, the mark kept it unread (cl gate, Rust
    `copies_that_hide_an_update_mark_no_gap_read`; both fail without). Each question reads for 30 s at most.
 
-**Copies of one signer's updates in front of a judge (measured 2026-12-23, after 3 and 4; open).** A stranger
-republishes copies of 02c1e295's updates at 13..23 of 1445c7f2 (judge_read_publishers.json), all newer than the rest,
-on a relay giving a filter its newest `page`. Requests to a verdict, cl / Rust:
+**Copies of one signer's updates in front of a judge (2026-12-23).** A stranger republishes copies of 02c1e295's
+updates at 13..23 of 1445c7f2 (judge_read_publishers.json), all newer than the rest, on a relay giving a filter its
+newest `page`. Before what follows, requests to a verdict, cl / Rust:
 
 | copies | in | page | cl | Rust |
 |---|---|---|---|---|
@@ -1548,17 +1548,47 @@ on a relay giving a filter its newest `page`. Requests to a verdict, cl / Rust:
 | 5,000 | one second | 500 | whole, 109 | whole, 110 |
 | 20,000 | 20,000 seconds | 500 | whole, 141 | whole, 142 |
 | 20,000 | one second | 500 | whole, 129 | whole, 130 |
-| 100,000 | 100,000 seconds | 500 | whole, 339 | no verdict in 5 calls (261) |
-| 5,000 | 5,000 seconds | 10 | | no verdict in 5 calls (262) |
+| 100,000 | 100,000 seconds | 500 | whole, 339 | no verdict in 30 readings |
+| 5,000 | 5,000 seconds | 10 | no verdict in 30 readings | no verdict in 30 readings |
 
-The read gets past copies page by page, about copies / page requests at the numbers they fill. Each call starts again
-from the newest and reads for 30 s, so a flood that takes longer than that to page through is never read past: no
-verdict for as long as it stays on the relay (cl's in-process bus answered faster; on a real relay cl's budget is the
-same). Nothing a stranger publishes makes a verdict wrong here, but enough copies hold every verdict on the ledger.
-No relay filter excludes a publisher, and an update event carries no tag naming its signer, so a read cannot ask for
-one signer's updates past another's copies. That needs a tag naming the update's signer on every update event (a
-wire change: a ruling), or a read that keeps its place in the pages between questions (bounded, but every question
-still pays for the copies once).
+Each reading started again from the newest event and had 30 s, so a flood longer than that to page through was never
+read past: no verdict for as long as it stayed (cl's in-process bus answered faster). The copies of a disputant's entry
+and arm filled the dispute's own walk too, so every reading spent its time there before it reached the gap.
+
+Ruling (coordinator, 2026-12-23): keep the read's place between readings, no wire change. A tag naming the update's
+signer would not help: a copy of S's update is still S's, and nothing checks a tag against the inner signature.
+
+Now every walk of a judge's reading (the dispute's, the chain's, the gaps') goes on from where the last reading's walk
+of the same filter on the same relay got to: part of the way, on down from there, at the page size it had reached; to
+the end, only what is newer than the newest it saw (no overlap of minutes: that would be paged again every time, and a
+stranger dates copies inside it as easily). A walk stops when the reading has had its time, after 4 pages at least.
+The places are kept with what the reading read (the kept chain, `judge_chains` / `node-judge-chains`) and dropped
+with it, never kept without it: a place without what was read before it would skip what is newer than it. So they are
+not on disk: after a restart, or once the chain is no longer kept (4 ledgers), a reading starts from the newest again.
+A number read from a kept place and still lacking a gap signer's update is no read of all the relays have (what came
+before the place may not be kept). With the read's place kept, Rust (local relay over a websocket):
+
+| copies | page | publisher during the read | readings | requests | to the verdict |
+|---|---|---|---|---|---|
+| 100,000 | 500 | none | 28 | 659 | 288 s |
+| 100,000 | 500 | 50 copies a second, newer than all | 39 | 872 | 343 s |
+| 5,000 | 10 | none | 44 | 1,210 | 113 s |
+
+cl, in-process: 100,000 at 500 whole in one reading (339 requests), with the publisher too; 5,000 at 10 in 3 readings.
+Gates: `a flood of copies longer than one reading is read through` (cl, 20,000 copies, readings of 0.3 s: 9 readings;
+60 without and no verdict) and Rust `a_flood_longer_than_a_reading_is_read_through` (20,000, readings of 2 s: 14 to
+20 readings; 40 without and no verdict). A flood of N copies so costs about N / page requests once. New copies land in
+front of the place, not behind it; each reading reads them as what is newer, so a stranger holds the verdict off only
+by publishing faster than a judge pages, about 1,100 events a second here (500 a request, 2.3 requests a second), and
+only on relays that take that much from it.
+
+Oldest-first reading (since/until windows forward from a gap's date bounds) is not simpler and bounds nothing better: a
+stranger dates copies as it likes, inside any window and in the very second of what it hides, and a relay answers each
+window newest first all the same.
+
+A relay that gives fewer than 100 events a page when asked for more (and more after) is now said to be one in the no
+verdict: "relay U gives N events a page at most, fewer than any relay is taken to: past a stranger's copies it is not
+read whole" (cl gate `a relay giving 10 events a page is said to be one`, Rust `a_relay_paging_at_ten_is_said_to_be_one`).
 
 
 ### A judge that stopped reading (2026-12-17; branch `short-reads-node`; run)

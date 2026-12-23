@@ -62,29 +62,64 @@
       (setf end (worse-read end (%read-pages relay take all kinds tags since authors pages most most-bytes unchecked)))
       (unless end (return nil)))))
 
+(defvar *page-cursors* nil
+  "When an EQUAL table, where each walk of one reading got to: (BUS-KEY KINDS TAGS AUTHORS) -> (since until newest page).
+   A walk goes on from there, and keeps its place for the next: part of the way, on down from UNTIL, asking PAGE at a
+   time; to the end, from NEWEST's second on (never an overlap of minutes: that is paged again each time, and a stranger
+   dates copies inside it as easily).  Kept with what the reading read, never without it (UPDATES-FOR-JUDGE).  A
+   stranger's copies in front of what is read are so paged through once, not on every reading (regtest 1445c7f2's
+   vector behind 100,000 copies, 2026-12-23; deposits-rust's Places).")
+(defvar *page-late* nil "When a function: true when the reading has had its time, checked between pages.")
+(defvar *page-resumed* 0 "How many walks of this reading began from a kept place.")
+(defparameter *least-pages* 4 "Pages a walk reads in a reading that has had its time all the same, so that each gets further.")
+(defvar *small-pages* (make-hash-table :test #'equal :synchronized t)
+  "BUS-KEY of a relay seen to give fewer than *LEAST-CAP* events a page when asked for more, and more after -> the most
+   it gave.  Past a stranger's copies such a relay is not read whole in time, and a judge says so (deposits-rust's
+   small_pages).")
+
 (defun %read-pages (bus take all kinds tags since authors pages &optional most most-bytes unchecked)
-  (let ((seen (make-hash-table :test #'equal)) (until nil) (end t) (page (or *page-to-start* *first-page*)) (ceiling *largest-page*) (growing nil) (bytes 0))
-    (loop repeat pages
-          do (let ((asked page) (start (get-internal-real-time)))
+  (let* ((key (and *page-cursors* (list (bus:bus-key bus) kinds tags authors)))
+         (place (and key (gethash key *page-cursors*)))
+         (since (if (first place) (max (first place) (or since 0)) since))
+         (newest (or (third place) 0))
+         (seen (make-hash-table :test #'equal)) (until (second place)) (end t)
+         (page (or (fourth place) *page-to-start* *first-page*))
+         (ceiling *largest-page*) (growing nil) (bytes 0) (short nil))
+    (when place (incf *page-resumed*))
+    (flet ((stop (how)
+             ;; part of the way: on from there; to the end (or :crowded there): what is newer; cut: as it was
+             (when key
+               (cond ((null how))
+                     ((and (eq how :more) until) (setf (gethash key *page-cursors*) (list (first place) until newest page)))
+                     ((eq how :more))
+                     (t (setf (gethash key *page-cursors*) (list (if (plusp newest) newest (first place)) nil newest nil)))))
+             how))
+    (loop for i from 0 below pages
+          ;; a few pages at the least, however late: each reading gets further
+          do (when (and *page-late* (>= i *least-pages*) (funcall *page-late*)) (return (stop :more)))
+             (let ((asked page) (start (get-internal-real-time)))
                (multiple-value-bind (events cut)
                    (handler-case (bus:bus-fetch bus (flt:make-filter :kinds kinds :tags tags :since since :until until :authors authors :limit asked))
                      (error () (values nil :failed)))
                  (if cut
                      (progn (cond ((and growing until (plusp until))     ; more of that second than fits in the time
                                    (setf end :crowded) (decf until))
-                                  ((= asked 1) (return nil)))
+                                  ((= asked 1) (return (stop nil))))
                             (setf growing nil page (if (<= asked *first-page*) 1 (floor asked 4)) ceiling page))
                      (let* ((new (remove-if (lambda (e) (gethash (ev:event-id e) seen)) events)) (n (length events))
                             (one-second (and until (plusp n) (every (lambda (e) (= (ev:event-created-at e) until)) events))))
                        (setf growing nil)
                        (when (< (* 8 (- (get-internal-real-time) start)) (* bus:*fetch-timeout* internal-time-units-per-second))
                          (setf page (min ceiling (* 4 asked))))
-                       (dolist (e new) (setf (gethash (ev:event-id e) seen) t))
+                       (dolist (e new) (setf (gethash (ev:event-id e) seen) t newest (max newest (ev:event-created-at e))))
+                       (when (and short new)
+                         (let ((k (bus:bus-key bus))) (setf (gethash k *small-pages*) (max short (gethash k *small-pages* 0)))))
+                       (setf short (and (>= asked *least-cap*) (< 1 n *least-cap*) n))
                        ;; a fetch, unlike a subscription, hands over what the relay said unchecked
                        (let ((first-seen (remove-if (lambda (e) (shiftf (gethash (ev:event-id e) all) t)) new)))
                          (when first-seen (funcall take (if unchecked first-seen (remove-if-not #'ev:valid-event-p first-seen)))))
                        (incf bytes (loop for e in new sum (length (ev:event-content e))))
-                       (cond ((or (and most (> (hash-table-count seen) most)) (and most-bytes (> bytes most-bytes))) (return :more))
+                       (cond ((or (and most (> (hash-table-count seen) most)) (and most-bytes (> bytes most-bytes))) (return (stop :more)))
                              (new (setf until (reduce #'min new :key #'ev:event-created-at)))
                              ;; that second fills the page: ask for more of it, and go on below it when the
                              ;; relay gives no more
@@ -93,8 +128,8 @@
                              ((and one-second (> n 1) (plusp until))
                               (when (>= n *least-cap*) (setf end :crowded))
                               (decf until))
-                             (t (return end)))))))
-          finally (return :more))))
+                             (t (return (stop end))))))))
+          finally (return (stop :more))))))
 
 (defparameter *ledger-pages* 100 "Most pages read of everyone at once for one ledger's updates.")
 (defparameter *most-learned* 64
@@ -258,7 +293,13 @@
    verdict (a match still excuses), and the next call reads on."
   (let* ((whole t) (start (get-internal-real-time)) (read (make-hash-table)) (based (make-hash-table)) (nothing-from nil) (quick nil) (key id-hex)
          (kept (gethash key (node-judge-chains node))) (gaps (make-hash-table :test #'equalp)) (seen (make-hash-table :test #'equalp)) (relay '()) (all '())
-         (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r))))
+         (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r)))
+         ;; where this reading's walks get to, kept with what it reads (*PAGE-CURSORS*)
+         (*page-cursors* (let ((places (make-hash-table :test #'equal)))
+                           (when (fourth kept) (maphash (lambda (k v) (setf (gethash k places) v)) (fourth kept)))
+                           places))
+         (*page-late* (lambda () (> (- (get-internal-real-time) start) (* budget internal-time-units-per-second))))
+         (*page-resumed* 0))
     (when kept (maphash (lambda (k at) (when (< (- start at) (* *gap-read* internal-time-units-per-second)) (setf (gethash k gaps) at))) (third kept)))
     (labels ((take (us)
                (loop for u in us for h = (up:chain-hash u)
@@ -272,7 +313,7 @@
                "The updates numbered SOME, and whether that is all the relays have there: what WHO published, whom no stranger
                 can crowd out, then for what that leaves what anyone did (a ledger's operator need not publish under its own
                 key).  Where strangers crowd those, for fewer numbers at once: they hide only the ones they fill."
-               (let ((got '()) (there (make-hash-table)) (parts (list some)) (lacking nil))
+               (let ((got '()) (there (make-hash-table)) (parts (list some)) (lacking nil) (resumed nil))
                  ;; THERE: WHO with an update at a number.  Where none has, or not every one NEED names there (the
                  ;; signers of forks' gaps over it), anyone's are read: one of them having one says nothing of another's
                  ;; there, whoever published either (regtest 1445c7f2: neither disputant publishes under its own key, the pages of the read by number were
@@ -292,7 +333,14 @@
                    (loop while parts
                          do (let ((rest (funcall lacking (pop parts))))
                               (when rest
-                                (multiple-value-bind (us ok crowded) (from-relays :numbers rest :authors (if (rest rest) :anyone :anyone-whole))
+                                (multiple-value-bind (us ok crowded)
+                                    (if (rest rest)
+                                        (from-relays :numbers rest :authors :anyone)
+                                        ;; one number: from where the last read of it got to, its place kept for the
+                                        ;; next when this one runs out of time
+                                        (let ((before *page-resumed*))
+                                          (multiple-value-prog1 (from-relays :numbers rest :authors :anyone-whole)
+                                            (setf resumed (> *page-resumed* before)))))
                                   (note us)
                                   (unless ok (return-from window (values got nil)))
                                   (when (and crowded (rest rest))
@@ -302,6 +350,10 @@
                                   ;; Said so, no gap is marked read and the next question asks again (a stranger's
                                   ;; copies there cost each reading its pages, and never stand for what they hide)
                                   (when (and crowded (null (rest rest)) (funcall lacking rest))
+                                    (return-from window (values got nil)))
+                                  ;; read from a kept place, and what came before it is not here (the reading kept only its own):
+                                  ;; still lacking, it is no read of all the relays have
+                                  (when (and resumed (null (rest rest)) (funcall lacking rest))
                                     (return-from window (values got nil)))
                                   (when (and parts (late)) (return-from window (values got nil)))))))
                    (values got t))))
@@ -379,20 +431,29 @@
         ;; not all of the dispute, and the rest is read all the same: it can still excuse
         (setf whole (and (fill-in) whole))
         (let ((custody (custody-of relay)) (disputes (make-hash-table :test #'equalp)))
-          (when custody
-            ;; what is off the chain is kept only of who disputes it
+          (progn
+            ;; what is off the chain is kept only of who disputes it; with no chain known yet (a reading that ran out
+            ;; of time before its LedgerOpen), all of it: where its walks got to is kept, never without what they read
             (dolist (u relay) (when (eq (%op-type u) :dispute-enter) (setf (gethash (up:update-operator-id u) disputes) t)))
             (setf (gethash key (node-judge-chains node))
                   (list (get-internal-real-time)
-                        (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
-                        gaps))
+                        (if custody
+                            (remove-if-not (lambda (u) (or (custody-on-chain-p custody u) (gethash (up:update-operator-id u) disputes))) relay)
+                            relay)
+                        gaps
+                        *page-cursors*))
             (loop for n = (hash-table-count (node-judge-chains node))
                   while (and (> n 1) (or (> n *judge-chains-kept*)
                                          (> (loop for c being the hash-values of (node-judge-chains node) sum (length (second c))) *judge-updates-kept*)))
                   do (let ((oldest nil))
                        (maphash (lambda (k v) (when (or (null oldest) (< (first v) (cdr oldest))) (setf oldest (cons k (first v))))) (node-judge-chains node))
                        (remhash (car oldest) (node-judge-chains node)))))))
-      (unless whole (setf *cut-read* t))
+      (unless whole
+        (setf *cut-read* t)
+        (maphash (lambda (k most)
+                   (log! node "no verdict on ~a: relay ~a gives ~a events a page at most, fewer than any relay is taken to: past a stranger's copies it is not read whole"
+                         (subseq id-hex 0 16) k most))
+                 *small-pages*))
       (sort all #'< :key #'up:update-seq))))
 
 (defun read-missed-updates (node bus d ids what &rest keys &key &allow-other-keys)
