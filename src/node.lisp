@@ -2771,7 +2771,13 @@
     (unless wt
       ;; An answer to a cosign request after its round's deadline: kept for the retry.
       (let ((data (gethash (w:event-request-id event) (node-late-cosign-requests node))))
-        (when data (keep-late-cosignature node data (w:parse-json (ev:event-content event)))))
+        ;; Off the reader thread when there is one: taking a cosignature may fetch its signer's
+        ;; ledger, and a fetch on the thread that delivers the relay's answers gets none.
+        (when data
+          (let ((response (w:parse-json (ev:event-content event))))
+            (if (node-worker node)
+                (enqueue node (lambda () (keep-late-cosignature node data response)))
+                (keep-late-cosignature node data response)))))
       (return-from handle-response nil))
     (progn
       (bt:with-lock-held ((waiter-lock wt))
@@ -3271,7 +3277,8 @@
         (dolist (u updates)
           (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                     (or (and (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
+                     (or (zerop (up:update-seq u))   ; a replica followed before the relay held anything
+                         (and (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
                               ;; DEP-23 §4: nothing more of an operator we hold a proof against
                               (not (accused-operator-update-p node rec u)))
                          (vault-record-p rec u))

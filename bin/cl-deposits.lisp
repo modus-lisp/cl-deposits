@@ -7,6 +7,7 @@
 ;;;;   CLD_MIN_CONFS     confirmations a cosigner requires on a QuorumBegin outpoint (default 1)
 ;;;;   CLD_SIGNED_MARKS  the file of the highest sequence signed as each ledger's operator (default: node.key.signed
 ;;;;                     beside the key).  Put it on storage that does not fail with the data dir.
+;;;;   CLD_WATCH_SECONDS seconds between two passes of the watch (default 60)
 ;;;;   CLD_LN_CONTROL    host:port of a cl-payments daemon's control socket (the Lightning rail)
 (require :sb-posix)
 (load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
@@ -61,9 +62,7 @@
     (cl-deposits.node:catch-up-all node)   ; replicas may have missed updates while we were down
     (cl-deposits.node:read-missed node)   ; and who entered, armed, proved or challenged anything on them
     (cl-deposits.node:start-transfer-timeout-poller node)   ; DEP-11: TransferFail past timeout_height
-    (setf cl-deposits.node:*drive-dispute-async* t)   ; a dispute entered drives on its own thread, not the worker
-    (setf cl-deposits.node::*acquisition-async* t)   ; consents take minutes; the watch pass does not wait for them
-    (cl-deposits.node:start-expiry-watch node)   ; DEP-19: dispute a quorum its operator let lapse
+    (cl-deposits.node:start-expiry-watch node :interval (parse-integer (env "CLD_WATCH_SECONDS" "60")))   ; removals, seats, first rotations
     (dolist (line (reverse (cl-deposits.node:node-log node))) (when (search "caught up" line) (format t "~&~a~%" line)))
     (format t "~&cl-deposits ~a on ~{~a~^,~}~%" (cl-deposits.node:node-pubkey-hex node) relays)
     (let ((cp (env "CLD_CONTROL_PORT")))

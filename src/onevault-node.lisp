@@ -798,7 +798,9 @@
               (let ((u (latest-vault-record rec)))
                 (when (and u (eq (%op-type u) :quorum-removal) (equalp (up:update-operator-id u) (node-pubkey node))
                            (let ((e (gethash (op:field (op:update-op u) :new-outpoint-txid) (node-inflight-rotations node))))
-                             (not (and e (first (getf e :rungs))))))
+                             (not (and e (first (getf e :rungs)))))
+                           ;; a confirmed move leaves the in-flight table, and its vault is spent
+                           (not (move-confirmed-height node u)))
                   (sign-removal-move node rec u)))))))
 
 (defun drive-seats (node)

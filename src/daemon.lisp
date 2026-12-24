@@ -44,7 +44,10 @@
           :obligations (lg:total-obligations l) :reserves (lg:ledger-reserves-amount l)
           :collateral (lg:ledger-collateral-amount l) :reserves-id (lg:ledger-reserves-key l)
           :expiry (lg:ledger-quorum-expiry l)
-          :ruleset (lg:ledger-active-ruleset l))))
+          :ruleset (lg:ledger-active-ruleset l)
+          ;; DEP-23: who operates it (NIL while vacant), and its standbys
+          :operator (and (lg:ledger-operator-key l) (bytes->hex (lg:ledger-operator-key l)))
+          :vacant (and (lg:ledger-vacant l) t) :standbys (length (lg:ledger-quorum-standbys l)))))
 
 (defun handle-command (node form)
   (handler-case
