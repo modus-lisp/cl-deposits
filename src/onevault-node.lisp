@@ -757,15 +757,30 @@
 (defun absence-currency (node rec)
   "Whether the relays show our replica REC whole: :CURRENT when they hold our tip and nothing
    signed by the ledger's operator or a key of its vault past it, :BEHIND when they hold such an
-   update, :UNKNOWN otherwise (the lookup failed, or they do not hold our tip)."
+   update, :UNKNOWN otherwise (a read failed or did not finish, or they do not hold our tip).
+   DEP-23 §10, DEP-04 \"A read that must be whole is by name\": each of those keys is asked for by
+   its own name, and every one of those reads must finish; what anyone published under the ledger's
+   tag is read as far as it comes, and can only show us behind."
   (handler-case
-      (let* ((ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger)) (mine (tip rec))
-             (signers (cons (lg:ledger-operator-key ledger) (lg:vault-keys ledger)))
-             (near (remove-if-not (lambda (u) (and (member (up:update-operator-id u) signers :test #'same-party-p)
-                                                   (up:verify-operator-signature u)))
-                                  (ledger-updates-from-relays node (record-id-hex rec) :from ours :to (+ ours *currency-probe-window*)))))
+      (let* ((*cut-read* nil) (id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger)) (mine (tip rec))
+             (signers (remove nil (cons (lg:ledger-operator-key ledger) (lg:vault-keys ledger))))
+             (tags (list (cons "d" (list (subseq id 0 16)))
+                         (cons "n" (loop for i from ours to (+ ours *currency-probe-window*) collect (princ-to-string i)))))
+             (near '()) (whole t)
+             (take (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                                 (when (and u (string= (bytes->hex (up:update-ledger-id u)) id)
+                                            (member (up:update-operator-id u) signers :test #'same-party-p)
+                                            (authentic-memo-p u))
+                                   (push u near))))))
+        (dolist (k (remove-duplicates (mapcar (lambda (k) (bytes->hex (up:x-only k))) signers) :test #'string=))
+          (unless (read-by-name node id k w:+kind-update+ tags take) (setf whole nil)))
+        (let ((*cut-read* nil))
+          (dolist (u (ignore-errors (ledger-updates-from-relays node id :from ours :to (+ ours *currency-probe-window*))))
+            (when (and (member (up:update-operator-id u) signers :test #'same-party-p) (up:verify-operator-signature u))
+              (push u near))))
+        ;; a read that did not finish is no answer (as merge9's REPLICA-CURRENCY, 0cd7eef)
         (cond ((some (lambda (u) (> (up:update-seq u) ours)) near) :behind)
-              ((and mine (find (up:content-hash mine) near :key #'up:content-hash :test #'equalp)) :current)
+              ((and whole mine (find (up:content-hash mine) near :key #'up:content-hash :test #'equalp)) :current)
               (t :unknown)))
     (error () :unknown)))
 

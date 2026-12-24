@@ -60,6 +60,14 @@
               (dolist (k keys) (nd::watch-pass k))
               (check-equal "and the watch records nothing more" (lg:ledger-sequence (nd:record-ledger la)) (1+ before)))))))))
 
+;;; DEP-23 §10: an inactivity read is a whole read.  A relay that does not finish its answer says so (the second
+;;; value of BUS-FETCH); *RG-CUT* makes every read of updates such a one.
+(defvar *rg-cut* nil)
+(defmethod bus:bus-fetch :around ((b bus:mock-bus) filter)
+  (if (and *rg-cut* (member w:+kind-update+ (cl-nostr.filter::filter-kinds filter)))
+      (values (call-next-method) :cut)
+      (call-next-method)))
+
 (with-gate ("removal grounds: a key whose replica is behind attests no absence")
   (with-removal-world ()
     (let ((last (lg:ledger-last-height (nd:record-ledger la))) (r2 (nd:find-record m2 id)))
@@ -78,7 +86,13 @@
         (nd::check-removal-absence m2 r2 (list :type :quorum-removal :vacate-reason 2)))
       (check "a removal for another reason is not this check's business"
              (nd::check-removal-absence m2 r2 (list :type :quorum-removal :vacate-reason 1)))
-      (check-equal "a key whose replica is whole reads it current" (nd::absence-currency m0 (nd:find-record m0 id)) :current))))
+      (check-equal "a key whose replica is whole reads it current" (nd::absence-currency m0 (nd:find-record m0 id)) :current)
+      (let ((*rg-cut* t))
+        (check-equal "a read the relays did not finish is no answer, though it held our tip"
+                     (nd::absence-currency m0 (nd:find-record m0 id)) :unknown)
+        (check-signals "and no key attests an absence on it" error
+          (nd::check-removal-absence m0 (nd:find-record m0 id) (list :type :quorum-removal :vacate-reason 2))))
+      (check-equal "read whole again, it is current" (nd::absence-currency m0 (nd:find-record m0 id)) :current))))
 
 (with-gate ("removal grounds: the signers of an unauthorised vault spend are vacated where they operate and removed where they sit")
   (with-removal-world (:own-standbys t)
