@@ -307,7 +307,7 @@
    a non-zero exit signals UIOP:SUBPROCESS-ERROR unless IGNORE-ERROR-STATUS."
   (check-command command)
   (reap-left)
-  (let ((mark (program-mark)) (fds '()) (start (get-internal-real-time)) (nap 0.002) (code nil) (ended nil)
+  (let ((mark (program-mark)) (fds '()) (start (get-internal-real-time)) (nap 0.002) (code nil) (ended nil) (child nil)
         (buffer (make-array 65536 :element-type '(unsigned-byte 8))))
     (flet ((pipe () (multiple-value-bind (r w) (sb-unix:unix-pipe)
                       (unless r (error "pipe: ~a" (sb-int:strerror w)))
@@ -322,6 +322,7 @@
              (multiple-value-bind (err-r err-w) (if (eq error-output :string) (pipe) (values nil (and (eq error-output :output) out-w)))
                (let ((pid (spawn (list* "env" mark command) out-w err-w))
                      (out (octets)) (err (octets)))
+                 (setf child pid)
                  (shut out-w) (shut err-w)
                  (dolist (fd (list out-r err-r)) (when fd (sb-posix:fcntl fd sb-posix:f-setfl sb-posix:o-nonblock)))
                  (loop
@@ -336,13 +337,15 @@
                    (when (or (> (seconds) deadline) (> (+ (length out) (length err)) *program-output-limit*))
                      (unless code (ignore-errors (sb-posix:kill pid 9)))
                      (ignore-errors (stop-marked mark))
-                     (unless code (reap pid))
+                     (unless code (reap pid) (setf child nil))
                      (error 'program-unanswered :command command :seconds deadline))
                    (sleep nap) (setf nap (min 0.05 (* nap 1.5))))
                  (when (and (not (zerop code)) (not ignore-error-status))
                    (error 'uiop:subprocess-error :command command :code code :process nil))
                  (values (and (eq output :string) (text out)) (and (eq error-output :string) (text err)) code))))
-        (dolist (fd fds) (sb-unix:unix-close fd))))))
+        (dolist (fd fds) (sb-unix:unix-close fd))
+        ;; left some other way (its thread was ended): the program goes too, and is no zombie (review 2026-12-24)
+        (when (and child (not code)) (ignore-errors (sb-posix:kill child 9)) (reap child))))))
 
 (defun launch-program-guarded (command &rest keys &key (deadline *program-start-deadline*) &allow-other-keys)
   "UIOP:LAUNCH-PROGRAM of COMMAND with KEYS (the gates' relays: they need its process object, so this one does

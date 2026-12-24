@@ -152,6 +152,16 @@
     (check-equal "and an empty answer with exit 0 is one (gettxout of a spent output)"
                  (cl-deposits.daemon::answer cli '() "gettxout" "00" "0") nil)))
 
+(with-gate ("a run whose thread is ended takes its program with it, and leaves no zombie")
+  (flet ((children () (let ((me (format nil "PPid:~c~a" #\Tab (sb-posix:getpid))))
+                        (count-if (lambda (d) (let ((s (ignore-errors (uiop:read-file-string (format nil "~astatus" (namestring d)))))) (and s (search (format nil "~a~%" me) s))))
+                                  (directory "/proc/*/")))))
+    (let* ((before (children)) (th (sb-thread:make-thread (lambda () (u:run-program-guarded '("sleep" "60") :output :string)))))
+      (sleep 1)
+      (check-equal "it runs" (children) (1+ before))
+      (sb-thread:terminate-thread th) (sb-thread:join-thread th :default nil)
+      (check-equal "and is gone with its thread" (children) before))))
+
 (with-gate ("output comes by pipe, whole")
   (let ((out (u:run-program-guarded '("sh" "-c" "head -c 3000000 /dev/zero | tr '\\0' 'x'; echo; echo err >&2") :output :string :error-output :string)))
     (check-equal "three megabytes, to the last byte" (length out) 3000001))
