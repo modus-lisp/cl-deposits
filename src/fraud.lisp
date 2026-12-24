@@ -1102,8 +1102,9 @@
   "The script of the vault QB declares with the signer of its update QU as operator, or NIL."
   (ignore-errors
    (rs:reserves-spk (rs:build-reserves :operator (up:update-operator-id qu) :members (op:field qb :quorum-members)
+                                       :standbys (op:field qb :quorum-standbys)   ; DEP-23 §3: the vault's keys are both
                                        :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
-                                       :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")))))
+                                       :ruleset (or (op:field qb :protocol-version) lg:+current-ruleset+)))))
 
 (defun migration-fault (accept source notice qu qb output-in-block &key block-hash (latest most-positive-fixnum))
   "DEP-06 §Migration evidence, the one rule of who builds, cosigns or judges what rests on a source's

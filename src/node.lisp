@@ -3772,6 +3772,7 @@
                (let ((r (lg:ledger-active-ruleset ledger)))
                  (when (and r (not (member r lg:+supported-rulesets+ :test #'string=)))
                    (fail "the ledger's ruleset ~a is not one we enforce" r)))
+               (multiple-value-bind (fault cosign-too) (chain-fault node :ask nil) (when (and fault cosign-too) (fail "not yet: ~a" fault)))
                ;; DEP-02: our tip is only a bound.  A height a little above it we wait for (the
                ;; operator saw a block before we did); the hash is never judged against our chain.
                ;; Only a height within the tolerance is worth waiting for: one further above is
@@ -3936,7 +3937,7 @@
   (let* ((own (joining-ledger node)) (tip (known-height node))
          (seats-us-p (lambda (id)
                        (let ((r (find-record node id)))
-                         (and r (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger r)) :key #'lg:member-pubkey :test #'same-party-p)
+                         (and r (member (node-pubkey node) (lg:vault-keys (record-ledger r)) :test #'same-party-p)   ; a member or a standby (DEP-23 §2)
                               t))))
          (held (let ((j (find-if (lambda (j) (and (equalp (getf j :operator-id) operator) (string= (getf j :ledger-id) their-id)))
                                  (lg:ledger-joined-quorums (record-ledger own)))))
@@ -3973,6 +3974,22 @@
          (operator (hex->bytes (w:jget params "operator_pubkey")))
          (history (map 'list (lambda (b64) (up:decode-update (base64-decode b64))) (w:jget params "ledger_history"))))
     (unless (own-ledger node) (return-from handle-consent (respond node event nil :error "no ledger of our own")))
+    ;; THEIR-ID is the asker's word, and what the replica, the QuorumJoin on our ledger and our consent signature
+    ;; are kept and made by: one spelling, or an id in upper case was a second replica of the ledger, left behind
+    ;; at the sequence it was built at, on which we cosigned again a sequence the ledger had settled (RUN, gate
+    ;; hex-case).  deposits-rust refuses it the same way (the id it computes, encoded, is not the text).
+    (unless (canonical-hex-p their-id 32)
+      (return-from handle-consent
+        (respond node event nil :error "operator_ledger_id is not a ledger id: 64 hex digits, lower case")))
+    ;; The operator's word (DEP-04 §Who may ask): a consent puts a QuorumJoin on our ledger, and what we
+    ;; write for askers is bounded.  Anyone's word would use that up in others' names.
+    (unless (speaks-for-p operator (ev:event-pubkey event) (ev:first-tag-value event "v") (ev:first-tag-value event "va"))
+      (return-from handle-consent (respond node event nil :error "consent_request is for the operator it names")))
+    ;; Before we hold and store a ledger for an asker we would refuse.
+    (unless (find-record node their-id)
+      (when (eq (consent-asked node operator their-id (+ (known-height node) 4320) history) :refuse)
+        (return-from handle-consent
+          (respond node event nil :error (handler-case (too-many-joins) (error (e) (princ-to-string e)))))))
     (handler-case
        (call-with-consent-fetch node their-id (lambda (may-fetch)
         (let* ((asked (asked-sequence params))
@@ -5157,6 +5174,7 @@
   "A member: cosign an operator's funding offer (DEP-10) unless its operator is deposed."
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-cosign-offer nil))
+    (when (standby-of-p node rec) (return-from handle-cosign-offer nil))
     (handler-case
         (progn
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'same-party-p)
@@ -5776,9 +5794,16 @@
                     (gethash "cosign_signature" result) (w:jget res "cosign_signature")))))
         (respond node event t :result result)))))
 
+(defun standby-of-p (node rec)
+  "We hold a standby's key of REC's vault and no member's: we sign its records and nothing else
+   (DEP-23 §4), so an offer or an invoice to cosign is not asked of us and gets no answer."
+  (let ((l (record-ledger rec)))
+    (and l (member (node-pubkey node) (lg:ledger-quorum-standbys l) :key #'lg:member-pubkey :test #'same-party-p)
+         (not (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p)))))
+
 (defun handle-cosign-invoice (node event params)
   (let ((rec (find-record node (w:event-ledger-id event))))
-    (when (and rec (not (record-owned-p rec)))
+    (when (and rec (not (record-owned-p rec)) (not (standby-of-p node rec)))
       (handler-case
           (let* ((hash (progn
                          (unless (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec))
@@ -6185,6 +6210,7 @@
       (wstep :seats (lambda () (drive-seats node) (drive-first-rotations node)))
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
+      (wstep :offer-watch (lambda () (drive-offer-watch node)))
       (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
     (let* ((ms (ms-since t0)) (steps (nreverse steps))
            (st (alexandria:remove-from-plist (gethash pk *watch-stats*) :current))
@@ -7884,6 +7910,8 @@
    member broadcast for it from the main worker.  Never on a ledger we operate, nor on a proof
    against us (DEP-06)."
   (declare (ignore last-valid-seq))
+  ;; nothing is acted on while our own chain cannot be read: what we would judge by is not there
+  (let ((fault (chain-fault node))) (when fault (chain-unread "~a" fault)))
   (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
     (let ((why (self-dispute-refusal (node-pubkey node) (and fraud-proof (ignore-errors (hex->bytes (getf fraud-proof :accused))))
                                      (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l))))))
