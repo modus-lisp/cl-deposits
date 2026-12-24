@@ -149,7 +149,7 @@
                                                       u (nd::record-latest la :quorum-begin) vis active))
                 (r1 (nd:find-record m0 l1-id)) (rd (nd:find-record m0 id)))
             (multiple-value-bind (ok why) (fr:verify-dispute-dereliction p (nd:record-history r1) :declared-updates (nd:record-history r1)
-                                                                           :defrauded-updates (nd:record-history rd))
+                                                                           :defrauded-updates (nd::defrauded-updates m0 rd))
               (check "the verifier refuses it at the link (check 4)" (and (not ok) (search "link_sequence" why)) why))
             (check "and a node that receives it does nothing" (progn (nd::dispatch-fraud m2 p) (not (disputing-p m2 l1-id))))))))))
 
@@ -183,7 +183,7 @@
                   (nd::handle-operator-fraud m1 proof)
                   (check "M1 records a DisputeEnter, late" (= (length (ld-enters m1 l1)) 1)))
                 (let ((theirs (copy-list (nd:record-history (nd:find-record m0 l1-id))))
-                      (all (copy-list (nd:record-history (nd:find-record m0 id)))))
+                      (all (copy-list (nd::defrauded-updates m0 (nd:find-record m0 id)))))
                   (nd::drive-disclosures m0)
                   (let* ((ps (ld-derelictions bus)) (p (first ps)))
                     (check-equal "one proof, against M1 on the ledger it operates"
@@ -227,7 +227,7 @@
                                       :fraud-proof (w:json (fr:broadcast->json carried))))))
             (check "it verifies on M0's copies" (judge p))
             (check "and on M2's" (let ((r1 (nd:find-record m2 l1-id)) (rd (nd:find-record m2 id)))
-                                   (fr:verify-dispute-dereliction p (nd:record-history r1) :declared-updates (nd:record-history r1) :defrauded-updates (nd:record-history rd))))
+                                   (fr:verify-dispute-dereliction p (nd:record-history r1) :declared-updates (nd:record-history r1) :defrauded-updates (nd::defrauded-updates m2 rd))))
             ;; 1
             (rejects "1: an original that is itself a DisputeDereliction" "itself a DisputeDereliction"
                      (with :original-proof p :original-fraud-hash (u:bytes->hex (fr:proof-hash p))))
@@ -300,7 +300,7 @@
                    (and rm (member (up:update-operator-id rm) (mapcar #'nd:node-pubkey (list m0 m2 a)) :test #'equalp) t)))
           (check "M1's own node did nothing with the proof against it" (progn (nd::dispatch-fraud m1 p) (zerop (hash-table-count (nd::node-pending-removals m1)))))
           ;; D: once its standbys stop holding removals, the operator goes for its fraud and M1 with it
-          (dolist (k (list s0 s1)) (setf (nd:node-adversary k) '()) (nd::handle-operator-fraud k proof) (nd::dispatch-fraud k p))
+          (dolist (k (list s0 s1)) (setf (nd:node-adversary k) '()) (nd::dispatch-fraud k p) (nd::handle-operator-fraud k proof))
           (loop repeat 8 until (lg:ledger-vacant (nd:record-ledger la))
                 do (incf *height* 3) (dolist (k (list m0 m2 s0 s1)) (nd::drive-removals k)))
           (let ((rm (nd::record-latest la :quorum-removal)))
@@ -321,7 +321,7 @@
         (check "M1's late DisputeEnter is on its ledger, after the activity"
                (let ((e (first (ld-enters m1 l1)))) (and e (> (up:update-seq e) (up:update-seq active)))))
         (check "the proof M0 published verifies on M2's copies, which hold that DisputeEnter"
-               (and p (fr:verify-dispute-dereliction p (nd:record-history r1) :declared-updates (nd:record-history r1) :defrauded-updates (nd:record-history rd))))
+               (and p (fr:verify-dispute-dereliction p (nd:record-history r1) :declared-updates (nd:record-history r1) :defrauded-updates (nd::defrauded-updates m2 rd))))
         (check "M0's copy held it when it reported" (find-if (lambda (u) (eq (ignore-errors (op:update-type u)) :dispute-enter)) theirs))
         (dolist (k (list m2 a)) (nd::dispatch-fraud k p))
         (loop repeat 8 until (lg:ledger-vacant (nd:record-ledger l1))

@@ -2005,7 +2005,7 @@
                                          (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
              (parked (lambda (n) (length (gethash id (nd::node-parked-proofs n)))))
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
-             (settle (lambda (n) (loop repeat 200 until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
+             (settle (lambda (n &optional (tries 200)) (loop repeat tries until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
                                        do (sleep 0.05))
                        (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
              (logged (lambda (n what) (some (lambda (l) (search what l)) (nd::node-log n)))))
@@ -2057,7 +2057,8 @@
           (nd::handle-operator-fraud n proof)
           (check "behind with a slow relay: the handler does not wait for the catch-up"
                  (< (- (get-internal-real-time) t0) (* 1/2 internal-time-units-per-second)))
-          (check "behind with a slow relay: the catch-up ends" (funcall settle n))
+          ;; (the thread goes on to record the removal the proof asks for, over the same relay)
+          (check "behind with a slow relay: the catch-up ends" (funcall settle n 900))
           (check "behind with a relay: caught up and disputed, no watch pass needed" (and (disputing-p n id) t))
           (check-equal "behind with a relay: nothing parked" (funcall parked n) 0))
         ;; A parked proof expires.
@@ -2317,18 +2318,29 @@
 
 (with-gate ("verified inbound: what the operator did not sign, or its quorum did not cosign, blocks nothing")
   (multiple-value-bind (a d la id rd n) (%gap-setup "f1a")
-    (let* ((good (nd::record-update-at la n)) (bad (%impostors a good)))
-      (check "the impostors link to d's tip"
-             (every (lambda (u) (nd::chains-on-p rd u)) bad))
-      (%relay-put d (append bad (list good)))
+    (let* ((good (nd::record-update-at la n)) (forged (first (%impostors a good))))
+      (check "the forged one links to d's tip" (nd::chains-on-p rd forged))
+      (%relay-put d (list forged good))
       (nd::catch-up d rd)
-      ;; (d also reports the uncosigned twin as an equivocation; a removal it then records sits
-      ;; past the operator's tip, so the tip is compared by its update, not the replica's height)
-      (check-bytes "catch-up passes them over and reaches the operator's tip"
+      (check-bytes "catch-up passes it over and reaches the operator's tip"
                    (let ((u (nd::record-update-at rd (1+ n)))) (and u (up:chain-hash u)))
                    (up:chain-hash (nd::record-update-at la (1+ n))))
       (check-bytes "on the genuine N" (up:chain-hash (nd::record-update-at rd n)) (up:chain-hash good))
       (check "no one is accused" (null (gethash id (nd::node-refused d))))))
+  ;; the twin the operator did sign is another matter: two statements in one slot (DEP-06), and d
+  ;; steps back to the update before them (DEP-23 §5)
+  (multiple-value-bind (a d la id rd n) (%gap-setup "f1e")
+    (let* ((good (nd::record-update-at la n)) (bare (second (%impostors a good))))
+      (%relay-put d (list bare good))
+      (nd::catch-up d rd)
+      (check "a twin the operator signed: d holds grounds against it, or its removal already stands at N"
+             (or (nd::holds-proof-against-operator-p d rd)
+                 (eq (ignore-errors (op:update-type (nd::record-update-at rd n))) :quorum-removal)))
+      (check "and nothing of the operator's at or past that slot"
+             (loop for s from n to (lg:ledger-sequence (nd:record-ledger rd))
+                   never (equalp (up:update-operator-id (nd::record-update-at rd s)) (nd:node-pubkey a))))
+      (check "both twins and what followed are kept beside the ledger"
+             (>= (length (gethash id (nd::node-beside d))) 1))))
   (multiple-value-bind (a d la id rd n) (%gap-setup "f1b")
     (declare (ignore id))
     (let ((good (nd::record-update-at la n)))

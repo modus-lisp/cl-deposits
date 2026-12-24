@@ -227,6 +227,8 @@
   (heard-disclosures (make-hash-table :test (quote equalp) :synchronized t))   ; content hash of a co-key's DisputeEnter a cosignature showed us
   (disclosure-queue '())                       ; those not judged yet: (proof . text)
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))    ; "accused:proof-hash" -> t
+  (sought (make-hash-table :test (quote equal) :synchronized t))    ; ledger id -> the tip we last looked below for a removal (SEEK-STANDING-REMOVAL)
+  (beside (make-hash-table :test (quote equal) :synchronized t))    ; ledger id -> updates an accused operator signed past its last conforming one (newest first; not the ledger's)
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
   (inflight-rotations (make-hash-table :test (quote equalp) :synchronized t)) ; rung-0 txid -> (:rungs signed bytes :qb-height h), rebroadcast and bumped until one confirms
   (spend-answers (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> updates answering spend challenges (Kind 9112)
@@ -2919,10 +2921,76 @@
   (unless (record-fork-p rec)
     (setf (record-owned-p rec) (and (equalp (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node)) t))))
 
+(defun accused-operator-update-p (node rec update)
+  "UPDATE is signed by the operator of REC, a one-vault ledger we follow and hold a proof against
+   (DEP-23 §4): it is not applied.  It is kept beside the ledger, as evidence."
+  (when (and (not (record-owned-p rec)) (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec))
+             (equalp (up:update-operator-id update) (lg:ledger-operator-key (record-ledger rec)))
+             (holds-proof-against-operator-p node rec))
+    (keep-beside node rec (list update))
+    t))
+
+(defun standing-removal-p (node rec update)
+  "UPDATE is a QuorumRemoval at or below REC's tip that is not the update we hold there, extends
+   the one we hold before it, and is valid on the ledger as it stood then: recorded by a key of
+   that vault, cosigned by its threshold, conforming.  Never across a record that made a vault or
+   seated an operator (DEP-06 §Acting on a proof)."
+  (let ((seq (up:update-seq update)) (tip (lg:ledger-sequence (record-ledger rec))))
+    (and (eq (ignore-errors (%op-type update)) :quorum-removal)
+         (<= 1 seq tip) (not (record-fork-p rec)) (not (record-fork-base rec))
+         (let ((ours (record-update-at rec seq)) (before (record-update-at rec (1- seq))))
+           (and ours before
+                (not (equalp (up:chain-hash ours) (up:chain-hash update)))
+                (equalp (up:update-prev-hash update) (up:chain-hash before))
+                (loop for s from seq to tip
+                      never (member (ignore-errors (op:update-type (record-update-at rec s)))
+                                    '(:quorum-begin :quorum-removal :operator-seat)))
+                (handler-case
+                    (let ((prefix (ledger-at rec (1- seq))) (o (op:update-op update)))
+                      (and (up:authentic-p update)
+                           (member (up:update-operator-id update) (lg:vault-keys prefix) :test #'equalp)
+                           (multiple-value-bind (required signers allowed)
+                               (lg:cosign-requirement prefix o (up:update-block-height update))
+                             (and allowed
+                                  (or (not (plusp required))
+                                      (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required))))
+                           (null (up:header-violation before update (lg:signed-header-applies-p prefix update)))
+                           (null (cf:violation prefix o (up:update-block-height update)))
+                           (progn (lg:apply-update prefix update) t)))
+                  (error (c)
+                    (log! node "a removal on ~a at seq ~a, below our tip, does not stand: ~a" (subseq (record-id-hex rec) 0 8) seq c)
+                    nil)))))))
+
+(defun seek-standing-removal (node rec)
+  "Our copy of REC may run along a branch the vault left: a removal recorded below our tip while
+   we were away, which a catch-up, reading only past the tip, never meets.  Read the relays from
+   the last record that made the vault or seated the operator to our tip, once per tip, and take a
+   removal that stands.  Returns true when one was taken."
+  (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec))))
+    (unless (or (record-fork-p rec) (record-fork-base rec) (lagging-p node id) (eql (gethash id (node-sought node)) tip))
+      (setf (gethash id (node-sought node)) tip)
+      (let* ((made (latest-vault-record rec)) (seat (record-latest rec :operator-seat))
+             (floor (max (if made (up:update-seq made) 0) (if seat (up:update-seq seat) 0)))
+             (updates (and (< floor tip)
+                           (handler-case (ledger-updates-from-relays node id :from (1+ floor) :to tip)
+                             (error (e) (log! node "looking below our tip on ~a: fetch failed: ~a" (subseq id 0 8) e) '())))))
+        (dolist (u updates)
+          (when (and (eq (ignore-errors (%op-type u)) :quorum-removal) (standing-removal-p node rec u))
+            (log! node "ledger ~a: a removal stands at seq ~a, below our tip ~a" (subseq id 0 8) (up:update-seq u) tip)
+            (take-vault-record node rec u)
+            (return (let ((ours (ignore-errors (record-update-at rec (up:update-seq u)))))
+                      (and ours (equalp (up:chain-hash ours) (up:chain-hash u)))))))))))
+
 (defun take-vault-record (node rec update)
   "A record by a vault key, published: onto our replica, or (we operate the ledger) onto our own
    chain, between two appends of ours."
   (flet ((take ()
+           ;; §5: a removal that extends an update below our tip, signed by the vault as it stood
+           ;; there, is the ledger's: what we hold past that update is not (ours too, if we are the
+           ;; operator it removes)
+           (when (standing-removal-p node rec update)
+             (check-removal-proofs node rec (op:update-op update) :unknown-ok t)
+             (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
            (let ((next (1+ (lg:ledger-sequence (record-ledger rec)))))
              (when (and (> (up:update-seq update) next) (not (record-owned-p rec))) (catch-up node rec))
              (cond ((> (up:update-seq update) (1+ (lg:ledger-sequence (record-ledger rec))))
@@ -2949,7 +3017,23 @@
       (cond
         ;; DEP-23: a record by a key of the vault (ours we applied when we recorded it).
         ((vault-record-p rec update)
-         (unless (equalp signer (node-pubkey node)) (take-vault-record node rec update)))
+         (unless (equalp signer (node-pubkey node))
+           (take-vault-record node rec update)
+           ;; not ours afterwards: it follows something we do not hold
+           (unless (let ((ours (ignore-errors (record-update-at rec (up:update-seq update)))))
+                     (and ours (equalp (up:chain-hash ours) (up:chain-hash update))))
+             (when (seek-standing-removal node rec) (take-vault-record node rec update)))))
+        ;; DEP-23 §4: we hold a proof against this operator; nothing more of its own is the ledger's
+        ((accused-operator-update-p node rec update) nil)
+        ;; A key of the vault signs as the operator and our copy seats another: a removal and a
+        ;; seat we never saw.  Find them, then judge this one again.
+        ((and (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec))
+              (not (equalp signer (lg:ledger-operator-key (record-ledger rec))))
+              (not (equalp signer (node-pubkey node)))
+              (member signer (lg:vault-keys (record-ledger rec)) :test #'equalp)
+              (seek-standing-removal node rec))
+         (unless (record-owned-p rec) (catch-up node rec))
+         nil)
         ;; The operator's own chain.
         ((and (not (record-owned-p rec)) (equalp signer (lg:ledger-operator-key (record-ledger rec))))
          (let ((ledger (record-ledger rec)))
@@ -3163,7 +3247,10 @@
         (dolist (u updates)
           (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                     (or (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger)) (vault-record-p rec u))
+                     (or (and (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
+                              ;; DEP-23 §4: nothing more of an operator we hold a proof against
+                              (not (accused-operator-update-p node rec u)))
+                         (vault-record-p rec u))
                      ;; Not one that follows something else: a relabelled update here
                      ;; failed the chain check, was taken for a rule the operator broke,
                      ;; and stopped this replica's catch-up for good.
@@ -3351,7 +3438,8 @@
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
                   ((not (and (equalp (up:update-ledger-id u) id)
-                             (or (equalp (up:update-operator-id u) (if (record-fork-p rec) operator (lg:ledger-operator-key ledger)))
+                             (or (and (equalp (up:update-operator-id u) (if (record-fork-p rec) operator (lg:ledger-operator-key ledger)))
+                                      (not (accused-operator-update-p node rec u)))
                                  (vault-record-p rec u))
                              (chains-on-p rec u))))
                   (t (flet ((note (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
@@ -3627,6 +3715,11 @@
       (t
        ;; DEP-02 v2 cosign_data: seq8 || ledger_id32 || height4 || block_hash32 || prev32 || len4 || message.
        ;; We sign exactly these, so we check what they claim.
+       ;; DEP-23 §5: a removal extends the last conforming update.  One that does not extend our tip
+       ;; may be right about where that is: its proofs say.
+       (when (and (stringp (w:jget params "recorder")) (integerp seq) (<= seq (lg:ledger-sequence (record-ledger rec))))
+         (let ((o (ignore-errors (op:decode-operation (subseq data 112)))))
+           (when (and o (eq (op:operation-type o) :quorum-removal)) (hear-removal-proofs node rec o))))
        (let* ((ledger (record-ledger rec))
               (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))

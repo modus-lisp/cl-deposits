@@ -409,6 +409,100 @@
           (unless (or ok (and unknown unknown-ok))
             (fail "a removal's ~(~a~) proof ~:[does not verify~;cannot be judged here yet~]: ~a" (getf proof :type) unknown why)))))))
 
+;;; A removal extends the ledger's last conforming update (§5).  A replica that holds a verified
+;;; proof of a faulty update by the operator therefore ends at the update before the fault: what the
+;;; operator signed from the fault on is no part of the ledger, whichever branch a replica took.
+
+(defvar *hearing-removal* nil
+  "True while we judge the proofs of a removal another key recorded: the grounds are noted and the
+   replica stepped back, but we record no removal of our own from inside that request.")
+
+(defun rewind-record (node rec seq)
+  "Step REC, a base record, back to its update at SEQ: later updates leave its history and
+   indexes, and its ledger is as it stood after SEQ.  Returns the updates dropped, oldest first."
+  (sb-thread:with-recursive-lock ((record-apply-lock rec))
+    (let ((tip (lg:ledger-sequence (record-ledger rec))) (dropped '()))
+      (when (< seq tip)
+        (when (or (record-fork-base rec) (record-fork-p rec)) (fail "only a base record steps back"))
+        (ensure-indexed rec)
+        (unless (and (record-hot rec) (<= (up:update-seq (car (last (record-hot rec)))) (1+ seq)))
+          (fail "ledger ~a: update ~a is older than what we hold in memory" (subseq (record-id-hex rec) 0 8) seq))
+        (let ((ledger (ledger-at rec seq)))
+          (loop while (and (record-hot rec) (> (up:update-seq (car (record-hot rec))) seq))
+                do (let ((u (pop (record-hot rec))))
+                     (push u dropped)
+                     (decf (record-count rec))
+                     (setf (gethash (op:update-type u) (record-index rec))
+                           (remove u (gethash (op:update-type u) (record-index rec)) :test #'eq))
+                     (remhash (up:update-seq u) (record-by-seq rec))
+                     (remhash (up:chain-hash u) (record-by-hash rec))))
+          (setf (record-ledger rec) ledger
+                (record-checkpoints rec) (remove-if (lambda (c) (> (car c) seq)) (record-checkpoints rec))
+                (record-rung-cache rec) (remove-if (lambda (c) (> (car c) seq)) (record-rung-cache rec))
+                (record-ckpt-repair rec) nil)
+          (when (> (record-ckpt-persisted rec) seq) (setf (record-ckpt-persisted rec) -1))
+          (dolist (s (remove-if-not (lambda (s) (> s seq)) (record-ladder rec)))
+            (setf (record-ladder rec) (remove s (record-ladder rec)))
+            (ignore-errors (delete-file (rung-path rec s))))
+          (save-record node rec)                      ; the file holds more than the record: rewritten whole
+          (log! node "ledger ~a stepped back from seq ~a to ~a: ~a update(s) past the last conforming one dropped"
+                (subseq (record-id-hex rec) 0 8) tip seq (length dropped))))
+      dropped)))
+
+;;; What an accused operator signed past its last conforming update is not the ledger's (§5), but
+;;; it is evidence: a co-key that cosigned it after it was shown the proof is derelict (DEP-06), and
+;;; the proof of that cites one of these.  Kept beside the replica, in memory.
+(defparameter *beside-limit* 512)
+
+(defun keep-beside (node rec updates)
+  "UPDATES (oldest first), signed by REC's operator and not part of REC: kept as evidence."
+  (let ((id (record-id-hex rec)) (key (lg:ledger-operator-key (record-ledger rec))))
+    (dolist (u updates)
+      (when (and (equalp (up:update-operator-id u) key) (up:verify-operator-signature u)
+                 (not (find (up:chain-hash u) (gethash id (node-beside node)) :key #'up:chain-hash :test #'equalp)))
+        (push u (gethash id (node-beside node)))))
+    (let ((held (gethash id (node-beside node))))
+      (when (> (length held) *beside-limit*) (setf (gethash id (node-beside node)) (subseq held 0 *beside-limit*))))))
+
+(defun defrauded-updates (node rec)
+  "REC's history and what its accused operator signed beside it, newest first."
+  (append (gethash (record-id-hex rec) (node-beside node)) (record-history rec)))
+
+(defun conforming-seq (rec proof)
+  "The sequence of REC's last conforming update by PROOF (DEP-06 \"What a removal extends\"): the
+   update before a fault of the operator's on this ledger, never below the record that made the
+   current vault (its move is on chain); the tip for anything else."
+  (let* ((ledger (record-ledger rec)) (tip (lg:ledger-sequence ledger)))
+    (if (proof-accuses-operator-p proof ledger)
+        (let ((vault (latest-vault-record rec)) (seat (record-latest rec :operator-seat)))
+          (max (min tip (let ((ev (getf proof :evidence)))
+                          (case (getf proof :type)
+                            (:equivocation (1- (getf ev :sequence)))
+                            (:non-conforming-update (1- (getf ev :fault-sequence)))
+                            (t tip))))
+               (if vault (up:update-seq vault) 0) (if seat (up:update-seq seat) 0)))
+        tip)))
+
+(defun step-back-to-conforming (node rec proof)
+  "PROOF is verified.  If it shows a fault of the operator's below REC's tip, step our replica back."
+  (unless (or (record-owned-p rec) (record-fork-p rec))
+    (let ((seq (conforming-seq rec proof)))
+      (when (< seq (lg:ledger-sequence (record-ledger rec)))
+        (handler-case (keep-beside node rec (rewind-record node rec seq))
+          (error (c) (log! node "ledger ~a not stepped back to ~a: ~a" (subseq (record-id-hex rec) 0 8) seq c)))))))
+
+(defun hear-removal-proofs (node rec o)
+  "A QuorumRemoval O, recorded by another key, that does not extend our tip: judge the proofs it
+   carries as any proof we receive.  Those that verify become our grounds, and step our replica
+   back to the update the removal extends."
+  (declare (ignorable rec))
+  ;; ADVERSARY :ignore-fraud — a key that drops every proof drops these too (see HANDLE-FRAUD)
+  (let ((text (op:field o :removal-proofs)) (*hearing-removal* t))
+    (when (and text (not (getf (node-adversary node) :ignore-fraud)))
+      (dolist (proof (ignore-errors (removal-proofs-of text)))
+        (handler-case (dispatch-fraud node proof)
+          (error (c) (log! node "a removal's ~(~a~) proof not judged: ~a" (getf proof :type) c)))))))
+
 (defun note-removal-grounds (node rec &key reason proof)
   "We hold verified grounds against REC's operator or a key of its vault (every caller of
    ENTER-DISPUTE has judged them): keep them and, when it is our turn, record the removal."
@@ -423,9 +517,11 @@
                    (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=)
                    (setf (getf e :expired) t))
                (setf (gethash id (node-pending-removals node)) e)))
+           ;; §5: a removal extends the last conforming update, so our replica ends there
+           (when proof (step-back-to-conforming node rec proof))
            ;; §5 "Where a proof is entered": our DisputeEnter, on our own ledger
            (when (and proof (not (eq (getf proof :type) :quorum-expired))) (note-disclosure node proof))
-           (drive-removal node rec)))
+           (unless *hearing-removal* (drive-removal node rec))))
     nil))
 
 (defun pending-removal-terms (node rec entry)
@@ -632,7 +728,7 @@
           ((null m) (values nil "the accused's declared ledger is not held" :unknown))
           (t (fr:verify-dispute-dereliction proof (record-history rec)
                                             :declared-updates (if (eq m rec) (record-history rec) (record-history m))
-                                            :defrauded-updates (record-history d)
+                                            :defrauded-updates (defrauded-updates node d)
                                             :output-in-block (chain-outputs node)
                                             :prefix-ledger-fn (prefix-ledger-fn d))))))
 
@@ -654,11 +750,15 @@
           (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
             (unless unknown (settle-parked-proof node proof))
             (cond (ok (log! node "fraud proof ~a against ~a verified" (getf proof :type) (subseq (getf proof :accused) 0 8))
-                      ;; the proof it carries verified with it: we hold that one too, by whatever road
+                      ;; The proof it carries verified with it: we hold that one too, by whatever road.
+                      ;; After our grounds against the key: the removal that proof asks for on the
+                      ;; defrauded ledger, if it is ours to record at once, then names the key too.
+                      (let ((*hearing-removal* t))
+                        (dolist (rec targets)
+                          (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "dispute_dereliction" :fraud-proof proof)))
                       (let ((original (getf (getf proof :evidence) :original-proof)))
                         (when original (handler-case (dispatch-fraud node original) (error () nil))))
-                      (dolist (rec targets)
-                        (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "dispute_dereliction" :fraud-proof proof)))
+                      (unless *hearing-removal* (dolist (rec targets) (drive-removal node rec))))
                   ((judge-later-p node proof why unknown))
                   (t (log! node "fraud proof rejected: ~a" why)))))))))
 
@@ -694,7 +794,11 @@
       (let* ((floor (- (up:update-block-height disc) *disclosure-height-slack*))
              (ours (updates-from own (up:update-seq disc)))
              (cited (fr:content-hashes ours))
-             (d-updates (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator)) (updates-since d floor)))
+             (d-updates (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+                                       (append (updates-since d floor)
+                                               (sort (remove-if (lambda (u) (< (up:update-block-height u) floor))
+                                                                (copy-list (gethash (record-id-hex d) (node-beside node))))
+                                                     #'< :key #'up:update-seq))))
              (first-record (and d-updates (latest-vault-record d :below (up:update-seq (first d-updates)))))
              ;; the vault records that govern any of those updates
              (records (and d-updates
@@ -712,7 +816,8 @@
               for mrec = (find-record node lb)
               when (and mrec (not (record-fork-p mrec)) (not (eq (gethash key (node-reported-derelict node)) t))
                         (equalp (lg:ledger-operator-key (record-ledger mrec)) mk) (not (lg:ledger-vacant (record-ledger mrec))))
-                do (let* ((state (list (lg:ledger-sequence (record-ledger mrec)) (lg:ledger-sequence (record-ledger d)))))
+                do (let* ((state (list (lg:ledger-sequence (record-ledger mrec)) (lg:ledger-sequence (record-ledger d))
+                                       (length (gethash (record-id-hex d) (node-beside node))))))
                      ;; nothing moved since we last looked: nothing new to find
                      (unless (equal state (gethash key (node-reported-derelict node)))
                        (setf (gethash key (node-reported-derelict node)) state)
