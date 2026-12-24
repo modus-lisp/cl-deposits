@@ -598,14 +598,21 @@
    QuorumBegin (the largest a seated member declared, 72 if none)."
   (governing-service-response-blocks (sort (copy-list history) #'< :key #'up:update-seq) governing-seq))
 
-(defun rotation-answer (updates anchor txid reserves)
+(defun rotation-answer (updates anchor txid reserves &key seats)
   "The update among UPDATES that could answer an anchored spend of RESERVES' vault, or NIL: a
    QuorumBegin or QuorumRemoval whose previous_hash is ANCHOR, whose rungs include TXID, and that
    is final by the vault's keys (ANSWER-COSIGN-NEED valid cosignatures by them; a QuorumBegin is
-   signed by the vault's operator too).  A candidate only: the record names the spend, and a
-   record that only names a txid excuses nothing.  The judge rebuilds the spend from it (DEP-23
-   §4; the node's ANSWER-REBUILDS-P)."
-  (let ((operator (rs:reserves-operator reserves)))
+   signed by the ledger's operator at that update too: DEP-06 §Spend challenge).  SEATS are the
+   ledger's OperatorSeats: a key seated after the vault was made (DEP-23 §8.4) rotates it, so the
+   operator at a QuorumBegin is the recorder of the seat last below it, else the vault's.  A
+   candidate only: the record names the spend, and a record that only names a txid excuses
+   nothing.  The judge rebuilds the spend from it (DEP-23 §4; the node's ANSWER-REBUILDS-P)."
+  (flet ((operator-at (u)
+           (let ((seat nil))
+             (dolist (s seats)
+               (when (and (< (up:update-seq s) (up:update-seq u)) (or (null seat) (> (up:update-seq s) (up:update-seq seat))))
+                 (setf seat s)))
+             (if seat (up:update-operator-id seat) (rs:reserves-operator reserves)))))
     (multiple-value-bind (keys needed) (answer-cosign-need reserves)
       (find-if (lambda (u)
                  (let* ((type (ignore-errors (op:update-type u)))
@@ -614,7 +621,7 @@
                         (equalp (up:update-prev-hash u) anchor)
                         (member txid (rotation-rungs o) :test #'equalp)
                         (or (eq type :quorum-removal)
-                            (and (equalp (up:update-operator-id u) operator) (up:verify-operator-signature u)))
+                            (and (equalp (up:update-operator-id u) (operator-at u)) (up:verify-operator-signature u)))
                         (>= (key-cosignatures u keys) needed))))
                updates))))
 

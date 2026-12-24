@@ -268,20 +268,42 @@
   (let ((bps (lg::collateral-floor-bps (lg:ledger-quorum-members ledger))) (r (lg:ledger-reserves-amount ledger)))
     (ceiling (* bps r) (- 10000 bps))))
 
-(defun round-progress (rec winner deciding-height)
+(defun full-staging-p (ledger winner)
+  "§8.4: LEDGER's staged keys are a quorum of one of §2's shapes without WINNER's key."
+  (multiple-value-bind (ms ss) (staged-seats (lg:ledger-next-quorum-members ledger))
+    (and (lg:one-vault-shape-p (length ms) (length ss))
+         (not (member winner (append ms ss) :test #'equalp)))))
+
+(defvar *cosigned-staging* (make-hash-table :test #'equal :synchronized t)
+  "\"our key:ledger id\" -> (winner deciding-height): we cosigned an update of that round's winner
+   that completed its staging in time (§8.4).  Our replica may not hold the update yet, or ever;
+   we still sign no OperatorSeat that reads the round as ended at D + s.")
+
+(defun seat-key (node rec) (concatenate 'string (node-pubkey-hex node) ":" (record-id-hex rec)))
+
+(defun note-cosigned-staging (node rec o height seq)
+  "We are about to cosign O, an update of REC's operator at HEIGHT.  When that operator was drawn
+   and has not rotated, keep whether its staging stands complete, before D + s, after O."
+  (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
+    (when (and seated (< height (+ (getf seated :height) cl-deposits.onevault:+succession-blocks+)))
+      (let ((after (ignore-errors (lg:speculate l o height seq))))
+        (when after
+          (if (full-staging-p after (getf seated :key))
+              (setf (gethash (seat-key node rec) *cosigned-staging*) (list (getf seated :key) (getf seated :height)))
+              (remhash (seat-key node rec) *cosigned-staging*)))))))
+
+(defun round-progress (rec winner deciding-height &optional node)
   "What REC holds of WINNER's round: (values seated-and-staged rotated), read at the heights the
-   updates were signed at (§8.1)."
+   updates were signed at (§8.1).  With NODE, a staging we cosigned complete counts as held."
   (let* ((s cl-deposits.onevault:+succession-blocks+)
          (seat (record-latest rec :operator-seat
                               :test (lambda (u) (and (equalp (up:update-operator-id u) winner)
                                                      (eql (op:field (op:update-op u) :deciding-block-height) deciding-height)
                                                      (< (up:update-block-height u) (+ deciding-height s))))))
          (at (and seat (seq-below-height rec (+ deciding-height s))))
-         (staged (and at (>= at (up:update-seq seat))
-                      (let ((l (ledger-at rec at)))
-                        (multiple-value-bind (ms ss) (staged-seats (lg:ledger-next-quorum-members l))
-                          (and (lg:one-vault-shape-p (length ms) (length ss))
-                               (not (member winner (append ms ss) :test #'equalp)))))))
+         (staged (and seat
+                      (or (and at (>= at (up:update-seq seat)) (full-staging-p (ledger-at rec at) winner))
+                          (and node (equalp (gethash (seat-key node rec) *cosigned-staging*) (list winner deciding-height))))))
          (rotated (and seat (record-latest rec :quorum-begin
                                            :test (lambda (u) (and (> (up:update-seq u) (up:update-seq seat))
                                                                   (equalp (up:update-operator-id u) winner)))))))
@@ -312,11 +334,34 @@
                         (hash (or (and (node-block-hash-fn node) (funcall (node-block-hash-fn node) deciding))
                                   (fail "no block at height ~a in our chain view" deciding)))
                         (winner (cl-deposits.onevault:draw-winner id hash candidates)))
-                   (multiple-value-bind (staged rotated) (if winner (round-progress rec winner deciding) (values nil nil))
+                   (multiple-value-bind (staged rotated) (if winner (round-progress rec winner deciding node) (values nil nil))
                      (setf end (cl-deposits.onevault:round-end deciding :winner winner :seated-and-staged staged :rotated rotated))
                      (when (or (null end) (< height end))
                        (return (values round deciding winner)))
                      (when winner (push winner drawn)))))))))
+
+(defvar *seat-splices* (make-hash-table :test #'equal :synchronized t)
+  "\"our key:ledger id\" -> (txid vout collateral-msats): the splice-in we named for the first
+   rotation of a ledger we were drawn to operate (SET-SEAT-SPLICE).  Held in memory only.")
+
+(defun passed-over-p (node rec &optional (height (height node)))
+  "§8.1: the winner seated on REC's ledger was passed over by HEIGHT, on our chain and replica: the
+   succession is in a later round than the one its OperatorSeat names.  NIL where we cannot tell."
+  (let ((seated (lg:ledger-seated (record-ledger rec))))
+    (and seated (not (record-fork-p rec))
+         (multiple-value-bind (round deciding) (ignore-errors (succession-round node rec height))
+           (and round (> deciding (getf seated :height)))))))
+
+(defun lost-seat-p (node rec)
+  "We operate REC from a seat we were passed over in (§8.1, §8.5): we stop operating it, and what
+   we prepared for its rotation is dropped.  Our key stays in the vault.  True when the seat is lost."
+  ;; ADVERSARY :keep-seat — a winner that goes on operating after it was passed over (red team)
+  (when (and (record-owned-p rec) (not (getf (node-adversary node) :keep-seat)) (passed-over-p node rec))
+    (setf (record-owned-p rec) nil (record-pinned rec) nil)
+    (clear-rotation node rec)
+    (remhash (seat-key node rec) *seat-splices*)
+    (log! node "we were passed over on ~a: its seat is the next round's, and we operate it no more" (subseq (record-id-hex rec) 0 8))
+    t))
 
 (defun check-operator-seat (node rec o recorder)
   "§8.4: what a key verifies, on its own chain and replica, before it signs the OperatorSeat O that
@@ -600,16 +645,55 @@
                   (sign-removal-move node rec u)))))))
 
 (defun drive-seats (node)
-  "The watch's step (§8.4): take the seat of every vacant ledger whose current round draws our key."
+  "The watch's step (§8.1, §8.4): take the seat of every ledger whose current round draws our key,
+   vacant or left with a winner that was passed over; and give up a seat we were passed over in."
   (loop for rec being the hash-values of (node-ledgers node)
-        do (let ((l (record-ledger rec)))
-             (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (lg:ledger-vacant l) (not (lg:ledger-seated l))
+        do (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
+             (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (or (lg:ledger-vacant l) seated)
                         (member (node-pubkey node) (lg:vault-keys l) :test #'equalp))
                (handler-case
-                   (multiple-value-bind (round deciding winner) (succession-round node rec)
-                     (declare (ignore round deciding))
-                     (when (and winner (equalp winner (node-pubkey node))) (take-seat node rec)))
+                   (progn
+                     (lost-seat-p node rec)
+                     (multiple-value-bind (round deciding winner) (succession-round node rec)
+                       (declare (ignore round))
+                       (when (and winner (equalp winner (node-pubkey node))
+                                  ;; not the seat we hold already
+                                  (not (and seated (equalp (getf seated :key) winner) (eql (getf seated :height) deciding))))
+                         (take-seat node rec))))
                  (error (c) (log! node "seat of ~a not taken: ~a" (subseq (record-id-hex rec) 0 8) c)))))))
+
+;;; §8.5: the first rotation.  Which keys to stage is the operator's to decide (ADD-MEMBER), and so
+;;; is the collateral it brings; with both given, the watch records the rotation when it can.
+
+(defun set-seat-splice (node rec txid vout &key collateral-msats)
+  "Name the outpoint (ours, confirmed: DEP-20 §4) that brings REC's collateral at our first rotation
+   of it; COLLATERAL-MSATS of its value goes to collateral and the rest to reserves (default: all)."
+  (setf (gethash (seat-key node rec) *seat-splices*) (list txid vout collateral-msats)))
+
+(defun first-rotation-due-p (node rec)
+  "§8.5: we hold REC's seat, have staged a full quorum without our key, and every key of it new to
+   the vault has had its notice (§4) by the cutoff a rotation recorded now would name."
+  (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)) (vault (lg:vault-keys l)))
+    (and (record-owned-p rec) seated (equalp (getf seated :key) (node-pubkey node))
+         (full-staging-p l (node-pubkey node))
+         (every (lambda (m) (or (member (lg:member-pubkey m) vault :test #'equalp)
+                                (and (lg:member-added-height m)
+                                     (<= (+ (lg:member-added-height m) lg:+key-notice-blocks+) (height node)))))
+                (lg:ledger-next-quorum-members l)))))
+
+(defun drive-first-rotations (node)
+  "The watch's step (§8.5): rotate every ledger whose seat we hold once FIRST-ROTATION-DUE-P, with
+   the splice-in named for it.  Without one named, nothing: the collateral is ours to choose."
+  (loop for rec being the hash-values of (node-ledgers node)
+        do (let ((sp (gethash (seat-key node rec) *seat-splices*)))
+             (when (and sp (not (record-fork-p rec)))
+               (handler-case
+                   (cond ((lost-seat-p node rec))
+                         ((not (lg:ledger-seated (record-ledger rec))) (remhash (seat-key node rec) *seat-splices*))
+                         ((first-rotation-due-p node rec)
+                          (rotate-vault node rec :splice (list (first sp) (second sp)))
+                          (begin-quorum node rec :splice-collateral-msats (third sp))))
+                 (error (c) (log! node "first rotation of ~a not recorded: ~a" (subseq (record-id-hex rec) 0 8) c)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; §5 "Where a proof is entered", and DEP-06 DisputeDereliction (§10).  A key that holds verified

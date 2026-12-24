@@ -1973,6 +1973,7 @@
    ;; again, under the lock: the ledger may have been handed on while we waited, and an update
    ;; signed on a record no longer ours would be a second one at its sequence
    (unless (record-owned-p rec) (fail "not our ledger any more"))
+   (when (lost-seat-p node rec) (fail "not our ledger any more: the seat we were drawn for has passed to the next round"))
    ;; RE-STAMPING.  An update that needs cosignatures is a DRAFT until COMMIT-UPDATE: we sign it
    ;; only after the cosignatures are in (DEP-02 §Operator, "the operator signs after collecting
    ;; the required majority"), and only a signed update is written ahead.  So a draft whose
@@ -2036,6 +2037,12 @@
           (lg:cosign-requirement (record-ledger rec) op height)
         (unless allowed (fail "~a is not cosignable past quorum_expiry" (op:operation-type op)))
         (when (plusp required)
+          ;; DEP-23 §4: the recorder's own signature counts when its key is a vault key (a drawn
+          ;; operator's first rotation, §8.5)
+          (when (and (lg:record-p op) (member (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp))
+            (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node rec))
+                  (up:update-cosignatures update))
+            (setf signers (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp)))
           (when (eq (solicit-cosignatures node rec update signers required :stale-p (and may-restamp #'stale-p)) :stale)
             (restamp update))))
       (commit-update node rec update)
@@ -3684,7 +3691,8 @@
          (data (hex->bytes (w:jget params "cosign_data_hex")))
          (seq (w:jget params "sequence_number")))
     (cond
-      ((or (null rec) (record-owned-p rec)) nil)      ; not a ledger we replicate
+      ;; not a ledger we replicate (one whose seat we were passed over in is: its vault's key is ours)
+      ((or (null rec) (and (record-owned-p rec) (not (lost-seat-p node rec)))) nil)
       ;; FAULT :refuse-cosign — a member that cosigns nothing (a member declining past expiry,
       ;; one at a time: the answer-floor gate needs fewer cosigners than DEP-05 alone requires).
       ((getf (node-adversary node) :refuse-cosign) nil)
@@ -3800,6 +3808,10 @@
                  ;; DEP-23 §4: who holds a proof against the operator signs nothing more of its own
                  (when (and (lg:one-vault-p ledger) (not recorder) (holds-proof-against-operator-p node rec))
                    (fail "we hold a proof against this ledger's operator: we cosign only its removal"))
+                 ;; DEP-23 §8.1: a drawn operator that was passed over is no operator, read at the
+                 ;; height its update is signed at
+                 (when (and (not recorder) (passed-over-p node rec block-height))
+                   (fail "the drawn operator was passed over before block_height ~a: the seat is the next round's" block-height))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
                  (when (eq (op:operation-type o) :quorum-removal)
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
@@ -3813,6 +3825,7 @@
                      (check-migration-credit node (record-ledger rec) leaf)))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
+               (unless recorder (note-cosigned-staging node rec (op:decode-operation message) block-height seq))
                (let ((c (up:sign-cosignature candidate (node-priv node) (or (seat-key node ledger) (node-pubkey node)) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
@@ -6148,7 +6161,7 @@
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
       (wstep :disclosures (lambda () (drive-disclosures node)))
       (wstep :removals (lambda () (drive-removals node)))
-      (wstep :seats (lambda () (drive-seats node)))
+      (wstep :seats (lambda () (drive-seats node) (drive-first-rotations node)))
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
       (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
@@ -8133,7 +8146,15 @@
   (let ((anchor (rot:anchor-of tx))
         (*judged-spend* (if prevouts (cons tx (coerce prevouts 'list)) *judged-spend*)))
     (when anchor
-      (let ((ans (fr:rotation-answer (spend-answer-updates node id-hex gseq anchor) anchor (btx:tx-txid tx) reserves)))
+      (let* ((updates (spend-answer-updates node id-hex gseq anchor))
+             (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r)))
+             ;; DEP-06: a QuorumBegin answers when the ledger's operator at that update signed it.
+             ;; The seats are our replica's; where it does not reach the anchor, those found with
+             ;; the answer too, which lead to no verdict (ANSWER-REBUILDS-P signals).
+             (seats (append (and rec (record-updates-of rec :operator-seat))
+                            (unless (and rec (record-seq-of-hash rec anchor))
+                              (remove :operator-seat updates :key (lambda (u) (ignore-errors (op:update-type u))) :test-not #'eq))))
+             (ans (fr:rotation-answer updates anchor (btx:tx-txid tx) reserves :seats seats)))
         (and ans (answer-rebuilds-p node id-hex ans tx) ans)))))
 
 

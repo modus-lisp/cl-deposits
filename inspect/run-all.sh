@@ -84,5 +84,6 @@ lisp_gate onevault inspect/onevault-test.lisp
 lisp_gate onevault-node inspect/onevault-node-test.lisp
 lisp_gate linked-dereliction inspect/linked-dereliction-test.lisp
 lisp_gate step-back inspect/step-back-test.lisp
+lisp_gate first-rotation inspect/first-rotation-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]
