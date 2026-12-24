@@ -130,9 +130,7 @@
            (let* ((p (fr:json->broadcast v)) (rec (and (eq (getf p :type) :quorum-expired) (find-record node (getf p :ledger-id)))))
              (and rec (> (or (lg:ledger-quorum-expiry (record-ledger rec)) 0) (getf (getf p :evidence) :quorum-expiry))
                   "the quorum has been renewed")))
-          ((eql kind w:+kind-lottery-reveal+)
-           (let ((fork (find-fork node (w:jget v "ledger_id") (node-pubkey node))))
-             (and fork (fork-op fork :dispute-yield) "our part in the lottery is over")))
+
           ((eql kind w:+kind-rotation-tx+)
            (let* ((rec (find-record node (w:jget v "ledger_id"))) (begun (and rec (latest-quorum-begin-seq rec)))
                   (at (and (node-tx-height-fn node) (funcall (node-tx-height-fn node) (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (w:jget v "tx")))))))))

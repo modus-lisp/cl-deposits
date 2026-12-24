@@ -33,9 +33,9 @@
   "What goes first when much waits.  0: somebody is convicted, or loses its place, unless it comes in time.
    1: other events sent once.  2: an update of a ledger, which may be one of thousands."
   (let ((kind (ev:event-kind event)))
-    (cond ((member kind (list w:+kind-spend-challenge+ w:+kind-challenge-answer+ w:+kind-lottery-reveal+)) 0)
+    (cond ((member kind (list w:+kind-spend-challenge+ w:+kind-challenge-answer+)) 0)
           ((eql kind w:+kind-update+)
-           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) '("54" "57") :test #'equal))) (ev:event-tags event)) 0 2))
+           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) '("48" "49" "54") :test #'equal))) (ev:event-tags event)) 0 2))
           (t 1))))
 
 (defstruct waiting event of (times 1) due number urgency)

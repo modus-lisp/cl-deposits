@@ -13,35 +13,30 @@
                     (#:w #:cl-deposits.wire) (#:cf #:cl-deposits.conformance)
                     (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
-  (:export #:proof-hash #:same-fault-key #:even-keyed-proof #:even-keyed-update #:evidence-bytes #:proof-discriminant #:respectful-p
-           #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-quorum-expired #:verify-non-conforming-update #:verify-proof
-           #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:dispute-fork-point #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
-           #:make-quorum-expired-proof #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:dereliction-window #:migration-fault #:on-source-chain #:with-source-chain #:*answers-through* #:migration-proof-p #:answer-window #:latest-migration #:verify-censorship
+  (:export
+           #:*answers-through* #:address-deposit-depth #:answer-window #:credit-terms #:even-keyed-proof #:even-keyed-update #:governing-service-response-blocks #:migration-fault #:migration-proof-p #:on-source-chain #:same-fault-key #:with-source-chain #:proof-hash #:evidence-bytes #:proof-discriminant
+           #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-non-conforming-update #:verify-proof
+           #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
+           #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
-           #:+date-tolerance+ #:lapse-excused #:may-sign-on-lapse #:spend-signers-of
-           #:rotation-rungs #:rotation-answer #:recorded-threshold-met-p #:answer-cosign-need #:tier-cosignatures #:spend-window #:challenge-op #:spent-vault
-           #:unhonoured-obligation-proof #:verify-unhonoured-obligation #:make-uncredited-offer-proof
-           #:credit-terms #:governing-service-response-blocks #:address-deposit-depth))
+           #:rotation-rungs #:rotation-answer #:answer-cosign-need #:key-cosignatures #:spend-window #:challenge-op #:spent-vault #:make-uncredited-offer-proof))
 (in-package #:cl-deposits.fraud)
 
 (defparameter +types+
   '((:uncredited-onchain-payment . 1) (:uncredited-lightning-payment . 2) (:stale-cosignature . 3)
-    (:dispute-dereliction . 4) (:non-conforming-update . 5) (:quorum-expired . 6)
-    (:winner-collateral-deviation . 7) (:equivocation . 8) (:non-conforming-cosignature . 9)
-    (:unauthorized-vault-spend . 10) (:unhonoured-obligation . 11)))
+    (:dispute-dereliction . 4) (:non-conforming-update . 5)
+    (:equivocation . 8) (:non-conforming-cosignature . 9) (:unauthorized-vault-spend . 10)))
 
 (defparameter +type-names+
   '((:uncredited-onchain-payment . "UncreditedOnchainPayment") (:uncredited-lightning-payment . "UncreditedLightningPayment")
     (:stale-cosignature . "StaleCosignature") (:dispute-dereliction . "DisputeDereliction")
-    (:non-conforming-update . "NonConformingUpdate") (:quorum-expired . "QuorumExpired")
-    (:winner-collateral-deviation . "WinnerCollateralDeviation") (:equivocation . "Equivocation")
-    (:non-conforming-cosignature . "NonConformingCosignature")
-    (:unauthorized-vault-spend . "UnauthorizedVaultSpend") (:unhonoured-obligation . "UnhonouredObligation")))
+    (:non-conforming-update . "NonConformingUpdate")
+    (:equivocation . "Equivocation") (:non-conforming-cosignature . "NonConformingCosignature")
+    (:unauthorized-vault-spend . "UnauthorizedVaultSpend")))
 
 (defun proof-discriminant (type) (or (cdr (assoc type +types+)) (error "unknown proof type ~s" type)))
-(defun respectful-p (proof) (eq (getf proof :type) :quorum-expired))
 (defun e (proof key) (getf (getf proof :evidence) key))
 
 (defun evidence-bytes (proof)
@@ -52,7 +47,6 @@
          (let ((lo (getf ev :update-a-hex)) (hi (getf ev :update-b-hex)))
            (when (string> lo hi) (rotatef lo hi))
            (cat (int->le (getf ev :sequence) 8) (ascii->bytes lo) (ascii->bytes hi))))
-        (:quorum-expired (cat (b :anchor-block-hash) (int->le (getf ev :quorum-expiry) 4)))
         (:non-conforming-update (cat (int->le (getf ev :fault-sequence) 8) (s :fault-update-hex)))
         (:non-conforming-cosignature
          (cat (s :fault-ledger-id) (int->le (getf ev :fault-sequence) 8) (int->le (getf ev :governing-quorumbegin-seq) 8) (s :fault-update-hex)))
@@ -77,11 +71,7 @@
         (:unauthorized-vault-spend
          ;; DEP-06: the lapsed form appends the challenge and the block that ends its window.
          (cat (s :spent-ledger-id) (int->le (getf ev :governing-quorumbegin-seq) 8) (s :spend-tx-hex) (b :spend-block-hash)
-              (if (getf ev :challenge-update) (cat (s :challenge-update) (b :lapse-block-hash)) (octets))))
-        (:winner-collateral-deviation (cat (s :winner-armed-update-hex) (s :claim-txid) (b :claim-block-hash)))
-        (:unhonoured-obligation
-         (cat (s :source-notice-update) (s :source-qb-update) (ascii->bytes (or (getf ev :uncredited-proof) ""))
-              (s :acquire-update) (s :confiscation-tx) (s :proof-update)))))))
+              (if (getf ev :challenge-update) (cat (s :challenge-update) (b :lapse-block-hash)) (octets))))))))
 
 (defun proof-hash (proof)
   (tagged-hash "deposits/fraud_proof" (octets (proof-discriminant (getf proof :type)))
@@ -142,9 +132,6 @@
                         :update-a-hex (bytes->hex (up:encode-update update-a))
                         :update-b-hex (bytes->hex (up:encode-update update-b)))))
 
-(defun make-quorum-expired-proof (accused33 ledger-id32 anchor-block-hash32 quorum-expiry)
-  (list :type :quorum-expired :accused (bytes->hex accused33) :ledger-id (bytes->hex ledger-id32)
-        :evidence (list :anchor-block-hash anchor-block-hash32 :quorum-expiry quorum-expiry)))
 
 (defun make-dispute-dereliction-proof (member33 member-ledger-id32 original-proof disclosure-update
                                        quorum-begin-update visibility-update member-active-update)
@@ -295,20 +282,6 @@
               (t (values t nil))))
     (error (c) (values nil (princ-to-string c)))))
 
-(defun verify-quorum-expired (proof history height-of-block)
-  "HEIGHT-OF-BLOCK maps a block hash to its confirmed height (or NIL)."
-  (let* ((anchor (e proof :anchor-block-hash))
-         (height (funcall height-of-block anchor))
-         (claimed (e proof :quorum-expiry))
-         (actual (loop for u in history
-                       for o = (op:decode-operation (up:update-message u))
-                       when (eq (op:operation-type o) :quorum-begin) collect (op:field o :quorum-expiry) into xs
-                       finally (return (car (last xs))))))
-    (cond ((null height) (values nil "anchor block not in our chain"))
-          ((<= height claimed) (values nil "anchor not past quorum_expiry"))
-          ((null actual) (values nil "ledger has no QuorumBegin"))
-          ((/= claimed actual) (values nil "claimed expiry does not match the ledger's QuorumBegin"))
-          (t (values t nil)))))
 
 (defun verify-non-conforming-update (proof history &key (prefix-ledger-fn #'lg:replay))
   "HISTORY is the ledger's canonical chain.  The fault update must be signed by
@@ -403,7 +376,7 @@
 ;;; citing that proof's hash: its block is the anchor, not a free choice), to the accused's seat
 ;;; (the defrauded ledger's QuorumBegin), and to the accused having seen the ledger after the
 ;;; anchor (its own cosignature there).  The window is the accused's own recorded
-;;; dispute_response_blocks; any carried value is ignored.  A DisputeEnter or DisputeArmed the
+;;; dispute_response_blocks; any carried value is ignored.  A DisputeEnter the
 ;;; accused signed on that ledger within the window rebuts it.
 
 (defparameter +default-dispute-response-blocks+ 144 "DEP-11's default when a member declared none.")
@@ -412,10 +385,10 @@
 ;; nothing, or the accused and a majority could undo a dispute that was right when it was entered.
 (defvar *answers-through* nil "The last sequence at which a MigrationCredit answers the proof being verified; NIL: any.")
 
-(defun derelict-original-verifies-p (original chain height-of-block output-in-block source-chains)
-  (if (member (getf original :type) '(:quorum-expired :dispute-dereliction))
+(defun derelict-original-verifies-p (original chain output-in-block source-chains)
+  (if (eq (getf original :type) :dispute-dereliction)
       (values nil "the original proof is not a punitive fraud proof")
-      (let ((*answers-through* nil)) (verify-proof original :history chain :height-of-block height-of-block :output-in-block output-in-block :source-chains source-chains))))
+      (let ((*answers-through* nil)) (verify-proof original :history chain :output-in-block output-in-block :source-chains source-chains))))
 
 (defun signed-by-p (u accused-hex)
   "U's header key is the party ACCUSED-HEX names, by x: the header's parity byte is under no hash, so whoever
@@ -423,7 +396,7 @@
   (same-x-p (up:update-operator-id u) (ignore-errors (hex->bytes accused-hex))))
 
 (defun acquired-ledger-p (updates operator33)
-  "OPERATOR33 came to operate the ledger of UPDATES by a DisputeAcquire (DEP-06 §Phase 4): another opened it.
+  "OPERATOR33 came to operate the ledger of UPDATES after it was opened (DEP-23 §8, an OperatorSeat): another opened it.
    Only the LedgerOpen that derives the ledger's id says who did: anybody signs an update at sequence 0."
   (some (lambda (u) (and (not (same-x-p (up:update-operator-id u) operator33))
                          (zerop (up:update-seq u))
@@ -477,23 +450,22 @@
                    (hex->bytes (getf proof :accused)) (up:update-seq qb) original)))
 
 (defun acted-on-p (u member33 ledger-id)
-  "U is MEMBER's own signed DisputeEnter (not an expiry) or DisputeArmed on LEDGER-ID.  MEMBER by x (DEP-02 \"Keys
+  "U is MEMBER's own signed DisputeEnter (not an expiry) on LEDGER-ID.  MEMBER by x (DEP-02 \"Keys
    are compared by x\"): a parity copy of its entry is its entry, and whoever holds only the copy must not find it idle
    (review 2026-12-23: with the header key compared by 33 bytes, a member that disputed stood convicted of dereliction
    before any judge whose relay held the copy in place of the update)."
   (and (same-x-p (up:update-operator-id u) member33) (equalp (up:update-ledger-id u) ledger-id)
-       (member (ignore-errors (op:update-type u)) '(:dispute-armed :dispute-enter))
+       (eq (ignore-errors (op:update-type u)) :dispute-enter)
        (up:verify-operator-signature u)
        (let ((o (ignore-errors (op:update-op u))))
-         (and o (or (eq (op:operation-type o) :dispute-armed)
-                    (and (eq (op:operation-type o) :dispute-enter)
-                         (not (equal (substitute #\_ #\- (or (op:field o :reason) "")) "quorum_expired"))))))))
+         (and o (not (equal (substitute #\_ #\- (or (op:field o :reason) "")) "quorum_expired"))))))
 
 (defun verify-dispute-dereliction (proof member-history height-of-block &key defrauded-updates (output-in-block #'no-chain-view) (source-chains #'no-source-chain))
   "MEMBER-HISTORY is the accused member's own ledger (the one being slashed); DEFRAUDED-UPDATES
    every update the verifier holds of the defrauded ledger (its own chain and any forks).  Fails
    closed without them.  (values ok reason), third value :UNKNOWN when the original proof cannot be
    judged yet."
+  (declare (ignorable height-of-block))
   (handler-case
       (let* ((original (or (e proof :original-proof) (error "no original proof")))
              (h (proof-hash original))
@@ -520,7 +492,7 @@
             ((not (string-equal (e proof :original-fraud-hash) (bytes->hex h)))
              (values nil "original_fraud_hash is not the carried proof's hash"))
             ((null chain) (values nil "we hold none of the defrauded ledger's updates"))
-            ((multiple-value-bind (ok why unknown) (derelict-original-verifies-p original chain height-of-block output-in-block source-chains)
+            ((multiple-value-bind (ok why unknown) (derelict-original-verifies-p original chain output-in-block source-chains)
                (unless ok (return-from verify-dispute-dereliction
                             (values nil (format nil "the original proof does not verify: ~a" why) unknown)))
                nil))
@@ -581,16 +553,16 @@
    HISTORY (the spent ledger's chain, any order), or NIL.  The vault is output VOUT of whichever
    rung confirmed (DEP-03 §Fee ladder); RULESET is the one that QuorumBegin names, which judges
    spends of its vault (DEP-18)."
-  (let ((operator nil) (qb nil) (acquired -1) (prior nil))
+  (let ((operator nil) (qb nil) (prior nil) (seat nil))
     ;; One pass, decoding only the updates it needs (the type is cached on each update).
     (dolist (u history)
       (case (ignore-errors (op:update-type u))
         (:ledger-open (when (and (null operator) (zerop (up:update-seq u)))
                         (setf operator (op:field (op:update-op u) :operator-id))))
-        ;; DEP-06 §Phase 4: after a custody change the vault is the custodian's, whose key its script holds.
-        (:dispute-acquire (when (< acquired (up:update-seq u) governing-seq)
-                            (setf acquired (up:update-seq u)
-                                  operator (op:field (op:update-op u) :new-custodian))))
+        ;; DEP-23 §8.4: the key seated last at or below the governing record operates its vault
+        (:operator-seat (when (and (<= (up:update-seq u) governing-seq)
+                                   (or (null seat) (> (up:update-seq u) (up:update-seq seat))))
+                          (setf seat u)))
         (:quorum-begin (cond ((and (null qb) (eql (up:update-seq u) governing-seq)) (setf qb (op:update-op u)))
                              ;; the QuorumBegin a removal's vault takes its ruleset and expiry from
                              ((and (< (up:update-seq u) governing-seq) (or (null prior) (> (up:update-seq u) (up:update-seq prior))))
@@ -598,12 +570,13 @@
         ;; DEP-23 §5: a QuorumRemoval makes a vault too, of the keys it leaves
         (:quorum-removal (when (and (null qb) (eql (up:update-seq u) governing-seq))
                            (setf qb (op:update-op u))))))
+    (when seat (setf operator (up:update-operator-id seat)))
     (when (and qb operator)
       (let* ((terms (if (op:field qb :protocol-version) qb (and prior (op:update-op prior))))
              (ruleset (and terms (op:field terms :protocol-version))))
         (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
                                    :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (and terms (op:field terms :quorum-expiry))
-                                   :ruleset (or ruleset "cltv-offset-v2"))
+                                   :ruleset (or ruleset lg:+current-ruleset+))
                 (rotation-rungs qb) (op:field qb :new-outpoint-vout) operator ruleset)))))
 
 ;;; DEP-06 §Spend challenge.  An anchored spend names, by its anchor H, the one place in the
@@ -617,65 +590,33 @@
    QuorumBegin (the largest a seated member declared, 72 if none)."
   (governing-service-response-blocks (sort (copy-list history) #'< :key #'up:update-seq) governing-seq))
 
-(defun rotation-answer (updates anchor txid reserves tier-index)
-  "The update among UPDATES that answers an anchored spend of RESERVES' vault as a rotation, or
-   NIL: a QuorumBegin whose previous_hash is ANCHOR, signed by RESERVES' operator, whose rungs
-   include TXID, and that carries enough cosignatures (ROTATION-COSIGNED-P)."
+(defun rotation-answer (updates anchor txid reserves)
+  "The update among UPDATES that could answer an anchored spend of RESERVES' vault, or NIL: a
+   QuorumBegin or QuorumRemoval whose previous_hash is ANCHOR, whose rungs include TXID, and that
+   is final by the vault's keys (ANSWER-COSIGN-NEED valid cosignatures by them; a QuorumBegin is
+   signed by the vault's operator too).  A candidate only: the record names the spend, and a
+   record that only names a txid excuses nothing.  The judge rebuilds the spend from it (DEP-23
+   §4; the node's ANSWER-REBUILDS-P)."
   (let ((operator (rs:reserves-operator reserves)))
-    (multiple-value-bind (keys needed) (answer-cosign-need reserves tier-index)
+    (multiple-value-bind (keys needed) (answer-cosign-need reserves)
       (find-if (lambda (u)
-                 (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
-                   (and o (eq (op:operation-type o) :quorum-begin)
+                 (let* ((type (ignore-errors (op:update-type u)))
+                        (o (and (member type '(:quorum-begin :quorum-removal)) (ignore-errors (op:update-op u)))))
+                   (and o
                         (equalp (up:update-prev-hash u) anchor)
-                        (same-x-p (up:update-operator-id u) operator)
                         (member txid (rotation-rungs o) :test #'equalp)
-                        (up:verify-operator-signature u)
-                        (or (>= (tier-cosignatures u keys) needed)
-                            (recorded-threshold-met-p u o reserves)))))
+                        (or (eq type :quorum-removal)
+                            (and (equalp (up:update-operator-id u) operator) (up:verify-operator-signature u)))
+                        (>= (key-cosignatures u keys) needed))))
                updates))))
 
-(defun recorded-threshold-met-p (update op reserves)
-  "DEP-06 §Spend challenge, strict-lottery-v8 :recorded-threshold-answer (ruled 2026-11-19):
-   a rotating QuorumBegin that names a ruleset with that rule also answers when its valid
-   cosignatures by the governing quorum's members (RESERVES') reach what the ledger itself
-   required of it at the height it was recorded (its signed header's block height): DEP-05's
-   establishment requirement in the lifecycle tier of that height (LG:ESTABLISHMENT-REQUIREMENT,
-   the same rule COSIGN-REQUIREMENT applied when the ledger accepted it).  The spent tier's
-   floor (ANSWER-COSIGN-NEED) is what the operator must reach before recording, and still is;
-   this is for rotations recorded below it before that floor was enforced, so a final rescue
-   stops drawing proofs against the members who signed its rung (signet C, 2653505d).  It
-   cannot be used to answer with fewer than the ledger demanded: a QuorumBegin with fewer
-   cosignatures than that was never final, and naming strict-lottery-v8 does not lower the
-   count.  Requires a signed header (no height, no tier) and a ruleset the ledger tiers by."
-  (let ((height (up:update-block-height update))
-        (members (mapcar #'up:x-only (rs:reserves-members reserves))))
-    (and (lg:ruleset-rule-p (op:field op :protocol-version) :recorded-threshold-answer)
-         (plusp height) members
-         (>= (tier-cosignatures update members)
-             (lg:establishment-requirement
-              (length members)
-              (if (member (rs:reserves-ruleset reserves) lg:+rulesets+ :test #'string=)
-                  (lg:lifecycle-tier-at (rs:reserves-quorum-expiry reserves) height)
-                  :tier0))))))
 
-(defun answer-cosign-need (reserves tier-index)
-  "(values keys needed): the x-only keys of RESERVES' tier TIER-INDEX and how many valid
-   cosignatures by them a QuorumBegin must carry to answer a spend at that tier
-   (ROTATION-ANSWER).  The operator's own signature counts when its key is the tier's; the
-   operator's solo tier needs none.  The operator records a rotating QuorumBegin only at or above
-   this floor, and a member signs rungs only for one that reaches it, because a rotation recorded
-   below it is a spend no judge can answer: signet soak 2026-11-16, C's post-expiry rescue was
-   recorded with 3 cosignatures where tier 0 (5 of 8, the operator among them) needs 4; its rung
-   was signed by 5 and confirmed, the operator's own vault watch challenged it, and the lapsed
-   challenge became proofs against all five signers (2026-11-19)."
-  (let* ((tier (nth tier-index (rs:reserves-tiers reserves)))
-         (keys (rs:tier-keys tier)))
-    (values keys
-            (cond ((and (= (rs:tier-threshold tier) 1) (rs:tier-tie-breaker-p tier)) 0)
-                  ((member (up:x-only (rs:reserves-operator reserves)) keys :test #'equalp) (1- (rs:tier-threshold tier)))
-                  (t (rs:tier-threshold tier))))))
+(defun answer-cosign-need (reserves)
+  "(values keys needed): the x-only keys of RESERVES' vault and its threshold T (DEP-23 §3), the
+   valid cosignatures by them a record must carry to be final."
+  (values (rs:reserves-keys reserves) (rs:reserves-threshold reserves)))
 
-(defun tier-cosignatures (update keys)
+(defun key-cosignatures (update keys)
   "How many distinct, valid cosignatures on UPDATE are by KEYS (x-only): one per party, by x.  The same signature
    under both parity forms verifies twice and counted twice towards a tier (review 2026-12-23, a QuorumBegin
    seating one party in both forms)."
@@ -691,30 +632,25 @@
     (and o (eq (op:operation-type o) :quorum-challenge) (up:verify-operator-signature update) o)))
 
 (defun vault-spend-signers (tx prevouts reserves txid vout)
-  "Run the witness of the input of TX spending (TXID, VOUT) against RESERVES's tier
-   leaves; TXID may be a list (the rungs of a fee ladder, DEP-03).  (values signer-xonly-list
-   input-index tier-index): the keys whose Schnorr signature verifies over the script-path
-   sighash, provided at least the tier's threshold did; else NIL."
+  "Run the witness of the input of TX spending (TXID, VOUT) against RESERVES's leaf; TXID may be
+   a list (the rungs of a fee ladder, DEP-03).  (values signer-xonly-list input-index): the keys
+   whose Schnorr signature verifies over the script-path sighash, provided at least the vault's
+   threshold did; else NIL."
   (let* ((txids (if (and (consp txid) (not (typep txid 'vector))) txid (list txid)))
          (idx (position-if (lambda (i) (and (member (btx:txin-prev-hash i) txids :test #'equalp) (= (btx:txin-prev-index i) vout)))
                            (btx:tx-inputs tx)))
          (stack (and idx (nth idx (btx:tx-witnesses tx))))
          (n (length stack)))
     (when (and idx (>= n 3))
-      (let* ((leaf (nth (- n 2) stack))
-             (tier-index (position leaf (rs:reserves-leaves reserves) :test #'equalp)))
-        (when (and tier-index (< tier-index (length (rs:reserves-tiers reserves)))
-                   (equalp (nth (1- n) stack) (rs:control-block-for-tier reserves tier-index)))
-          (let* ((tier (nth tier-index (rs:reserves-tiers reserves)))
-                 (keys (if (and (= (rs:tier-threshold tier) 1) (rs:tier-tie-breaker-p tier))
-                           (list (up:x-only (rs:reserves-operator reserves)))
-                           (rs:tier-keys tier)))
-                 (sigs (reverse (subseq stack 0 (- n 2))))
-                 (msg (rot:tier-sighash tx idx prevouts leaf))
-                 (signers (loop for k in keys for sig in sigs
+      (let ((leaf (nth (- n 2) stack)))
+        (when (and (equalp leaf (rs:reserves-leaf reserves))
+                   (equalp (nth (1- n) stack) (rs:reserves-control-block reserves)))
+          (let* ((sigs (reverse (subseq stack 0 (- n 2))))
+                 (msg (rot:leaf-sighash tx idx prevouts leaf))
+                 (signers (loop for k in (rs:reserves-keys reserves) for sig in sigs
                                 when (and (= (length sig) 64) (schnorr:schnorr-verify k msg sig)) collect k)))
-            (when (>= (length signers) (rs:tier-threshold tier))
-              (values signers idx tier-index))))))))
+            (when (>= (length signers) (rs:reserves-threshold reserves))
+              (values signers idx))))))))
 
 (defconstant +date-tolerance+ 6
   "DEP-02: the blocks a cosigner's tip may lie from the block_height it signs (decision 48 (c′)'s t).")
@@ -756,9 +692,9 @@
    governing QuorumBegin) confirmed in the block the proof names.  Unanchored form: the spend
    carries no anchor.  Lapsed form: its anchor H was challenged by CHALLENGE-UPDATE, and
    LAPSE-BLOCK-HASH is a block (HEIGHT-OF-BLOCK) at least the spent ledger's service window past
-   the later of the challenge and the spend.  ANSWERED-FN (txid anchor reserves tier-index
-   spend-height) -> true when the verifier knows an answer (a rotation or an authorised
-   confiscation); a known answer rebuts the lapsed form.
+   the later of the challenge and the spend.  ANSWERED-FN (txid anchor reserves spend-height)
+   -> true when the verifier knows an answer (a QuorumBegin or QuorumRemoval that rebuilds the
+   spend); a known answer rebuts the lapsed form.
    ANSWERS-READABLE is false when the verifier could not read every place DEP-06 says answers go
    (the relays and its own store): a lapsed form with no answer found is then no verdict, third
    value :UNKNOWN, never a conviction (DEP-06 §Spend challenge: a lapse is judged where answers
@@ -781,9 +717,9 @@
                  (values nil (format nil "the vault's ruleset (~a) has no UnauthorizedVaultSpend" (or ruleset "none"))))
                 ((/= (length prevouts) (length (btx:tx-inputs tx))) (values nil "prevouts do not match the inputs"))
                 (t
-                 (multiple-value-bind (signers idx tier-index) (vault-spend-signers tx prevouts reserves rungs vvout)
+                 (multiple-value-bind (signers idx) (vault-spend-signers tx prevouts reserves rungs vvout)
                    (declare (ignore idx))
-                   (cond ((null signers) (values nil "no tier witness on the vault input verifies"))
+                   (cond ((null signers) (values nil "no witness on the vault input verifies"))
                          ((not (member (up:x-only (hex->bytes (getf proof :accused))) signers :test #'equalp))
                           (values nil "the accused is not among the verified signers"))
                          (t
@@ -815,7 +751,7 @@
                                           ((null lapse) (values nil "the lapse block is not in our chain"))
                                           ((< lapse (+ (max (up:update-block-height cu) spend-height) w))
                                            (values nil (format nil "the challenge's window (~a blocks) has not lapsed" w)))
-                                          ((and answered-fn (funcall answered-fn txid anchor reserves tier-index spend-height))
+                                          ((and answered-fn (funcall answered-fn txid anchor reserves spend-height))
                                            (values nil "the spend is answered"))
                                           ((not answers-readable)
                                            (values nil "no verdict: the places answers go could not be read" :unknown))
@@ -927,8 +863,7 @@
 (defun cosigners-of-operator (history seq &optional height)
   "Who can have cosigned an offer or invoice of the ledger's operator, from HISTORY, the ledger's own
    chain: (values operator members), the operator at SEQ, and every member of a quorum in force while
-   it has operated the ledger, up to SEQ: the one it inherited with a DisputeAcquire, and each it
-   began, at a signed height at or below HEIGHT when given.  A quorum since replaced counts: an offer
+   it has operated the ledger, up to SEQ: each it began, at a signed height at or below HEIGHT when given.  A quorum since replaced counts: an offer
    outlives the quorum that cosigned it."
   (let ((operator nil) (quorum '()) (seats '()))
     (dolist (u (sort (remove-if (lambda (u) (> (up:update-seq u) seq)) (copy-list history)) #'< :key #'up:update-seq))
@@ -940,8 +875,9 @@
         (:quorum-begin
          (setf quorum (op:field (op:update-op u) :quorum-members))
          (when (or (null height) (<= (up:update-block-height u) height)) (setf seats (append quorum seats))))
-        (:dispute-acquire
-         (setf operator (op:field (op:update-op u) :new-custodian) seats quorum))))
+        ;; DEP-23 §8.4: the drawn key takes the seat, and inherits the quorum in force
+        (:operator-seat
+         (setf operator (up:update-operator-id u) seats quorum))))
     (values operator seats)))
 
 (defun check-cosigner (history proof cosigner33 pu &optional height)
@@ -1253,7 +1189,7 @@
    invoice (anyone can make a preimage, its hash, and a key to sign with); the accused signed
    PROOF-SEQUENCE; and no credit of the payment at or before it.  Entering a dispute on one also
    needs its embedding, which we verify nowhere and so decline (HANDLE-OPERATOR-FRAUD); grounds
-   carried by a DisputeEnter are this evidence alone (DEP-03 §Grounded arms)."
+   carried by a DisputeEnter are this evidence alone."
   (handler-case
       (let* ((hash (hex->bytes (e proof :payment-hash))) (cosigner (hex->bytes (e proof :cosigner-pubkey)))
              (seq (e proof :proof-sequence)) (pu (find seq history :key #'up:update-seq)))
@@ -1309,271 +1245,14 @@
                      (list :min-sats (w:jget offer "min_sats") :max-sats (w:jget offer "max_sats")
                            :operator-signature (w:jget offer "operator_signature"))))))
 
-(defun payment-entry (proof &optional (sats (e proof :amount-sats)))
-  "The owed entry of an offer-evidence proof: (:deposit-id :amount msat :descriptor).  SATS is the
-   payment as our chain holds it (VERIFY-UNCREDITED-ONCHAIN), whatever the evidence says."
-  (list :deposit-id (offer-deposit-id proof) :amount (* 1000 sats) :descriptor (e proof :descriptor)
-        :fees (op:make-fees)))
 
-(defun check-uncredited-record (ledger bytes)
-  "DEP-06 ObligationRecord (payment form), self-contained: offer evidence against LEDGER, its
-   descriptor hashing to its deposit_id, signed by the operator it names and by a member of LEDGER's
-   quorum.  One that carries no operator's signature is read, as recorded forks hold some, and adds
-   nothing: what is owed is judged by VERIFY-UNCREDITED-ONCHAIN."
-  (let ((proof (json->proof (w:parse-json (bytes->ascii bytes)))))
-    (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (not (e proof :source-qb-update)) (e proof :offer-id))
-      (error "not an UncreditedOnchainPayment with offer evidence"))
-    (unless (equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))) (error "the proof is against another ledger"))
-    (let ((deposit (offer-deposit-id proof)) (cosigner (hex->bytes (e proof :cosigner-pubkey))))
-      (unless (and (stringp (e proof :descriptor)) (equalp (op:deposit-id (e proof :descriptor)) deposit))
-        (error "descriptor does not hash to the offer's deposit_id"))
-      ;; on a fork (the only place it is recorded) the quorum is the one at the fork point
-      (unless (member cosigner (or (lg:ledger-quorum-at-fork ledger) (lg:ledger-quorum-members ledger))
-                      :key #'lg:member-pubkey :test #'equalp)
-        (error "the offer's cosigner is not a member of the ledger's quorum"))
-      (check-offer-signatures proof :on-record t))
-    proof))
-
-(setf lg:*uncredited-proof-checker* #'check-uncredited-record)
-
-(defun unpaid-in-tx (entries tx)
-  "DEP-06: the ENTRIES no output of TX pays (the splice-out rule's script and value)."
-  (let ((outs (mapcar (lambda (o) (cons (btx:txout-script o) (btx:txout-value o))) (btx:tx-outputs tx))))
-    (remove-if (lambda (e) (multiple-value-bind (spk sats) (lg:owed-spk-sats e)
-                             (and spk (find-if (lambda (o) (and (equalp (car o) spk) (= (cdr o) sats))) outs))))
-               entries)))
-
-(defun residue-credited-p (history after-seq upto-seq txid vout)
-  "A MigrationCredit after AFTER-SEQ, at or before UPTO-SEQ, resolving the migration TXID:VOUT."
-  (some (lambda (u)
-          (and (< after-seq (up:update-seq u) (1+ upto-seq))
-               (let ((o (ignore-errors (op:decode-operation (up:update-message u)))))
-                 (and o (eq (op:operation-type o) :migration-credit)
-                      (let ((sq (ignore-errors (op:decode-operation (up:update-message (up:decode-update (op:field o :source-qb-update)))))))
-                        (and sq (equalp (op:field sq :new-outpoint-txid) txid) (eql (op:field sq :migration-vout) vout)))))))
-        history))
-
-(defun obligation-context (history acquire-update notice-hex qb-hex)
-  "A migration's UnhonouredObligation context: the ledger before the acquire and the source
-   evidence checked against it.  (values notice qb qu prefix-ledger prefix) or an error."
-  (let* ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
-         (l (lg:replay prefix))
-         (a (or (lg:ledger-dormancy-accept l) (error "no accept before the custody change"))))
-    (multiple-value-bind (notice qb qu to-us) (lg:migration-evidence l (hex->bytes notice-hex) (hex->bytes qb-hex))
-      (unless (and to-us (equalp (op:field notice :manifest-hash) (getf a :hash)) (not (getf a :resolved))
-                   (< (up:update-block-height qu) (getf a :expires)))
-        (error "the migration was not dangling at the custody change"))
-      (values notice qb qu l prefix))))
-
-(defun migration-dangled-p (qb confiscation-tx)
-  "A migration is owed at a custody change only if the confiscation swept its output (DEP-06 \"the
-   dangling set\"), which is also what proves there was one: the source's signature alone would let
-   it bill the new operator for a rotation it never made."
-  (some (lambda (in) (and (equalp (btx:txin-prev-hash in) (op:field qb :new-outpoint-txid))
-                          (eql (btx:txin-prev-index in) (op:field qb :migration-vout))))
-        (btx:tx-inputs confiscation-tx)))
-
-(defun obligation-owed (history acquire-update evidence confiscation-tx output-in-block)
-  "The owed obligation EVIDENCE (a plist: :source-notice-update/:source-qb-update hex, or
-   :uncredited-proof JSON text) names: (values entries credited-p prefix), CREDITED-P a function
-   (pu-seq) true when the new operator credited it, whole, after the acquire, at or before PU-SEQ.  With
-   OUTPUT-IN-BLOCK a payment proof is verified against the history before the acquire."
-  (let ((prefix (remove-if-not (lambda (u) (< (up:update-seq u) (up:update-seq acquire-update))) history))
-        (aseq (up:update-seq acquire-update)))
-    (if (getf evidence :uncredited-proof)
-        (let* ((proof (json->proof (w:parse-json (getf evidence :uncredited-proof))))
-               (txid (hex->bytes (e proof :txid))) (vout (e proof :vout)) (sats (e proof :amount-sats)))
-          (unless (and (eq (getf proof :type) :uncredited-onchain-payment) (e proof :offer-id)
-                       (string-equal (getf proof :ledger-id) (bytes->hex (up:update-ledger-id acquire-update))))
-            (error "not offer evidence against this ledger"))
-          (when output-in-block
-            (multiple-value-bind (paid why unknown) (verify-uncredited-onchain proof prefix output-in-block)
-              (cond (unknown (error 'no-verdict :format-control "the payment proof: ~a" :format-arguments (list why)))
-                    ((not paid) (error "the payment proof does not verify before the custody change: ~a" why)))
-              (setf sats paid)))
-          (values (list (payment-entry proof sats))
-                  ;; whole: the winner's reserves were held to it, so it has no want of room to plead, as an
-                  ;; operator paid more than it offered has (DEP-10 §Completion)
-                  (lambda (pu-seq) (onchain-credited-p history pu-seq txid vout aseq (* 1000 sats)))
-                  prefix))
-        (multiple-value-bind (notice qb qu l) (obligation-context history acquire-update (getf evidence :source-notice-update)
-                                                                  (getf evidence :source-qb-update))
-          (unless (migration-dangled-p qb confiscation-tx)
-            (error "the confiscation did not sweep the migration output: it was not owed"))
-          ;; the producer's own pass (no OUTPUT-IN-BLOCK) reads no chain: what it makes is verified before it goes out
-          (when output-in-block
-            (let ((fault (migration-fault (lg:ledger-dormancy-accept l) (up:update-ledger-id qu) notice qu qb output-in-block)))
-              (when fault (error "the confiscation did not sweep it as a migration: ~a" fault))))
-          (values (op:field qb :migration-manifest)
-                  (lambda (pu-seq) (residue-credited-p history aseq pu-seq (op:field qb :new-outpoint-txid) (op:field qb :migration-vout)))
-                  prefix)))))
-
-(defun residue-due (acquire-height service-response-blocks quorum-begin-height)
-  "DEP-06 §Residue: the block a new operator's residue is due at.  Nothing is credited before its
-   QuorumBegin, so one whose quorum took most of the time keeps half of it from there.  Vector:
-   winner_residue.json, `due`."
-  (max (+ acquire-height service-response-blocks) (+ quorum-begin-height (ceiling service-response-blocks 2))))
-
-(defun acquirer-quorum-begin (history aseq)
-  "The first QuorumBegin in HISTORY after the DisputeAcquire at ASEQ, or NIL."
-  (let ((best nil))
-    (dolist (u history best)
-      (when (and (> (up:update-seq u) aseq) (or (null best) (< (up:update-seq u) (up:update-seq best)))
-                 (eq (ignore-errors (op:update-type u)) :quorum-begin))
-        (setf best u)))))
-
-(defun custody-vault-seq (history aseq)
-  "The sequence of the QuorumBegin in HISTORY whose vault was confiscated before the DisputeAcquire at
-   ASEQ: the last one below it; -1 with none."
-  (or (loop for u in history when (and (< (up:update-seq u) aseq) (eq (ignore-errors (op:update-type u)) :quorum-begin))
-            maximize (up:update-seq u))
-      -1))
-
-(defun uncredited-proofs-of (updates)
-  (loop for u in updates
-        for o = (and (eq (ignore-errors (op:update-type u)) :obligation-record) (op:update-op u))
-        when (and o (op:field o :uncredited-proof)) collect (bytes->ascii (op:field o :uncredited-proof))))
-
-(defun recorded-payments (history aseq)
-  "The uncredited_proofs (JSON texts) the custodian's own chain has on record for the custody change
-   at ASEQ: its ObligationRecords since the QuorumBegin whose vault was confiscated."
-  (let ((q (custody-vault-seq history aseq)))
-    (uncredited-proofs-of (remove-if-not (lambda (u) (< q (up:update-seq u) aseq)) history))))
-
-(defun members-updates (updates vault-qb)
-  "Those of UPDATES by a member of the quorum VAULT-QB (the QuorumBegin update of the confiscated vault) seated."
-  (let ((members (and vault-qb (op:field (op:update-op vault-qb) :quorum-members))))
-    (remove-if-not (lambda (u) (member (up:update-operator-id u) members :test #'same-x-p)) updates)))
-
-(defun noted-payments (updates vault-qb)
-  "The uncredited_proofs (JSON texts) any member of VAULT-QB's quorum has recorded among UPDATES, of other forks
-   of the ledger.  One not among FORK-RECORDED-PAYMENTS is no duty of the winner's: it is told of it."
-  (uncredited-proofs-of (remove-if-not #'up:verify-operator-signature
-                                       (remove :obligation-record (members-updates updates vault-qb)
-                                               :key (lambda (u) (ignore-errors (op:update-type u))) :test-not #'eq))))
-
-(defun fork-recorded-payments (updates vault-qb aseq counted)
-  "The uncredited_proofs (JSON texts) on record beneath the arms the claimed lottery drew among (DEP-06
-   §Residue; ruled 2026-12-16), from UPDATES, every update of the ledger's other forks, whole: COUNTED is what
-   the claim's leaf names (LOT:CLAIM-MEMBERS), each (x-only key . commitment).
-   A record is beneath an arm when previous_hash leads from the arm back to it, all in its author's signed
-   updates, and on to a DisputeEnter of the dispute over VAULT-QB's vault that the custody change at ASEQ
-   ended; an arm that leads to none has nothing beneath it.  Where one key signed several arms of one
-   commitment the chain cannot say which was drawn, and only what is beneath each of them counts: the
-   signer alone can bring that about, and a second fork adds nothing to what the winner had to read."
-  (let ((q (if vault-qb (up:update-seq vault-qb) -1)) (updates (members-updates updates vault-qb)))
-    (loop for (key . commitment) in counted
-          for own = (remove key updates :key (lambda (u) (up:x-only (up:update-operator-id u))) :test-not #'equalp)
-          for by-hash = (let ((h (make-hash-table :test #'equalp))) (dolist (u own h) (setf (gethash (up:chain-hash u) h) u)))
-          append (let ((beneath '()))
-                   (loop for arm being the hash-values of by-hash
-                         when (and (eq (ignore-errors (op:update-type arm)) :dispute-armed)
-                                   (equalp (op:field (op:update-op arm) :commitment-hash) commitment)
-                                   (up:verify-operator-signature arm))
-                           do (let* ((chain '())
-                                     (enter (loop for u = arm then (gethash (up:update-prev-hash u) by-hash)
-                                                  while (and u (up:verify-operator-signature u))
-                                                  when (eq (ignore-errors (op:update-type u)) :dispute-enter) return u
-                                                  do (push u chain)))
-                                     (lvs (and enter (op:field (op:update-op enter) :last-valid-sequence))))
-                                (cond ((null enter) (push '() beneath))
-                                      ((and (<= q lvs) (< lvs aseq)) (push (uncredited-proofs-of chain) beneath)))))
-                   (and beneath (reduce (lambda (a b) (intersection a b :test #'string=)) beneath))))))
-
-(defun payment-recorded-p (history aseq uncredited-proof records)
-  "UNCREDITED-PROOF (a JSON text) is on record, byte for byte: on the custodian's own chain, or in
-   RECORDS, FORK-RECORDED-PAYMENTS of the others' forks (DEP-06 §Residue).  The record is what the custodian
-   had to judge: one of the same payment under an offer nobody signed, or with another amount, showed it
-   nothing owed, and would convict it on a proof that was kept from it."
-  (and (member uncredited-proof (append records (recorded-payments history aseq)) :test #'string=) t))
-
-(defun unhonoured-obligation-proof (history acquire-update confiscation-tx &key notice-update qb-update uncredited-proof records)
-  "DEP-06 producer: an UnhonouredObligation against the new operator (ACQUIRE-UPDATE's custodian)
-   whose HISTORY (ascending) has an update past the residue's deadline (RESIDUE-DUE) without
-   crediting it — of a dangling migration (NOTICE-UPDATE, QB-UPDATE) or of a
-   proven-uncredited payment (UNCREDITED-PROOF, its JSON text; on record, RECORDS as for
-   PAYMENT-RECORDED-P) — that CONFISCATION-TX did not pay.  NIL otherwise."
-  (ignore-errors
-   (let ((ev (if uncredited-proof
-                 (list :uncredited-proof uncredited-proof)
-                 (list :source-notice-update (bytes->hex (up:encode-update notice-update))
-                       :source-qb-update (bytes->hex (up:encode-update qb-update))))))
-     (multiple-value-bind (entries credited-p) (obligation-owed history acquire-update ev confiscation-tx nil)
-       (when (and (unpaid-in-tx entries confiscation-tx)
-                  (or (null uncredited-proof) (payment-recorded-p history (up:update-seq acquire-update) uncredited-proof records)))
-         (let* ((srb (governing-service-response-blocks history (up:update-seq acquire-update)))
-                (qb (acquirer-quorum-begin history (up:update-seq acquire-update)))
-                (due (and qb (residue-due (up:update-block-height acquire-update) srb (up:update-block-height qb))))
-                (pu (and qb (car (last (remove-if (lambda (u) (or (<= (up:update-seq u) (up:update-seq qb)) (< (up:update-block-height u) due))) history))))))
-           (when (and pu (not (funcall credited-p (up:update-seq pu))))
-             (list :type :unhonoured-obligation
-                   :accused (bytes->hex (op:field (op:decode-operation (up:update-message acquire-update)) :new-custodian))
-                   :ledger-id (bytes->hex (up:update-ledger-id acquire-update))
-                   :evidence (list :source-notice-update (or (getf ev :source-notice-update) "")
-                                   :source-qb-update (or (getf ev :source-qb-update) "")
-                                   :uncredited-proof (or uncredited-proof "")
-                                   :acquire-update (bytes->hex (up:encode-update acquire-update))
-                                   :confiscation-tx (bytes->hex (btx:serialize-tx confiscation-tx :witness nil))
-                                   :proof-update (bytes->hex (up:encode-update pu)))))))))))
-
-(defun verify-unhonoured-obligation (proof history output-in-block &optional records)
-  "DEP-06 §Confiscation obligations: the accused took custody (DisputeAcquire naming the
-   confiscation), a dangling obligation's residue was not paid by that confiscation, and the
-   accused began a quorum and signed PROOF-UPDATE past the residue's deadline (RESIDUE-DUE) without
-   crediting it.  A payment must be on record (PAYMENT-RECORDED-P, with RECORDS): one proven later
-   is nothing the accused could have known of.  HISTORY is the accused ledger's; (values ok reason)."
-  (handler-case
-      (let* ((au (up:decode-update (hex->bytes (e proof :acquire-update))))
-             (ao (op:decode-operation (up:update-message au)))
-             (tx (btx:parse-tx (bw:make-reader (hex->bytes (e proof :confiscation-tx)))))
-             (pu (up:decode-update (hex->bytes (e proof :proof-update))))
-             (in (lambda (u) (let ((o (find (up:update-seq u) history :key #'up:update-seq)))
-                               (and o (equalp (up:chain-hash o) (up:chain-hash u))))))
-             (ev (if (plusp (length (or (e proof :uncredited-proof) "")))
-                     (list :uncredited-proof (e proof :uncredited-proof))
-                     (list :source-notice-update (e proof :source-notice-update) :source-qb-update (e proof :source-qb-update)))))
-        (if (not (and (eq (op:operation-type ao) :dispute-acquire) (funcall in au)
-                      (same-x-p (op:field ao :new-custodian) (ignore-errors (hex->bytes (getf proof :accused))))
-                      (equalp (op:field ao :confiscation-txid) (btx:tx-txid tx))))
-            (values nil "acquire_update is not the accused's custody change naming this confiscation")
-            (multiple-value-bind (entries credited-p prefix) (obligation-owed history au ev tx output-in-block)
-              (let* ((vault-qb (find :quorum-begin (reverse prefix) :key (lambda (u) (op:update-type u))))
-                     (vo (and vault-qb (op:decode-operation (up:update-message vault-qb))))
-                     (in0 (first (btx:tx-inputs tx)))
-                     (ah (up:update-block-height au))        ; DEP-02: dated by signed heights
-                     (ph (up:update-block-height pu))
-                     (srb (governing-service-response-blocks history (up:update-seq au)))
-                     (qb (acquirer-quorum-begin history (up:update-seq au))))
-                (cond
-                  ((not (and vo (equalp (btx:txin-prev-hash in0) (op:field vo :new-outpoint-txid))
-                             (eql (btx:txin-prev-index in0) (op:field vo :new-outpoint-vout))))
-                   (values nil "confiscation_tx does not spend the ledger's vault"))
-                  ((null (unpaid-in-tx entries tx)) (values nil "the confiscation paid every entry: no residue"))
-                  ((not (and (up:verify-operator-signature pu) (signed-by-p pu (getf proof :accused))
-                             (equalp (up:update-ledger-id pu) (up:update-ledger-id au)) (funcall in pu)))
-                   (values nil "proof_update is not the accused's update in its history"))
-                  ((< (- ph ah) srb) (values nil (format nil "the proof update is fewer than ~a blocks after the custody change" srb)))
-                  ((not (and qb (< (up:update-seq qb) (up:update-seq pu))))
-                   (values nil "the accused has begun no quorum before the proof update: no residue is due yet"))
-                  ((< ph (residue-due ah srb (up:update-block-height qb)))
-                   (values nil (format nil "the proof update is fewer than ~a blocks after the accused's QuorumBegin" (ceiling srb 2))))
-                  ((funcall credited-p (up:update-seq pu)) (values nil "the residue was credited: not fraud"))
-                  ;; a fork that carries the record may yet reach us
-                  ((not (or (null (getf ev :uncredited-proof)) (payment-recorded-p history (up:update-seq au) (getf ev :uncredited-proof) records)))
-                   (values nil "no verdict yet: the payment is on no record before the custody change that we hold" :unknown))
-                  (t (values t nil)))))))
-    (no-verdict (c) (values nil (format nil "no verdict yet: ~a" c) :unknown))
-    (error (c) (values nil (princ-to-string c)))))
-
-(defun verify-proof (proof &key history height-of-block (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) records (source-chains #'no-source-chain))
+(defun verify-proof (proof &key history (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) (source-chains #'no-source-chain))
   "(values ok reason) from PROOF's own evidence and the accused's HISTORY; third value :UNKNOWN when it
    cannot be judged yet (NO-VERDICT), which is no reason to reject it."
   (case (getf proof :type)
     (:equivocation (verify-equivocation proof history :prefix-ledger-fn prefix-ledger-fn))
-    (:quorum-expired (verify-quorum-expired proof history height-of-block))
     (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn))
     (:dispute-dereliction (values nil "dereliction needs the defrauded ledger: verify-dispute-dereliction"))
-    (:unhonoured-obligation (verify-unhonoured-obligation proof history output-in-block records))
     (:uncredited-onchain-payment
      (if (e proof :source-qb-update)
          (verify-uncredited-migration proof history output-in-block source-chains)
@@ -1609,7 +1288,7 @@
         (:stale-cosignature "StaleCosign") (:non-conforming-update "NonConformingUpdate")
         (t (cdr (assoc type +type-names+)))))
 
-(defparameter +hex-fields+ '(:spend-block-hash :lapse-block-hash :anchor-block-hash :confirmed-at-block-hash :claim-block-hash :deposit-id))
+(defparameter +hex-fields+ '(:spend-block-hash :lapse-block-hash :confirmed-at-block-hash :deposit-id))
 
 ;;; Hex in a proof is lower-case (DEP-06 "Hex in a proof", ruled 2026-12-23).  HEX->BYTES reads either case, and a
 ;;; field kept as text and hashed as text is a second proof of one fault in another case: deposits-rust verified a
@@ -1658,27 +1337,12 @@
    The reference classifies the same way (FraudProofType::requires_embedding)."
   (member type '(:uncredited-lightning-payment)))
 
-(defun dispute-fork-point (proof tip &key cosigned)
-  "DEP-06 (Entering a dispute, where it forks): the last_valid_sequence of a dispute entered on
-   PROOF from a replica whose tip is TIP.  A faulty update forks from the update before the fault;
-   an omission or a lapse forks from the tip, keeping the valid update the proof cites as evidence.
-   An equivocation forks from the tip too when every update of our chain carries its cosignatures
-   (COSIGNED) and it reaches the sequence signed twice: the sibling nobody cosigned is the
-   operator's lie, and the deposits its quorum cosigned are the ledger's.
-   Vector: dispute_entry.txt (forkpoint rows)."
-  (let ((ev (getf proof :evidence)))
-    (min tip (case (getf proof :type)
-               (:equivocation (if (and cosigned (>= tip (getf ev :sequence))) tip (1- (getf ev :sequence))))
-               (:non-conforming-update (1- (getf ev :fault-sequence)))
-               (t tip)))))
 
 (defun proof-history-needs (proof)
   "DEP-06: the ledger sequences PROOF's evidence rests on, as ((ledger-id-hex . seq) ...): a
    verifier whose replica of that ledger stops short of SEQ cannot judge the proof yet, and a
    failed verdict then means \"history missing\", not \"invalid\".  A non-conforming update at
-   seq N follows one at N-1 at the latest.  NIL for evidence resting on no ledger sequence
-   (QuorumExpired, WinnerCollateralDeviation).  The reference's FraudProof::history_needs.
-   Regtest 1120-075609: a member 3 s behind refused seq-9 proofs for good and never armed."
+   seq N follows one at N-1 at the latest.  The reference's FraudProof::history_needs."
   (let* ((ev (getf proof :evidence)) (id (getf proof :ledger-id))
          (seq-of (lambda (k) (let ((h (getf ev k)))
                                (and (stringp h) (plusp (length h))
@@ -1692,7 +1356,7 @@
       (:dispute-dereliction (funcall need (getf ev :member-ledger-id) (getf ev :member-active-sequence)))
       (:stale-cosignature (append (funcall need id (getf ev :stale-update-sequence))
                                   (funcall need (getf ev :member-ledger-id) (getf ev :member-later-sequence))))
-      ((:uncredited-onchain-payment :uncredited-lightning-payment :unhonoured-obligation)
+      ((:uncredited-onchain-payment :uncredited-lightning-payment)
        (funcall need id (or (getf ev :proof-sequence) (funcall seq-of :proof-update))))
       (t '()))))
 
@@ -1800,7 +1464,7 @@
                    (lg:ledger-error (e) (format nil "the request was not servable at the deadline: ~a" e)))))))))
 
 
-;;; DEP-03 §Lottery: the keys a dispute's grounds convict never win its lottery.
+;;; DEP-23 §5: the keys a proof convicts, which its removal removes.
 
 (defun witness-signer-keys (tx prevouts)
   "The x-only keys whose signatures in TX's tapscript witnesses verify, in each input's leaf (keys in
@@ -1820,7 +1484,7 @@
                                         collect (subseq leaf (1+ i) (+ i 33)) and do (incf i 33)
                                       else do (incf i)))
                           (sigs (reverse (subseq stack 0 (- n 2))))
-                          (msg (rot:tier-sighash tx idx prevouts leaf)))
+                          (msg (rot:leaf-sighash tx idx prevouts leaf)))
                      ;; 64 bytes: the default hash type, the only one a vault's signers use
                      (loop for k in keys for sig in sigs
                            when (and (= (length sig) 64) (ignore-errors (schnorr:schnorr-verify k msg sig))) collect k)))))
@@ -1828,16 +1492,16 @@
 (defun update-signer-keys (update)
   "The x-only keys that signed UPDATE: its operator and every cosigner whose cosignature verifies.
    The operator's signature does not cover the pubkey beside a cosignature: a copy could name an
-   honest armer there."
+   honest key there."
   (cons (up:x-only (up:update-operator-id update))
         (loop for c in (up:update-cosignatures update)
               when (ignore-errors (up:verify-cosignature update c)) collect (up:x-only (up:cosig-pubkey c)))))
 
 (defun proof-accused-keys (proof)
-  "The x-only keys PROOF convicts, from its own evidence (DEP-03 §Lottery): its accused, plus the
+  "The x-only keys PROOF convicts, from its own evidence: its accused, plus the
    signers of the faulty update (non-conforming update or cosignature), the keys that signed both
    updates (equivocation), or the spend's witness signers (unauthorised vault spend).  An omission
-   (uncredited payment, unhonoured obligation) or an expiry convicts only its accused."
+   (an uncredited payment) convicts only its accused."
   (let ((accused (ignore-errors (up:x-only (hex->bytes (getf proof :accused)))))
         (more (ignore-errors
                (case (getf proof :type)

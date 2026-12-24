@@ -72,7 +72,7 @@
     (let ((u (ignore-errors (w:event->update event))))
       (when u (cons (cl-deposits.util:bytes->hex (cl-deposits.update:update-ledger-id u)) (cl-deposits.update:update-seq u))))))
 
-(defparameter *lasting-kinds* (list w:+kind-fraud-proof+ w:+kind-lottery-reveal+ w:+kind-rotation-tx+ w:+kind-spend-challenge+ w:+kind-challenge-answer+)
+(defparameter *lasting-kinds* (list w:+kind-fraud-proof+ w:+kind-rotation-tx+ w:+kind-spend-challenge+ w:+kind-challenge-answer+)
   "Sent once, and nobody would find one missing.")
 
 (defmethod bus:bus-publish ((bus nostr-bus) event)

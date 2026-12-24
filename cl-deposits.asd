@@ -25,7 +25,6 @@
      (:file "reserves") ; DEP-03: the Taproot reserves output and its tapscript tiers
      (:file "rotation") ; DEP-03: spending the reserves — rotation, recovery, anchors
      (:file "onevault") ; DEP-23: one multisig vault, removal, succession by draw
-     (:file "lottery")  ; DEP-03/06: the custody lottery scripts, claims, armer shares
      (:file "wire")     ; DEP-04: ledger updates, requests, responses, ads as Nostr events
      (:file "bus")      ; where events go: in-process bus (gates), Nostr relays (devnet)
      (:file "outbox")   ; updates a relay has not confirmed, sent again until it does
@@ -33,13 +32,11 @@
      (:file "lightning") ; DEP-10: the Lightning rail — cl-payments backend, invoice attestations
      (:file "fraud")    ; DEP-06: fraud proofs — canonical hashing, verification, JSON
      (:file "node")     ; the node: operator, quorum member, and the wallet side
+     (:file "parties")  ; a key is a party by x: one form per party, one update per copy, a ledger's own chain
      (:file "missed")   ; what was published while we were not listening
      (:file "relays-gone") ; a verdict on silence waits for a relay that is gone; what is sent once, until when
-     (:file "manifests")   ; our own arm manifests, kept and sent again
      (:file "onevault-node") ; DEP-23 between nodes: a vault key records a removal, the keys sign its move
-     (:file "custody")  ; DEP-06 Phase 4: the ledger's operator and chain in a mixed list of updates
      (:file "custody-read") ; DEP-04: whose a long ledger is, off the updates that decide it alone
-     (:file "acquire")  ; DEP-06 Phase 4: the acquisition rotation, and the winner's fork as its ledger's base
      (:file "relay-gaps") ; what a relay lacks of our ledgers: found by sequence, and published again
      (:file "courier")  ; DEP-13: couriers — two-leg HTLC transfers across ledgers
      (:file "nostr-bus") ; the bus over cl-nostr relays

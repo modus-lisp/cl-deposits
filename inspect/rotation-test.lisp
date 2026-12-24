@@ -1,85 +1,85 @@
-;;;; inspect/rotation-test.lisp — spend the reserves on every tier, validated by
-;;;; cl-consensus's script interpreter (the same code that validates blocks).
+;;;; inspect/rotation-test.lisp — spend the reserves, validated by cl-consensus's script
+;;;; interpreter (the same code that validates blocks); the shared rotation and proof vectors.
 
 (in-package #:cl-deposits.test)
 
 (defun test-keys (n) (loop for i from 1 to n collect (tk (+ 1000000007 (* i 987654321)))))
 
+;; The vault (DEP-23 §3): one leaf, a majority of the members' and standbys' keys; the operator
+;; holds none.
 (with-gate ("rotation: reserves spends validated by cl-consensus")
-  (let* ((privs (test-keys 4))
+  (let* ((privs (test-keys 6))            ; the operator, three members, two standbys
          (pubs (mapcar #'up:compressed-pubkey privs))
          (keyring (loop for priv in privs for pub in pubs collect (cons (up:x-only pub) priv)))
-         (expiry 5000)
-         (r (rs:build-reserves :operator (first pubs) :members (rest pubs) :ledger-hash (u:sha256 (hx "aa"))
-                               :quorum-expiry expiry :network :signet))
+         (r (rs:build-reserves :operator (first pubs) :members (subseq pubs 1 4) :standbys (subseq pubs 4)
+                               :ledger-hash (u:sha256 (hx "aa")) :quorum-expiry 5000 :network :signet))
          (amount 39000000)
          (prev-txid (u:sha256 (hx "f00d")))
-         (r2 (rs:build-reserves :operator (first pubs) :members (rest pubs) :ledger-hash (u:sha256 (hx "bb"))
-                                :quorum-expiry (+ expiry 4000) :network :signet))
+         (r2 (rs:build-reserves :operator (first pubs) :members (subseq pubs 1 4) :standbys (subseq pubs 4)
+                                :ledger-hash (u:sha256 (hx "bb")) :quorum-expiry 9000 :network :signet))
          (prevouts (vector (cons amount (rs:reserves-spk r)))))
     (check "signet address is tb1p..." (string= "tb1p" (subseq (rs:reserves-address r) 0 4)))
-    (flet ((spend (tier-index signers &key (locktime 0))
+    (check-equal "five keys, three sign" (list (length (rs:reserves-keys r)) (rs:reserves-threshold r)) '(5 3))
+    (flet ((spend (signers &key (locktime 0))
              (multiple-value-bind (tx fee)
                  (rot:build-spend :prev-txid prev-txid :prev-vout 0 :reserves-amount amount
                                   :destination-spk (rs:reserves-spk r2)
                                   :splits (list (cons (rot:op-return-script (u:sha256 (hx "cc"))) 0))
                                   :fee-rate 2 :locktime locktime)
                (let* ((ring (remove-if-not (lambda (kv) (member (cdr kv) signers)) keyring))
-                      (sigs (rot:sign-tier tx 0 prevouts r tier-index ring))
-                      (signed (rot:attach-tier-witness tx 0 r tier-index sigs)))
+                      (sigs (rot:sign-vault tx 0 prevouts r ring))
+                      (signed (rot:attach-witness tx 0 r sigs)))
                  (values (rot:verify-spend signed 0 prevouts) signed fee)))))
-      ;; Tier 0: 3-of-4 anytime.
-      (multiple-value-bind (ok tx fee) (spend 0 (list (first privs) (second privs) (third privs)))
-        (check "tier 0: operator + 2 members (3-of-4) verifies" ok)
+      (multiple-value-bind (ok tx fee) (spend (subseq privs 1 4))
+        (check "the three members (3-of-5) verify" ok)
         (check-equal "fee is 135+43*2 vbytes at 2 sat/vB" fee (* 2 (+ 135 86)))
         (check-equal "outputs: OP_RETURN anchor then new reserves"
                      (list (aref (btx:txout-script (first (btx:tx-outputs tx))) 0)
                            (equalp (btx:txout-script (second (btx:tx-outputs tx))) (rs:reserves-spk r2)))
-                     (list #x6a t))
-        (check "effective feerate >= 1 sat/vB despite the reference's optimistic estimate"
-               (>= (/ fee (btx:tx-vsize tx)) 1) (format nil "fee ~a vsize ~a" fee (btx:tx-vsize tx))))
-      (check "tier 0: 3 members without operator verifies" (spend 0 (rest privs)))
-      (check "tier 0: only 2 signers fails" (not (spend 0 (list (second privs) (third privs)))))
-      (check "tier 0: 3 sigs with one under a wrong key fails"
+                     (list #x6a t)))
+      (check "two members and a standby verify" (spend (list (second privs) (third privs) (fifth privs))))
+      (check "a member and both standbys verify" (spend (list (fourth privs) (fifth privs) (sixth privs))))
+      (check "only 2 signers fails" (not (spend (list (second privs) (third privs)))))
+      (check "the operator's signature counts for nothing: two members and the operator fail"
+             (not (spend (list (first privs) (second privs) (third privs)))))
+      (check "a lock_time changes nothing: the leaf has no timelock" (spend (subseq privs 1 4) :locktime 4000))
+      (check "3 sigs with one under a wrong key fails"
              (not (let* ((tx (rot:build-spend :prev-txid prev-txid :prev-vout 0 :reserves-amount amount
                                               :destination-spk (rs:reserves-spk r2) :fee-rate 2))
-                         (sigs (rot:sign-tier tx 0 prevouts r 0 keyring)))
-                    ;; swap two signatures so each sits under the other's key
+                         (sigs (rot:sign-vault tx 0 prevouts r (remove (first privs) keyring :key #'cdr))))
+                    ;; five signatures: keep three, two of them under each other's key
                     (rotatef (first sigs) (second sigs))
-                    (rot:verify-spend (rot:attach-tier-witness tx 0 r 0 (list (first sigs) (second sigs) (third sigs) nil)) 0 prevouts))))
-      ;; Tier 1: 1-of-4 after expiry+720, needs nLockTime.
-      (check "tier 1: single member with locktime >= expiry+720 verifies" (spend 1 (list (fourth privs)) :locktime (+ expiry 720)))
-      (check "tier 1: single member WITHOUT locktime fails (CLTV)" (not (spend 1 (list (fourth privs)))))
-      (check "tier 1: locktime one short fails" (not (spend 1 (list (fourth privs)) :locktime (+ expiry 719))))
-      ;; Tier 2: any single voter after expiry+4032.
-      (check "tier 2: single member after expiry+4032 verifies" (spend 2 (list (second privs)) :locktime (+ expiry 4032)))
-      ;; Tier 3: operator only after expiry+8064.
-      (check "tier 3: operator alone after expiry+8064 verifies" (spend 3 (list (first privs)) :locktime (+ expiry 8064)))
-      (check "tier 3: a member cannot use the operator leaf" (not (spend 3 (list (second privs)) :locktime (+ expiry 8064))))
+                    (rot:verify-spend (rot:attach-witness tx 0 r (list (first sigs) (second sigs) (third sigs) nil nil)) 0 prevouts))))
       ;; Commitment leaf is unspendable: it ends in OP_0.
       (check "commitment leaf cannot be spent"
-             (not (let ((tx (rot:build-spend :prev-txid prev-txid :prev-vout 0 :reserves-amount amount
-                                             :destination-spk (rs:reserves-spk r2) :fee-rate 2)))
-                    (rot:verify-spend (rot:attach-tier-witness tx 0 r 4 '()) 0 prevouts)))))))
-
+             (not (let* ((tx (rot:build-spend :prev-txid prev-txid :prev-vout 0 :reserves-amount amount
+                                              :destination-spk (rs:reserves-spk r2) :fee-rate 2))
+                         (control (u:cat (subseq (rs:reserves-control-block r) 0 33)
+                                         (cl-consensus.taproot-script::tapleaf-hash (rs:reserves-leaf r)))))
+                    (rot:verify-spend
+                     (btx:parse-tx (cl-consensus.wire:make-reader
+                                    (btx:serialize-tx
+                                     (btx:make-tx :version 2 :inputs (btx:tx-inputs tx) :outputs (btx:tx-outputs tx) :locktime 0 :segwit-p t
+                                                  :witnesses (list (list (rs::reserves-commitment r) control))))))
+                     0 prevouts)))))))
 
 
 (with-gate ("rotation: vault-spend signers and the UnauthorizedVaultSpend proof")
-  (let* ((privs (test-keys 4))
+  (let* ((privs (test-keys 5))            ; three members, two standbys
          (pubs (mapcar #'up:compressed-pubkey privs))
          (keyring (loop for priv in privs for pub in pubs collect (cons (up:x-only pub) priv)))
-         (r (rs:build-reserves :operator (first pubs) :members (rest pubs) :ledger-hash (u:sha256 (hx "aa"))
-                               :quorum-expiry 5000 :network :signet))
+         (r (rs:build-reserves :operator (up:compressed-pubkey (tk 4242424242)) :members (subseq pubs 0 3) :standbys (subseq pubs 3)
+                               :ledger-hash (u:sha256 (hx "aa")) :quorum-expiry 5000 :network :signet))
          (amount 39000000) (txid (u:sha256 (hx "f00d")))
          (prevouts (vector (cons amount (rs:reserves-spk r)))))
     (flet ((theft (signers)
              (let* ((tx (rot:build-spend :prev-txid txid :prev-vout 0 :reserves-amount amount
                                          :destination-spk (u:octets 0 20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) :fee-rate 1))
                     (ring (remove-if-not (lambda (kv) (member (cdr kv) signers)) keyring)))
-               (rot:attach-tier-witness tx 0 r 0 (rot:sign-tier tx 0 prevouts r 0 ring)))))
+               (rot:attach-witness tx 0 r (rot:sign-vault tx 0 prevouts r ring)))))
       (let* ((tx (theft (list (first privs) (second privs) (third privs))))
              (signers (fr:vault-spend-signers tx prevouts r txid 0)))
-        (check-equal "3-of-4 theft: three verified signers" (length signers) 3)
+        (check-equal "3-of-5 theft: three verified signers" (length signers) 3)
         (check "the signers are exactly those who signed"
                (every (lambda (p) (member (up:x-only p) signers :test #'equalp)) (subseq pubs 0 3)))
         (check "an input that does not spend the vault outpoint yields none"
@@ -93,9 +93,14 @@
                     unless (or (zerop (length line)) (char= (char line 0) #\#))
                       do (let* ((sp (position #\Space line)) (byte (parse-integer line :end sp)) (name (subseq line (1+ sp)))
                                 (type (car (rassoc name fr::+type-names+ :test #'string=))))
-                           (incf n)
-                           (check-equal (format nil "wire discriminant of ~a" name) (and type (fr:proof-discriminant type)) byte)))
-              (check-equal "the shared vector names all ten proof types" n 10)))
+                           ;; the shared table still lists the lottery design's two types (6, 7):
+                           ;; here no proof has those bytes
+                           (if (member name '("QuorumExpired" "WinnerCollateralDeviation") :test #'string=)
+                               (check (format nil "~a (~a) is no proof type here" name byte)
+                                      (and (null type) (not (rassoc byte fr::+types+))))
+                               (progn (incf n)
+                                      (check-equal (format nil "wire discriminant of ~a" name) (and type (fr:proof-discriminant type)) byte)))))
+              (check-equal "the shared vector names the eight proof types kept of its ten" n 8)))
           (check "no embedding required" (not (fr:requires-embedding-p :unauthorized-vault-spend)))
           (let ((back (fr:json->proof (fr:proof->json proof))))
             (check "JSON round trip keeps the proof hash" (equalp (fr:proof-hash proof) (fr:proof-hash back)))
@@ -111,6 +116,8 @@
                        (and (> (length line) 9) (string= "forkpoint" line :end2 9)))
               do (destructuring-bind (tag name emb ruleset req entry) (uiop:split-string line)
                    (declare (ignore tag))
+                   ;; the vector still lists the lottery design's three types: no such proof here
+                   (unless (member name '("QuorumExpired" "WinnerCollateralDeviation" "UnhonouredObligation") :test #'string=)
                    (let ((type (car (rassoc name fr::+type-names+ :test #'string=)))
                          (e (intern (string-upcase emb) :keyword)))
                      (incf n)
@@ -122,20 +129,8 @@
                      ;; a self-evident proof goes out with no embedding at all
                      (unless (fr:requires-embedding-p type)
                        (check (format nil "~a is broadcast without an embedding" name)
-                              (null (w:jget (fr:broadcast->json (list :type type :ledger-id "00" :accused "00" :evidence '())) "embedding")))))))
-      (check-equal "the vector covers eleven types, three embeddings, two rulesets" n 66)))
-  ;; where the dispute forks: fault or evidence at 40, replica tip 52
-  (with-open-file (in "inspect/vectors/dispute_entry.txt")
-    (let ((n 0))
-      (loop for line = (read-line in nil) while line
-            when (and (> (length line) 9) (string= "forkpoint" line :end2 9))
-              do (destructuring-bind (tag name want) (uiop:split-string line)
-                   (let ((type (car (rassoc name fr::+type-names+ :test #'string=))) (cosigned (string= tag "forkpoint-cosigned")))
-                     (incf n)
-                     (check-equal (format nil "~a forks ~a~:[~;, its chain cosigned~]" name want cosigned)
-                                  (fr:dispute-fork-point (list :type type :evidence (list :sequence 40 :fault-sequence 40 :proof-sequence 40)) 52 :cosigned cosigned)
-                                  (if (string= want "tip") 52 39)))))
-      (check-equal "nine fork-point cases" n 9))))
+                              (null (w:jget (fr:broadcast->json (list :type type :ledger-id "00" :accused "00" :evidence '())) "embedding"))))))))
+      (check-equal "the vector's eight kept types, three embeddings, two rulesets" n 48))))
 
 (with-gate ("FINDINGS L6: operations no depositor signs are checked by every member and replica")
   ;; DEP-07 fee cap, shared vector
@@ -429,95 +424,6 @@
                                        1 0)))))))
     (check-equal "header cases" 5 n)))
 
-;;; inspect/vectors/ruleset_gating.txt: DEP-18, shared with deposits-rust.  The registry, and each
-;;; gated rule judged on the same input under anchor-ladder-v5 (where it convicts) and under an
-;;; earlier ruleset or none (dormant).  Generated by cl-deposits with CL_DEPOSITS_WRITE_VECTORS.
-(defparameter *registry-rules*
-  '(("cltv-offset-v2") ("fee-cap-v3") ("balance-commit-v4" "missing_balance_commitment")
-    ("anchor-ladder-v5" "signed_header" "born_expired" "collateral_floor" "vault_spend_proofs")
-    ("balance-anchor-v6" "signed_header" "born_expired" "collateral_floor" "vault_spend_proofs" "missing_balance_commitment")))
-
-(with-gate ("DEP-18 ruleset gating: the shared ruleset_gating vector")
-  (when (uiop:getenv "CL_DEPOSITS_WRITE_VECTORS")
-    (let* ((op-priv 929292) (pa (up:compressed-pubkey (tk op-priv)))
-           (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
-           (block (lambda (h) (u:sha256 (u:ascii->bytes (format nil "gating block ~a" h)))))
-           (challenge (list :type :quorum-challenge :challenged-ledger-id (u:sha256 (hx "c1")) :challenged-txid (u:sha256 (hx "c2"))
-                            :challenged-anchor (u:sha256 (hx "c3")))))
-      (with-open-file (o (vector-path "ruleset_gating.txt") :direction :output :if-exists :supersede)
-        (format o "# DEP-18 ruleset gating (shared cl-deposits / deposits-rust), generated by cl-deposits~%")
-        (format o "# (inspect/rotation-test.lisp with CL_DEPOSITS_WRITE_VECTORS).  ruleset NAME family F rules R,..: the~%")
-        (format o "# registry.  born_expired RULESET EXPIRY HEIGHT VIOLATION and collateral_floor RULESET RESERVES~%")
-        (format o "# COLLATERAL FLOOR_BPS VIOLATION: a QuorumBegin judged under the ruleset it names (- for none).~%")
-        (format o "# header cases: a LedgerOpen naming RULESET (- for none), the fault, and whether a~%")
-        (format o "# NonConformingUpdate proof of it verifies.  The vault-spend twins are in vault_spend_anchor.txt.~%")
-        (dolist (r *registry-rules*)
-          (format o "ruleset ~a family cltv-offset-v2 rules ~:[-~;~:*~{~a~^,~}~]~%" (car r) (cdr r)))
-        (dolist (rs '("anchor-ladder-v5" "balance-anchor-v6" "cltv-offset-v2" "balance-commit-v4" nil))
-          (dolist (c '((100 100) (99 100) (101 100)))
-            (format o "born_expired ~a ~a ~a ~a~%" (or rs "-") (first c) (second c)
-                    (if (lg:born-expired-p rs (first c) (second c)) 1 0)))
-          (dolist (c '((80000001 19999999) (80000000 20000000)))
-            (format o "collateral_floor ~a ~a ~a 2000 ~a~%" (or rs "-") (first c) (second c)
-                    (if (lg:collateral-below-floor-p rs (first c) (second c) 2000) 1 0))))
-        (dolist (rs '("anchor-ladder-v5" "balance-anchor-v6" "cltv-offset-v2" nil))
-          (let* ((open (append (list :type :ledger-open :operator-id pa :reserves-id (format nil "gating:~a" (or rs "none"))
-                                     :genesis-block 150 :reserves-amount 1000 :collateral-amount 500)
-                               (when rs (list :protocol-version rs))))
-                 (lid (op:compute-ledger-id pa (getf open :reserves-id) 150))
-                 (mk (lambda (seq prev op height hash)
-                       (let ((u (up:make-signed-update :operator-id pa :ledger-id lid :seq seq :prev-hash prev
-                                                       :block-height height :block-hash hash :message (op:encode-operation op))))
-                         (up:sign-operator u (tk op-priv)) u)))
-                 (u0 (funcall mk 0 zero open 150 (funcall block 150))))
-            (loop for (name history fault) in
-                  (list (list "equal_height" (list u0) (funcall mk 1 (up:chain-hash u0) challenge 150 (funcall block 150)))
-                        (list "decreasing_height" (list u0) (funcall mk 1 (up:chain-hash u0) challenge 149 (funcall block 149)))
-                        (list "zero_hash" (list u0) (funcall mk 1 (up:chain-hash u0) challenge 151 zero))
-                        (list "genesis_zero_hash" '() (funcall mk 0 zero open 150 zero)))
-                  do (format o "case ~a_~a~%" name (or rs "none"))
-                     (dolist (u history) (format o "update ~a~%" (u:bytes->hex (up:encode-update u))))
-                     (format o "fault ~a~%" (u:bytes->hex (up:encode-update fault)))
-                     (format o "verdict ~a~%"
-                             (if (fr::verify-non-conforming-update
-                                  (fr::make-non-conforming-update-proof pa lid fault) history)
-                                 1 0))))))))
-  (let ((history '()) (fault nil) (name nil) (counts (make-hash-table :test #'equal)))
-    (with-open-file (in (vector-path "ruleset_gating.txt"))
-      (loop for line = (read-line in nil) while line
-            unless (or (zerop (length line)) (char= (char line 0) #\#))
-              do (let* ((w (uiop:split-string line :separator " ")) (rs (and (second w) (if (string= (second w) "-") nil (second w)))))
-                   (incf (gethash (first w) counts 0))
-                   (cond
-                     ((string= (first w) "ruleset")
-                      (let ((rules (if (string= (sixth w) "-") '() (uiop:split-string (sixth w) :separator ","))))
-                        (check (format nil "~a is registered" (second w)) (member (second w) lg:+rulesets+ :test #'string=))
-                        (check-equal (format nil "~a: family" (second w)) (lg:reserves-family (second w)) (fourth w))
-                        (check-equal (format nil "~a: the gated rules this implementation enforces" (second w))
-                                     (sort (mapcar (lambda (k) (substitute #\_ #\- (string-downcase (symbol-name k))))
-                                                   (cdr (assoc (second w) lg:+ruleset-rules+ :test #'string=)))
-                                           #'string<)
-                                     (sort (copy-list rules) #'string<))))
-                     ((string= (first w) "born_expired")
-                      (check-equal (format nil "born expired under ~a: ~a at ~a" (second w) (third w) (fourth w))
-                                   (if (lg:born-expired-p rs (parse-integer (third w)) (parse-integer (fourth w))) "1" "0") (fifth w)))
-                     ((string= (first w) "collateral_floor")
-                      (check-equal (format nil "collateral floor under ~a: ~a of ~a" (second w) (fourth w) (third w))
-                                   (if (lg:collateral-below-floor-p rs (parse-integer (third w)) (parse-integer (fourth w)) (parse-integer (fifth w))) "1" "0")
-                                   (sixth w)))
-                     ((string= (first w) "case") (setf name (second w) history '()))
-                     ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
-                     ((string= (first w) "fault") (setf fault (up:decode-update (u:hex->bytes (second w)))))
-                     ((string= (first w) "verdict")
-                      (check-equal (format nil "header case ~a" name)
-                                   (parse-integer (second w))
-                                   (if (fr::verify-non-conforming-update
-                                        (fr::make-non-conforming-update-proof (up:update-operator-id fault) (up:update-ledger-id fault) fault)
-                                        history)
-                                       1 0)))))))
-    (check-equal "gating vector counts" (list (gethash "ruleset" counts) (gethash "born_expired" counts)
-                                              (gethash "collateral_floor" counts) (gethash "verdict" counts))
-                 '(5 15 10 16))))
 
 (with-gate ("DEP-05/DEP-06 governing service_response_blocks: the shared vector")
   (let ((history '()) (n 0))
@@ -534,8 +440,18 @@
                                    (parse-integer (third w))))))))
     (check-equal "terms cases" 6 n)))
 
+(defun output-line (w height-of)
+  "The chain view an \"output txid vout block script sats\" line (split into W) gives a verifier: that one
+   output, and every block HEIGHT-OF knows."
+  (destructuring-bind (txid vout blk spk sats) (rest w)
+    (lambda (tx v b)
+      (let ((h (funcall height-of b)))
+        (cond ((null h) (values :no-block 1000000))
+              ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (equalp b (hx blk))) (values :paid h (hx spk) (parse-integer sats)))
+              (t :absent))))))
+
 (with-gate ("DEP-20 §8.3 UncreditedOnchainPayment migration evidence: the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()) (chain #'fr:no-chain-view) (lines nil))
+  (let ((kv (make-hash-table :test #'equal)) (history '()) (blocks '()) (chain #'fr:no-chain-view))
     (with-open-file (in (vector-path "migration_proof.txt"))
       (flet ((hob (b) (cdr (assoc b blocks :test #'equalp)))
              (source () (list (up:decode-update (u:hex->bytes (gethash "notice" kv))) (up:decode-update (u:hex->bytes (gethash "qb" kv))))))
@@ -544,7 +460,7 @@
                 do (let ((w (uiop:split-string line :separator " ")))
                      (cond
                        ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
-                       ((string= (first w) "output") (setf chain (output-line w #'hob (and lines chain)) lines t))
+                       ((string= (first w) "output") (setf chain (output-line w #'hob)))
                        ((string= (first w) "block") (push (cons (u:hex->bytes (second w)) (parse-integer (third w))) blocks))
                        ((string= (first w) "terms")
                         (check-equal "the receiver's governing service_response_blocks"
@@ -562,7 +478,7 @@
                               (check "the broadcast JSON is migration evidence with no embedding"
                                      (and (fr::e p :proof-update) (null (w:jget (w:parse-json js) "embedding"))))
                               (check-equal "a forged carried service_response_blocks 0 is ignored: rejected"
-                                           (if (fr:verify-proof p :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0")
+                                           (if (fr:verify-proof p :history history :output-in-block chain) "1" "0")
                                            (car (last w))))))
                        ((string= (first w) "proof")
                         (let* ((pu (find (parse-integer (second w)) history :key #'up:update-seq))
@@ -572,8 +488,7 @@
                                                             :confirmed-at-block-hash (car (rassoc 150 blocks))))))
                           (check-equal (format nil "proof hash at ~a" (second w)) (u:bytes->hex (fr:proof-hash proof)) (nth 5 w))
                           (check-equal (format nil "verdict at ~a" (second w))
-                                       (let ((fr:*answers-through* (and (nth 7 w) (parse-integer (nth 7 w)))))
-                                         (if (fr:verify-proof proof :history history :output-in-block chain :source-chains (lambda (id c) (declare (ignore id c)) (list (source)))) "1" "0")) (nth 3 w))))
+                                       (if (fr:verify-proof proof :history history :output-in-block chain) "1" "0") (nth 3 w))))
                        (t (setf (gethash (first w) kv) (second w))))))))))
 
 (with-gate ("DEP-20 §8.3 (L4): the accept must come from a quorum-backed receiver ledger — the shared vector")
@@ -610,162 +525,46 @@
                                             (if d (lg:deposit-balance d) 0) (parse-integer b :start (1+ c)))))))
                        (setf (gethash (first w) kv) (second w))))))))
 
-(with-gate ("DEP-06 §Confiscation obligations: the shared vector (owed entries, confiscation shape, records, residue)")
-  (let ((kv (make-hash-table :test #'equal)) (rewritten '()))
-    (flet ((parse-pairs (s) (and (plusp (length s)) (mapcar (lambda (x) (uiop:split-string x :separator ":")) (uiop:split-string s :separator ",")))))
-      (with-open-file (in (vector-path "confiscation_obligations.txt"))
-        (loop for line = (read-line in nil) while line
-              unless (or (zerop (length line)) (char= (char line 0) #\#))
-                do (let ((w (uiop:split-string line :separator " ")))
-                     (cond
-                       ((string= (first w) "case"))
-                       ((string= (first w) "entry")
-                        (multiple-value-bind (spk sats) (lg:owed-spk-sats (list :deposit-id (u:hex->bytes (second w)) :amount (parse-integer (third w)) :descriptor (fourth w)))
-                          (check-equal (format nil "owed ~a" (subseq (second w) 0 8)) (if spk (format nil "~a:~a" (u:bytes->hex spk) sats) "residue") (sixth w))))
-                       ((string= (first w) "tx")
-                        (let* ((field (lambda (k) (let ((x (find-if (lambda (s) (and (>= (length s) (length k)) (string= k (subseq s 0 (length k))))) w)))
-                                                    (subseq x (length k)))))
-                               (swept (mapcar (lambda (p) (list (u:hex->bytes (first p)) (parse-integer (second p)) (parse-integer (third p))))
-                                              (parse-pairs (funcall field "swept="))))
-                               (outs (mapcar (lambda (p) (cons (u:hex->bytes (first p)) (parse-integer (second p)))) (parse-pairs (funcall field "outs="))))
-                               (tx (lot:confiscation-tx :vault (list (make-array 32 :element-type '(unsigned-byte 8) :initial-element #xa1) 0 50000000)
-                                                        :swept swept :lottery-spk (u:hex->bytes (gethash "lottery_spk" kv))
-                                                        :voters (parse-integer (gethash "voters" kv)) :locktime (parse-integer (gethash "locktime" kv))
-                                                        :respectful (string= (funcall field "respectful=") "1")
-                                                        :obligations-sats (parse-integer (funcall field "obligations="))
-                                                        :residue-sats (parse-integer (funcall field "residue=")) :splice-outs outs
-                                                        :operator-pubkey33 (u:hex->bytes (gethash "operator" kv))
-                                                        :anchor (u:hex->bytes (gethash "anchor" kv)))))
-                          (push (cons line (u:bytes->hex (btx:serialize-tx tx :witness nil))) rewritten)
-                          (check-equal (format nil "confiscation ~a" (second w)) (u:bytes->hex (btx:serialize-tx tx :witness nil)) (car (last w)))))
-                       ((string= (first w) "record")
-                        (let ((l (lg:make-ledger)))
-                          (setf (lg::ledger-id l) (u:hex->bytes (gethash "ledger" kv)) (lg:ledger-operator-key l) (u:hex->bytes (gethash "operator" kv))
-                                (lg::ledger-dispute-state l) (intern (string-upcase (third w)) :keyword))
-                          (check-equal (format nil "ObligationRecord ~a" (second w))
-                                       (handler-case (let ((lg:*block-height* 160)) (lg:apply-operation l (op:decode-operation (u:hex->bytes (fifth w)))) "ok")
-                                         (error () "refuse"))
-                                       (fourth w))))
-                       ((string= (first w) "credit")
-                        (let ((l (lg:make-ledger)))
-                          (setf (lg::ledger-id l) (u:hex->bytes (gethash "ledger" kv)) (lg:ledger-operator-key l) (u:hex->bytes (gethash "operator" kv))
-                                (lg::ledger-reserves-amount l) (parse-integer (gethash "reserves" kv)))
-                          (let ((lg:*block-height* 100)) (lg:apply-operation l (op:decode-operation (u:hex->bytes (gethash "accept" kv)))))
-                          (setf (lg:ledger-confiscation-txid l) (u:hex->bytes (gethash "confiscation_txid" kv)))
-                          (let ((lg:*block-height* 300)) (lg:apply-operation l (op:decode-operation (u:hex->bytes (second w)))))
-                          (setf (gethash :residue-ledger kv) l)))
-                       ((string= (first w) "balance")
-                        (let ((d (gethash (u:hex->bytes (second w)) (lg:ledger-deposits (gethash :residue-ledger kv)))))
-                          (check-equal (format nil "residue credit ~a" (subseq (second w) 0 8)) (if d (lg:deposit-balance d) 0) (parse-integer (third w)))))
-                       (t (setf (gethash (first w) kv) (second w))))))))
-    ;; CL_DEPOSITS_WRITE_VECTORS: the tx lines' expected bytes from our builder
-    (when (uiop:getenv "CL_DEPOSITS_WRITE_VECTORS")
-      (let ((text (uiop:read-file-string (vector-path "confiscation_obligations.txt"))))
-        (dolist (r rewritten)
-          (let* ((line (car r)) (cut (+ (search " -> " line) 4)))
-            (setf text (let ((at (search line text))) (concatenate 'string (subseq text 0 (+ at cut)) (cdr r) (subseq text (+ at (length line))))))))
-        (with-open-file (o (vector-path "confiscation_obligations.txt") :direction :output :if-exists :supersede)
-          (write-string text o))))))
 
-(with-gate ("DEP-06 obligations: offer evidence, payment records, UnhonouredObligation (proof 11) — the shared vector")
-  (let ((kv (make-hash-table :test #'equal)) (history '()) (chain nil) (lines nil))
-    (with-open-file (in (vector-path "unhonoured_obligation.txt"))
-      (loop for line = (read-line in nil) while line
-            unless (or (zerop (length line)) (char= (char line 0) #\#))
-              do (let ((w (uiop:split-string line :separator " ")))
-                   (labels ((dec (k) (up:decode-update (u:hex->bytes (gethash k kv))))
-                            (hob (b) (loop for u in history when (equalp b (up:update-block-hash u)) return (up:update-block-height u)))
-                            (acquire () (find :dispute-acquire history :key (lambda (u) (op:operation-type (op:decode-operation (up:update-message u))))))
-                            (conf () (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (gethash "confiscation" kv)))))
-                            ;; "short": its last update is the `short` line's
-                            (chain-of (kind) (if (string= kind "short") (append (butlast history) (list (dec "short"))) history))
-                            (args (kind) (if (string= kind "migration")
-                                             (list :notice-update (dec "notice") :qb-update (dec "qb"))
-                                             (list :uncredited-proof (gethash (if (member kind '("payment" "short") :test #'string=) "payment" "late") kv)
-                                                   :records (and (search "-fork" kind)
-                                                                 (fr::fork-recorded-payments (gethash (cdr (assoc kind '(("late-on-a-fork" . "3") ("late-on-an-unarmed-fork" . "5") ("late-on-a-strangers-fork" . "8") ("late-on-a-forged-fork" . "forged") ("late-unsigned-on-a-fork" . "unsigned") ("late-other-amount-on-a-fork" . "other-amount") ("late-backdated-on-a-fork" . "backdated") ("late-beneath-an-uncounted-arm" . "uncounted")
-                                                                                                                ("late-on-a-gapped-fork" . "gapped") ("late-on-a-second-fork" . "second") ("late-on-both-forks" . "both"))
-                                                                                                          :test #'string=))
-                                                                                              kv)
-                                                                                             (find 4 history :key #'up:update-seq) (up:update-seq (acquire)) (gethash "claim" kv)))))))
-                     (cond
-                       ((string= (first w) "update") (setf history (append history (list (up:decode-update (u:hex->bytes (second w)))))))
-                       ((string= (first w) "output") (setf chain (output-line w #'hob (and lines chain)) lines t))
-                       ((string= (first w) "claim") (setf (gethash "claim" kv) (cl-deposits.lottery:claim-members (mapcar #'u:hex->bytes (rest w)))))
-                       ((string= (first w) "fork") (push (up:decode-update (u:hex->bytes (third w))) (gethash (second w) kv)))
-                       ((member (first w) '("payment" "late") :test #'string=) (setf (gethash (first w) kv) (subseq line (1+ (length (first w))))))
-                       ((string= (first w) "offer")
-                        (let ((p (fr:json->proof (w:parse-json (subseq line (+ 6 (search " json " line)))))))
-                          (check-equal (format nil "offer evidence ~a: hash" (second w)) (u:bytes->hex (fr:proof-hash p)) (sixth w))
-                          (check-equal (format nil "offer evidence ~a: verdict" (second w))
-                                       (if (fr:verify-proof p :history (remove-if (lambda (u) (> (up:update-seq u) 5)) history) :output-in-block chain) "1" "0")
-                                       (fourth w))))
-                       ((string= (first w) "record")
-                        (check-equal (format nil "payment ObligationRecord ~a" (second w))
-                                     (handler-case (let ((l (lg:replay (remove-if (lambda (u) (> (up:update-seq u) 6)) history))) (lg:*block-height* 172))
-                                                     (lg:apply-operation l (op:decode-operation (u:hex->bytes (fourth w)))) "ok")
-                                       (error () "refuse"))
-                                     (third w)))
-                       ((string= (first w) "produce")
-                        (let ((p (apply #'fr:unhonoured-obligation-proof
-                                        (remove-if (lambda (u) (> (up:update-seq u) (parse-integer (third w)))) (chain-of (second w))) (acquire) (conf)
-                                        (args (second w)))))
-                          (check-equal (format nil "producer ~a up to ~a" (second w) (third w))
-                                       (if p (princ-to-string (up:update-seq (up:decode-update (u:hex->bytes (getf (getf p :evidence) :proof-update))))) "none")
-                                       (fourth w))))
-                       ((string= (first w) "proof")
-                        (let* ((mig (string= (second w) "migration"))
-                               (proof (list :type :unhonoured-obligation :accused (gethash "accused" kv) :ledger-id (gethash "ledger" kv)
-                                            :evidence (list :source-notice-update (if mig (gethash "notice" kv) "") :source-qb-update (if mig (gethash "qb" kv) "")
-                                                            :uncredited-proof (or (getf (args (second w)) :uncredited-proof) "")
-                                                            :acquire-update (u:bytes->hex (up:encode-update (acquire)))
-                                                            :confiscation-tx (gethash "confiscation" kv)
-                                                            :proof-update (u:bytes->hex (up:encode-update (find (parse-integer (third w)) (chain-of (second w)) :key #'up:update-seq)))))))
-                          (check-equal (format nil "proof 11 ~a hash at ~a" (second w) (third w)) (u:bytes->hex (fr:proof-hash proof)) (seventh w))
-                          (check-equal (format nil "proof 11 ~a verdict at ~a" (second w) (third w))
-                                       (if (fr:verify-proof proof :history (chain-of (second w)) :output-in-block chain :records (getf (args (second w)) :records)) "1" "0") (fifth w))))
-                       ((string= (first w) "json")
-                        ;; proof 11 as we broadcast it: our encoding reproduces the line byte for
-                        ;; byte (the reference parses it: deposits-core obligations_vector.rs)
-                        (let* ((mig (string= (second w) "migration"))
-                               (proof (list :type :unhonoured-obligation :accused (gethash "accused" kv) :ledger-id (gethash "ledger" kv)
-                                            :evidence (list :source-notice-update (if mig (gethash "notice" kv) "") :source-qb-update (if mig (gethash "qb" kv) "")
-                                                            :uncredited-proof (if mig "" (gethash "payment" kv))
-                                                            :acquire-update (u:bytes->hex (up:encode-update (acquire)))
-                                                            :confiscation-tx (gethash "confiscation" kv)
-                                                            :proof-update (u:bytes->hex (up:encode-update (find (parse-integer (third w)) history :key #'up:update-seq)))))))
-                          (check-equal (format nil "proof 11 ~a at ~a: the broadcast JSON" (second w) (third w))
-                                       (w:json (fr:proof->json proof))
-                                       (subseq line (+ (search (third w) line :start2 5) (length (third w)) 1)))))
-                       (t (setf (gethash (first w) kv) (second w))))))))))
-
-;;; inspect/vectors/proof_json.txt: a proof's JSON form, shared with deposits-rust
-;;; (deposits-protocol/tests/fixtures/proof_json.txt): hex byte strings, arrays accepted.
+;;; A proof's JSON form: byte-string evidence fields are hex; the earlier array of byte values is
+;;; accepted.  (The shared proof_json.txt holds a QuorumExpired proof, a type that is gone; the
+;;; proof here is the unanchored UnauthorizedVaultSpend of vault_spend_anchor.txt.)
 (with-gate ("DEP-06 proof JSON: hex byte strings, the earlier arrays accepted")
-  (let ((kv (make-hash-table :test #'equal)))
-    (with-open-file (in (vector-path "proof_json.txt"))
-      (loop for line = (read-line in nil) while line
-            unless (or (zerop (length line)) (char= (char line 0) #\#))
-              do (let ((sp (position #\Space line))) (setf (gethash (subseq line 0 sp) kv) (subseq line (1+ sp))))))
-    (dolist (form '("hex" "array"))
-      (let ((p (fr:json->proof (w:parse-json (gethash form kv)))))
-        (check-equal (format nil "the ~a form decodes to the proof with the vector's hash" form)
-                     (u:bytes->hex (fr:proof-hash p)) (gethash "hash" kv))
-        (check-equal (format nil "the ~a form re-encodes as the hex form" form)
-                     (w:json (fr:proof->json p)) (gethash "hex" kv))))))
+  (let* ((line (with-open-file (in (vector-path "vault_spend_anchor.txt"))
+                 (loop for l = (read-line in nil) while l
+                       when (and (> (length l) 17) (string= "proof unanchored " l :end2 17)) return l)))
+         (w (uiop:split-string line :separator " "))
+         (hash (fourth w))
+         (hex (subseq line (+ (search hash line) (length hash) 1)))
+         (j (w:parse-json hex))
+         (ev (gethash "UnauthorizedVaultSpend" (w:jget j "evidence")))
+         (block-hash (gethash "spend_block_hash" ev))
+         (array (let* ((quoted (format nil "\"spend_block_hash\":\"~a\"" block-hash)) (at (search quoted hex)))
+                  (concatenate 'string (subseq hex 0 at)
+                               (format nil "\"spend_block_hash\":[~{~a~^,~}]" (coerce (u:hex->bytes block-hash) 'list))
+                               (subseq hex (+ at (length quoted)))))))
+    (check "the proof carries a block hash as 64 hex digits" (and (stringp block-hash) (= (length block-hash) 64)))
+    (check "the array form differs" (string/= array hex))
+    (loop for form in '("hex" "array") for text in (list hex array)
+          do (let ((p (fr:json->proof (w:parse-json text))))
+               (check-equal (format nil "the ~a form decodes to the proof with the vector's hash" form)
+                            (u:bytes->hex (fr:proof-hash p)) hash)
+               (check-equal (format nil "the ~a form re-encodes as the hex form" form)
+                            (w:json (fr:proof->json p)) hex)))))
 
 ;;; inspect/vectors/vault_spend_anchor.txt: DEP-06 proof 10 and §Spend challenge, shared with
 ;;; deposits-rust (deposits-core/tests/vectors).  A vault spend carries an anchor H, or it is theft on
 ;;; its face.  Anchored, it is answered only by a QuorumBegin whose previous_hash is H, signed by the
-;;; operator, naming the spend among its rungs, cosigned to the spend's tier threshold by its keys;
+;;; operator, naming the spend among its rungs, cosigned to the vault's threshold by its keys;
 ;;; anything else (a forged signature, too few cosignatures, another txid, another parent, a child of
 ;;; H that is no QuorumBegin) answers nothing and proves nothing.  Proved: unanchored on the witness
 ;;; alone; anchored only by a challenge that lapsed (a block w past the later of challenge and spend)
 ;;; with no answer.  Generated by cl-deposits with CL_DEPOSITS_WRITE_VECTORS.
 (with-gate ("DEP-06 vault spend: the anchor, answers and the two proof forms, against the shared vector")
   (when (uiop:getenv "CL_DEPOSITS_WRITE_VECTORS")
-    (let* ((op-priv 424242) (m-privs '(515151 616161 717171)) (c-priv 818181)
+    (let* ((op-priv 424242) (m-privs '(515151 616161 717171)) (s-privs '(919191 929292)) (c-priv 818181)
            (pa (up:compressed-pubkey (tk op-priv))) (pms (mapcar (lambda (p) (up:compressed-pubkey (tk p))) m-privs)) (pc (up:compressed-pubkey (tk c-priv)))
+           (pss (mapcar (lambda (p) (up:compressed-pubkey (tk p))) s-privs))   ; the standbys: vault keys too (DEP-23 §3)
            (lid (u:sha256 (hx "1e"))) (cid (u:sha256 (hx "1c")))
            (zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
            (vault-txid (u:sha256 (u:ascii->bytes "vault")))
@@ -778,20 +577,17 @@
                    (dolist (cp cosigners)
                      (push (up:sign-cosignature u (tk cp) (up:compressed-pubkey (tk cp)) (u:sha256 (u:ascii->bytes "member tip"))) (up:update-cosignatures u)))
                    (funcall sign u priv))))
-           (reserves (rs:build-reserves :operator pa :members pms :ledger-hash (u:sha256 (hx "aa")) :quorum-expiry 5000
-                                        :ruleset "cltv-offset-v2" :network :signet))
-           (qb (lambda (out &optional rungs (ruleset "anchor-ladder-v5")) (append (list :type :quorum-begin :reserves-id (rs:reserves-address reserves) :spending-txid out
+           (reserves (rs:build-reserves :operator pa :members pms :standbys pss :ledger-hash (u:sha256 (hx "aa")) :quorum-expiry 5000
+                                        :network :signet))
+           (qb (lambda (out &optional rungs) (append (list :type :quorum-begin :reserves-id (rs:reserves-address reserves) :spending-txid out
                                                            :new-outpoint-txid out :new-outpoint-vout 0 :amount 40000000 :quorum-expiry 5000
-                                                           :ledger-hash (u:sha256 (hx "aa")) :quorum-members pms :collateral-amount 10000000
-                                                           :protocol-version ruleset)
+                                                           :ledger-hash (u:sha256 (hx "aa")) :quorum-members pms :quorum-standbys pss
+                                                           :collateral-amount 10000000 :protocol-version lg:+current-ruleset+)
                                                      (when rungs (list :rotation-rungs (apply #'u:cat rungs))))))
            (fee (lambda (n) (list :type :fee-change :deposit-id (op:deposit-id "x") :new-fees (op:make-fees) :effective-block n)))
            (u0 (funcall mk op-priv pa lid 0 zero (list :type :ledger-open :operator-id pa :reserves-id "g" :genesis-block 0 :reserves-amount 1000 :collateral-amount 500)))
            (u1 (funcall mk op-priv pa lid 1 (up:chain-hash u0) (funcall qb vault-txid)))
            (u2 (funcall mk op-priv pa lid 2 (up:chain-hash u1) (funcall fee 1)))
-           ;; DEP-18: the same vault under a QuorumBegin naming cltv-offset-v2 (a decoy at seq 9).
-           ;; Proofs that name it as governing are judged under cltv-offset-v2, which has no proof 10.
-           (u9 (funcall mk op-priv pa lid 9 (u:sha256 (hx "09")) (funcall qb vault-txid nil "cltv-offset-v2")))
            (h (up:chain-hash u2))
            (prevouts (vector (cons 50000 (rs:reserves-spk reserves))))
            (spend (lambda (outs)
@@ -799,9 +595,9 @@
                                             :inputs (list (btx:make-txin :prev-hash vault-txid :prev-index 0 :script (u:octets) :sequence #xfffffffd))
                                             :outputs (loop for (spk . v) in outs collect (btx:make-txout :value v :script spk))
                                             :witnesses (list nil)))
-                           (sigs (rot:sign-tier tx 0 prevouts reserves 0
-                                                (mapcar (lambda (p) (cons (up:x-only (up:compressed-pubkey (tk p))) (tk p))) m-privs))))
-                      (rot:attach-tier-witness tx 0 reserves 0 sigs))))
+                           (sigs (rot:sign-vault tx 0 prevouts reserves
+                                                 (mapcar (lambda (p) (cons (up:x-only (up:compressed-pubkey (tk p))) (tk p))) m-privs))))
+                      (rot:attach-witness tx 0 reserves sigs))))
            (next-spk (u:cat (hx "5120") (u:sha256 (u:ascii->bytes "next vault"))))
            (thief (u:cat (hx "5120") (u:sha256 (u:ascii->bytes "thief"))))
            (rot0 (funcall spend (list (cons next-spk 49000) (cons (rot:anchor-script h) 0))))
@@ -814,7 +610,8 @@
            (u3x (let ((u (funcall mk op-priv pa lid 3 h (funcall qb (u:sha256 (u:ascii->bytes "forged sig")) (list (btx:tx-txid forged))) :cosigners m-privs)))
                   (setf (aref (up:update-operator-sig u) 0) (logxor 1 (aref (up:update-operator-sig u) 0))) u))
            (u3c (funcall mk op-priv pa lid 3 h (funcall qb (u:sha256 (u:ascii->bytes "few cosigs")) (list (btx:tx-txid forged))) :cosigners (list (first m-privs))))
-           ;; one cosignature short of the tier's threshold, which the operator's own signature makes up
+           ;; one cosignature short of the vault's threshold: the operator's own signature is no
+           ;; vault key's and makes up nothing
            (u3t (funcall mk op-priv pa lid 3 h (funcall qb (btx:tx-txid rot2) (list (btx:tx-txid rot2))) :cosigners (subseq m-privs 0 2)))
            (u3o (funcall mk op-priv pa lid 3 h (funcall qb (u:sha256 (u:ascii->bytes "other")) (list (u:sha256 (u:ascii->bytes "other")))) :cosigners m-privs))
            (u3p (funcall mk op-priv pa lid 3 (u:sha256 (hx "e15e")) (funcall qb (btx:tx-txid forged) (list (btx:tx-txid forged))) :cosigners m-privs))
@@ -827,21 +624,20 @@
            (proof (lambda (signer tx &key challenge lapse (governing 1))
                     (fr:make-unauthorized-vault-spend-proof (up:compressed-pubkey (tk signer)) (u:sha256 (hx "a11ce")) lid governing tx prevouts (funcall block 1000)
                                                             :challenge-update challenge :lapse-block-hash (and lapse (funcall block lapse)))))
-           (updates (list u3n u0 u3x u2 u3c u1 u3o u3p u3m u3t u3 u9)))
+           (updates (list u3n u0 u3x u2 u3c u1 u3o u3p u3m u3t u3)))
       (with-open-file (o (vector-path "vault_spend_anchor.txt") :direction :output :if-exists :supersede)
         (format o "# DEP-06 proof 10 and §Spend challenge (shared cl-deposits / deposits-rust), generated by cl-deposits~%")
         (format o "# (inspect/rotation-test.lisp with CL_DEPOSITS_WRITE_VECTORS).  Every update a judge holds of the~%")
         (format o "# spent ledger (any order, decoys beside the real chain); the blocks it knows (hash height); the~%")
         (format o "# spends (signed, internal-order txids); answers: the spend's anchor and the update that answers~%")
-        (format o "# it at tier 0 (its chain hash, or none); proofs: verdict, proof hash, the broadcast JSON.~%")
-        (format o "# DEP-18: the governing QuorumBegin (seq 1) names anchor-ladder-v5; the twins *_under_cltv_offset_v2~%")
-        (format o "# name a QuorumBegin at seq 9 for the same vault under cltv-offset-v2, which has no proof 10.~%")
+        (format o "# it (its chain hash, or none): a candidate, which the judge then rebuilds the spend from (DEP-23 §4);~%")
+        (format o "# proofs: verdict, proof hash, the broadcast JSON.  The vault: three members and two standbys, 3 of 5.~%")
         (format o "governing 1~%prevout 50000:~a~%" (u:bytes->hex (rs:reserves-spk reserves)))
         (dolist (u updates) (format o "update ~a~%" (u:bytes->hex (up:encode-update u))))
         (dolist (bh '(1000 1050 1073 1100)) (format o "block ~a ~a~%" (u:bytes->hex (funcall block bh)) bh))
-        (loop for (name tx) in (list (list "rotation_rung0" rot0) (list "rotation_rung1" rot1) (list "operator_counts" rot2) (list "bare" bare) (list "forged_anchor" forged))
+        (loop for (name tx) in (list (list "rotation_rung0" rot0) (list "rotation_rung1" rot1) (list "operator_does_not_count" rot2) (list "bare" bare) (list "forged_anchor" forged))
               do (format o "spend ~a ~a~%" name (u:bytes->hex (btx:serialize-tx tx))))
-        (loop for (name tx want) in (list (list "rotation_rung0" rot0 u3) (list "rotation_rung1" rot1 u3) (list "operator_counts" rot2 u3t) (list "bare" bare nil) (list "forged_anchor" forged nil))
+        (loop for (name tx want) in (list (list "rotation_rung0" rot0 u3) (list "rotation_rung1" rot1 u3) (list "operator_does_not_count" rot2 nil) (list "bare" bare nil) (list "forged_anchor" forged nil))
               do (format o "answer ~a ~a ~a~%" name (let ((a (rot:anchor-of tx))) (if a (u:bytes->hex a) "none"))
                          (if want (u:bytes->hex (up:chain-hash want)) "none")))
         (let ((c-forged (funcall challenge forged h 1001)) (c-rot (funcall challenge rot0 h 1001))
@@ -855,9 +651,8 @@
                       (list "challenge_of_another_spend" 0 (funcall proof (second m-privs) forged :challenge c-other :lapse 1100))
                       (list "lapsed_but_answered" 0 (funcall proof (third m-privs) rot0 :challenge c-rot :lapse 1100))
                       (list "not_a_signer" 0 (fr:make-unauthorized-vault-spend-proof pc (u:sha256 (hx "a11ce")) lid 1 bare prevouts (funcall block 1000)))
-                      ;; DEP-18 twins: the same spends of a vault created under cltv-offset-v2
-                      (list "unanchored_under_cltv_offset_v2" 0 (funcall proof (first m-privs) bare :governing 9))
-                      (list "lapsed_under_cltv_offset_v2" 0 (funcall proof (second m-privs) forged :challenge c-forged :lapse 1073 :governing 9)))
+                      ;; a standby holds a vault key and did not sign
+                      (list "standby_did_not_sign" 0 (funcall proof (first s-privs) bare)))
                 do (format o "proof ~a ~a ~a ~a~%" name verdict (u:bytes->hex (fr:proof-hash p)) (w:json (fr:proof->json p))))
           ;; DEP-06: a lapse is judged where answers are read.  judge NAME readable|unreadable VERDICT
           ;; (1 proven, 0 rejected, u no verdict): an answer found still rebuts; none found, unread, is
@@ -865,18 +660,8 @@
           (format o "# judge: a proof above judged with the places answers go readable or not; 1 proven, 0 rejected, u no verdict.~%")
           (loop for (name r v) in '(("lapsed" "readable" "1") ("lapsed" "unreadable" "u") ("lapsed_but_answered" "unreadable" "0")
                                     ("unanchored" "unreadable" "1") ("lapse_too_early" "unreadable" "0"))
-                do (format o "judge ~a ~a ~a~%" name r v))
-          ;; DEP-06: the spend is read from the judge's own chain, in the block the proof names.
-          (format o "# chain: a proof above judged by what the judge's chain holds of the spend in the block the proof~%")
-          (format o "# names: held (the spend is in it; the reading every line above assumes), absent (the block is on the~%")
-          (format o "# chain and holds no such transaction), unread (the chain did not answer); 1 proven, 0 rejected, u no verdict.~%")
-          (loop for (name r v) in '(("unanchored" "held" "1") ("unanchored" "absent" "0") ("unanchored" "unread" "u")
-                                    ("lapsed" "held" "1") ("lapsed" "absent" "0") ("lapsed" "unread" "u")
-                                    ("lapsed_but_answered" "absent" "0") ("lapsed_but_answered" "unread" "u")
-                                    ;; what the accused did not sign needs no chain to refuse
-                                    ("not_a_signer" "unread" "0") ("unanchored_under_cltv_offset_v2" "unread" "0"))
-                do (format o "chain ~a ~a ~a~%" name r v))))))
-  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '()) (chains '())
+                do (format o "judge ~a ~a ~a~%" name r v))))))
+  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '())
         (governing nil) (prevout nil))
     (with-open-file (in (vector-path "vault_spend_anchor.txt"))
       (loop for line = (read-line in nil) while line
@@ -889,27 +674,23 @@
                          ((string= (first w) "spend") (setf (gethash (second w) spends) (btx:parse-tx (cl-consensus.wire:make-reader (u:hex->bytes (third w))))))
                          ((string= (first w) "answer") (push (rest w) answers))
                          ((string= (first w) "judge") (push (rest w) judges))
-                         ((string= (first w) "chain") (push (rest w) chains))
                          ((string= (first w) "proof")
                           (push (list (second w) (third w) (fourth w)
                                       (subseq line (+ (search (fourth w) line) (length (fourth w)) 1)))
                                 proofs))))))
-    (check-equal "the vector names its answers and proofs" (list (length answers) (length proofs)) '(5 10))
-    (let* ((reserves (fr:spent-vault updates governing))
-           (hob (lambda (b) (gethash b blocks)))
-           ;; the judge's chain: every spend is in the block its proof names, when that block is known
-           (held (lambda (txid vout block) (declare (ignore txid vout))
-                   (let ((h (gethash block blocks))) (if h (values :paid h (u:octets) 0) (values :no-block 2000))))))
+    (check-equal "the vector names its answers and proofs" (list (length answers) (length proofs)) '(5 9))
+    (let ((reserves (fr:spent-vault updates governing))
+          (hob (lambda (b) (gethash b blocks))))
       (check "the spent vault is rebuilt from the governing QuorumBegin" reserves)
       (check-equal "the prevout is the vault's" prevout (format nil "50000:~a" (u:bytes->hex (rs:reserves-spk reserves))))
       (dolist (a (reverse answers))
         (destructuring-bind (name anchor want) a
-          (let* ((tx (gethash name spends)) (got (and (rot:anchor-of tx) (fr:rotation-answer updates (rot:anchor-of tx) (btx:tx-txid tx) reserves 0))))
+          (let* ((tx (gethash name spends)) (got (and (rot:anchor-of tx) (fr:rotation-answer updates (rot:anchor-of tx) (btx:tx-txid tx) reserves))))
             (check-equal (format nil "~a: its anchor" name) (let ((x (rot:anchor-of tx))) (if x (u:bytes->hex x) "none")) anchor)
             (check-equal (format nil "~a: answered by" name) (if got (u:bytes->hex (up:chain-hash got)) "none") want)
             ;; whatever order the judge gathered the updates in
             (check-equal (format nil "~a: answered in the opposite order too" name)
-                         (let ((g (and (rot:anchor-of tx) (fr:rotation-answer (reverse updates) (rot:anchor-of tx) (btx:tx-txid tx) reserves 0))))
+                         (let ((g (and (rot:anchor-of tx) (fr:rotation-answer (reverse updates) (rot:anchor-of tx) (btx:tx-txid tx) reserves))))
                            (if g (u:bytes->hex (up:chain-hash g)) "none"))
                          want))))
       (dolist (p (reverse proofs))
@@ -918,10 +699,9 @@
             (check-equal (format nil "~a: proof hash" name) (u:bytes->hex (fr:proof-hash proof)) hash)
             (check-equal (format nil "~a: the JSON re-encodes" name) (w:json (fr:proof->json proof)) json)
             (check-equal (format nil "~a: ~:[rejected~;proven~]" name (string= verdict "1"))
-                         (and (fr:verify-unauthorized-vault-spend proof updates hob :output-in-block held
-                                                                  :answered-fn (lambda (txid anchor reserves tier height)
-                                                                                 (declare (ignore height))
-                                                                                 (fr:rotation-answer updates anchor txid reserves tier)))
+                         (and (fr:verify-unauthorized-vault-spend proof updates hob
+                                                                  :answered-fn (lambda (txid anchor reserves)
+                                                                                 (fr:rotation-answer updates anchor txid reserves)))
                               t)
                          (string= verdict "1")))))
       ;; DEP-06: a lapse is judged where answers are read
@@ -930,59 +710,11 @@
         (destructuring-bind (name readable want) j
           (let ((proof (fr:json->proof (w:parse-json (fourth (find name proofs :key #'first :test #'string=))))))
             (multiple-value-bind (ok why unknown)
-                (fr:verify-unauthorized-vault-spend proof updates hob :output-in-block held
-                                                    :answered-fn (lambda (txid anchor reserves tier height)
-                                                                   (declare (ignore height))
-                                                                   (fr:rotation-answer updates anchor txid reserves tier))
+                (fr:verify-unauthorized-vault-spend proof updates hob
+                                                    :answered-fn (lambda (txid anchor reserves)
+                                                                   (fr:rotation-answer updates anchor txid reserves))
                                                     :answers-readable (string= readable "readable"))
               (declare (ignore why))
               (check-equal (format nil "~a judged with answers ~a" name readable)
-                           (cond (ok "1") (unknown "u") (t "0")) want)))))
-      ;; DEP-06: the spend is in the block the proof names, on the judge's own chain
-      (check-equal "the vector judges ten proofs by what the chain holds" (length chains) 10)
-      (dolist (c (reverse chains))
-        (destructuring-bind (name reading want) c
-          (let ((proof (fr:json->proof (w:parse-json (fourth (find name proofs :key #'first :test #'string=))))))
-            (multiple-value-bind (ok why unknown)
-                (fr:verify-unauthorized-vault-spend
-                 proof updates hob
-                 :output-in-block (cond ((string= reading "held") held)
-                                        ((string= reading "absent") (lambda (txid vout block) (declare (ignore txid vout block)) :absent))
-                                        (t (lambda (txid vout block) (declare (ignore txid vout block)) (values :unread "down"))))
-                 :answered-fn (lambda (txid anchor reserves tier height)
-                                (declare (ignore height))
-                                (fr:rotation-answer updates anchor txid reserves tier)))
-              (declare (ignore why))
-              (check-equal (format nil "~a judged with the spend ~a" name reading)
-                           (cond (ok "1") (unknown "u") (t "0")) want)))))
-      ;; a verifier that reads no transactions convicts no one of a spend
-      (let ((proof (fr:json->proof (w:parse-json (fourth (find "unanchored" proofs :key #'first :test #'string=))))))
-        (check-equal "a judge with no chain view reaches no verdict on a spend"
-                     (multiple-value-bind (ok why unknown) (fr:verify-unauthorized-vault-spend proof updates hob)
-                       (declare (ignore why)) (list ok unknown))
-                     '(nil :unknown))))))
+                           (cond (ok "1") (unknown "u") (t "0")) want))))))))
 
-;;; inspect/vectors/ruleset_naming.txt: DEP-18, shared with deposits-rust.  Rulesets are named,
-;;; not ordered.  seat and upgrade verdicts are consensus; plan is the reference operator policy.
-(with-gate ("DEP-18 ruleset naming: the shared ruleset_naming vector")
-  (flet ((rs (s) (if (string= s "-") nil s))
-         (decls (s) (mapcar (lambda (m) (if (string= m "-") '() (uiop:split-string m :separator ",")))
-                            (uiop:split-string s :separator ";")))
-         (v (k) (string-downcase (symbol-name k))))
-    (let ((n 0))
-      (with-open-file (in (vector-path "ruleset_naming.txt"))
-        (loop for line = (read-line in nil) while line
-              unless (or (zerop (length line)) (char= (char line 0) #\#))
-                do (let ((w (uiop:split-string line :separator " ")))
-                     (incf n)
-                     (cond
-                       ((string= (first w) "seat")
-                        (check-equal line (v (lg:seat-verdict (second w) (decls (third w)))) (fourth w)))
-                       ((string= (first w) "upgrade")
-                        (check-equal line (v (lg:upgrade-verdict (rs (second w)) (third w) (decls (fourth w)))) (fifth w)))
-                       ((string= (first w) "plan")
-                        (check-equal line (lg:planned-ruleset (rs (second w)) (decls (third w))) (fourth w)))
-                       ((string= (first w) "propose")
-                        (check-equal line (lg:proposed-ruleset (rs (second w)) (first (decls (third w)))) (fourth w)))
-                       (t (check (format nil "unknown case ~a" line) nil))))))
-      (check-equal "ruleset_naming cases" n 57))))

@@ -286,12 +286,13 @@
                    (lg:cosign-requirement l (list :type :quorum-begin :quorum-members m :quorum-standbys (list (first s) (first extra))) 130) 4)
       (check-equal "past expiry a record needs the same" (lg:cosign-requirement l (list :type :quorum-removal) 9000) 3)
       (check-equal "past expiry an ordinary update is not cosigned"
-                   (fifth (multiple-value-list (lg:cosign-requirement l (list :type :deposit-open) 9000))) nil)
+                   (third (multiple-value-list (lg:cosign-requirement l (list :type :deposit-open) 9000))) nil)
       ;; what a one-vault ledger does not take
-      (check-equal "no arms" (ovl-apply (lg:copy-ledger l) (list :type :dispute-armed :armed-block 1 :commitment-hash (subseq h 0 20) :target-reserves "v") :height 130 :by operator)
-                   :not-in-one-vault)
-      (check-equal "no way back to the timelocked family"
-                   (let ((c (lg:copy-ledger l))) (dolist (k m) (add c k 0 130)) (begin c m nil 300 :ruleset "yield-evidence-v9")) :ruleset-family-mismatch)
+      (check "no arms: the lottery's operations are not operations"
+             (notany (lambda (type) (ignore-errors (op:encode-operation (list :type type))))
+                     '(:dispute-armed :dispute-yield :dispute-acquire :obligation-record)))
+      (check-equal "no way back to the timelocked family: its rulesets are not registered"
+                   (let ((c (lg:copy-ledger l))) (dolist (k m) (add c k 0 130)) (begin c m nil 300 :ruleset "yield-evidence-v9")) :unknown-ruleset)
       (check-equal "a removal exists only under one-vault"
                    (let ((c (lg:make-ledger)))
                      (ovl-apply c (list :type :ledger-open :operator-id operator :reserves-id "g" :genesis-block 0 :reserves-amount 0 :collateral-amount 0) :by operator)

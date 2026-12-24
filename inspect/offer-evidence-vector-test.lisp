@@ -66,46 +66,5 @@
         (check-equal (format nil "~a still convicts" (subseq (w:jget o "digest") 0 8)) (first (funcall judge)) (w:jget o "sats"))
         (check "and would not, were it not recorded" (let ((fr::*recorded-unsigned-offers* '())) (search "did not sign" (second (funcall judge)))))))))
 
-;;; offer_confiscation.json (gen-offer-confiscation.lisp): the bytes that pay those debts, rebuilt by a
-;;; stranger to the ledger from what the relays and its own chain hold.
-(defvar *oc* (w:parse-json (uiop:read-file-string (vector-path "offer_confiscation.json"))))
-(defun oc (&rest keys) (let ((v *oc*)) (dolist (k keys v) (setf v (w:jget v k)))))
-
-(defun oc-node (height &key (answer (lambda (a) a)))
-  "A stranger whose chain is the vector's at HEIGHT; ANSWER edits what it says of a payment."
-  (let ((txs (map 'list (lambda (e) (cons (btx:parse-tx (cl-consensus.wire:make-reader (hx (w:jget e "hex")))) (w:jget e "height"))) (oc "txs"))))
-    (labels ((tx-at (txid) (find-if (lambda (e) (and (<= (cdr e) height) (equalp (btx:tx-txid (car e)) txid))) txs))
-             (spent (txid vout) (some (lambda (e) (and (<= (cdr e) height) (some (lambda (i) (and (equalp (btx:txin-prev-hash i) txid) (= (btx:txin-prev-index i) vout)))
-                                                                                  (coerce (btx:tx-inputs (car e)) 'list))))
-                                      txs)))
-      (nd:make-node :priv (tk 424242424242424242) :bus (bus:make-mock-bus) :height-fn (lambda () height)
-                    :chain-fn (lambda (txid vout &optional mempool) (declare (ignore mempool))
-                                (let ((e (tx-at txid)))
-                                  (when (and e (not (spent txid vout)))
-                                    (let ((o (elt (btx:tx-outputs (car e)) vout)))
-                                      (list :value-sats (btx:txout-value o) :spk (btx:txout-script o) :confirmations (1+ (- height (cdr e))))))))
-                    :tx-fn (lambda (txid) (let ((e (tx-at txid))) (and e (values (car e) (1+ (- height (cdr e)))))))
-                    :tx-confs-fn (lambda (txid) (let ((e (tx-at txid))) (if e (1+ (- height (cdr e))) 0)))
-                    :output-in-block
-                    (lambda (txid vout block)
-                      (let ((p (find (u:bytes->hex block) (oc "payments") :key (lambda (p) (w:jget p "block")) :test #'string=)) (e (tx-at txid)))
-                        (values-list (funcall answer (cond ((null p) (list :no-block height))
-                                                           ((or (null e) (/= (cdr e) (w:jget p "height"))) (list :absent))
-                                                           (t (let ((o (elt (btx:tx-outputs (car e)) vout))) (list :paid (cdr e) (btx:txout-script o) (btx:txout-value o)))))))))))))
-
-(with-gate ("DEP-06 confiscation obligations from offer evidence: the shared vector")
-  (let* ((id (oc "ledger_id")) (updates (map 'list (lambda (u) (up:decode-update (hx u))) (oc "updates")))
-         (then (subseq updates 0 (oc "dispute" "updates"))) (landed-at (oc "dispute" "landed" "height")))
-    (flet ((built (node) (clrhash nd::*obligations-memo*)
-             (let ((view (nd::dispute-view node id then)))
-               (nd::unsigned-tx-hex (nd::build-confiscation view id :respectful (nd::view-respectful-p view id))))))
-      (check-equal "the confiscation" (built (oc-node (oc "dispute" "height"))) (oc "dispute" "confiscation"))
-      (check-signals "none while the chain is silent" nd:node-error (built (oc-node (oc "dispute" "height") :answer (constantly (list :unread "down")))))
-      (check "another one where the chain holds none of the payments"
-             (not (equal (handler-case (built (oc-node (oc "dispute" "height") :answer (constantly (list :absent)))) (nd:node-error () nil)) (oc "dispute" "confiscation")))))
-    (let ((landed (find (oc "dispute" "landed" "txid") (map 'list (lambda (e) (btx:parse-tx (cl-consensus.wire:make-reader (hx (w:jget e "hex"))))) (oc "txs"))
-                        :key (lambda (tx) (u:bytes->hex (reverse (btx:tx-txid tx)))) :test #'string=)))
-      (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*) (clrhash nd::*obligations-memo*)
-      (check "the spend that landed is it" (nd::rebuilt-confiscation-p (oc-node landed-at) id landed :spend-height landed-at :updates updates)))))
 
 (report)

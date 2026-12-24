@@ -44,7 +44,9 @@
                   (w (op:field o :script-witness)))
              (incf hashlocks)
              (unless (and h w (= (length w) 1) (equalp (u:sha256 (first w)) h)) (incf bad-hashlocks)))))
-        (lg:apply-update ledger x :check-chain nil)))   ; the v1 fixture: see *distinct*
+        ;; the v1 fixture: see *distinct*.  Its QuorumBegin names a ruleset the registry no
+        ;; longer holds; nothing checked here rests on the quorum.
+        (unless (eq type :quorum-begin) (lg:apply-update ledger x :check-chain nil))))
     (format t "      ~{~a~^ ~}~%" (loop for k being the hash-keys of results using (hash-value v) collect (format nil "~a=~a" k v)))
     (check-equal "InvoiceLock signatures all verify" (gethash '(:invoice-lock :ok) results 0) 10)
     (check-equal "TransferLock signatures all verify" (gethash '(:transfer-lock :ok) results 0) 4)
@@ -55,7 +57,10 @@
     (let* ((x (find-if (lambda (x) (eq (op:operation-type (op:decode-operation (up:update-message x))) :invoice-lock)) chain))
            (o (op:decode-operation (up:update-message x)))
            (fresh (lg:make-ledger)))
-      (dolist (y chain) (when (< (up:update-seq y) (up:update-seq x)) (lg:apply-update fresh y :check-chain nil)))
+      (dolist (y chain)
+        (when (and (< (up:update-seq y) (up:update-seq x))
+                   (not (eq (op:operation-type (op:decode-operation (up:update-message y))) :quorum-begin)))
+          (lg:apply-update fresh y :check-chain nil)))
       (let ((desc (lg:deposit-descriptor (lg:find-deposit fresh (op:field o :deposit-id)))))
         (check-equal "baseline verifies" (d17:verify-operation-witness o desc (op:field o :witness)) :ok)
         (dolist (field '(:amount :nonce :expiry))
@@ -126,10 +131,13 @@
   (let ((v (json-simple:parse (uiop:read-file-string (vector-path "nonce_window.json"))))
         (dep (cl-deposits.util:sha256 (hx "e1"))))
     (check "the vector has cases" (>= (length (gethash "cases" v)) 11))
-    (loop for c across (gethash "cases" v)
+    ;; The vector names the reference's rulesets.  One ruleset is left here and it has the
+    ;; signed-header rules, so the cases under those run under it; the one case of a ruleset
+    ;; before them ("nothing is dropped") has nothing left to test.
+    (loop for c across (remove "fee-cap-v3" (gethash "cases" v) :key (lambda (c) (gethash "ruleset" c)) :test #'string=)
           for name = (gethash "name" c)
           for l = (cl-deposits.ledger:make-ledger)
-          do (setf (cl-deposits.ledger:ledger-active-ruleset l) (gethash "ruleset" c)
+          do (setf (cl-deposits.ledger:ledger-active-ruleset l) lg:+current-ruleset+
                    (cl-deposits.ledger:ledger-max-op-expiry-blocks l) (%vector-int (gethash "max_op_expiry_blocks" c))
                    (gethash dep (cl-deposits.ledger:ledger-deposits l))
                    (cl-deposits.ledger::make-deposit

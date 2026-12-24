@@ -104,7 +104,7 @@
      (:quorum-member 44 :pubkey) (:quorum-member-signature 46 :bytes64) (:member-ledger-id 114 :string)
      (:min-fee-bps 234 :u16 :optional) (:min-fee-fixed 236 :u64 :optional) (:max-fee-period 238 :u32 :optional)
      (:membership-until 242 :u32 :optional) (:dispute-response-blocks 252 :u32 :optional)
-     (:dispute-arm-blocks 254 :u32 :optional) (:service-response-blocks 256 :u32 :optional)
+     (:service-response-blocks 256 :u32 :optional)
      (:max-transfer-timeout-blocks 258 :u32 :optional) (:max-descriptor-bytes 262 :u32 :optional)
      (:compensation-bps 264 :u16 :optional) (:compensation-deposit-id 266 :deposit-id :optional)
      (:compensation-frequency-blocks 268 :u32 :optional) (:min-collateral-bps 314 :u16 :optional)
@@ -137,23 +137,8 @@
      (:deposit-id 200 :deposit-id) (:amount 2 :u64) (:block-height 36 :u32)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (54 :dispute-enter
-     (:last-valid-sequence 102 :sequence) (:reason 100 :string) (:anchor-block-hash 292 :bytes32 :optional)
-     (:anchor-block-height 294 :u32 :optional) (:fraud-proof-hash 344 :bytes32 :optional)
+     (:last-valid-sequence 102 :sequence) (:reason 100 :string) (:fraud-proof-hash 344 :bytes32 :optional)
      (:fraud-proof 345 :string :optional))
-    (55 :dispute-acquire
-     (:new-custodian 108 :pubkey) (:claim-txid 110 :bytes32) (:new-reserves-address 120 :string)
-     (:confiscation-txid 352 :bytes32 :optional))
-    ;; DEP-06 "What a yield must say" (yield-evidence-v9): exactly one reason under that ruleset, each a
-    ;; 32-byte hash; odd tags, so a node that does not know them skips them (vector yield_evidence.json)
-    (56 :dispute-yield
-     (:lost-to 367 :bytes32 :optional) (:reestablished 369 :bytes32 :optional) (:excluded-by 371 :bytes32 :optional)
-     (:superseded-by 373 :bytes32 :optional))
-    (57 :dispute-armed
-     (:armed-block 118 :u32) (:commitment-hash 112 :bytes20) (:target-reserves 122 :string)
-     (:replacement-collateral-txid 280 :bytes32 :optional) (:replacement-collateral-vout 282 :u32 :optional)
-     (:replacement-collateral-amount 284 :u64 :optional)
-     ;; DEP-06 Phase 4 (strict-lottery-v8, provisional): the re-arm round an arm is for; absent = round 1
-     (:rearm-round 366 :u32 :optional))
     (60 :ledger-close)
     (70 :transfer-lock
      (:transfer-nonce 210 :bytes32) (:source-deposit-id 212 :deposit-id) (:destination-deposit-id 214 :deposit-id)
@@ -162,7 +147,7 @@
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional))
     (71 :transfer-complete
      (:transfer-id 220 :bytes32) (:script-witness 224 :witness)
-     ;; DEP-07 (yield-evidence-v9): what the operator collects of the fee the lock declares; absent = all of it
+     ;; DEP-07: what the operator collects of the fee the lock declares; absent = all of it
      (:fee 12 :u64 :optional)
      (:balance-after 223 :u64 :optional) (:locked-after 225 :u64 :optional)
      (:dest-balance-after 227 :u64 :optional) (:dest-locked-after 229 :u64 :optional))
@@ -185,10 +170,7 @@
      (:manifest-hash 308 :bytes32) (:offer-event-id 310 :bytes32) (:accepted-total 312 :u64)
      (:source-ledger-id 354 :bytes32 :optional))
     (105 :migration-credit
-     (:source-notice-update 346 :bytes) (:source-qb-update 348 :bytes) (:confiscation-tx 350 :bytes :optional))
-    (106 :obligation-record
-     (:source-notice-update 346 :bytes :optional) (:source-qb-update 348 :bytes :optional)
-     (:uncredited-proof 356 :bytes :optional))
+     (:source-notice-update 346 :bytes) (:source-qb-update 348 :bytes))
     (101 :exit-cancel
      (:deposit-id 200 :deposit-id) (:exit-request-id 304 :bytes32) (:nonce 288 :u64) (:expiry 290 :u32)
      (:witness 204 :witness))))

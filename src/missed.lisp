@@ -1,23 +1,20 @@
 ;;;; src/missed.lisp — what was published while we were not listening.
 ;;;;
 ;;;; The live subscription starts a minute before the process does, and CATCH-UP applies the
-;;;; operator's updates alone.  A member that was down while the others entered a dispute and armed
-;;;; never learned of them: past the tier where one signature is enough it confiscated over its own
-;;;; arm alone, and was accused over it (regtest 466c0c31, deec8c47).  Two reads mend that:
+;;;; operator's updates alone.  A key that was down while a vault key recorded a removal, a seat
+;;;; was taken, a proof or a challenge was published, never learned of them.  One read mends that:
 ;;;;
 ;;;;   READ-MISSED   every watch pass: all that was published about the ledgers we hold since the last
 ;;;;                 such read that finished.  A restart, a lost connection and a lost delivery are
 ;;;;                 the same to it.
-;;;;   READ-DISPUTE  before we propose or sign a spend that rests on who entered and armed: all of one
-;;;;                 dispute, whatever its age.  Not finished, we propose nothing and sign nothing.
 
 (in-package #:cl-deposits.node)
 
 (defparameter +dispute-kinds+ (list w:+kind-fraud-proof+ w:+kind-rotation-tx+ w:+kind-spend-challenge+ w:+kind-challenge-answer+)
-  "What is published about a ledger in dispute beside its updates, by d tag; reveals go by l tag.")
+  "What is published about a ledger beside its updates, by d tag.")
 (defparameter +dispute-op-types+ (mapcar (lambda (op) (princ-to-string (op:discriminant op)))
-                                         '(:quorum-begin :dispute-enter :dispute-acquire :dispute-yield :dispute-armed))
-  "The updates read for a dispute; what its forks hold between them, CATCH-UP-FORK fetches by number.")
+                                         '(:quorum-begin :quorum-removal :operator-seat))
+  "The updates read beside the operator's own run: the records that make and move the vault (DEP-23 §4).")
 (defparameter +dispute-ops+ (cons "t" +dispute-op-types+))
 (defparameter *missed-pages* 400 "Most pages of one read: past it the read is not finished.")
 (defparameter *missed-pages-of-others* 20
@@ -120,86 +117,16 @@
 
 (defun read-missed-rest (node bus d ids &rest keys &key &allow-other-keys)
   "READ-PAGES of what else is published about IDS, each event handled as if it had just arrived.  After
-   the updates: a proof, a challenge or a reveal is about a dispute we must hold."
+   the updates: a proof or a challenge is about a ledger we must hold."
+  (declare (ignore ids))
   (flet ((take (events) (dolist (e (sort (copy-list events) #'< :key #'ev:event-created-at)) (handle-event node e))))
-    (let ((rest (apply #'read-pages bus #'take +dispute-kinds+ (list d) keys))
-          (reveals (apply #'read-pages bus #'take (list w:+kind-lottery-reveal+) (list (cons "l" ids)) keys)))
-      (worse-read rest reveals))))
+    (apply #'read-pages bus #'take +dispute-kinds+ (list d) keys)))
 
 (defun tag-of (id-hex) (subseq id-hex 0 16))
 
 (defun when-said (unix) "UNIX time as the log writes it."
   (multiple-value-bind (s m h d mo y) (decode-universal-time (+ unix 2208988800) 0)
     (format nil "~d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ" y mo d h m s)))
-
-;;; One dispute, whole.
-
-(defun dispute-read-state (node id-hex)
-  (let ((table (node-dispute-reads node)))
-    (sb-ext:with-locked-hash-table (table)
-      (or (gethash id-hex table) (setf (gethash id-hex table) (list :whole-at nil :waiting-since nil :flooders nil))))))
-
-(defun read-dispute (node id-hex &key (age 0))
-  "Take in all the relays hold of ID-HEX's dispute, unless a whole read is at most AGE seconds old.  T when
-   the read is whole; else NIL, and the log says what is waited for and since when."
-  (let ((state (dispute-read-state node id-hex)) (now (unix-now)) (bus (node-bus node)))
-    (when (or (null bus) (relay-blind-p node id-hex)   ; FAULT :blind-relay reads nothing of it, by design
-              (and (plusp age) (getf state :whole-at) (<= (- now (getf state :whole-at)) age)))
-      (return-from read-dispute t))
-    (let* ((d (cons "d" (list (tag-of id-hex)))) (ids (list id-hex)) (whole t) (flooders '())
-           (everyone (list :pages *missed-pages-of-others*)))
-      (flet ((read-all (reader)
-               ;; READER of everyone; when that takes more pages than we read, of each party by name
-               (case (funcall reader everyone)
-                 ((t) t)
-                 ;; a party's own crowd hides only its own, and one past its limit has no arm here
-                 ((:more :crowded)
-                  (every (lambda (p)
-                           (let ((end (funcall reader (list :authors (list p) :most *most-of-one* :most-bytes *most-bytes-of-one*))))
-                             (when (eq end :more) (pushnew p flooders :test #'string=))
-                             end))
-                         (ledger-parties node id-hex))))))
-        (let ((*cut-read* nil))
-          (unless (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids +dispute-ops+ keys))) (setf whole nil))
-          ;; a fork we already hold may go on past what its types name
-          (dolist (f (forks-of node id-hex))
-            (let ((past (cons "n" (loop with tip = (lg:ledger-sequence (record-ledger f)) for i from 1 to 200 collect (princ-to-string (+ tip i))))))
-              (unless (or (record-owned-p f) (read-all (lambda (keys) (apply #'read-missed-updates node bus d ids past keys)))) (setf whole nil))))
-          (unless (read-all (lambda (keys) (apply #'read-missed-rest node bus d ids keys))) (setf whole nil))
-          (when *cut-read* (setf whole nil))))
-      (when (and whole (set-exclusive-or flooders (getf state :flooders) :test #'string=))
-        (log! node "dispute ~a: more than we read published by ~:[nobody now~;~:*~{~a~^, ~}, whose arms count for nothing~]"
-              (subseq id-hex 0 8) (mapcar (lambda (p) (subseq p 0 8)) flooders)))
-      (when whole (setf (getf state :flooders) flooders))
-      (cond (whole (when (getf state :waiting-since)
-                     (log! node "dispute ~a: read whole from the relays, waited since ~a" (subseq id-hex 0 8) (when-said (getf state :waiting-since))))
-                   (setf (getf state :whole-at) now (getf state :waiting-since) nil))
-            (t (unless (getf state :waiting-since) (setf (getf state :waiting-since) now))
-               (log! node "dispute ~a: the relays have not finished giving us what its members published; waiting since ~a, proposing and signing nothing"
-                     (subseq id-hex 0 8) (when-said (getf state :waiting-since)))))
-      whole)))
-
-(defun flooder-p (node id-hex armer33)
-  "ARMER33 published more of ID-HEX's dispute than we read of one party (READ-DISPUTE)."
-  (and (member (bytes->hex (up:x-only armer33)) (getf (dispute-read-state node id-hex) :flooders) :test #'string=) t))
-
-(defun dispute-held (node id-hex)
-  "What a spend of ID-HEX's dispute is built from, as we hold it: who entered, every armer's latest arm that
-   counts (a member that arms anew each pass keeps nobody waiting) and every reveal."
-  (list (length (dispute-forks node id-hex))
-        (mapcar (lambda (a) (list (first a) (sixth a))) (remove-if (lambda (a) (flooder-p node id-hex (first a))) (armers-of node id-hex)))
-        (length (reveals-of node id-hex))))
-
-(defun need-dispute-read (node id-hex &key (age 0) proposing)
-  "Signal unless ID-HEX's dispute is read whole (READ-DISPUTE).  PROPOSING: also when the read brought an
-   entry, an arm or a reveal we did not hold: what we were about to propose was built without it, and the
-   next pass builds it anew, its window and its shape with it."
-  (let ((held (and proposing (dispute-held node id-hex))))
-    (unless (read-dispute node id-hex :age age)
-      (fail "the relays have not finished giving us the dispute (waiting since ~a)"
-            (when-said (getf (dispute-read-state node id-hex) :waiting-since))))
-    (when (and proposing (not (equalp held (dispute-held node id-hex))))
-      (fail "the relays held an entry, an arm or a reveal we had missed; proposing from it next pass"))))
 
 ;;; Every ledger we hold, since the last time.
 
@@ -225,8 +152,8 @@
     (loop for r being the hash-values of (node-ledgers node) when (and (record-p r) (not (record-fork-p r))) collect (record-id-hex r))))
 
 (defun read-missed (node &key force)
-  "Take in what was published about the ledgers we hold since the last READ-MISSED that finished: entries,
-   arms, yields, acquires, proofs, challenges, answers, manifests, reveals.  The mark moves only when every
+  "Take in what was published about the ledgers we hold since the last READ-MISSED that finished: vault
+   records, proofs, challenges, answers.  The mark moves only when every
    read finished, and is on disk: the next start begins where this run stopped.  T when finished."
   (let* ((now (unix-now)) (mark (or (node-missed-mark node) (setf (node-missed-mark node) (load-missed-mark node))))
          (ids (held-ledger-ids node)) (whole t))

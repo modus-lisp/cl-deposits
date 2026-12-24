@@ -16,8 +16,7 @@
 ;;;;   (:balance :ledger "hex" :deposit "hex")
 ;;;;   (:tip :ledger "hex")
 ;;;;   (:advertise :ledger "hex")
-;;;;   (:address)                                 the node key's address (replacement collateral, lottery target)
-;;;;   (:arm :ledger "hex" [:txid "hex" :vout N :sats N] [:round R])   arm a dispute (round R > 1: a re-arm, testing), optionally pledging replacement collateral
+;;;;   (:address)                                 the node key's address
 
 (defpackage #:cl-deposits.daemon
   (:use #:cl #:cl-deposits.util)
@@ -25,18 +24,17 @@
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:bitcoin-cli-mempool-spend-fn #:run-cli
-           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-pledge-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn #:bitcoin-cli-chain-state-fn))
+           #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn #:bitcoin-cli-chain-state-fn))
 (in-package #:cl-deposits.daemon)
 
 (defun arg (form key &optional default) (getf (cdr form) key default))
 (defun rec! (node form)
-  "The ledger :ledger names, as we hold it: the chain we acquired (DisputeAcquire on our fork:
-   we operate it now), else the record."
-  (let* ((id (arg form :ledger)) (acq (and id (nd::acquired-fork node id))))
-    (or (and acq (nd:record-owned-p acq) acq) (nd:find-record node id) (error "no such ledger"))))
+  "The ledger :ledger names, as we hold it."
+  (or (nd:find-record node (arg form :ledger)) (error "no such ledger")))
 (defun ok (&rest plist) (let ((*print-pretty* nil)) (format nil "~s" (list* :status :ok plist))))
 
 (defun ledger-summary (node rec)
+  (declare (ignorable node))
   (let ((l (nd:record-ledger rec)))
     (list :id (nd:record-id-hex rec) :owned (nd:record-owned-p rec) :seq (lg:ledger-sequence l)
           :quorum (lg:ledger-quorum-state l) :members (length (lg:ledger-quorum-members l))
@@ -44,10 +42,6 @@
           :obligations (lg:total-obligations l) :reserves (lg:ledger-reserves-amount l)
           :collateral (lg:ledger-collateral-amount l) :reserves-id (lg:ledger-reserves-key l)
           :expiry (lg:ledger-quorum-expiry l)
-          :disputed (if (and (nd:record-owned-p rec) (not (nd:record-fork-p rec)))
-                        (length (nd::disputing-members node rec)) 0)
-          :custody-moved (let ((c (and (nd:record-owned-p rec) (not (nd:record-fork-p rec)) (nd::custody-moved-to node rec))))
-                           (and c (subseq (bytes->hex c) 0 16)))
           :ruleset (lg:ledger-active-ruleset l))))
 
 (defun handle-command (node form)
@@ -56,44 +50,12 @@
         (:waiting (ok :chain (or (nd:chain-fault node) "in order") :for (nd:awaited node)))   ; what has no verdict yet, since when and why
         (:info (ok :pubkey (nd:node-pubkey-hex node) :height (nd:height node)
                    :inbox (getf (nd:inbox-depths node) :inbox) :cosign-inbox (getf (nd:inbox-depths node) :cosign-inbox)
-                   :ledgers (loop for rec being the hash-values of (nd:node-ledgers node) collect (ledger-summary node rec))
-                   :forks (mapcar (lambda (f) (list :ledger (subseq (getf f :ledger) 0 16) :by (subseq (getf f :by) 0 16)
-                                                    :state (getf f :state) :live (getf f :live)))
-                                  (nd:fork-summaries node))))
+                   :ledgers (loop for rec being the hash-values of (nd:node-ledgers node) collect (ledger-summary node rec))))
         (:log (let* ((all (nd:node-log node)) (len (length all))
                      ;; (:log [:tail N] [:since K]) — the last N entries, or every entry after the
                      ;; first K (K from an earlier :count), so a flood cannot push a line out of reach
                      (n (or (arg form :tail) (let ((k (arg form :since))) (and k (max 0 (- len k)))) len)))
                 (ok :count len :log (reverse (subseq all 0 (min n len))))))
-        (:backdated-rearm   ; (:backdated-rearm :ledger ID :height H) — testing only: a round-1 re-arm signed at H, published now
-         (let* ((pl (getf (cdr form) :pledge))   ; "txid:vout:sats", else a fresh pledge
-                (parts (and pl (uiop:split-string pl :separator ":")))
-                (u (nd::backdated-rearm node (getf (cdr form) :ledger) (getf (cdr form) :height)
-                                        :replacement (and parts (list (reverse (hex->bytes (first parts)))
-                                                                      (parse-integer (second parts)) (parse-integer (third parts)))))))
-           (ok :seq (up:update-seq u) :height (up:update-block-height u))))
-        (:arm-of   ; (:arm-of :ledger ID :by "pubkey-hex-prefix") — the latest DisputeArmed we hold on that
-                   ; member's fork of ID: which of two conflicting arms we kept (redteam/check-arm-equivocate.sh)
-         (let* ((id (arg form :ledger)) (by (string-downcase (arg form :by)))
-                (fork (find-if (lambda (f) (let ((h (bytes->hex (nd::record-fork-operator f))))
-                                             (string= by h :end2 (min (length by) (length h)))))
-                               (nd::dispute-forks node id))))
-           (multiple-value-bind (u o) (and fork (nd::fork-op fork :dispute-armed))
-             (if u
-                 (ok :seq (up:update-seq u) :height (up:update-block-height u) :round (or (getf o :rearm-round) 1)
-                     :content-hash (bytes->hex (up:content-hash u))
-                     :pledge (and (getf o :replacement-collateral-txid)
-                                  (format nil "~a:~a" (txid-hex (getf o :replacement-collateral-txid)) (getf o :replacement-collateral-vout))))
-                 (ok :seq nil)))))
-        (:arm-sibling   ; (:arm-sibling :ledger ID [:height H] [:pledge "txid:vout:sats"]) — testing only: a second,
-                        ; conflicting DisputeArmed at our latest arm's sequence, published, never applied
-         (let* ((pl (getf (cdr form) :pledge))
-                (parts (and pl (uiop:split-string pl :separator ":")))
-                (u (nd::arm-sibling node (getf (cdr form) :ledger) :height (getf (cdr form) :height)
-                                    :replacement (and parts (list (reverse (hex->bytes (first parts)))
-                                                                  (parse-integer (second parts)) (parse-integer (third parts)))))))
-           (ok :seq (up:update-seq u) :height (up:update-block-height u)
-               :content-hash (bytes->hex (up:content-hash u)) :warning "published a conflicting arm")))
         (:adversary   ; (:adversary :set KEY t|nil ...) / (:adversary) — red team switches, docs/REDTEAM.md
          (loop for (k v) on (cdr (member :set form)) by #'cddr
                do (setf (getf (nd:node-adversary node) k) v))
@@ -130,9 +92,6 @@
              :gc-run-time-s (float (/ sb-ext:*gc-run-time* internal-time-units-per-second))
              :total-consed-gb (float (/ (sb-ext:get-bytes-consed) 1073741824))
              :uptime-s (round (get-internal-real-time) internal-time-units-per-second)))
-        (:derelict-watch
-         (ok :watch (loop for id being the hash-keys of (nd::node-derelict-watch node) collect (subseq id 0 16))
-             :reported (loop for k being the hash-keys of (nd::node-reported-derelict node) collect k)))
         (:vault-watch   ; run the unauthorised-vault-spend watch now, errors and all
          (nd::vault-watch-pass node)
          (ok :reported (loop for k being the hash-keys of (nd::node-reported-vault-spend node) collect (subseq k 0 16))
@@ -190,10 +149,8 @@
                 (r (nd:prepare-quorum node rec :expiry-blocks (arg form :expiry-blocks 4320) :ruleset (arg form :ruleset nil))))
            (ok :address (rs:reserves-address r) :expiry (cdr (nd:record-pinned rec))
                :ledger-hash (bytes->hex (rs:reserves-ledger-hash r)))))
-        (:drive-stats   ; per-step dispute drive totals since start: (step total-ms calls mean-ms)
-         (multiple-value-bind (owned live queued) (nd::drive-load node)
-           (ok :owned owned :live live :queued queued :inflight (nd::drive-inflight node) :steps (nd::drive-stats node)
-               :watch (nd::watch-stats node) :vault-watch (nd::vault-watch-stats node))))
+        (:drive-stats   ; the watch passes since start, per step
+         (ok :watch (nd::watch-stats node) :vault-watch (nd::vault-watch-stats node)))
         (:vaults
          ;; Every vault each owned base ledger's QuorumBegins named, oldest first, as
          ;; "txid:vout" (display order): the rotation check proves each but the last spent.
@@ -301,14 +258,12 @@
          (let ((rec (rec! node form)))
            (ok :seq (lg:ledger-sequence (nd:record-ledger rec)) :tip (bytes->hex (lg:ledger-chain-tip (nd:record-ledger rec)))
                :history (nd::record-count rec) :quorum (lg:ledger-quorum-state (nd:record-ledger rec)) :owned (nd:record-owned-p rec))))
-        (:phantom-acquire   ; red team: a DisputeAcquire for a claim that never reaches the chain
-         (ok :claim (txid-hex (nd::phantom-acquire node (rec! node form)))))
         (:equivocate (nd:equivocate node (rec! node form)) (ok :warning "published a conflicting update at the tip sequence"))
-        (:vault-spend   ; red team: (:vault-spend :ledger L :address "tb1..." [:tier N]) — spend the
-                        ; vault outside any rotation or dispute (docs/MISSING.md, DEP-06 type 7 gap)
+        (:vault-spend   ; red team: (:vault-spend :ledger L :address "tb1...") — spend the
+                        ; vault outside any record (DEP-06 proof 10)
          ;; :anchor "tip" (the ledger's tip chain hash) or 64 hex: a forged anchor, DEP-06 §Spend challenge
          (multiple-value-bind (tx n) (nd:vault-spend node (arg form :ledger) (arg form :address)
-                                                     :tier-index (arg form :tier 0) :broadcast-p nil
+                                                     :broadcast-p nil
                                                      :anchor (let ((a (arg form :anchor)))
                                                                (cond ((null a) nil)
                                                                      ((string-equal a "tip") (lg:ledger-chain-tip (nd:record-ledger (rec! node form))))
@@ -325,54 +280,14 @@
              (declare (ignore out))
              (unless (zerop code) (error "sendrawtransaction rejected the theft: ~a" (substitute #\Space #\Newline (string-trim '(#\Newline #\Space) err)))))
            (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :sigs n :warning "unauthorised vault spend broadcast")))
-        (:lottery-set   ; (:lottery-set :ledger L) — the eligibility cut over every arm we hold now
-         (let ((id (arg form :ledger)))
-           (multiple-value-bind (in out snapshot) (nd:lottery-armers node id)
-             (ok :snapshot snapshot
-                 :participants (sort (mapcar (lambda (a) (subseq (bytes->hex (first a)) 0 16)) in) #'string<)
-                 :excluded (sort (mapcar (lambda (x) (subseq (bytes->hex (first (car x))) 0 16)) out) #'string<)
-                 ;; the set the confirmed confiscation's lottery commits to (x-only keys), once one has
-                 :landed (let ((l (nth-value 1 (ignore-errors (nd::fork-lottery node id)))))
-                           (and l (sort (mapcar (lambda (p) (subseq (bytes->hex (cl-deposits.lottery:participant-pubkey p)) 0 14))
-                                                (cl-deposits.lottery:lottery-participants l))
-                                        #'string<)))))))
-        ;; our change of a respectful confiscation, at P2WPKH of either parity of our key, to our own P2TR
-        (:change (ok :coins (mapcar (lambda (c) (list :txid (bytes->hex (reverse (getf c :txid))) :vout (getf c :vout) :sats (getf c :sats)
-                                                      :key (bytes->hex (getf c :pubkey))))
-                                    (nd::own-change-coins node))))
-        (:sweep-change (let ((tx (nd::sweep-own-change node :fee-sats (arg form :fee-sats 500))))
-                         (ok :txid (and tx (bytes->hex (reverse (cl-consensus.tx:tx-txid tx)))))))
-        (:forks (ok :forks (mapcar (lambda (f) (list :operator (subseq (bytes->hex (nd::record-fork-operator f)) 0 16) :seq (lg:ledger-sequence (nd:record-ledger f))
-                                                     :state (lg:ledger-dispute-state (nd:record-ledger f)) :armed (and (nd:record-preimage f) t)))
-                                   (nd:forks-of node (arg form :ledger)))))
-        (:dispute-enter (let ((rec (rec! node form)))
-                          (nd:enter-dispute node rec (arg form :last-valid-seq (lg:ledger-sequence (nd:record-ledger rec))) :reason (arg form :reason "fraud"))
-                          (ok :fork (nd:fork-key (arg form :ledger) (nd:node-pubkey node)))))
-        (:arm (let* ((fork (or (nd:find-fork node (arg form :ledger) (nd:node-pubkey node)) (error "no fork; :dispute-enter first")))
-                     ;; :round R > 1 (testing: redteam/check-window-edge.sh): a re-arm of round R now, at
-                     ;; our height, pledging afresh unless :txid names the pledge.
-                     (round (arg form :round 1))
-                     ;; Optional replacement collateral: an outpoint we control (see :address), DEP-06.
-                     (replacement (or (and (arg form :txid) (list (txid-bytes (arg form :txid)) (arg form :vout 0) (arg form :sats)))
-                                      (and (> round 1) (or (nd:pledge-collateral node (arg form :ledger) :round round)
-                                                           (error "no collateral to pledge for round ~a" round))))))
-                (when replacement   ; the collateral wallet must not pledge it again
-                  (setf (gethash (nd:outpoint-key (first replacement) (second replacement)) (nd:node-pledges node)) (arg form :ledger))
-                  (nd:save-pledges node))
-                (ok :commitment (bytes->hex (cl-deposits.lottery:commitment-of (nd:arm-dispute node fork :replacement replacement :round round)))
-                    :replacement (and replacement t) :round round :height (nd:height node))))
-        (:address (ok :address (nd::our-target-address node)))   ; the node key's P2TR key-path address: collateral, lottery target
-        (:confiscate (multiple-value-bind (tx lottery) (nd:confiscate node (arg form :ledger) :respectful (arg form :respectful))
-                       (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :lottery (cl-deposits.lottery:lottery-address lottery))))
-        (:reveal (nd:publish-reveal node (arg form :ledger)) (ok))
-        ;; The tip's hash AND height from one getblockchaininfo: the node's cached height lags a
-        ;; just-mined block by up to 3 s (*HEIGHT-TTL-SECONDS*), and the proof is anchored at this hash.
+        (:dispute-enter (let ((rec (rec! node form)))   ; DEP-23 §5: grounds toward a removal; no fork
+                          (nd:enter-dispute node rec (lg:ledger-sequence (nd:record-ledger rec)) :reason (arg form :reason "fraud"))
+                          (ok)))
+        (:address (ok :address (nd::our-target-address node)))   ; the node key's P2TR key-path address
+        ;; The tip's height from getblockchaininfo: the node's cached height lags a just-mined block
+        ;; by up to 3 s (*HEIGHT-TTL-SECONDS*).
         (:check-expired (let ((j (js:parse (run-cli (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") "getblockchaininfo"))))
-                          (ok :disputed (nd:check-expired-quorums node :anchor-block-hash (txid-bytes (gethash "bestblockhash" j))
-                                                                       :height (gethash "blocks" j)))))
-        (:reveals (ok :reveals (mapcar (lambda (r) (bytes->hex (car r))) (nd:reveals-of node (arg form :ledger)))))
-        (:claim (multiple-value-bind (outcome tx) (nd:claim-or-yield node (arg form :ledger))
-                  (ok :outcome outcome :txid (and tx (txid-hex (cl-consensus.tx:tx-txid tx))))))
+                          (ok :disputed (nd:check-expired-quorums node :height (gethash "blocks" j)))))
         (:poll-invoices (ok :credited (mapcar #'bytes->hex (nd:credit-paid-invoices node))))
         (:invoices (ok :pending (loop for h being the hash-keys of (nd:node-invoices node) collect (bytes->hex h))))
         (:advertise
@@ -696,8 +611,7 @@
 (defun bitcoin-cli-tx-fn (cli)
   "txid (wire bytes) -> (values the parsed transaction, its confirmations (0 in the mempool)), or
    NIL when bitcoind does not know it (getrawtransaction through -txindex): with a third value, why,
-   when bitcoind did not say so but did not answer.  Judges a DisputeAcquire's claim (DEP-06,
-   ND::JUDGE-ACQUIRE)."
+   when bitcoind did not say so but did not answer."
   (lambda (txid)
     (multiple-value-bind (out err) (run-cli-detailed cli "getrawtransaction" (txid-hex txid) "true")
       (if (not (and (plusp (length out)) (char= (char out 0) #\{)))
@@ -776,9 +690,8 @@
    plists :txid (wire order) :vout :sats :confirmations.  An empty list means the scan ran and found
    nothing; a scan that gives no answer within WAIT-SECONDS (the slot stayed busy, or bitcoind
    failed) signals UTXO-SCAN-UNAVAILABLE and never answers NIL.  It used to retry five times two
-   seconds apart and then return NIL, which PLEDGE-COLLATERAL read as \"no coins\": it dropped the
-   dispute's reservation as spent and logged \"have 0 unpledged\" while the coins sat there
-   (regtest 1212-212858, veto-pledge: the adversary armed only after the confiscation)."
+   seconds apart and then return NIL, which its caller read as \"no coins\" while the coins sat
+   there (regtest 1212-212858)."
   (lambda (address)
     (bt:with-lock-held (*utxo-scan-lock*)
       (let ((deadline (+ (get-internal-real-time) (* wait-seconds internal-time-units-per-second)))
@@ -827,66 +740,6 @@
                                            found)))))
       (nreverse found))))
 
-(defun bitcoin-cli-pledge-fn (cli)
-  "(txid vout scan-from) -> (:created h :value-sats n :spend s) for the DEP-03 cut, read from
-   the confirmed chain only and without -txindex.  S is :unspent (in the confirmed UTXO set;
-   a mempool-only spend is unspent), (:at h) for a spend confirmed in blocks SCAN-FROM..tip
-   (getblock verbosity 3 gives the input's prevout height and value), or :before when the
-   output is neither: spent earlier, unconfirmed, or unknown.  The last excludes the pledge.
-   Signals NODE:CHAIN-UNREAD when bitcoind does not answer, or cannot give a block (pruned)."
-  ;; A confirmed spend never changes, so once found (a walk to the tip, a process pair per
-  ;; block) it is remembered.  Without this every dispute pass re-walked the chain for every
-  ;; obligation and pledge of every fork, and drive-disputes stopped reaching new disputes.
-  ;; Only spends 6+ deep are kept (reorgs); :before only per exact SCAN-FROM once 6 past it
-  ;; (an unconfirmed output also reads :before, but cannot become confirmed-at-the-snapshot
-  ;; later).  An unspent output is one gettxout.
-  (let ((known (make-hash-table :test #'equal)) (lock (bt:make-lock "pledge-fn")))
-    (lambda (txid vout scan-from)
-      (block pledge
-        (let* ((hex (txid-hex txid))
-               (hit (bt:with-lock-held (lock) (gethash (cons hex vout) known)))
-               (before (bt:with-lock-held (lock) (gethash (list hex vout scan-from) known))))
-          (when before (return-from pledge before))
-          (when hit
-            (return-from pledge
-              (if (>= (second (getf hit :spend)) scan-from)
-                  hit
-                  (list :created 0 :value-sats most-positive-fixnum :spend :before))))
-          (let* ((ask (lambda (&rest args)
-                        ;; "" with no error is an answer too: gettxout's, of an output not unspent
-                        (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
-                          (if err (nd::chain-unread "~a: ~a" (first args) err) (string-trim '(#\Newline #\Space) (or out ""))))))
-                 (json (lambda (out) (and (plusp (length out)) (char= (char out 0) #\{) (js:parse out))))
-                 (block-at (lambda (h) (or (funcall json (funcall ask "getblock" (funcall ask "getblockhash" (princ-to-string h)) "3"))
-                                           (nd::chain-unread "no block at ~a" h))))
-                 (tip (or (parse-integer (funcall ask "getblockcount") :junk-allowed t) (nd::chain-unread "no block count")))
-                 (utxo (funcall json (funcall ask "gettxout" hex (princ-to-string vout) "false")))
-                 (result
-                   (cond
-                     (utxo (list :created (let ((best (funcall json (funcall ask "getblockheader" (gethash "bestblock" utxo)))))
-                                            ;; heights from gettxout's own bestblock: a block between two calls cannot skew it
-                                            (and best (- (gethash "height" best) (1- (gethash "confirmations" utxo)))))
-                                 :value-sats (round (* (gethash "value" utxo) 100000000)) :spend :unspent))
-                     (t (or (loop for h from scan-from to tip
-                                  for blk = (funcall block-at h)
-                                  thereis (progn
-                                               (loop for tx across (gethash "tx" blk)
-                                                     thereis (loop for i across (gethash "vin" tx)
-                                                                   for pv = (gethash "prevout" i)
-                                                                   thereis (and pv (equal (gethash "txid" i) hex) (eql (gethash "vout" i) vout)
-                                                                                (list :created (gethash "height" pv)
-                                                                                      :value-sats (round (* (gethash "value" pv) 100000000))
-                                                                                      :spend (list :at h)))))))
-                            (list :created 0 :value-sats most-positive-fixnum :spend :before))))))
-            (let ((spend (getf result :spend)))
-              (when (and (consp spend) tip (>= tip (+ (second spend) 6)))
-                (bt:with-lock-held (lock) (setf (gethash (cons hex vout) known) result)))
-              ;; Not confirmed-and-unspent at snapshot SCAN-FROM - 1, with the tip 6 past it:
-              ;; final for that snapshot (an output still unconfirmed now was not confirmed
-              ;; then), so kept for exactly that SCAN-FROM.
-              (when (and (eq spend :before) tip (>= tip (+ scan-from 5)))
-                (bt:with-lock-held (lock) (setf (gethash (list hex vout scan-from) known) result))))
-            result))))))
 
 (defun bitcoin-cli-chain-state-fn (cli)
   "What bitcoind says of how far its chain is: (:blocks n :headers n :ibd boolean :tip-time unix :chain name),

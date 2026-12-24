@@ -25,7 +25,7 @@
          (rows (mapcar #'first nd::+request-rules+)))
     (check "both exit actions share one arm" (search "(member action '(\"exit_request\" \"exit_cancel\")" wallet))
     (check "and it is the only arm of that shape" (= 1 (count-if (constantly t) (strings-after wallet "(member action '("))))
-    (check "the dispatcher was read" (> (length arms) 20))
+    (check "the dispatcher was read" (> (length arms) 15))
     (check-equal "no action without a row" (set-difference arms rows :test #'string=) nil)
     (check-equal "no row without an action" (set-difference rows arms :test #'string=) nil)
     (check "one row each" (= (length rows) (length (remove-duplicates rows :test #'string=))))

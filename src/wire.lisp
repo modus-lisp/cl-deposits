@@ -13,13 +13,13 @@
   (:local-nicknames (#:up #:cl-deposits.update) (#:op #:cl-deposits.operation)
                     (#:ev #:cl-nostr.event) (#:k #:cl-nostr.keys) (#:js #:json-simple))
   (:export #:+kind-update+ #:+kind-request+ #:+kind-response+ #:+kind-advertisement+
-           #:+kind-fraud-proof+ #:+kind-lottery-reveal+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event #:reveal-event #:reveal-message
-           #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event #:manifest-json #:manifest-arms-of
-           #:event-member #:event-d-tag
+           #:+kind-fraud-proof+ #:+kind-rotation-tx+ #:rotation-tx-event #:fraud-event
+           #:+kind-spend-challenge+ #:+kind-challenge-answer+ #:spend-challenge-event #:challenge-answer-event
+           #:event-d-tag
            #:nostr-keypair #:even-y-privkey #:read-key-file #:write-new-key-file #:update-event #:event->update #:ledger-tag
            #:request-event #:response-event #:advertisement-event
            #:event-action #:event-ledger-id #:event-request-id #:parse-json #:json
-           #:jget #:json-object #:affected-deposit-ids #:hex-of #:even-y-privkey))
+           #:jget #:json-object #:affected-deposit-ids #:even-y-privkey))
 (in-package #:cl-deposits.wire)
 
 (defconstant +kind-update+ 9100)
@@ -27,7 +27,6 @@
 (defconstant +kind-response+ 20102)
 (defconstant +kind-advertisement+ 39100)
 (defconstant +kind-fraud-proof+ 9101)
-(defconstant +kind-lottery-reveal+ 9106)
 (defconstant +kind-rotation-tx+ 9107 "DEP-03 Rotation ordering: a signed rung of the rotation a QuorumBegin names.")
 (defconstant +kind-spend-challenge+ 9111 "DEP-06 §Spend challenge: a QuorumChallenge update, tagged with the spent ledger.")
 (defconstant +kind-challenge-answer+ 9112 "DEP-06 §Spend challenge: the updates that answer a challenge.")
@@ -71,7 +70,6 @@ string is the key file's content), that only its owner can read."
 
 (defun nostr-keypair (priv) (k:keypair-from-secret priv))
 
-(defun hex-of (bytes) (bytes->hex bytes))
 
 ;;; ---------------------------------------------------------------------------
 ;;; JSON helpers (json-simple, jzon-compatible: objects are hash tables with string keys).
@@ -155,21 +153,12 @@ string is the key file's content), that only its owner can read."
                               (list "o" (gethash "operator_pubkey" ad)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Kind 9101 (fraud broadcast, JSON) and Kind 9106 (custody lottery reveal)
+;;; Kind 9101 (fraud broadcast, JSON)
 
 (defun fraud-event (keypair ledger-id-hex accused-hex broadcast-json)
   (ev:build-event keypair +kind-fraud-proof+ (json broadcast-json)
                   :tags (list (list "d" (subseq ledger-id-hex 0 16)) (list "p" (subseq accused-hex 2)))))
 
-(defun reveal-message (ledger-id-hex preimage)
-  "sha256(\"CustodyLotteryReveal:\" || ledger_id_hex || 0x00 || preimage)"
-  (sha256 (cat (ascii->bytes "CustodyLotteryReveal:") (ascii->bytes ledger-id-hex) (octets 0) preimage)))
-
-(defun reveal-event (keypair member-pubkey-hex ledger-id-hex preimage signature64)
-  (ev:build-event keypair +kind-lottery-reveal+
-                  (json (json-object "member_pubkey" member-pubkey-hex "ledger_id" ledger-id-hex
-                                     "preimage_hex" (bytes->hex preimage) "signature" (bytes->hex signature64)))
-                  :tags (list (list "l" ledger-id-hex) (list "member" member-pubkey-hex))))
 
 (defun rotation-tx-event (keypair ledger-id-hex sequence tx-hex &optional (rung 0))
   (ev:build-event keypair +kind-rotation-tx+
@@ -183,35 +172,12 @@ string is the key file's content), that only its owner can read."
                                      "update" update-b64))
                   :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)))))
 
-(defun manifest-json (arms)
-  "An arm manifest, ((armer-pubkey33 seq &optional operator-digest) ...), as its JSON `arms`."
-  (coerce (loop for (k q h) in arms
-                collect (apply #'json-object "armer" (bytes->hex k) "seq" q (and h (list "digest" (bytes->hex h)))))
-          'vector))
-
-(defun manifest-arms-of (v)
-  "The arm manifest a JSON `arms` holds; NIL when it is empty or any entry is malformed.  Manifests
-   from before the digest have none."
-  (ignore-errors
-   (loop for a in (coerce v 'list)
-         for k = (hex->bytes (jget a "armer")) for q = (jget a "seq") for d = (jget a "digest")
-         for h = (and d (hex->bytes d))
-         unless (and (= (length k) 33) (integerp q) (>= q 0) (or (null h) (= (length h) 32))) do (return nil)
-         collect (if h (list k q h) (list k q)))))
-
-(defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64 &key arms (round 1) record)
+(defun challenge-answer-event (keypair spent-ledger-id-hex txid-hex anchor-hex updates-b64)
   "Kind 9112: the signed updates (base64 TLV) answering a challenge of the spent ledger's vault.
-   ARMS, a list of (armer-pubkey33 seq &optional operator-digest): DEP-03 §Arm manifests, the arm set
-   the spend TXID-HEX (a confiscation, ROUND 1, or the re-arm spend into round ROUND) was built from.
    Tagged `x` = TXID-HEX, so that a judge of one spend can ask for its answers alone."
   (ev:build-event keypair +kind-challenge-answer+
-                  (json (apply #'json-object "challenged_ledger_id" spent-ledger-id-hex "txid" txid-hex "anchor" anchor-hex
-                               "updates" (coerce updates-b64 'vector)
-                               (append (and arms (list "round" round
-                                                       "arms" (manifest-json arms)))
-                                       ;; decision 48 (c′): the answerer's QuorumChallengeAnswer (base64 TLV)
-                                       (and record (list "record" record)))))
+                  (json (json-object "challenged_ledger_id" spent-ledger-id-hex "txid" txid-hex "anchor" anchor-hex
+                                     "updates" (coerce updates-b64 'vector)))
                   :tags (list (list "l" spent-ledger-id-hex) (list "d" (subseq spent-ledger-id-hex 0 16)) (list "x" txid-hex))))
 
-(defun event-member (event) (ev:first-tag-value event "member"))
 (defun event-d-tag (event) (ev:first-tag-value event "d"))

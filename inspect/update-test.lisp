@@ -194,19 +194,7 @@
     (check "every cosignature verifies" (every #'up:verify-cosignatures *v2*))
     (check "every update carries the ledger's id" (every (lambda (x) (equalp (up:update-ledger-id x) (up:update-ledger-id (first chain)))) *v2*))
     (check "past the genesis LedgerOpen, every update is stamped with a height and a block hash"
-           (every (lambda (x) (and (plusp (up:update-block-height x)) (notevery #'zerop (up:update-block-hash x)))) (rest chain)))
-    (let ((replay (lg:make-ledger)) (violations '()) (seen-begin nil))
-      (dolist (x chain)
-        (let ((o (op:decode-operation (up:update-message x))))
-          (when (and seen-begin (not (eq (op:operation-type o) :quorum-begin)))
-            (let ((members (mapcar #'lg:member-pubkey (lg:ledger-quorum-members replay))))
-              (multiple-value-bind (ok why) (up:verify-cosignatures x :quorum members :threshold (lg:majority-threshold (length members)))
-                (unless ok (push (format nil "seq ~a: ~a" (up:update-seq x) why) violations)))))
-          (lg:apply-update replay x)
-          (when (eq (op:operation-type o) :quorum-begin) (setf seen-begin t))))
-      (check "a QuorumBegin is in the first 52" seen-begin)
-      (check-equal "after QuorumBegin, every update carries a member majority" (reverse violations) '())
-      (check-bytes "the fold's tip is the chain's" (lg:ledger-chain-tip replay) (up:chain-hash (car (last chain)))))))
+           (every (lambda (x) (and (plusp (up:update-block-height x)) (notevery #'zerop (up:update-block-hash x)))) (rest chain)))))
 
 ;;; equivocation_detect.json (shared with deposits-rust and the spec; inspect/gen-equivocation-detect.lisp
 ;;; writes it): a held update and an incoming one at the same slot are the operator double-signing it

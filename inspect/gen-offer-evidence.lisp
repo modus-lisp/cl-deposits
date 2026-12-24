@@ -8,7 +8,7 @@
 (defun oh (b) (u:bytes->hex b))
 (defun okeyof (n) (w:even-y-privkey (tk n)))
 (defun opub (n) (up:compressed-pubkey (okeyof n)))
-(defvar *a* 101) (defvar *b* 102)                    ; the operator, and who acquires its ledger
+(defvar *a* 101) (defvar *b* 102)                    ; the operator, and who takes its seat
 (defvar *m1* 111) (defvar *m2* 112) (defvar *m3* 113) (defvar *stranger* 119)
 (defvar *lid* (op:compute-ledger-id (opub *a*) "offer-evidence" 50))
 (defun oblock (h) (u:sha256 (hx (format nil "~8,'0x" h))))
@@ -40,7 +40,8 @@
   (list :type :onchain-credit :txid txid :vout vout :deposit-id (op:deposit-id *desc*) :amount 9000000 :funding-address *address*))
 (defun o-credit (txid vout) (list *a* 150 (o-credit-op txid vout)))
 (defun o-batch (txid vout) (list *a* 150 (list :type :batch :ops (list (o-credit-op txid vout)))))
-(defun o-acquire (height) (list *b* height (list :type :dispute-acquire :new-custodian (opub *b*) :claim-txid (oblock 1) :new-reserves-address "")))
+;; DEP-23 §8.4: the drawn key takes the seat
+(defun o-seat (height) (list *b* height (list :type :operator-seat :removal-hash (oblock 1) :deciding-block-hash (oblock height) :deciding-block-height height)))
 
 (defun histories ()
   (let ((start (list (o-open) (o-add *a* *m1* 55) (o-quorum *a* 60 *m1*))))
@@ -56,8 +57,8 @@
           (list "credited, as displayed" (chain-of (append start (list (o-credit (reverse *txid*) 0) (o-any *a* 200)))))
           (list "credited in a batch" (chain-of (append start (list (o-batch *txid* 0) (o-any *a* 200)))))
           (list "credited another output" (chain-of (append start (list (o-credit *txid* 1) (o-any *a* 200) (o-credit *txid* 0)))))
-          ;; seq 3 replaces m1; 4 the custody change; 5 the new custodian's own quorum
-          (list "changed hands at 200" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 190) (o-acquire 200) (o-any *b* 281) (o-quorum *b* 290 *m3*) (o-any *b* 480))))))))
+          ;; seq 3 replaces m1; 5 the seat changes hands; 7 the new operator's own quorum
+          (list "changed hands at 200" (chain-of (append start (list (o-quorum *a* 90 *m2*) (o-any *a* 190) (o-seat 200) (o-any *b* 281) (o-quorum *b* 290 *m3*) (o-any *b* 480))))))))
 
 (defun offer-case (&key (operator *a*) (accused operator) (signer *m1*) (says signer) (address *address*) (deadline 500) (sats 9000) (seq 4) (desc *desc*) (signed-desc desc)
                      (block (oblock 110)) (txid *txid*) (lid (oh *lid*)) (min 1000) (max 20000)

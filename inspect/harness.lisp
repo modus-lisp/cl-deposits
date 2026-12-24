@@ -5,7 +5,7 @@
   (:use #:cl)
   (:local-nicknames (#:u #:cl-deposits.util) (#:tlv #:cl-deposits.tlv)
                     (#:up #:cl-deposits.update) (#:op #:cl-deposits.operation)
-                    (#:lg #:cl-deposits.ledger) (#:d17 #:cl-deposits.dep17) (#:d16 #:cl-deposits.dep16) (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:ov #:cl-deposits.onevault) (#:lot #:cl-deposits.lottery)
+                    (#:lg #:cl-deposits.ledger) (#:d17 #:cl-deposits.dep17) (#:d16 #:cl-deposits.dep16) (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:ov #:cl-deposits.onevault)
                     (#:btx #:cl-consensus.tx) (#:nd #:cl-deposits.node) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:box #:cl-deposits.outbox) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
                     (#:secp #:secp256k1-fast.schnorr))
@@ -71,6 +71,47 @@ test integer (or already such a buffer, returned as is).  Tests only."
 
 (defun hx (s) (u:hex->bytes (remove-if (lambda (ch) (member ch '(#\Space #\Newline))) s)))
 
+;; DEP-23 §2: a quorum is three members and two standbys (or 5 + 4, 7 + 4).  Most gates are about
+;; something else and stage only the members they name.  For those, a quorum staged with no
+;; standby gets its shape's standbys here, as nodes of their own on the operator's bus, before the
+;; vault is planned or recorded; a ledger's later quorums get the same ones (a new key needs
+;; notice, §4).  A gate that stages a standby itself is left as it is.
+(defvar *auto-standbys* t)
+(defvar *standby-seed* 91000000000000000000)
+(defvar *standbys* (make-hash-table :test #'equal) "ledger id -> its standby nodes")
+
+(defun stage-standbys (node rec)
+  (let* ((staged (lg:ledger-next-quorum-members (nd:record-ledger rec)))
+         (want (cdr (assoc (length staged) lg:+one-vault-shapes+))))
+    (when (and *auto-standbys* want (notany (lambda (m) (eql (lg:member-role m) 1)) staged))
+      (let ((nodes (or (gethash (list (nd::node-bus node) (nd:record-id-hex rec)) *standbys*)   ; per relay: a gate may rebuild the same ledger
+                       (setf (gethash (list (nd::node-bus node) (nd:record-id-hex rec)) *standbys*)
+                             (loop repeat want
+                                   collect (let ((s (nd:make-node :priv (tk (incf *standby-seed* 1111)) :bus (nd::node-bus node)
+                                                                  :height-fn (nd::node-height-fn node))))
+                                             (nd:open-ledger s :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex s)))
+                                             s))))))
+        ;; an asynchronous relay: the standbys' ledgers arrive before they are asked to consent
+        (when (typep (nd::node-bus node) 'bus:chaos-bus) (bus:bus-settle (nd::node-bus node)))
+        (dolist (s nodes)
+          (nd:add-member node rec (nd:node-pubkey s) :member-ledger-id (nd::node-member-ledger-hex s) :role 1))
+        (when (typep (nd::node-bus node) 'bus:chaos-bus) (bus:bus-settle (nd::node-bus node)))))))
+
+(defun standbys-of (node rec)
+  "The standby nodes STAGE-STANDBYS gave REC's ledger on NODE's relay."
+  (gethash (list (nd::node-bus node) (nd:record-id-hex rec)) *standbys*))
+
+(dolist (f '(nd:prepare-quorum nd:rotate-vault nd:begin-quorum))
+  (sb-int:encapsulate f 'standbys (lambda (fn node rec &rest args) (stage-standbys node rec) (apply fn node rec args))))
+
+;; DEP-23 §5: a dispute forks nothing.  A key that judged grounds against a ledger keeps them
+;; until the removal they ask for is recorded.
+(defun disputing-p (node id)
+  "NODE acts on grounds against ledger ID: it holds them for a removal, or holds the removal."
+  (and (or (gethash id (nd::node-pending-removals node))
+           (let ((r (nd:find-record node id))) (and r (nd::record-latest r :quorum-removal))))
+       t))
+
 (defun vector-path (name)
   (merge-pathnames (concatenate 'string "inspect/vectors/" name)
                    (asdf:system-source-directory "cl-deposits")))
@@ -128,12 +169,6 @@ test integer (or already such a buffer, returned as is).  Tests only."
   (let ((u (up:decode-update (if (typep update 'up::signed-update) (up:encode-update update) update))))
     (when (nd::same-party-p (up:update-operator-id u) key) (setf (aref (up:update-operator-id u) 0) (aref key 0)))
     (up:encode-update u)))
-
-(defun past-arm-window (node id)
-  "Move *HEIGHT* to the block NODE's view of ID's arm window closes at, if it is below it: a voter signs no
-   confiscation before (DEP-03 §Signing; branch sign-after-window)."
-  (let ((closes (nd:dispute-arm-closes node (nd:find-record node id))))
-    (when (and closes (< *height* closes)) (setf *height* closes))))
 
 (defun check (label ok &optional detail)
   (incf *checks*)

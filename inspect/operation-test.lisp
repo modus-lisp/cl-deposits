@@ -53,28 +53,9 @@
    chain is v1, so it is not walked by hash; see *distinct*."
   (sort (copy-list updates) #'< :key #'up:update-seq))
 
-(with-gate ("ledger: fold the fixture's operations")
-  (let* ((chain (sort (copy-list *distinct*) #'< :key #'up:update-seq))
-         (ledger (lg:make-ledger))
-         (errors '()))
-    (check-equal "one update per sequence, 0..51" (mapcar #'up:update-seq chain) (loop for i to 51 collect i))
-    (dolist (x chain)
-      (handler-case (lg:apply-update ledger x :check-chain nil)   ; a v1 chain: see *distinct*
-        (error (e) (push (format nil "seq ~a: ~a" (up:update-seq x) e) errors))))
-    (check-equal "every update applies without error" (reverse errors) '())
-    (check-equal "sequence at tip" (lg:ledger-sequence ledger) 51)
-    (check-bytes "ledger id" (lg:ledger-id ledger) (up:update-ledger-id (first chain)))
-    (check-equal "quorum active" (lg:ledger-quorum-state ledger) :active)
-    (check-equal "three quorum members" (length (lg:ledger-quorum-members ledger)) 3)
-    (check "obligations within reserves" (<= (lg:total-obligations ledger) (lg:ledger-reserves-amount ledger))
-           (format nil "~a > ~a" (lg:total-obligations ledger) (lg:ledger-reserves-amount ledger)))
-    (check "no negative or over-locked balances"
-           (loop for d being the hash-values of (lg:ledger-deposits ledger)
-                 always (and (>= (lg:deposit-balance d) 0) (<= (lg:deposit-locked-balance d) (lg:deposit-balance d)))))
-    (format t "      deposits ~a  obligations ~a msat  reserves ~a  collateral ~a  fees ~a  open locks ~a  pending transfers ~a~%"
-            (hash-table-count (lg:ledger-deposits ledger)) (lg:total-obligations ledger)
-            (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger) (lg:ledger-fees-accumulated ledger)
-            (hash-table-count (lg:ledger-open-invoice-locks ledger)) (hash-table-count (lg:ledger-pending-transfers ledger))))
+;; (The fold of the reference fixture is gone with its ruleset: its QuorumBegin names
+;; cltv-offset-v2, which the registry no longer holds.)
+(with-gate ("ledger: the chain checks bite")
   ;; Chain checks bite (on the v2 chain update-test signs).
   (let ((fresh (lg:make-ledger)))
     (check-signals "out-of-sequence update rejected" lg:ledger-error (lg:apply-update fresh (second *chain*)))
@@ -110,11 +91,6 @@
       (check "closing an empty deposit succeeds" (progn (lg:apply-operation l (list :type :deposit-close :deposit-id d)) t)))
     (check-equal "majority thresholds" (mapcar #'lg:majority-threshold '(1 2 3 4 5 7)) '(1 2 2 3 3 4))
     (check-equal "valid quorum sizes are exactly 3, 5, 7" lg:+valid-quorum-sizes+ '(3 5 7))
-    (let ((l (lg:make-ledger)))
-      (setf (lg:ledger-quorum-expiry l) 1000)
-      (check-equal "lifecycle tiers at their edges"
-                   (mapcar (lambda (h) (lg:lifecycle-tier l h)) '(999 1000 1719 1720 5031 5032 9063 9064))
-                   '(:tier0 :tier0-post-expiry :tier0-post-expiry :tier1 :tier1 :tier2 :tier2 :tier3)))
     ;; sequence continuity is enforced on apply-update
     (let* ((chain (chain-in-order *distinct*)) (l (lg:make-ledger)))
       (lg:apply-update l (first chain))

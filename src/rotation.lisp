@@ -1,18 +1,16 @@
-;;;; src/rotation.lisp — spending the reserves: rotation and recovery transactions.
+;;;; src/rotation.lisp — spending the reserves: the transactions a record moves the vault with.
 ;;;;
-;;;; A rotation spends the old reserves UTXO through tier 0 into the new reserves
-;;;; output, with an OP_RETURN anchor carrying its QuorumBegin's previous_hash
-;;;; (DEP-03 §On-Chain State Anchor), at four feerates (§Fee ladder).  Recovery
-;;;; spends use the timelocked tiers and set nLockTime accordingly.  Every
-;;;; transaction built here is validated by cl-consensus's script interpreter in
-;;;; the gate before we trust it.
+;;;; A rotation spends the old reserves UTXO through the vault's leaf into the new reserves
+;;;; output, with an OP_RETURN anchor carrying its record's previous_hash (DEP-03 §On-Chain
+;;;; State Anchor), at four feerates (§Fee ladder).  Every transaction built here is validated
+;;;; by cl-consensus's script interpreter in the gate before we trust it.
 
 (defpackage #:cl-deposits.rotation
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:rs #:cl-deposits.reserves) (#:tr #:cl-consensus.taproot-script)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:bs #:cl-consensus.script)
                     (#:schnorr #:secp256k1-fast.schnorr))
-  (:export #:build-spend #:op-return-script #:tier-sighash #:sign-tier #:attach-tier-witness
+  (:export #:build-spend #:op-return-script #:leaf-sighash #:sign-vault #:attach-witness
            #:estimate-fee #:+sequence-rbf+ #:verify-spend
            #:rotation-vsize #:build-rotation #:+default-feerate+
            #:anchor-script #:anchor-of #:+rungs+ #:build-ladder #:ladder-fee-delta))
@@ -68,13 +66,13 @@
 (defun rotation-vsize (voters spk-lengths splice-p &optional splice-vault-p)
   "DEP-03 \"Rotation transaction\": 46 + 30 x VOTERS + sum (9 + len spk) + splice_vsize, the
    splice term 68 for a key-path or P2WPKH splice-in, 41 + 30 x VOTERS for one at the vault's own
-   script (spent through the same tier)."
+   script (spent through the same leaf)."
   (+ 46 (* 30 voters) (reduce #'+ spk-lengths :key (lambda (l) (+ 9 l)))
      (cond ((not splice-p) 0) (splice-vault-p (+ 41 (* 30 voters))) (t 68))))
 
 (defun build-rotation (&key vault-txid vault-vout vault-sats voters (feerate +default-feerate+) (locktime 0)
                             new-vault-spk splice extras splice-vault-p anchor (rung 0))
-  "DEP-03 \"Rotation transaction\", unsigned: version 2, nLockTime the tier's CLTV;
+  "DEP-03 \"Rotation transaction\", unsigned: version 2, nLockTime LOCKTIME (0);
    input 0 the vault and input 1 SPLICE (txid vout sats), both #xfffffffd; output 0
    the new vault, then EXTRAS ((spk . sats) ...: the exits in recorded order, then the
    migration), last the ANCHOR (OP_RETURN <the QuorumBegin's previous_hash>).  RUNG i
@@ -120,29 +118,23 @@
   (let ((r (find txid rungs :key #'btx:tx-txid :test #'equalp)))
     (and r (- (btx:txout-value (first (btx:tx-outputs (first rungs)))) (btx:txout-value (first (btx:tx-outputs r)))))))
 
-(defun tier-sighash (tx in-index prevouts leaf)
+(defun leaf-sighash (tx in-index prevouts leaf)
   "BIP-341 script-path sighash (SIGHASH_DEFAULT) for LEAF.  PREVOUTS is a vector
    of (amount . spk) for every input."
   (bs:taproot-sighash tx in-index prevouts 0 :ext-flag 1 :tapleaf-hash (tr::tapleaf-hash leaf)))
 
-(defun sign-tier (tx in-index prevouts reserves tier-index privkeys &key (aux (make-array 32 :element-type '(unsigned-byte 8))))
-  "Signatures for TIER-INDEX's leaf: a list parallel to the leaf's key order,
-   with a 64-byte signature where PRIVKEYS holds the key (alist xonly -> priv)
-   and NIL where it does not.  The operator-only leaf has a single slot."
-  (let* ((tier (nth tier-index (rs:reserves-tiers reserves)))
-         (leaf (nth tier-index (rs:reserves-leaves reserves)))
-         (msg (tier-sighash tx in-index prevouts leaf))
-         (keys (if (and (= (rs:tier-threshold tier) 1) (rs:tier-tie-breaker-p tier))
-                   (list (cl-deposits.update:x-only (rs:reserves-operator reserves)))
-                   (rs:tier-keys tier))))
-    (loop for k in keys
+(defun sign-vault (tx in-index prevouts reserves privkeys &key (aux (make-array 32 :element-type '(unsigned-byte 8))))
+  "Signatures for RESERVES' leaf: a list parallel to the leaf's key order, with a 64-byte
+   signature where PRIVKEYS holds the key (alist xonly -> priv) and NIL where it does not."
+  (let ((msg (leaf-sighash tx in-index prevouts (rs:reserves-leaf reserves))))
+    (loop for k in (rs:reserves-keys reserves)
           collect (let ((priv (cdr (assoc k privkeys :test #'equalp))))
                     (and priv (schnorr:schnorr-sign priv msg aux))))))
 
-(defun attach-tier-witness (tx in-index reserves tier-index signatures)
+(defun attach-witness (tx in-index reserves signatures)
   "Witness = [sig_{n-1} ... sig_0 (empty where absent), leaf script, control block]."
-  (let* ((leaf (nth tier-index (rs:reserves-leaves reserves)))
-         (control (rs:control-block-for-tier reserves tier-index))
+  (let* ((leaf (rs:reserves-leaf reserves))
+         (control (rs:reserves-control-block reserves))
          (stack (append (mapcar (lambda (s) (or s (octets))) (reverse signatures)) (list leaf control)))
          ;; an unsigned transaction parsed from its legacy form carries no witness list
          (witnesses (let ((w (copy-list (btx:tx-witnesses tx))))

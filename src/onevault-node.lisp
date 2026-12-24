@@ -92,9 +92,9 @@
   (let* ((o (op:update-op update))
          (view (pre-update-view rec (up:update-seq update))))
     (multiple-value-bind (rungs prevouts cur) (removal-ladder node view o (up:update-prev-hash update))
-      (let* ((tier (first (rs:reserves-tiers cur))) (leaf (first (rs:reserves-leaves cur)))
-             (keys (rs:tier-keys tier)) (need (rs:tier-threshold tier))
-             (hashes (mapcar (lambda (tx) (rot:tier-sighash tx 0 prevouts leaf)) rungs))
+      (let* ((leaf (rs:reserves-leaf cur))
+             (keys (rs:reserves-keys cur)) (need (rs:reserves-threshold cur))
+             (hashes (mapcar (lambda (tx) (rot:leaf-sighash tx 0 prevouts leaf)) rungs))
              (me (up:x-only (node-pubkey node)))
              (sigs (and (member me keys :test #'equalp)
                         (list (list me (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes))))))
@@ -112,8 +112,8 @@
                     (push (list pk ss) sigs)))))))
         (when (< (length sigs) need) (fail "removal: only ~a of ~a signatures on its move" (length sigs) need))
         (let* ((signed (loop for tx in rungs for i from 0
-                             collect (rot:attach-tier-witness
-                                      tx 0 cur 0 (mapcar (lambda (k) (let ((e (assoc k sigs :test #'equalp))) (and e (nth i (second e))))) keys))))
+                             collect (rot:attach-witness
+                                      tx 0 cur (mapcar (lambda (k) (let ((e (assoc k sigs :test #'equalp))) (and e (nth i (second e))))) keys))))
                (bytes (mapcar #'btx:serialize-tx signed)))
           (dolist (s signed) (unless (rot:verify-spend s 0 prevouts) (fail "the assembled removal does not verify")))
           (note-rotation-rungs node (btx:tx-txid (first signed)) bytes (up:update-block-height update))
@@ -222,12 +222,12 @@
                 (when (and (node-chain-fn node) (null (funcall (node-chain-fn node) (btx:txin-prev-hash in) (btx:txin-prev-index in))))
                   (fail "the vault is spent or unknown")))
               (dolist (tx ours) (check-relayable tx))
-              (let ((leaf (first (rs:reserves-leaves cur))))
+              (let ((leaf (rs:reserves-leaf cur)))
                 (log! node "signing the ~a rungs of the removal on ~a (seq ~a)" (length ours) (subseq id 0 8) (up:update-seq u))
                 (respond node event t
                          :result (w:json-object
                                   "signer" (node-pubkey-hex node)
-                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash tx 0 prevouts leaf) (random-aux)))) ours)
+                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:leaf-sighash tx 0 prevouts leaf) (random-aux)))) ours)
                                                        'vector)))))))
       (error (e) (log! node "refused rotation_sign for the removal on ~a: ~a" (subseq id 0 8) e)
         (respond node event nil :error (princ-to-string e))))))

@@ -255,7 +255,7 @@
       (setf *height* (+ expiry 4))
       (dolist (n keys) (nd:dispute-expired-quorums n :grace 3))
       (let* ((l (nd:record-ledger la)) (u (nd::latest-vault-record la)) (o (op:update-op u)))
-        (check "no key's node forked the ledger" (notany (lambda (n) (nd:find-fork n id (nd:node-pubkey n))) keys))
+        (check "no key's node forked the ledger" (notany (lambda (n) (loop for r being the hash-values of (nd:node-ledgers n) thereis (nd:record-fork-p r))) keys))
         (check-equal "one removal is recorded, by the expiry watch" (lg:ledger-sequence l) (1+ before))
         (check-equal "for reason 3, at the quorum_expiry" (list (op:field o :vacate-reason) (op:field o :vacate-height)) (list 3 expiry))
         (check "it removes no key and carries no proof" (and (null (op:field o :removed-keys)) (null (op:field o :removal-proofs))))

@@ -9,7 +9,7 @@
 
 (defun settled (bus) (or (bus:bus-settle bus) (progn (format t "      (bus did not settle)~%") nil)))
 
-(with-gate ("chaos: quorum formation, deposits, a transfer, and a dispute under an adversarial relay")
+(with-gate ("chaos: quorum formation, deposits, a transfer, and a removal under an adversarial relay")
   (let* ((bus (bus:make-chaos-bus :seed *chaos-seed* :max-delay 0.03 :window 4 :dup-rate 0.15))
          (hf (lambda () *height*))
          (a (nd:make-node :priv (tk 11111111111111111111) :bus bus :height-fn hf))
@@ -47,26 +47,25 @@
              (every (lambda (m) (equalp (lg:ledger-chain-tip (nd:record-ledger (nd:find-record m id))) (lg:ledger-chain-tip (nd:record-ledger la)))) (list b c d)))
       (check "no replica applied an update twice (history length = seq + 1)"
              (every (lambda (m) (let ((r (nd:find-record m id))) (= (length (nd:record-history r)) (1+ (lg:ledger-sequence (nd:record-ledger r)))))) (list b c d)))
-      ;; Dispute under chaos: equivocation detected, forks, arming, confiscation, claim.
+      ;; Dispute under chaos (DEP-23 §5): the equivocation is detected by every member, and one
+      ;; removal of the operator is recorded, which every key's node holds.
       (nd:equivocate a la)
       (check "settles after the equivocation" (settled bus))
-      (check "every member forked" (every (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) (list b c d)))
-      (check "every member sees three forks" (every (lambda (m) (= 3 (length (nd:forks-of m id)))) (list b c d)))
-      (dolist (m (list b c d)) (nd:arm-dispute m (nd:find-fork m id (nd:node-pubkey m)) :replacement (list (u:sha256 (nd:node-pubkey m)) 0 10000000)))
-      (check "settles after arming" (settled bus))
-      (check "everyone sees three armers" (every (lambda (m) (= 3 (length (nd:armers-of m id)))) (list b c d)))
-      (past-arm-window b id)
-      (multiple-value-bind (ctx lottery) (handler-case (nd:confiscate b id)
-                                         (error (e) (format t "      confiscate failed: ~a~%" e) (dolist (m (list b c d)) (format t "      ~a log: ~{~a~^ | ~}~%" (subseq (nd:node-pubkey-hex m) 0 4) (reverse (nd:node-log m)))) (error e)))
-        (declare (ignore lottery))
-        (check "confiscation assembled under chaos" (and ctx t))
-        (check "settles after confiscation" (settled bus))
-        (dolist (m (list b c d)) (nd:publish-reveal m id))
-        (check "settles after reveals" (settled bus))
-        (check "all reveals collected everywhere" (every (lambda (m) (= 3 (length (nd:reveals-of m id)))) (list b c d)))
-        (let ((outcomes (mapcar (lambda (m) (first (multiple-value-list (nd:claim-or-yield m id)))) (list b c d))))
-          (check "settles after claims" (settled bus))
-          (check-equal "exactly one winner" (count :won outcomes) 1))))
+      (check "every member acts on the equivocation" (every (lambda (m) (disputing-p m id)) (list b c d)))
+      (dolist (m (list b c d)) (nd::drive-removals m))
+      (check "settles after the removal" (settled bus))
+      (let ((removals (mapcar (lambda (m) (nd::record-latest (nd:find-record m id) :quorum-removal)) (list b c d))))
+        (check "every member holds a removal" (every #'identity removals))
+        (check "the same one" (and (first removals)
+                                   (every (lambda (u) (and u (equalp (up:chain-hash u) (up:chain-hash (first removals))))) removals)))
+        (when (first removals)
+          (let ((o (op:decode-operation (up:update-message (first removals)))))
+            (check-equal "it removes the operator for fraud" (op:field o :vacate-reason) 1)
+;; whichever vault key's turn it is: a member or a standby
+            (check "recorded by a key of the vault, not the operator"
+                   (and (not (equalp (up:update-operator-id (first removals)) (nd:node-pubkey a)))
+                        (nd::vault-record-p (nd::pre-update-view (nd:find-record b id) (up:update-seq (first removals))) (first removals))))))
+        (check "no member is left holding grounds" (notany (lambda (m) (gethash id (nd::node-pending-removals m))) (list b c d)))))
     (format t "      logs: ~{~a~^ | ~}~%" (subseq (reverse (append (nd:node-log a) (nd:node-log b))) 0 (min 6 (length (append (nd:node-log a) (nd:node-log b))))))))
 
 (with-gate ("chaos: couriers under an adversarial relay")

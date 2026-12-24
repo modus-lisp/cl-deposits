@@ -35,7 +35,6 @@ run_mutant duplicate-credit-allowed     $L 's/\(fail :duplicate-credit \(bytes->
 run_mutant close-nonzero-allowed        $L 's/\(when \(plusp \(deposit-balance d\)\) \(fail :non-zero-balance \(deposit-balance d\)\)\)/nil/'
 run_mutant majority-off-by-one          $L 's/\(defun majority-threshold \(n\) \(1\+ \(floor n 2\)\)\)/(defun majority-threshold (n) (floor n 2))/'
 run_mutant quorum-size-2-allowed        $L "s/\(defparameter \+valid-quorum-sizes\+ '\(3 5 7\)/(defparameter +valid-quorum-sizes+ '(2 3 5 7)/"
-run_mutant tier1-offset                 $L 's/\(defparameter \+tier-1-offset\+ 720\)/(defparameter +tier-1-offset+ 721)/'
 run_mutant invoice-lock-ignores-fee     $L 's/\(%lock d \(\+ \(f :amount\) fee\)\)/(%lock d (f :amount))/'
 run_mutant transfer-complete-no-debit   $L 's/\(setf \(deposit-balance src\) \(max 0 \(- \(deposit-balance src\) \(getf p :amount\)\)\)\)/nil/'
 run_mutant transfer-lock-no-check       $L 's/\(when \(< \(deposit-available-balance d\) total\)/(when nil/'

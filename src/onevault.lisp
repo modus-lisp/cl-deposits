@@ -198,7 +198,7 @@
 (defun sign-vault (tx in-index prevouts v privkeys &key (aux (make-array 32 :element-type '(unsigned-byte 8))))
   "Signatures for the signing leaf, parallel to its key order: 64 bytes where PRIVKEYS (alist
    x-only -> private key) holds the key, NIL where it does not."
-  (let ((msg (rot:tier-sighash tx in-index prevouts (vault-leaf v))))
+  (let ((msg (rot:leaf-sighash tx in-index prevouts (vault-leaf v))))
     (loop for k in (vault-chain-keys v)
           collect (let ((priv (cdr (assoc k privkeys :test #'equalp))))
                     (and priv (schnorr:schnorr-sign priv msg aux))))))

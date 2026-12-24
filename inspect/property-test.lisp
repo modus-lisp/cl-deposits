@@ -160,7 +160,7 @@
       (check "a deposit closed and opened again remembers its live nonces"
              (and (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 10) (not (lg:nonce-live-p (lg:deposit-nonces (lg:find-deposit l d)) 1 91)))))))
 
-(with-gate ("DEP-07: the operator collects a transfer's fee, up to what the sender declared (yield-evidence-v9)")
+(with-gate ("DEP-07: the operator collects a transfer's fee, up to what the sender declared")
   (flet ((after (ruleset fee &key fail)      ; a transfer of 600 declaring 50, from a deposit of 1000 whose fixed fee is 80
            (let ((l (lg:make-ledger)) (d (op:deposit-id "q")) (e (op:deposit-id "r")) (pre (rbytes 32)) (tid (rbytes 32)) (lg::*block-height* 10)
                  (lg::*check-balance-commitments* nil))
@@ -177,13 +177,13 @@
                    (apply #'ap :type :transfer-complete :transfer-id tid :script-witness (list pre) (when fee (list :fee fee))))
                (list (lg:deposit-balance (lg:find-deposit l d)) (lg:deposit-locked-balance (lg:find-deposit l d))
                      (lg:deposit-balance (lg:find-deposit l e)) (lg:ledger-fees-accumulated l))))))
-    (check-equal "none named: the whole declared fee leaves the sender" (after "yield-evidence-v9" nil) '(350 0 600 50))
-    (check-equal "less: the rest is released" (after "yield-evidence-v9" 20) '(380 0 600 20))
-    (check-equal "none" (after "yield-evidence-v9" 0) '(400 0 600 0))
-    (check-signals "more than declared is refused" lg:ledger-error (after "yield-evidence-v9" 51))
-    (check-equal "a failed transfer pays its fixed fee, up to the declared" (after "yield-evidence-v9" nil :fail t) '(950 0 0 50))
-    (check-equal "an earlier ruleset books it and leaves it with the sender, as recorded ledgers have it" (after "strict-lottery-v8" nil) '(400 0 600 50))
-    (check-signals "and knows no collected fee" lg:ledger-error (after "strict-lottery-v8" 20))))
+    (check-equal "none named: the whole declared fee leaves the sender" (after lg:+current-ruleset+ nil) '(350 0 600 50))
+    (check-equal "less: the rest is released" (after lg:+current-ruleset+ 20) '(380 0 600 20))
+    (check-equal "none" (after lg:+current-ruleset+ 0) '(400 0 600 0))
+    (check-signals "more than declared is refused" lg:ledger-error (after lg:+current-ruleset+ 51))
+    (check-equal "a failed transfer pays its fixed fee, up to the declared" (after lg:+current-ruleset+ nil :fail t) '(950 0 0 50))
+    (check-equal "a ledger under no ruleset books it and leaves it with the sender" (after nil nil) '(400 0 600 50))
+    (check-signals "and knows no collected fee" lg:ledger-error (after nil 20))))
 
 (with-gate ("property: replay is deterministic and errors leave state untouched")
   (let ((bad 0))
