@@ -124,6 +124,7 @@
 (defvar *res* 15600000 "msats of reserves the ledger opens with")
 
 (defvar *res* 15600000 "msats of reserves the ledger opens with") (defvar *col* 23400000 "its collateral")
+(defvar *credit* 3000000 "what it owes its depositor") (defvar *pledge* 50000 "sats a member is funded with")
 
 (defun offer-world (name &key (members 3) dirs)
   "A live ledger of node 0's with MEMBERS others in its quorum for 1000 blocks: (values world operator

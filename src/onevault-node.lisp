@@ -170,14 +170,18 @@
    signed by us and by the vault's keys to its requirement, applied and published.  The caller
    holds REC's append lock."
   (let* ((ledger (record-ledger rec))
+         ;; our key as the vault's record writes it (merge9 7032f1e: we know ourselves by x, and write our key
+         ;; as the ledger names it), which is what the fold and every counter of signatures compare
+         (me (or (seat-key node ledger) (node-pubkey node)))
          (update (new-update node rec op :height height)))
-    (let ((lg::*update-operator* (node-pubkey node)))
+    (setf (up:update-operator-id update) me)
+    (let ((lg::*update-operator* me))
       (lg:speculate ledger op (up:update-block-height update) (1+ (lg:ledger-sequence ledger))))
     (multiple-value-bind (required signers) (lg:cosign-requirement ledger op (up:update-block-height update))
       ;; §4: the recorder's own signature counts
-      (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node rec))
+      (push (up:sign-cosignature update (node-priv node) me (member-ledger-hash node rec))
             (up:update-cosignatures update))
-      (let ((*extra-cosign-params* (list "recorder" (node-pubkey-hex node))))
+      (let ((*extra-cosign-params* (list "recorder" (bytes->hex me))))
         ;; our own signature is in: we are not among those still to answer (a round that falls
         ;; short is then settled when the others have answered, not when the response time is out)
         (solicit-cosignatures node rec update (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'same-party-p) required)))
@@ -192,7 +196,7 @@
 (defun set-removal-splice (node rec txid vout)
   "Name the outpoint (ours, confirmed: DEP-20 §4) a removal we record on REC may take as its
    splice-in.  It is used only by a removal that §6 says needs one, and then whole."
-  (setf (gethash (seat-key node rec) *removal-splices*) (list txid vout)))
+  (setf (gethash (seat-table-key node rec) *removal-splices*) (list txid vout)))
 
 (defun log-removal-splice (node rec o)
   "Say what the splice-in of the removal O, just recorded on REC as it stood, brought beyond the
@@ -247,7 +251,7 @@
                         (handler-case (ladder)
                           ;; §6: a removal that cannot meet a MUST takes the splice-in we were given
                           (cl-deposits.onevault:removal-short (short)
-                            (let ((sp (or (gethash (seat-key node rec) *removal-splices*)
+                            (let ((sp (or (gethash (seat-table-key node rec) *removal-splices*)
                                           (fail "~a, and we were named no outpoint to splice in (SET-REMOVAL-SPLICE)" short))))
                               (setf splice sp
                                     terms (list* :splice-in-outpoint (splice-outpoint-bytes (first sp) (second sp))
@@ -269,7 +273,7 @@
                       (declare (ignore said))
                       (log! node "removal recorded on ~a at seq ~a: ~a key(s) removed~@[, the operator for reason ~a~]"
                             (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length removed) reason)
-                      (when splice (remhash (seat-key node rec) *removal-splices*))
+                      (when splice (remhash (seat-table-key node rec) *removal-splices*))
                       update))))))))
     (values update
             (handler-case (sign-removal-move node rec update)
@@ -313,7 +317,7 @@
                 (log! node "signing the ~a rungs of the removal on ~a (seq ~a)" (length ours) (subseq id 0 8) (up:update-seq u))
                 (respond node event t
                          :result (w:json-object
-                                  "signer" (node-pubkey-hex node)
+                                  "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                   "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (chain:sign-rung (node-chain node) tx 0 prevouts cur (chain-secret node)))) ours)
                                                        'vector)))))))
       (error (e) (log! node "refused rotation_sign for the removal on ~a: ~a" (subseq id 0 8) e)
@@ -357,7 +361,7 @@
    that completed its staging in time (§8.4).  Our replica may not hold the update yet, or ever;
    we still sign no OperatorSeat that reads the round as ended at D + s.")
 
-(defun seat-key (node rec) (concatenate 'string (node-pubkey-hex node) ":" (record-id-hex rec)))
+(defun seat-table-key (node rec) (concatenate 'string (node-pubkey-hex node) ":" (record-id-hex rec)))
 
 (defun note-cosigned-staging (node rec o height seq)
   "We are about to cosign O, an update of REC's operator at HEIGHT.  When that operator was drawn
@@ -367,8 +371,8 @@
       (let ((after (ignore-errors (lg:speculate l o height seq))))
         (when after
           (if (full-staging-p after (getf seated :key))
-              (setf (gethash (seat-key node rec) *cosigned-staging*) (list (getf seated :key) (getf seated :height)))
-              (remhash (seat-key node rec) *cosigned-staging*)))))))
+              (setf (gethash (seat-table-key node rec) *cosigned-staging*) (list (getf seated :key) (getf seated :height)))
+              (remhash (seat-table-key node rec) *cosigned-staging*)))))))
 
 (defun round-progress (rec winner deciding-height &optional node)
   "What REC holds of WINNER's round: (values seated-and-staged rotated), read at the heights the
@@ -381,7 +385,7 @@
          (at (and seat (seq-below-height rec (+ deciding-height s))))
          (staged (and seat
                       (or (and at (>= at (up:update-seq seat)) (full-staging-p (ledger-at rec at) winner))
-                          (and node (equalp (gethash (seat-key node rec) *cosigned-staging*) (list winner deciding-height))))))
+                          (and node (equalp (gethash (seat-table-key node rec) *cosigned-staging*) (list winner deciding-height))))))
          (rotated (and seat (record-latest rec :quorum-begin
                                            :test (lambda (u) (and (> (up:update-seq u) (up:update-seq seat))
                                                                   (same-party-p (up:update-operator-id u) winner)))))))
@@ -441,7 +445,7 @@
   (when (and (record-owned-p rec) (not (getf (node-adversary node) :keep-seat)) (passed-over-p node rec))
     (setf (record-owned-p rec) nil (record-pinned rec) nil)
     (clear-rotation node rec)
-    (remhash (seat-key node rec) *seat-splices*)
+    (remhash (seat-table-key node rec) *seat-splices*)
     (log! node "we were passed over on ~a: its seat is the next round's, and we operate it no more" (subseq (record-id-hex rec) 0 8))
     t))
 
@@ -855,7 +859,7 @@
 (defun set-seat-splice (node rec txid vout &key collateral-msats)
   "Name the outpoint (ours, confirmed: DEP-20 §4) that brings REC's collateral at our first rotation
    of it; COLLATERAL-MSATS of its value goes to collateral and the rest to reserves (default: all)."
-  (setf (gethash (seat-key node rec) *seat-splices*) (list txid vout collateral-msats)))
+  (setf (gethash (seat-table-key node rec) *seat-splices*) (list txid vout collateral-msats)))
 
 (defun first-rotation-due-p (node rec)
   "§8.5: we hold REC's seat, have staged a full quorum without our key, and every key of it new to
@@ -872,11 +876,11 @@
   "The watch's step (§8.5): rotate every ledger whose seat we hold once FIRST-ROTATION-DUE-P, with
    the splice-in named for it.  Without one named, nothing: the collateral is ours to choose."
   (loop for rec being the hash-values of (node-ledgers node)
-        do (let ((sp (gethash (seat-key node rec) *seat-splices*)))
+        do (let ((sp (gethash (seat-table-key node rec) *seat-splices*)))
              (when (and sp (not (record-fork-p rec)))
                (handler-case
                    (cond ((lost-seat-p node rec))
-                         ((not (lg:ledger-seated (record-ledger rec))) (remhash (seat-key node rec) *seat-splices*))
+                         ((not (lg:ledger-seated (record-ledger rec))) (remhash (seat-table-key node rec) *seat-splices*))
                          ((first-rotation-due-p node rec)
                           (rotate-vault node rec :splice (list (first sp) (second sp)))
                           (begin-quorum node rec :splice-collateral-msats (third sp))))

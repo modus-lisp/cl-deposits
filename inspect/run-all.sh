@@ -74,7 +74,6 @@ lisp_gate ln-settle inspect/ln-settle-test.lisp
 lisp_gate courier inspect/courier-test.lisp
 lisp_gate self-by-x inspect/self-by-x-test.lisp
 CLD_TEST_ODD_Y=1 lisp_gate self-by-x-odd inspect/self-by-x-test.lisp   # nodes keep 03 keys: a 03 node seated as 02, a 02 node as 03
-lisp_gate restore-from-nothing inspect/restore-from-nothing-test.lisp
 lisp_gate operator-restore inspect/operator-restore-test.lisp
 lisp_gate signed-marks inspect/signed-marks-test.lisp
 CLD_TEST_ODD_Y=1 lisp_gate signed-marks-odd inspect/signed-marks-test.lisp

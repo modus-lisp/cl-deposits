@@ -3,10 +3,10 @@
 ;;;; a second update at a sequence it used is convicted by anyone who holds both (Equivocation, DEP-06), and
 ;;;; loses its collateral for an ordinary disaster recovery.  What it must do instead: read its own ledger
 ;;;; back from the relays before the first signature.
-(load (merge-pathnames "inspect/acquire-world.lisp" (uiop:getcwd)))
+(load (merge-pathnames "inspect/offer-world.lisp" (uiop:getcwd)))
 (in-package #:cl-deposits.test)
 
-(defun or-dir (w priv) (scratch "cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
+(defun or-dir (w priv) (scratch "cl-deposits-offer-~a/~a-~a/" *acq-run* (w-name w) priv))
 (defun or-copy (from to)
   (uiop:run-program (list "rm" "-rf" to)) (uiop:run-program (list "cp" "-a" (string-right-trim "/" from) (string-right-trim "/" to))))
 
@@ -37,7 +37,7 @@
          (a (w-node w (gen-priv w 0) :dir t)) (ms (loop for i from 1 to 5 collect (w-node w (gen-priv w i)))))
     (setf (w-nodes w) (cons a ms) *height* 1000)
     (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
-      (w-fund w (nd:node-pubkey m) *pledge* (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+      (w-fund w (nd:node-pubkey m) *pledge* (nd::p2tr-spk (up:x-only (nd:node-pubkey m)) (u:octets))))
     (let ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :genesis-block 1000 :reserves *res* :collateral *col*)))
       (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
       (dolist (m (subseq ms 0 (if begin 5 3)))

@@ -487,8 +487,10 @@
   (dolist (l lists) (let ((k (find own l :test #'same-party-p))) (when k (return k)))))
 
 (defun seat-key (node ledger)
-  "Our key as LEDGER seats it, 33 bytes: in its quorum, else among those staged for the next; NIL when neither."
+  "Our key as LEDGER seats it, 33 bytes: in its quorum or among its standbys (DEP-23 §2: a standby holds a key
+   of the vault and signs its records), else among those staged for the next; NIL when none."
   (and ledger (own-form (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members ledger))
+                        (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys ledger))
                         (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members ledger)))))
 
 (defun seated-p (node ledger)
@@ -506,7 +508,9 @@
    names us nowhere or we hold none."
   (let* ((r (find-record node id-hex)) (l (and r (record-ledger r))))
     (if l
-        (self-key-form (node-pubkey node) (lg:ledger-operator-key l) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))
+        ;; the quorum's members, then its standbys (DEP-23 §2)
+        (self-key-form (node-pubkey node) (lg:ledger-operator-key l)
+                       (append (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l)) (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys l)))
                        (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members l)))
         (node-pubkey node))))
 
@@ -516,17 +520,7 @@
   (let ((k (if (record-fork-p rec) (record-fork-operator rec) (and (record-ledger rec) (lg:ledger-operator-key (record-ledger rec))))))
     (if (and k (self-p node k)) k (node-pubkey node))))
 
-(defun own-fork-key (node rec last-valid-seq)
-  "The key our fork of REC's ledger from LAST-VALID-SEQ is held and signed under: as the ledger names us now,
-   else as the quorum at the fork point seated us, else the key we were started with."
-  (let ((now (self-key node (record-id-hex rec))))
-    (if (not (equalp now (node-pubkey node)))
-        now
-        (or (ignore-errors (seat-key node (ledger-at rec last-valid-seq))) now))))
-
-(defun own-fork (node id-hex)
-  "Our own fork of ID-HEX, whichever parity of our key it is held under (FORK-KEY is by x)."
-  (find-fork node id-hex (node-pubkey node)))
+(defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
 (defun chain-secret (node) "What signs a move with our key." (node-priv node))
 (defun our-chain-key (node ledger) (chain:chain-key (node-chain node) ledger (node-pubkey node)))
 (defun vault-of (node ledger &rest quorum)
@@ -1482,9 +1476,9 @@
     (fsync-dir (uiop:pathname-directory-pathname path))))
 
 (defun marked-record-p (rec)
-  "Whether what we sign on REC we sign as its ledger's operator: a ledger we operate, or our fork from our own
-   DisputeAcquire on (custody is ours).  Not a dispute fork before that: a second entry there is lawful."
-  (and (record-owned-p rec) (or (not (record-fork-p rec)) (and (fork-op rec :dispute-acquire) t))))
+  "Whether what we sign on REC we sign as its ledger's operator: a ledger we operate (DEP-23: there is no
+   dispute fork, and a vault key's record is signed as that key, not as the operator)."
+  (and (record-owned-p rec) (not (record-fork-p rec))))
 
 (defun signed-mark (node id-hex)
   "(sequence . operator digest) of the highest update we signed as ID-HEX's operator, by the marks file; NIL
@@ -3181,7 +3175,6 @@
 ;;; Following a ledger we are not a member of (couriers, watchers): bootstrap a
 ;;; replica from what the relays hold, then keep it current like any replica.
 
-(defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
 
 (defmacro with-whole-reads (&body body)
   "BODY's values, a proof's (ok why unknown), or (NIL why :UNKNOWN) when a relay read in it was cut short or

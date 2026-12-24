@@ -2,15 +2,15 @@
 ;;;; beside the key (not with the ledgers): what refuses a second signature at a used sequence when the data dir
 ;;;; is an older backup and neither a relay nor a quorum can tell (inspect/operator-restore-test.lisp, its last
 ;;;; gate: a valid Equivocation without it).  As deposits-signer's anti_equivocation.json.
-(load (merge-pathnames "inspect/acquire-world.lisp" (uiop:getcwd)))
+(load (merge-pathnames "inspect/offer-world.lisp" (uiop:getcwd)))
 (in-package #:cl-deposits.test)
 
 (defun sm-call (name &rest args)
   (let ((f (find-symbol name '#:cl-deposits.node))) (if (and f (fboundp f)) (apply f args) (error "this tree has no ~a" name))))
-(defun sm-dir (w priv) (scratch "cl-deposits-acquire-~a/~a-~a/" *acq-run* (w-name w) priv))
+(defun sm-dir (w priv) (scratch "cl-deposits-offer-~a/~a-~a/" *acq-run* (w-name w) priv))
 (defun sm-copy (from to)
   (uiop:run-program (list "rm" "-rf" to)) (uiop:run-program (list "cp" "-a" (string-right-trim "/" from) (string-right-trim "/" to))))
-(defun sm-marks (w) (scratch "cl-deposits-acquire-~a/~a.signed" *acq-run* (w-name w)))   ; outside every data dir
+(defun sm-marks (w) (scratch "cl-deposits-offer-~a/~a.signed" *acq-run* (w-name w)))   ; outside every data dir
 (defun sm-log (n text) (find-if (lambda (l) (search text l)) (nd::node-log n)))
 
 (defun sm-world (name)
@@ -21,7 +21,7 @@
     (setf (w-nodes w) (cons a ms) *height* 1000)
     (sm-call "USE-SIGNED-MARKS" a (sm-marks w))
     (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
-      (w-fund w (nd:node-pubkey m) *pledge* (lot:key-path-spk (up:x-only (nd:node-pubkey m)))))
+      (w-fund w (nd:node-pubkey m) *pledge* (nd::p2tr-spk (up:x-only (nd:node-pubkey m)) (u:octets))))
     (let ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :genesis-block 1000 :reserves *res* :collateral *col*)))
       (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
       (dolist (m (subseq ms 0 3))
@@ -115,7 +115,7 @@
 ;; RENAME-FILE gives a name without a type the source's: /x/marks stayed /x/marks.new, and the next start began
 ;; its marks from the data dir (review 2026-12-24)
 (with-gate ("signed marks: a file whose name has no dot")
-  (let* ((name (format nil "sm-plain-~a" (scratch-id))) (path (scratch "cl-deposits-acquire-~a/~a-marks" *acq-run* name)) (w (make-world :name name :bus (bus:make-mock-bus))))
+  (let* ((name (format nil "sm-plain-~a" (scratch-id))) (path (scratch "cl-deposits-offer-~a/~a-marks" *acq-run* name)) (w (make-world :name name :bus (bus:make-mock-bus))))
     (setf *height* 1000)
     (let ((a (w-node w (gen-priv w 0) :dir t)))
       (setf (w-nodes w) (list a))
@@ -129,7 +129,7 @@
 (with-gate ("signed marks: the file cannot be written")
   (let* ((w (make-world :name (format nil "sm-ro-~a" (scratch-id)) :bus (bus:make-mock-bus)))
          (a (w-node w (gen-priv w 0) :dir t)) (ms (loop for i from 1 to 3 collect (w-node w (gen-priv w i))))
-         (mdir (scratch "cl-deposits-acquire-~a/~a-marks/" *acq-run* (w-name w))) (path (format nil "~anode.key.signed" mdir)))
+         (mdir (scratch "cl-deposits-offer-~a/~a-marks/" *acq-run* (w-name w))) (path (format nil "~anode.key.signed" mdir)))
     (setf (w-nodes w) (cons a ms) *height* 1000)
     (ensure-directories-exist mdir)
     (sm-call "USE-SIGNED-MARKS" a path)
@@ -388,39 +388,4 @@
               (check "the update the relay lost is completed from the mark, its very bytes"
                      (and at (equalp (up:encode-update at) (up:encode-update lost)))))
             (check "and the next is signed after it" (and (null refusal) (= (lg:ledger-sequence (nd:record-ledger l2)) (1+ (up:update-seq lost)))))))))))
-
-;;; A custodian: the winner of a dispute signs as the ledger's operator through the same place.
-(with-gate ("signed marks: a custodian of a ledger it won")
-  (let* ((w (acquired-world (format nil "sm-won-~a" (scratch-id)) :members 5)) (win (winner w)) (id (w-id w)) (path (sm-marks w)))
-    (sm-call "USE-SIGNED-MARKS" win path)
-    (let ((at-acquire (sm-call "SIGNED-MARK" win id)))
-      (format t "~&  the winner's mark once it holds its DisputeAcquire: ~a~%" (and at-acquire (car at-acquire)))
-      (check "begun from the acquire it had signed" (and at-acquire (= (car at-acquire) (up:update-seq (nd::fork-op (winner-fork w win) :dispute-acquire)))))
-      (drive-all w 14)
-      (let* ((b (base win w)) (tip (first (nd:record-history b))) (mark (sm-call "SIGNED-MARK" win id)))
-        (unless (ignore-errors (settled-p w win))
-          (format t "~&  the winner's log: ~{~%    ~a~}~%" (reverse (subseq (nd::node-log win) 0 (min 12 (length (nd::node-log win)))))))
-        (check "the winner operates the ledger under a new quorum" (and (nd:record-owned-p b) (ignore-errors (settled-p w win))))
-        (check "its mark followed every update it signed as custodian" (and mark (= (car mark) (up:update-seq tip)) (equalp (cdr mark) (up:operator-digest tip))))
-        (let ((other (up::copy-signed-update tip)))
-          (setf (up:update-block-height other) (1+ (up:update-block-height tip)))
-          (check "another statement at its tip is refused" (nth-value 1 (ignore-errors (sm-call "CHECK-SIGNED-MARK" win b other)))))
-        ;; a dispute fork of its own that it had replaced before it won: off its chain, and armed past its tip
-        (let* ((fork (winner-fork w win)) (enter (nd::record-latest b :dispute-enter)) (armed (nd::record-latest b :dispute-armed)) (prev nil))
-          (declare (ignorable fork))
-          (flet ((sign (u seq prev-hash)
-                   (let ((v (up:make-signed-update :operator-id (nd:node-pubkey win) :ledger-id (hx id) :seq seq :prev-hash prev-hash
-                                                   :message (up:update-message u) :block-height (1+ (up:update-block-height u)) :block-hash (up:update-block-hash u))))
-                     (up:sign-operator v (nd::node-priv win))
-                     (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair win) v))
-                     (setf prev v))))
-            (sign enter (up:update-seq enter) (up:update-prev-hash enter))
-            (loop while (< (up:update-seq prev) (+ 2 (up:update-seq tip))) do (sign armed (1+ (up:update-seq prev)) (up:chain-hash prev))))
-          (remhash win nd::*own-ledgers-read*)
-          (let ((no (nth-value 1 (ignore-errors (nd::read-own-ledger-back win b)))))
-            (check-equal "after a restart its own abandoned dispute stops no signing" (and no (princ-to-string no)) nil)))
-        (let ((m (find win (rest (w-nodes w)) :test-not #'eq)))
-          (sm-call "USE-SIGNED-MARKS" m (format nil "~a.member" path))
-          (check "a member's own dispute fork is under no mark (a second entry is lawful)"
-                 (null (sm-call "SIGNED-MARK" m id))))))))
 (report)

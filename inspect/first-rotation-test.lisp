@@ -551,7 +551,7 @@
                                   (and (lg:ledger-vacant l) (null (set-exclusive-or (lg:vault-keys l) (mapcar #'nd:node-pubkey rest) :test #'equalp)))))
                     rest))
       (check "the splice-in named is spent with the removal: nothing is left to use again"
-             (null (gethash (nd::seat-key rk rrec) nd::*removal-splices*)))
+             (null (gethash (nd::seat-table-key rk rrec) nd::*removal-splices*)))
       ;; §7: the removal does not alter the rounds; it changes who can be drawn
       (let* ((winner (fr-drive-seats w (+ (getf w :deciding) 3)))
              (su (nd::record-latest rrec :operator-seat)))
