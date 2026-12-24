@@ -81,6 +81,12 @@
     (when e
       (format t "~&   members of the replica: ~a~%" (length (lg:ledger-quorum-members (nd:record-ledger (nd:find-record member id)))))
       (check "a member is seated on the vault spent" (nd::seated-on-spent-vault-p member id tx))
+      (let* ((given (nd:node-pubkey member)) (other (copy-seq given)))
+        (setf (aref other 0) (logxor 1 (aref other 0)))
+        (unwind-protect
+             (progn (setf (slot-value member 'nd::pubkey) other)
+                    (check "started with the other form of its key, it is seated all the same" (nd::seated-on-spent-vault-p member id tx)))
+          (setf (slot-value member 'nd::pubkey) given)))
       (check "a reader of the ledger is not" (not (nd::seated-on-spent-vault-p (add-outsider w 50) id tx)))
       (check "nor the operator, which holds it but is no member of its quorum"
              (and (nd:find-record (first (w-nodes w)) id) (not (nd::seated-on-spent-vault-p (first (w-nodes w)) id tx))))

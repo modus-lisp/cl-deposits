@@ -11863,7 +11863,7 @@
             (some (lambda (qb)
                     (multiple-value-bind (reserves rungs vout) (fr:spent-vault (spent-vault-updates rec) (up:update-seq qb))
                       (and reserves
-                           (member (node-pubkey node) (op:field (op:update-op qb) :quorum-members) :test #'equalp)
+                           (member (node-pubkey node) (op:field (op:update-op qb) :quorum-members) :test #'same-party-p)
                            (some (lambda (txid)
                                    (some (lambda (in) (and (equalp (btx:txin-prev-hash in) txid) (eql (btx:txin-prev-index in) vout)))
                                          (btx:tx-inputs tx)))
