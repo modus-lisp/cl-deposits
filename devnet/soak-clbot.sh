@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-clbot.sh — one cl-wallet worker (SOAK_WORKER=n; several run at once).  Every
 # tick: pick a cl deposit with balance above the floor, pick any other deposit on the same
 # ledger (cl or reference wallet), transfer a random amount, complete it with the preimage.

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-deploy.sh — stochastic deploys: every node switches to a new build at its own
 # uniformly random moment inside a window, so the soak runs mixed versions the whole time and
 # converges on the new one by the window's end (the fixed point).

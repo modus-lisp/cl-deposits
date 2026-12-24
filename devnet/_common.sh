@@ -19,7 +19,8 @@ CLD_SRC="${CLD_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 # every fresh cl process failed to compile cl-consensus, and the soak's cl bots read every
 # balance as 0.  Quicklisp's tree first settles it; the vendored deps/ still come first.
 CLD_QL_SOFTWARE="${CLD_QL_SOFTWARE:-$HOME/quicklisp/dists/quicklisp/software}"
-cld_registry() { echo "(:source-registry (:tree \"${1:-$CLD_SRC}\")$([ -d "$CLD_QL_SOFTWARE" ] && echo " (:tree \"$CLD_QL_SOFTWARE\")") :inherit-configuration)"; }
+# DEPS names a checkout's populated deps/ when this one's are empty (a worktree), as inspect/run-onevault.sh.
+cld_registry() { echo "(:source-registry (:tree \"${1:-$CLD_SRC}\")$([ -n "${DEPS:-}" ] && echo " (:tree \"$DEPS\")")$([ -d "$CLD_QL_SOFTWARE" ] && echo " (:tree \"$CLD_QL_SOFTWARE\")") :inherit-configuration)"; }
 compile_cl() {   # compile_cl SRC — build a tree as its nodes load it; a build from before bin/load.lisp silences its warnings
   local how=(--load bin/load.lisp)
   [ -f "$1/bin/load.lisp" ] || how=(--eval '(require :asdf)' --eval '(handler-bind ((warning (function muffle-warning))) (asdf:load-system "cl-deposits"))')
@@ -314,7 +315,7 @@ stop_esplora() {   # the pid file, then whoever still listens on the port: start
 }
 relay_running() { (echo >/dev/tcp/127.0.0.1/$RELAY_PORT) 2>/dev/null; }
 relay_events() {   # stored events, for status lines
-  if [ "$RELAY_IMPL" = py ]; then wc -l < "$RELAY_STORE" 2>/dev/null || echo 0
+  if [ "$RELAY_IMPL" = py ]; then { [ -f "$RELAY_STORE" ] && wc -l < "$RELAY_STORE"; } || echo 0
   else curl -s "http://127.0.0.1:$RELAY_PORT/stats" 2>/dev/null | grep -o '"events":[0-9]*' | cut -d: -f2; fi
 }
 relay_mb() { if [ "$RELAY_IMPL" = py ]; then du -m "$RELAY_STORE" 2>/dev/null | cut -f1; else du -sm "$BEACON_DIR" 2>/dev/null | cut -f1; fi; }
@@ -345,7 +346,7 @@ start_cld() {
   # next start to keep (regtest 1119-185830: cld364's last words were overwritten twice).
   echo "=== $(date -u +%FT%TZ) start_cld $n from $src" >>"$dir/cld.log"
   ( cd "$src" && exec setsid -f nohup env CLD_DIR="$dir" CLD_RELAYS="$RELAY_URL" CLD_CONTROL_PORT="$(cld_port "$n")" CLD_NETWORK=$CLD_CHAIN \
-      CLD_BITCOIN_CLI="$BCLI" CLD_MIN_CONFS=1 CLD_AUTO_DISPUTE_GRACE_BLOCKS="$(dispute_grace)" "${lnenv[@]}" \
+      CLD_BITCOIN_CLI="$BCLI" CLD_MIN_CONFS=1 CLD_AUTO_DISPUTE_GRACE_BLOCKS="$(dispute_grace)" ${CLD_WATCH_SECONDS:+CLD_WATCH_SECONDS=$CLD_WATCH_SECONDS} "${lnenv[@]}" \
       CL_SOURCE_REGISTRY="$(cld_registry "$src")" \
       "${CLD_SBCL:-/usr/bin/sbcl}" --noinform --dynamic-space-size "${CLD_HEAP_MB:-32768}" --non-interactive --load bin/cl-deposits.lisp >>"$dir/cld.log" 2>&1 ) </dev/null >/dev/null 2>&1
       # setsid -f: the node is its own session leader, reparented to init, and no wrapper

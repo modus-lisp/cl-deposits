@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak.sh — long-running operation on the whole signet devnet, both
 # implementations on both sides.  Every node operates a ledger with a mixed quorum of
 # seven others, Q = 7, split 4-3 by implementation (see soak_plan in _common.sh);

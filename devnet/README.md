@@ -1,5 +1,57 @@
 # cl-deposits devnet
 
+## The one-vault regtest devnet (DEP-23)
+
+    devnet/onevault.sh up [--esplora]     # bitcoind regtest (funded miner wallet), the relay, seven cl nodes
+    devnet/onevault-smoke.sh              # a ledger through its life; ends "N checks, M failures"
+    devnet/onevault.sh status | restart [NAME...] | down [--wipe]
+    source devnet/onevault-env.sh; cld_ctl m1 '(:info)'; bcli getblockcount; mine 1
+
+The nodes: `op` operates the ledger; `m1 m2 m3` are its members and `s1 s2` its standbys (the
+vault is 3 of those five keys; the operator holds none); `n1` is a key outside the vault that the
+succession's winner seats.  Each has its data dir `$CLD_ROOT/<name>/` (`node.key`, `node.log`,
+`cld.log`, `ledger_<id16>.json`) and a control socket on loopback.
+
+| what | default | set with |
+|---|---|---|
+| data root | `~/.cld-onevault` | `CLD_ROOT` |
+| relay (devnet/relay.py) | `ws://127.0.0.1:7897` | `RELAY_PORT` |
+| control sockets op, m1, m2, m3, s1, s2, n1 | 10301-10307 | `OV_PORT_BASE` |
+| bitcoind RPC / p2p | 18653 / 18654, cookie `$CLD_ROOT/bitcoin/regtest/.cookie` | `BITCOIN_RPC_PORT` |
+| Esplora shim (`up --esplora`) | `http://127.0.0.1:3112` | `ESPLORA_PORT` |
+| watch interval (removals, seats, first rotations) | 10 s | `CLD_WATCH_SECONDS` |
+
+`BITCOIND` / `BITCOIN_CLI` pick the binaries; with a bitcoind and no bitcoin-cli,
+`devnet/bitcoin-cli.py` stands in for the scripts (the nodes speak JSON-RPC to bitcoind
+themselves).  `DEPS=/path/to/deps` names a populated `deps/` when this checkout's is empty.
+Everything is stopped by pid file; nothing here matches processes by name.  Blocks come only
+from `mine N`: there is no block timer.
+
+What the smoke does, each stage read back from bitcoind and from every node:
+
+- **a** every key opens a ledger of its own (the one its seat declares); `op` stages 3 + 2,
+  funds the vault's address, records the first QuorumBegin.
+- **b** a wallet (`devnet/cld-wallet.sh`) takes a funding offer, pays it on chain and is
+  credited; a hash-locked transfer; an exit request.
+- **c** `op` stages the same five, `(:rotate-vault)`, `(:begin-quorum)`: the keys sign four
+  rungs over the relay, rung 0 is mined and pays the exit.
+- **d** `(:equivocate)` on `op`: the keys verify the proof, step back to the update before the
+  twin, the key whose turn it is records the QuorumRemoval, three keys sign its move; mined, it
+  leaves what is owed in the next vault and splits the stake among the five keys.
+- **e** final_depth blocks later every key draws the same winner; its watch records the
+  OperatorSeat; it stages the other four keys and `n1`, names a splice-in
+  (`(:first-rotation :ledger L :splice "txid:vout" :collateral-sats N)`), and once the 144-block
+  key notice is mined its watch records the first rotation.  The ledger takes a credit again.
+
+Each run opens a new ledger, so the smoke can be run again on a devnet that is up.
+
+## The older devnets (before DEP-23)
+
+Everything below, and `up.sh`, `down.sh`, `status.sh`, `regtest.sh`, `regtest-net.sh`,
+`smoke.sh`, `mixed.sh` and `soak*.sh`, was written for the lottery/custody design and the
+signet devnet at `/mnt/lisp/signet`; none of it has run against the one-vault code.  It is kept
+for what it records.
+
 Runs on the private signet at `/mnt/lisp/signet` (bitcoind + miner wallet must be up),
 or on a private regtest chain of its own:
 

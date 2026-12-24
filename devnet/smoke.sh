@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/smoke.sh — end to end on the signet devnet:
 #   cld1 operates a ledger; cld2 and cld3 join its quorum; the reserves are
 #   funded on chain and QuorumBegin points at the outpoint (cosigners check it

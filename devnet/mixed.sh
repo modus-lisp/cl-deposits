@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/mixed.sh — two implementations in each other's quorums on the signet
 # devnet, the way the Lightning devnet mixes cl-payments with CLN and LND.
 #

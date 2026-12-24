@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-rotate.sh — DEP-11 §Quorum Rotation, done from outside for the cl
 # operators (the reference operators rotate themselves): every SOAK_ROTATE_EVERY
 # seconds, any cl-operated soak ledger within SOAK_ROTATE_MARGIN blocks of its

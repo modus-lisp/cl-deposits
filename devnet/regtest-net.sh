@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/regtest-net.sh — a persistent mixed network on a private regtest chain, for the red-team
 # scenarios that must mine past quorum expiry (hundreds of blocks: minutes on regtest, weeks on the
 # signet once its difficulty caught up).  Runs alongside the signet devnet on its own ports and data

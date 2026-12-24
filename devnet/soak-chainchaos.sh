@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-chainchaos.sh — chain faults on the soak's signet (docs/CHAOS.md §Chain).
 # Every CHAINCHAOS_EVERY seconds (7200) one of:
 #   reorg     invalidate the last 1–3 blocks and mine a longer competing branch; the old branch's

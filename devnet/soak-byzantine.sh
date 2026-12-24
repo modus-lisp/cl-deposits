@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-byzantine.sh — a Byzantine member in the soak's honest quorums (docs/ADVERSARIAL.md
 # §Live attackers).  Every BYZ_EVERY seconds (21600) one soak cl node misbehaves as a MEMBER for
 # 30–60 min, in a way no rule can prove against it, so the right outcome is that the quorum works

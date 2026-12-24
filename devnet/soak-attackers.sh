@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-attackers.sh — live attackers in the soak (docs/ADVERSARIAL.md §Live attackers).
 # Every ATTACK_EVERY seconds (14400) run the next red-team scenario of ATTACKS against the signet
 # soak, with actors from the red-team pool only: cl nodes outside the soak's quorums (cld7..,

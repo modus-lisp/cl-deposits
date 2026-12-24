@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-chaos.sh — every SOAK_RESTART_EVERY seconds take the next node in SOAK_CHAOS_NODES
 # (round robin) and do one of these to it, mid-traffic, then record how long it took to answer:
 #   restart  stop it, start it again (most turns)

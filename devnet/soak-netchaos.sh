@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-netchaos.sh — network faults on the soak's relay (docs/CHAOS.md §Network and relay).
 # Every NETCHAOS_EVERY seconds (1800) pick one node and one fault, and write it as a rule for the
 # relay's event policy (devnet/beacon-relay.lisp, RELAY_FAULTS) that expires on its own after

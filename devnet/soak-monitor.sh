@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-monitor.sh — every SOAK_MONITOR_EVERY seconds: chain height, node liveness and
 # RSS, relay store size, every soak ledger's sequence on every cl node (a spread across a
 # row is lag or disagreement), fork counts, bot counters, reference WARN/ERROR rates.

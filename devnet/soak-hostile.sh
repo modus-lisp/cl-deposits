@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# OLD DESIGN (before DEP-23): written for the lottery/custody flow and the signet devnet; not run since.
+# The one-vault devnet is devnet/onevault.sh and devnet/onevault-smoke.sh.
 # devnet/soak-hostile.sh — a hostile depositor in the soak (docs/ADVERSARIAL.md §Depositor and wallet).
 # Every HOSTILE_EVERY seconds (1200) send one request no honest operator may accept, to a random
 # soak ledger, from a fresh key (an operator keeps one deposit per descriptor, so each request
