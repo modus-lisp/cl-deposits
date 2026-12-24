@@ -4845,6 +4845,18 @@
                             (list (and (gethash "verified" c) t) (gethash "operator" c) (coerce (gethash "chain" c #()) 'list)))))
     (check-equal "named_form: every case read" n 22)))
 
+;;; cosigner_twice.json (shared with deposits-rust, which writes it): one party's cosignature under both forms of its key.
+(with-gate ("each cosigner once, by x: the shared cosigner_twice vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "cosigner_twice.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for updates = (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))
+          do (incf n)
+             (check-equal (format nil "cosigner_twice: ~a" (gethash "name" c))
+                          (list (and (up:authentic-p (car (last updates))) t)
+                                (length (nth-value 1 (nd::verified-ledger updates (gethash "ledger_id" c)))))
+                          (list (and (gethash "authentic" c) t) (gethash "held" c))))
+    (check-equal "cosigner_twice: every case read" n 6)))
+
 ;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
 (with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
