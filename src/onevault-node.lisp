@@ -425,10 +425,12 @@
          j)))
 
 (defun proof-accuses-operator-p (proof ledger)
-  "PROOF accuses LEDGER's operator, on LEDGER."
+  "PROOF accuses LEDGER's operator, on LEDGER.  A VaultSignatureRefusal names the ledger whose vault
+   the key froze, and convicts it as operator of every ledger of its own (§5)."
   (let ((op (lg:ledger-operator-key ledger)))
     (and op (stringp (getf proof :accused)) (string-equal (getf proof :accused) (bytes->hex op))
-         (stringp (getf proof :ledger-id)) (string-equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))))))
+         (or (eq (getf proof :type) :vault-signature-refusal)
+             (and (stringp (getf proof :ledger-id)) (string-equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))))))))
 
 (defun removal-proofs-convict (ledger text removed operator-accused-p uncredited)
   "LG:*REMOVAL-PROOF-CHECKER*, DEP-23 §5 check 1 as far as the proofs alone say it: TEXT holds a
@@ -1112,16 +1114,19 @@
 
 (defun handle-refusal-fraud (node proof)
   "A received VaultSignatureRefusal (§10): it convicts a key.  Verified on our copies, it is
-   grounds to remove the key from every vault we hold a key of that seats it, the operator
-   staying.  Not from the vault the record spends: nothing extends a record whose move is not on
-   chain, and once it is the proof has lapsed."
+   grounds on every ledger we hold a vault key of: where the key sits in the vault it is removed,
+   the operator staying, and where it operates its seat is vacated for fraud (§5 \"wherever it
+   sits\").  Not on the ledger whose vault the record spends: nothing extends a record whose move
+   is not on chain, and once it is the proof has lapsed."
   (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
     (when (and accused (stringp id) (not (equalp accused (node-pubkey node))))
       (let ((targets (loop for rec being the hash-values of (node-ledgers node)
                            when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
                                      (not (string-equal (record-id-hex rec) id))
                                      (lg:one-vault-p (record-ledger rec)) (serves-p node rec)
-                                     (member accused (lg:vault-keys (record-ledger rec)) :test #'equalp))
+                                     (let ((l (record-ledger rec)))
+                                       (or (member accused (lg:vault-keys l) :test #'equalp)
+                                           (and (equalp (lg:ledger-operator-key l) accused) (not (lg:ledger-vacant l))))))
                              collect rec))
             (frozen (let ((rec (find-record node id))) (and rec (record-p rec) (not (record-fork-p rec)) (serves-p node rec)))))
         (when (or targets frozen)

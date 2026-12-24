@@ -155,6 +155,25 @@
                          (every (lambda (k) (gethash l0-id (nd::node-pending-removals k))) (list m2 a s0)))
                   (check "and none on D, whose vault it froze"
                          (notany (lambda (k) (gethash id (nd::node-pending-removals k))) (list m0 m2 a s0)))
+                  ;; §5: the refusal costs M1 the ledger it operates
+                  (check "M1's cosigners sign nothing more of its own there" (handler-case (progn (rw-open m1 l1) nil) (error () t)))
+                  ;; no window to wait out, as for an operator's own fraud: only the recorders' turns
+                  (rw-drive (list m0 m2 a s0) (lambda () (nd::record-latest (nd:find-record m2 l1-id) :quorum-removal)))
+                  (let* ((r1 (nd:find-record m2 l1-id)) (rm (nd::record-latest r1 :quorum-removal)) (ro (and rm (op:update-op rm)))
+                         (l (nd:record-ledger r1)))
+                    (check "L1 has a removal: its operator, for fraud, and no key"
+                           (and rm (eql (op:field ro :vacate-reason) 1) (null (op:field ro :removed-keys))))
+                    (when rm
+                      (check-equal "it carries the refusal proof, which names D, the ledger whose vault M1 froze"
+                                   (mapcar (lambda (q) (list (getf q :type) (getf q :accused) (getf q :ledger-id))) (nd::removal-proofs-of (op:field ro :removal-proofs)))
+                                   (list (list :vault-signature-refusal (nd:node-pubkey-hex m1) id)))
+                      (check "recorded by a key of L1's vault, and signed by three of its five"
+                             (and (member (up:update-operator-id rm) (lg:vault-keys l) :test #'equalp) (>= (length (up:update-cosignatures rm)) 3)))
+                      (check "L1 is vacant: M1 operates it no more"
+                             (and (lg:ledger-vacant l) (null (lg:ledger-operator-key l)) (not (nd:record-owned-p l1))))
+                      (check "its vault keeps its five keys" (= (length (lg:vault-keys l)) 5))
+                      (check "its move is signed"
+                             (some (lambda (k) (gethash (op:field ro :new-outpoint-txid) (nd::node-inflight-rotations k))) (list m0 m2 a s0)))))
                   (check "M1's own node does nothing with the proof against it"
                          (progn (nd::dispatch-fraud m1 p) (zerop (hash-table-count (nd::node-pending-removals m1)))))
                   (dolist (k (list m2 a s0)) (nd::drive-removals k))
@@ -225,5 +244,37 @@
                   (check "once a rung confirms the proof has lapsed" (and (not ok) (search "lapsed" why) t) why))
                 (nd::report-refusals a)
                 (check "and the operator owes no report" (zerop (hash-table-count (nd::node-rung-asks a))))))))))))
+
+;;; §10: "A verifier judges it on its own chain and its own copy of that ledger, and one that holds
+;;; neither cannot judge it yet."  L1's standbys here hold keys of L1's vault and no copy of D.
+(with-gate ("refusal: the refuser's own ledger is vacated by the keys that hold the frozen ledger; a key without a copy reaches no verdict")
+  (with-removal-world (:own-standbys t)
+    (let ((fraud (rw-equivocation a la)) (r0 (nd:find-record m0 id)))
+      (rf-withhold id m1 s0 s1)
+      (rw-without (s0 s1) (nd:record-removal m0 r0 :reason 1 :proofs (rw-proofs-text fraud)))
+      (incf *height* 150)
+      (rw-open m1 l1)
+      (nd::watch-pass m0)
+      (let ((p (first (rf-refusals bus))))
+        (check "M1 is proven to have refused D's removal" (and p (equal (list (getf p :accused) (getf p :ledger-id)) (list (nd:node-pubkey-hex m1) id))))
+        (when p
+          (check "S2 and S3 hold keys of L1's vault, and no copy of D"
+                 (every (lambda (k) (and (nd::serves-p k (nd:find-record k l1-id)) (null (nd:find-record k id)))) (list s2 s3)))
+          (multiple-value-bind (ok why unknown) (nd::verify-received-proof s2 p)
+            (check "S2 cannot judge the proof: no verdict" (and (not ok) (eq unknown :unknown)) why))
+          (dolist (k (list m2 a s2 s3)) (nd::dispatch-fraud k p))
+          (check "so neither holds grounds on L1" (notany (lambda (k) (gethash l1-id (nd::node-pending-removals k))) (list s2 s3)))
+          (rw-drive (list m0 m2 a s2 s3) (lambda () (nd::record-latest (nd:find-record m2 l1-id) :quorum-removal)))
+          (let* ((rm (nd::record-latest (nd:find-record m2 l1-id) :quorum-removal)) (ro (and rm (op:update-op rm))))
+            (check "L1's operator is removed for fraud, by a key that holds D"
+                   (and rm (eql (op:field ro :vacate-reason) 1)
+                        (member (up:update-operator-id rm) (mapcar #'nd:node-pubkey (list m0 m2 a)) :test #'equalp) t))
+            (when rm
+              (check "S2 and S3 signed no record whose proof they cannot judge: the three that hold D are T"
+                     (and (= (length (up:update-cosignatures rm)) 3) (notany (lambda (k) (rw-cosigned-by-p rm k)) (list s2 s3))))
+              (check "they take the record the vault's keys signed: L1 is vacant on every replica"
+                     (every (lambda (k) (let ((l (nd:record-ledger (nd:find-record k l1-id)))) (and (lg:ledger-vacant l) (null (lg:ledger-operator-key l)))))
+                            (list m0 m2 a s2 s3)))
+              (check "M1 is still a key of L0's vault until its operator's window has run" (null (nd::record-latest l0 :quorum-removal))))))))))
 
 (report)
