@@ -39,7 +39,7 @@
            #:wallet-open-deposit #:wallet-prove-payment #:payments-in #:wallet-balance #:wallet-transfer #:wallet-action-deposit #:wallet-transfer-secret #:payment-secret #:wallet-complete-transfer #:wallet-exit #:wallet-exit-cancel #:wallet-migrate #:wallet-make-offer #:wallet-complete-offer #:address->spk
            #:wallet-make-invoice #:wallet-pay-invoice #:credit-paid-invoices #:settle-pending-payments #:start-invoice-poller #:node-ln #:node-invoices
            #:enter-dispute #:arm-dispute #:fork-key #:find-fork #:forks-of #:armers-of #:disputed-reserves
-           #:rotate-vault #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
+           #:rotate-vault #:record-removal #:sign-removal-move #:take-seat #:succession-round #:pending-rotation #:build-confiscation #:confiscate #:publish-reveal #:reveals-of #:claim-or-yield #:node-broadcast-fn
            #:node-broadcasts #:broadcast-fraud #:record-fork-p #:record-preimage #:record-lottery #:record-confiscation
            #:chain-fault #:awaited #:node-height-of-block #:fork-live-p #:live-fork #:fork-summaries #:equivocate #:node-spender-fn #:drive-vault-watch #:node-reported-vault-spend
            #:check-expired-quorums #:collateral-floor-sats #:follow-ledger #:wallet-escalate #:node-ignore-actions #:wallet-request-hash #:wallet-lock-to #:wallet-ledger #:seat-warnings #:wallet-seat-warnings #:wallet-verified-lock #:verified-ledger
@@ -391,7 +391,7 @@
    spent and refused an honest rotation (signet soak, 2026-10-22)."
   (or (= (ev:event-kind event) w:+kind-update+)
       (and (= (ev:event-kind event) w:+kind-request+)
-           (member (w:event-action event) '("cosign_update" "rotation_sign" "acquisition_sign") :test #'equal))))
+           (member (w:event-action event) '("cosign_update" "rotation_sign" "removal_sign" "acquisition_sign") :test #'equal))))
 
 (defun fast-event-ledger (event)
   "The ledger an event on the replica lane concerns, by its 16-hex prefix: an update's d
@@ -2318,7 +2318,8 @@
   "How much of the history a consent request carries: the reference's nostr client drops any
    event over 70 KB (~70 updates), and it needs LedgerOpen; the rest is gap-filled from the relay.")
 
-(defun add-member (node rec member-pubkey &key member-ledger-id (membership-blocks 4320) ruleset (min-fee-bps 0) (min-fee-fixed 0) (max-fee-period 2016) dispute-response-blocks dormancy-blocks dormancy-notice-blocks within)
+(defun add-member (node rec member-pubkey &key member-ledger-id (membership-blocks 4320) ruleset (min-fee-bps 0) (min-fee-fixed 0) (max-fee-period 2016) dispute-response-blocks dormancy-blocks dormancy-notice-blocks within
+                                            role succession-max)
   "Ask MEMBER-PUBKEY to join REC's quorum; on consent, stage them with QuorumAddMember.
    The request is addressed (tag l) to MEMBER-LEDGER-ID — the member's own ledger —
    as the reference does; its nodes only answer requests for ledgers they operate.
@@ -2379,6 +2380,7 @@
                (append-operation node rec
                                  (%strip-nil-fields
                                   (list :type :quorum-add-member :quorum-member member-pubkey
+                                        :role role :succession-max succession-max   ; DEP-23 §2
                                         :dormancy-blocks dormancy-blocks :dormancy-notice-blocks dormancy-notice-blocks
                                         :quorum-member-signature consent
                                         :member-ledger-id (or (w:jget res "member_ledger_id") member-ledger-id "")
@@ -2413,6 +2415,11 @@
 (defun %strip-nil-fields (plist)
   (loop for (k v) on plist by #'cddr when v append (list k v)))
 
+(defun staged-seats (staged)
+  "DEP-23 §2: the staged keys by the role they were staged in, as (values members standbys)."
+  (values (mapcar #'lg:member-pubkey (remove 1 staged :key #'lg:member-role))
+          (mapcar #'lg:member-pubkey (remove 1 staged :key #'lg:member-role :test-not #'eql))))
+
 (defun prepare-quorum (node rec &key ruleset (expiry-blocks 4320))
   "Build (and pin) the reserves output the next QuorumBegin will point at, so
    it can be funded on chain first.  Returns the reserves.  RULESET defaults to the reference
@@ -2422,7 +2429,8 @@
          (ruleset (or ruleset (lg:planned-ruleset (lg:ledger-active-ruleset (record-ledger rec)) (mapcar #'lg:member-supported-rulesets staged))))
          ;; DEP-05: quorum_expiry is the shortest member commitment.
          (expiry (lg:planned-quorum-expiry staged h expiry-blocks))
-         (reserves (rs:build-reserves :operator (node-pubkey node) :members (mapcar #'lg:member-pubkey staged)
+         (reserves (rs:build-reserves :operator (node-pubkey node) :members (staged-seats staged)
+                                      :standbys (nth-value 1 (staged-seats staged))
                                       :ledger-hash (up:chain-hash (tip rec)) :quorum-expiry expiry
                                       :ruleset ruleset :network (intern (string-upcase (node-network node)) :keyword))))
     (when (null staged) (fail "no staged members"))
@@ -2567,7 +2575,9 @@
     ;; exit cutoff ages out of the window a QuorumBegin may name, so plan again on this tip.
     (when pending (clear-rotation node rec)))
   (let* ((staged (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger rec))))
-         (new (if (and (record-pinned rec) (equalp (rs:reserves-members (car (record-pinned rec))) staged))
+         (new (if (and (record-pinned rec)
+                       (equalp (append (rs:reserves-members (car (record-pinned rec))) (rs:reserves-standbys (car (record-pinned rec))))
+                               (multiple-value-call #'append (staged-seats (lg:ledger-next-quorum-members (record-ledger rec))))))
                   (car (record-pinned rec))       ; prepared already (prepare-quorum)
                   (prepare-quorum node rec :ruleset ruleset :expiry-blocks expiry-blocks)))
          (expiry (cdr (record-pinned rec))))
@@ -2613,7 +2623,8 @@
                                       :splice (and splice-in (list (bytes->hex (first splice-in)) (second splice-in) (third splice-in)))
                                       :ledger-hash (bytes->hex (rs:reserves-ledger-hash new)) :expiry expiry
                                       :ruleset (rs:reserves-ruleset new)
-                                      :members (mapcar #'bytes->hex (rs:reserves-members new))))
+                                      :members (mapcar #'bytes->hex (rs:reserves-members new))
+                                      :standbys (mapcar #'bytes->hex (rs:reserves-standbys new))))
         (log! node "rotation of ~a planned: ~a sats into the next vault, spending ~a:~a at tier ~a; recording its QuorumBegin next"
               (subseq (record-id-hex rec) 0 8) new-sats (subseq (bytes->hex txid) 0 16) vout tier-index)
         (values (btx:tx-txid tx) new-sats)))))
@@ -2770,6 +2781,7 @@
         (unless (record-pinned rec)
           (setf (record-pinned rec)
                 (cons (rs:build-reserves :operator (node-pubkey node) :members (mapcar #'hex->bytes (getf rotation :members))
+                                         :standbys (mapcar #'hex->bytes (getf rotation :standbys))
                                          :ledger-hash (hex->bytes (getf rotation :ledger-hash)) :quorum-expiry (getf rotation :expiry)
                                          :ruleset (getf rotation :ruleset)
                                          :network (intern (string-upcase (node-network node)) :keyword))
@@ -2777,11 +2789,12 @@
   (let* ((rotation (and (has-quorum-begin-p rec) (pending-rotation node rec)))
          (ledger (record-ledger rec))
          (staged (lg:ledger-next-quorum-members ledger))
-         (members (mapcar #'lg:member-pubkey staged))
+         (members (staged-seats staged))
+         (standbys (nth-value 1 (staged-seats staged)))
          (pinned (or (record-pinned rec) (progn (prepare-quorum node rec :ruleset ruleset :expiry-blocks expiry-blocks)
                                                  (record-pinned rec))))
          (reserves (car pinned)) (expiry (cdr pinned)))
-    (unless (equalp (rs:reserves-members reserves) members)
+    (unless (and (equalp (rs:reserves-members reserves) members) (equalp (rs:reserves-standbys reserves) standbys))
       (fail "staged members changed since the reserves were prepared; prepare again"))
     (flet ((build-op (anchor)
              ;; DEP-03: a rotation's rungs carry the chain hash the QuorumBegin extends, so they are
@@ -2794,9 +2807,10 @@
                               :spending-txid (if rungs txid spending-txid) :new-outpoint-txid txid :new-outpoint-vout funding-vout
                               :amount amount-msats :quorum-expiry expiry :ledger-hash (rs:reserves-ledger-hash reserves)
                               :quorum-members members :collateral-amount collateral-msats
-                              :quorum-member-ledger-ids (mapcar #'lg:member-ledger-id staged)
+                              :quorum-member-ledger-ids (mapcar #'lg:member-ledger-id (remove 1 staged :key #'lg:member-role))
                               :protocol-version (rs:reserves-ruleset reserves)
                               :max-op-expiry-blocks *max-op-expiry-blocks*)))
+               (when standbys (setf op (append op (list :quorum-standbys standbys))))
                (when rungs
                  (unless (= (btx:txout-value (first (btx:tx-outputs (first rungs)))) (getf rotation :sats))
                    (fail "the rotation's new vault moved since it was planned; rotate-vault again"))
@@ -3017,6 +3031,7 @@
     ("cosign_invoice"        :ledger-operator :any)
     ("consent_request"       :evidence        :any)
     ("rotation_sign"         :evidence        :any)
+    ("removal_sign"          :evidence        :any)
     ("acquisition_sign"      :evidence        :any)
     ("confiscation_sign"     :evidence        :any)
     ("lottery_subset_attest" :evidence        :any)
@@ -3118,6 +3133,7 @@
         ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
         ((string= action "theft_sign") (handle-theft-sign node event params))
         ((string= action "rotation_sign") (handle-rotation-sign node event params))
+        ((string= action "removal_sign") (handle-removal-sign node event params))
         ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
         ((string= action "cosign_offer") (handle-cosign-offer node event params))
         ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
@@ -3149,6 +3165,33 @@
     ;; one update is a part of a ledger: a signer our record does not seat (a custodian since replaced, an armer
     ;; from outside the quorum) keeps the form it is written in
     (if seats (restored-update update (key-forms '() seats) :unnamed :as-given) update)))
+(defun vault-record-p (rec update)
+  "DEP-23 §4: UPDATE is a record REC's ledger takes from a key of its vault, not from its operator:
+   a QuorumRemoval or an OperatorSeat."
+  (let ((l (record-ledger rec)))
+    (and (not (record-fork-p rec)) (lg:one-vault-p l)
+         (member (ignore-errors (%op-type update)) '(:quorum-removal :operator-seat))
+         (member (up:update-operator-id update) (lg:vault-keys l) :test #'equalp)
+         t)))
+
+(defun settle-ownership (node rec)
+  "After a record of REC's one-vault ledger: we operate it exactly when its operator's key is ours
+   (a removal vacates the seat, an OperatorSeat fills it)."
+  (unless (record-fork-p rec)
+    (setf (record-owned-p rec) (and (equalp (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node)) t))))
+
+(defun take-vault-record (node rec update)
+  "A record by a vault key, published: onto our replica, or (we operate the ledger) onto our own
+   chain, between two appends of ours."
+  (flet ((take ()
+           (let ((next (1+ (lg:ledger-sequence (record-ledger rec)))))
+             (when (and (> (up:update-seq update) next) (not (record-owned-p rec))) (catch-up node rec))
+             (cond ((> (up:update-seq update) (1+ (lg:ledger-sequence (record-ledger rec))))
+                    (unless (record-owned-p rec) (hold-early node rec update)))
+                   (t (accept-update node rec update) (settle-ownership node rec))))))
+    (if (record-owned-p rec)
+        (bt:with-lock-held ((record-append-lock rec)) (take))
+        (take))))
 
 (defun handle-update (node event)
   (let* ((update (w:event->update event))
@@ -3162,6 +3205,9 @@
       (return-from handle-update nil))
     (when rec
       (cond
+        ;; DEP-23: a record by a key of the vault (ours we applied when we recorded it).
+        ((vault-record-p rec update)
+         (unless (equalp signer (node-pubkey node)) (take-vault-record node rec update)))
         ;; The operator's own chain.
         ((and (not (record-owned-p rec)) (equalp signer (lg:ledger-operator-key (record-ledger rec))))
          (let ((ledger (record-ledger rec)))
@@ -3629,7 +3675,7 @@
         (dolist (u updates)
           (when (<= (up:update-seq u) (lg:ledger-sequence ledger)) (note-rival node rec u))
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
-                     (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
+                     (or (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger)) (vault-record-p rec u))
                      ;; Not one that follows something else: a relabelled update here
                      ;; failed the chain check, was taken for a rule the operator broke,
                      ;; and stopped this replica's catch-up for good.
@@ -3849,7 +3895,9 @@
                   ((or (> (up:update-seq u) next) (>= (up:update-seq u) below)) (return))
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
-                  ((not (and (equalp (up:update-ledger-id u) id) (equalp (up:update-operator-id u) operator)
+                  ((not (and (equalp (up:update-ledger-id u) id)
+                             (or (equalp (up:update-operator-id u) (if (record-fork-p rec) operator (lg:ledger-operator-key ledger)))
+                                 (vault-record-p rec u))
                              (chains-on-p rec u))))
                   (t (flet ((note (e) (log! node "~a update ~a of ~a not applied: ~a" source (up:update-seq u)
                                             (subseq (record-id-hex rec) 0 8) e)))
@@ -4064,7 +4112,8 @@
           ;; next link is taken; whatever else sits at a sequence is not ours to judge.
           (when (and (= (up:update-seq u) (1+ (lg:ledger-sequence (record-ledger rec))))
                      (or (zerop (up:update-seq u))
-                         (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec))))
+                         (equalp (up:update-operator-id u) (lg:ledger-operator-key (record-ledger rec)))
+                         (vault-record-p rec u))
                      (chains-on-p rec u)
                      (up:authentic-p u))
             ;; One short of its cosignatures is passed over: the genuine one may be beside it.
@@ -4110,7 +4159,9 @@
       ;; Only a member (or a staged member, for the QuorumBegin that promotes it) answers.
       ((not (let ((l (record-ledger rec)))
               (or (member (node-pubkey node) (lg:ledger-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p)
-                  (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p))))
+                  (member (node-pubkey node) (lg:ledger-next-quorum-members l) :key #'lg:member-pubkey :test #'same-party-p)
+                  ;; DEP-23 §4: a standby signs the records
+                  (member (node-pubkey node) (lg:ledger-quorum-standbys l) :key #'lg:member-pubkey :test #'same-party-p))))
        nil)
       ;; DEP-04 §Who may ask: its operator's word.  The request carries no signature of the operator's,
       ;; and a member that signs a stranger's draft at the next sequence spends its one signature there
@@ -4125,7 +4176,9 @@
        (let* ((ledger (record-ledger rec))
               (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))
-              (candidate (up:make-signed-update :operator-id (lg:ledger-operator-key ledger) :ledger-id ledger-id
+              ;; DEP-23 §4: a QuorumRemoval and an OperatorSeat are recorded by a key of the vault
+              (recorder (let ((r (w:jget params "recorder"))) (and (stringp r) (hex->bytes r))))
+              (candidate (up:make-signed-update :operator-id (or recorder (lg:ledger-operator-key ledger)) :ledger-id ledger-id
                                                 :seq seq :prev-hash prev :message message
                                                 :block-height block-height :block-hash block-hash)))
          (handler-case
@@ -4166,6 +4219,10 @@
                  ;; ADVERSARY :cosign-blind signs a header that breaks the rules too.
                  (when (and v (not (getf (node-adversary node) :cosign-blind))) (fail "~a" v)))
                (let ((o (op:decode-operation message)))
+                 (unless (eq (and recorder t) (and (member (op:operation-type o) '(:quorum-removal :operator-seat)) t))
+                   (fail "a vault key records a removal or a seat, and nothing else"))
+                 (when (and recorder (not (vault-record-p rec candidate)))
+                   (fail "the recorder is not a key of this ledger's vault"))
                  ;; Speculative apply on a fresh replica: the op must be valid on our state.
                  ;; ADVERSARY :cosign-blind — a member that signs whatever chains (red team #1).
                  (unless (getf (node-adversary node) :cosign-blind)
@@ -4177,17 +4234,23 @@
                                 (taken-refusal rec o)
                                 (repeat-credit-refusal rec o))))
                      (when v (fail "~a" v)))
-                   (lg:speculate (record-ledger rec) o block-height seq))
+                   (if recorder
+                       (let ((lg::*update-operator* recorder)) (lg:speculate (record-ledger rec) o block-height seq))
+                       (lg:speculate (record-ledger rec) o block-height seq)))
                  (multiple-value-bind (required signers tier operator-alone allowed)
                      (lg:cosign-requirement ledger o block-height)
                    (declare (ignore required signers tier operator-alone))
                    (unless allowed (fail "not cosignable at this height")))
-                 (unless (member-cosigns-post-expiry-p block-height (lg:ledger-quorum-expiry ledger)
-                                                       (lg::establishment-p o) *cosign-post-expiry-establishment*)
+                 ;; DEP-23 §4: a record is signed at any height
+                 (unless (or (and (lg:one-vault-p ledger) (lg:record-p o))
+                             (member-cosigns-post-expiry-p block-height (lg:ledger-quorum-expiry ledger)
+                                                           (lg::establishment-p o) *cosign-post-expiry-establishment*))
                    (fail "member policy: we do not cosign a rotation past quorum_expiry"))
                  (unless (getf (node-adversary node) :cosign-blind)
                    (let ((why (credit-depth-refusal node rec o))) (when why (fail "~a" why))))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
+                 (when (eq (op:operation-type o) :quorum-removal) (check-removal-move node rec o))
+                 (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
                    (when (eq (op:operation-type leaf) :migration-credit)
@@ -4472,7 +4535,7 @@
                          (vector (cons sats (rs:reserves-spk cur)) (cons (third splice) (fourth splice)))
                          (vector (cons sats (rs:reserves-spk cur)))))
            (tier (or (nth tier-index (rs:reserves-tiers cur)) (fail "tier ~a out of range" tier-index)))
-           (next (rs:build-reserves :operator operator :members (op:field o :quorum-members)
+           (next (rs:build-reserves :operator operator :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
                                     :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
                                     :ruleset (or (op:field o :protocol-version) "cltv-offset-v2")
                                     :network (intern (string-upcase (node-network node)) :keyword)))
@@ -4586,7 +4649,7 @@
           (txid (btx:tx-txid (btx:parse-tx (bw:make-reader bytes))))
           (qu (and rec (record-update-at rec (w:jget c "sequence"))))
           (o (and qu (op:decode-operation (up:update-message qu))))
-          (rungs (and o (eq (op:operation-type o) :quorum-begin) (fr:rotation-rungs o)))
+          (rungs (and o (member (op:operation-type o) '(:quorum-begin :quorum-removal)) (fr:rotation-rungs o)))
           (i (and rungs (position txid rungs :test #'equalp))))
      (when i
        (note-rotation-rungs node (first rungs) (loop for k from 0 to i collect (and (= k i) bytes)) (up:update-block-height qu))))))
@@ -4663,7 +4726,7 @@
    and nothing but the quorum's own operations was recorded since.  What our chain view cannot say
    refuses for now."
   (let* ((acquire (and (custody-acquired-p rec) (record-latest rec :dispute-acquire)))
-         (spk (rs:reserves-spk (rs:build-reserves :operator (lg:ledger-operator-key (record-ledger rec)) :members (op:field o :quorum-members)
+         (spk (rs:reserves-spk (rs:build-reserves :operator (lg:ledger-operator-key (record-ledger rec)) :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
                                                   :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
                                                   :ruleset (or (op:field o :protocol-version) "cltv-offset-v2")
                                                   :network (intern (string-upcase (node-network node)) :keyword))))
@@ -11405,17 +11468,29 @@
       (let ((r (ignore-errors (disputed-reserves node (find-record node id-hex)))))
         (and r (not (member (node-pubkey node) (rs:reserves-members r) :test #'same-party-p))
              "we are not a member of the vault it spends"))))
+(defun latest-vault-record (rec &key (below most-positive-fixnum))
+  "REC's newest update that made a vault: a QuorumBegin or (DEP-23) a QuorumRemoval."
+  (let ((qb (record-latest rec :quorum-begin :below below)) (rm (record-latest rec :quorum-removal :below below)))
+    (cond ((null rm) qb) ((null qb) rm) ((> (up:update-seq rm) (up:update-seq qb)) rm) (t qb))))
+
+(defun vault-record-terms (rec u)
+  "(values ruleset quorum-expiry) of the vault U made: its own, or (a QuorumRemoval names neither)
+   those of the QuorumBegin before it."
+  (let* ((o (op:update-op u))
+         (qb (if (eq (op:operation-type o) :quorum-begin) o
+                 (let ((q (record-latest rec :quorum-begin :below (up:update-seq u)))) (and q (op:update-op q))))))
+    (values (or (and qb (op:field qb :protocol-version)) "cltv-offset-v2") (and qb (op:field qb :quorum-expiry)))))
 
 (defun %disputed-reserves (node rec &key (resolve t))
-  (let* ((latest (record-latest rec :quorum-begin)))
+  (let* ((latest (if resolve (record-latest rec :quorum-begin) (latest-vault-record rec))))
     (unless latest (fail "no QuorumBegin"))
     (multiple-value-bind (qbu status skipped) (if resolve (live-vault-quorum-begin node rec) (values latest :named nil))
      (let ((qb (op:update-op qbu)) (operator (chain-operator-at rec (up:update-seq qbu))))
       (multiple-value-bind (txid sats) (vault-rung node qb)
-      (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
-                                 :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
-                                 :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2")
-                                 :network (intern (string-upcase (node-network node)) :keyword))
+      (values (multiple-value-bind (ruleset expiry) (vault-record-terms rec qbu)
+                (rs:build-reserves :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
+                                   :ledger-hash (op:field qb :ledger-hash) :quorum-expiry expiry :ruleset ruleset
+                                   :network (intern (string-upcase (node-network node)) :keyword)))
               txid (op:field qb :new-outpoint-vout) sats operator (op:field qb :collateral-amount)
               (let ((f (op:field qb :reference-feerate))) (if (and f (plusp f)) f lot:+confiscation-default-feerate+))
               status skipped))))))
@@ -12022,7 +12097,8 @@
               (unless (rung-sign-policy-allows-p (up:update-block-height qu) old-expiry *cosign-post-expiry-establishment*)
                 (fail "member policy: we do not sign the rungs of a rotation past quorum_expiry ~a" old-expiry)))
             (multiple-value-bind (cur) (named-reserves node view)
-              (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'same-party-p) (fail "not a member of the spent vault"))
+              (unless (member (node-pubkey node) (append (rs:reserves-members cur) (rs:reserves-standbys cur)) :test #'same-party-p)
+                (fail "not a member of the spent vault"))
               (unless (eql tier-index (rung-tier-index cur (btx:tx-locktime (first proposed)) (up:update-block-height qu)))
                 (fail "tier_index is not the rungs' tier"))
               ;; DEP-06: this QuorumBegin is the only answer to a challenge of these rungs.  Final
@@ -14305,7 +14381,7 @@
     (values ids ok forms)))
 
 (defun governing-quorum-begin-seq (rec seq)
-  (let ((qb (record-latest rec :quorum-begin :below (1+ seq))))   ; the latest at or before SEQ
+  (let ((qb (latest-vault-record rec :below (1+ seq))))   ; the latest at or before SEQ
     (and qb (up:update-seq qb))))
 
 (defun contagion-target-p (node target)

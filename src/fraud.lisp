@@ -581,7 +581,7 @@
    HISTORY (the spent ledger's chain, any order), or NIL.  The vault is output VOUT of whichever
    rung confirmed (DEP-03 §Fee ladder); RULESET is the one that QuorumBegin names, which judges
    spends of its vault (DEP-18)."
-  (let ((operator nil) (qb nil) (acquired -1))
+  (let ((operator nil) (qb nil) (acquired -1) (prior nil))
     ;; One pass, decoding only the updates it needs (the type is cached on each update).
     (dolist (u history)
       (case (ignore-errors (op:update-type u))
@@ -591,13 +591,20 @@
         (:dispute-acquire (when (< acquired (up:update-seq u) governing-seq)
                             (setf acquired (up:update-seq u)
                                   operator (op:field (op:update-op u) :new-custodian))))
-        (:quorum-begin (when (and (null qb) (eql (up:update-seq u) governing-seq))
-                         (setf qb (op:update-op u))))))
+        (:quorum-begin (cond ((and (null qb) (eql (up:update-seq u) governing-seq)) (setf qb (op:update-op u)))
+                             ;; the QuorumBegin a removal's vault takes its ruleset and expiry from
+                             ((and (< (up:update-seq u) governing-seq) (or (null prior) (> (up:update-seq u) (up:update-seq prior))))
+                              (setf prior u))))
+        ;; DEP-23 §5: a QuorumRemoval makes a vault too, of the keys it leaves
+        (:quorum-removal (when (and (null qb) (eql (up:update-seq u) governing-seq))
+                           (setf qb (op:update-op u))))))
     (when (and qb operator)
-      (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members)
-                                 :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (op:field qb :quorum-expiry)
-                                 :ruleset (or (op:field qb :protocol-version) "cltv-offset-v2"))
-              (rotation-rungs qb) (op:field qb :new-outpoint-vout) operator (op:field qb :protocol-version)))))
+      (let* ((terms (if (op:field qb :protocol-version) qb (and prior (op:update-op prior))))
+             (ruleset (and terms (op:field terms :protocol-version))))
+        (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
+                                   :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (and terms (op:field terms :quorum-expiry))
+                                   :ruleset (or ruleset "cltv-offset-v2"))
+                (rotation-rungs qb) (op:field qb :new-outpoint-vout) operator ruleset)))))
 
 ;;; DEP-06 §Spend challenge.  An anchored spend names, by its anchor H, the one place in the
 ;;; ledger that must answer for it: a rotation is the QuorumBegin whose previous_hash is H and

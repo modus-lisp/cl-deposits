@@ -17,7 +17,7 @@
                     (#:up #:cl-deposits.update))
   (:export #:reserves #:make-reserves #:reserves-p #:build-reserves
            #:reserves-leaves #:reserves-tiers #:reserves-root #:reserves-spk #:reserves-address
-           #:reserves-internal-key #:reserves-parity #:reserves-voters #:reserves-operator #:reserves-members
+           #:reserves-internal-key #:reserves-parity #:reserves-voters #:reserves-operator #:reserves-members #:reserves-standbys
            #:reserves-ruleset #:reserves-quorum-expiry #:reserves-ledger-hash #:reserves-network
            #:tier #:make-tier #:tier-threshold #:tier-tie-breaker-p #:tier-locktime #:tier-keys
            #:tiers-for #:leaf-script #:control-block-for-tier #:+nums-point+
@@ -31,7 +31,7 @@
 (defstruct tier threshold tie-breaker-p (locktime 0) description keys)
 
 (defstruct (reserves (:constructor %make-reserves))
-  operator members voters ruleset quorum-expiry ledger-hash network
+  operator members standbys voters ruleset quorum-expiry ledger-hash network
   tiers leaves root internal-key spk parity address)
 
 (defun make-reserves (&rest args) (apply #'build-reserves args))
@@ -49,6 +49,9 @@
   (flet ((abs-h (offset) (if (zerop offset) 0 (+ quorum-expiry offset)))
          (mk (th tb lock desc) (make-tier :threshold th :tie-breaker-p tb :locktime lock :description desc)))
     (unless (member ruleset cl-deposits.ledger:+rulesets+ :test #'equal) (error "unknown ruleset ~s" ruleset))
+    ;; DEP-23 §3: one leaf, a majority of the vault's keys, no timelock
+    (when (cl-deposits.ledger:ruleset-rule-p ruleset :one-vault)
+      (return-from tiers-for (list (mk (1+ (floor n 2)) nil 0 "the vault's keys"))))
     (if (<= n 2)
         (list (mk 2 nil (abs-h 0) "both") (mk 1 nil (abs-h 720) "single after expiry+5d")
               (mk 1 t (abs-h 8064) "operator after expiry+8w"))
@@ -120,16 +123,20 @@
 
 (defun hrp-for (network) (ecase network (:mainnet "bc") ((:testnet :signet) "tb") (:regtest "bcrt")))
 
-(defun build-reserves (&key operator members ledger-hash quorum-expiry (ruleset "cltv-offset-v2")
+(defun build-reserves (&key operator members standbys ledger-hash quorum-expiry (ruleset "cltv-offset-v2")
                             (network :mainnet) (internal-key +nums-point+))
-  (let* ((voters (cons operator members))
+  "The vault of a quorum.  Under a one-vault ruleset (DEP-23 §3) its keys are the MEMBERS and the
+   STANDBYS and the operator holds none; under the others they are the operator and the members."
+  (let* ((voters (if (cl-deposits.ledger:ruleset-rule-p ruleset :one-vault)
+                     (append members standbys)
+                     (cons operator members)))
          (tiers (tiers-for ruleset (length voters) quorum-expiry))
          (leaves (append (mapcar (lambda (tier) (leaf-script tier operator voters)) tiers)
                          (list (commitment-leaf ledger-hash))))
          (hashes (mapcar #'tr::tapleaf-hash leaves))
          (root (vine-root hashes)))
     (multiple-value-bind (spk parity) (tr::taproot-output-spk-from-root internal-key root)
-      (%make-reserves :operator operator :members members :voters voters :ruleset ruleset
+      (%make-reserves :operator operator :members members :standbys standbys :voters voters :ruleset ruleset
                       :quorum-expiry quorum-expiry :ledger-hash ledger-hash :network network
                       :tiers tiers :leaves leaves :root root :internal-key internal-key
                       :spk spk :parity parity
