@@ -14421,9 +14421,11 @@
                                                               (mapcar #'base64-encode (op:field o :challenge-answer))))))
 
 (defun own-challenge-ledger (node)
-  "The ledger of our own whose quorum has begun, on which we record our challenges (and the only kind a record
-   on counts for, being cosigned); NIL when we have none."
-  (flet ((ok (r) (and r (record-p r) (record-owned-p r) (not (record-fork-p r)) (record-latest r :quorum-begin) r)))
+  "The ledger of our own whose quorum has begun and is not past its expiry, on which we record our challenges (and
+   the only kind a record on counts for, being cosigned); NIL when we have none.  Past its expiry a quorum cosigns
+   nothing: a judge that went on asking it began no window and had no verdict, ever (review 2026-12-24)."
+  (flet ((ok (r) (let ((qb (and r (record-p r) (record-owned-p r) (not (record-fork-p r)) (record-latest r :quorum-begin))))
+                   (and qb (< (height node) (op:field (op:update-op qb) :quorum-expiry)) r))))
     (or (ok (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))
         (loop for r being the hash-values of (node-ledgers node) thereis (ok r)))))
 

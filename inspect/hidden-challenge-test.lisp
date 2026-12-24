@@ -275,6 +275,22 @@
                (every (lambda (c) (member (nd::node-author c) by :test #'string=))
                       (remove-if-not (lambda (c) (find (nd:node-pubkey c) (up:update-cosignatures rec) :key #'up:cosig-pubkey :test #'equalp)) js)))))))
 
+;; review 2026-12-24: it asked a quorum that cosigns nothing any more, began no window, and had no verdict, ever
+(with-gate ("DEP-06 spend challenge: a judge whose own quorum expired publishes the challenge, and has a verdict")
+  (let* ((h (hc-world "hc-expired")) (w (hc-w h)) (j (hc-signer h)))
+    (mine w 80)
+    (let* ((p (hc-proof h (hc-at h))) (tx (hc-tx h)))
+      (mine w (max 0 (- (op:field (op:update-op (nd::record-latest (hc-own h) :quorum-begin)) :quorum-expiry) *height*)))
+      (flet ((published () (count-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-spend-challenge+) (string= (cl-nostr.event:event-pubkey e) (nd::node-author j))))
+                                     (bus:mock-bus-events (w-bus w)))))
+        (let ((from *height*) (before (published)))
+          (check-equal "the window runs from now" (nd::may-still-answer j p tx 72) (+ from 72))
+          (check-equal "the challenge is published" (published) (1+ before))
+          (mine w 40)
+          (check-equal "one window" (nd::may-still-answer j p tx 72) (+ from 72))
+          (mine w 32)
+          (check "and then a verdict" (null (nd::may-still-answer j p tx 72))))))))
+
 (with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
   (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
         for kept = nil

@@ -2742,3 +2742,13 @@ Only read, not run:
 | Two one-shot recovery commands added relays without the fixed retry; the test that looks for this stopped at a file's first test module (deposits-rust) | **fixed**; the test reads the whole file |
 | A program whose thread was ended stayed, then a zombie (cl) | **fixed**, RUN; gate `run-program-guard` |
 | An unread claim in `src/custody.lisp` loses the reason it was not read and counts as not binding | older, READ, not followed to its effect; open |
+
+### The vault watch and hidden challenges, the review before landing (2026-12-24)
+
+| Finding | State |
+|---|---|
+| A judge whose own quorum was past its expiry asked it to cosign its challenge for good: no window began, no verdict ever came (both). With every judge so, a thief is never convicted | **fixed**, RUN; it publishes the proof's challenge and counts from then, as a judge with no such ledger. Gate `hidden-challenge`; `a_judge_whose_quorum_expired_publishes_the_challenge_and_has_a_verdict` |
+| A judge that operates two ledgers, recorded its challenge on one and confiscated in good faith is excused in a proof that names that one, and convicted in one that names the other (both) | **open**, RUN by the reviewer. Not new: before this every such proof convicted it. Needs a rule in DEP-06: on which of the accused's ledgers its challenge is looked for |
+| Electrum: whether a vault is spent was still asked by its address's list, which anyone's dust makes fail; the spender by the outpoint was never reached (deposits-rust) | **fixed**, RUN; asked by the outpoint first |
+| An answerer that could not record its answer published it anew every pass (deposits-rust): 1, 2, 3, 4 | **fixed**, RUN; `an_answer_that_cannot_be_recorded_is_published_once` |
+| A block the live watch could not read was passed over when a spend read back was held in the same pass (deposits-rust) | **fixed**, READ, no test; a hold for each |
