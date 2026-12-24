@@ -112,6 +112,20 @@
 
 ;;; The mark cannot be written: the update it would cover must not be kept, must not be published, and the
 ;;; process signs nothing more as an operator.
+;; RENAME-FILE gives a name without a type the source's: /x/marks stayed /x/marks.new, and the next start began
+;; its marks from the data dir (review 2026-12-24)
+(with-gate ("signed marks: a file whose name has no dot")
+  (let* ((name (format nil "sm-plain-~a" (scratch-id))) (path (scratch "cl-deposits-acquire-~a/~a-marks" *acq-run* name)) (w (make-world :name name :bus (bus:make-mock-bus))))
+    (setf *height* 1000)
+    (let ((a (w-node w (gen-priv w 0) :dir t)))
+      (setf (w-nodes w) (list a))
+      (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :genesis-block 1000 :reserves *res* :collateral *col*)
+      (sm-call "USE-SIGNED-MARKS" a path)
+      (check "it is written under the name given" (probe-file path))
+      (check "and under no other" (not (probe-file (format nil "~a.new" path)))))
+    (let* ((no-dir "/proc/no-such-place/marks") (said (nth-value 1 (ignore-errors (sm-call "USE-SIGNED-MARKS" (first (w-nodes w)) no-dir)))))
+      (check "a place that cannot be written is said, with what to do" (and said (search "CLD_SIGNED_MARKS" (princ-to-string said)))))))
+
 (with-gate ("signed marks: the file cannot be written")
   (let* ((w (make-world :name (format nil "sm-ro-~a" (scratch-id)) :bus (bus:make-mock-bus)))
          (a (w-node w (gen-priv w 0) :dir t)) (ms (loop for i from 1 to 3 collect (w-node w (gen-priv w i))))
@@ -391,6 +405,20 @@
         (let ((other (up::copy-signed-update tip)))
           (setf (up:update-block-height other) (1+ (up:update-block-height tip)))
           (check "another statement at its tip is refused" (nth-value 1 (ignore-errors (sm-call "CHECK-SIGNED-MARK" win b other)))))
+        ;; a dispute fork of its own that it had replaced before it won: off its chain, and armed past its tip
+        (let* ((fork (winner-fork w win)) (enter (nd::record-latest b :dispute-enter)) (armed (nd::record-latest b :dispute-armed)) (prev nil))
+          (declare (ignorable fork))
+          (flet ((sign (u seq prev-hash)
+                   (let ((v (up:make-signed-update :operator-id (nd:node-pubkey win) :ledger-id (hx id) :seq seq :prev-hash prev-hash
+                                                   :message (up:update-message u) :block-height (1+ (up:update-block-height u)) :block-hash (up:update-block-hash u))))
+                     (up:sign-operator v (nd::node-priv win))
+                     (bus:bus-publish (w-bus w) (w:update-event (nd::node-keypair win) v))
+                     (setf prev v))))
+            (sign enter (up:update-seq enter) (up:update-prev-hash enter))
+            (loop while (< (up:update-seq prev) (+ 2 (up:update-seq tip))) do (sign armed (1+ (up:update-seq prev)) (up:chain-hash prev))))
+          (remhash win nd::*own-ledgers-read*)
+          (let ((no (nth-value 1 (ignore-errors (nd::read-own-ledger-back win b)))))
+            (check-equal "after a restart its own abandoned dispute stops no signing" (and no (princ-to-string no)) nil)))
         (let ((m (find win (rest (w-nodes w)) :test-not #'eq)))
           (sm-call "USE-SIGNED-MARKS" m (format nil "~a.member" path))
           (check "a member's own dispute fork is under no mark (a second entry is lawful)"

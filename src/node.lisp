@@ -1501,7 +1501,8 @@
     (with-open-file (out tmp :direction :output :if-exists :supersede)
       (write-string (signed-marks-text (node-marks node) (node-marks-begun node) (node-marks-drafts node)) out)
       (fsync-stream out))
-    (rename-file tmp path)
+    ;; not RENAME-FILE: it gives a name without a type the source's, and /x/marks was never written (review 2026-12-24)
+    (sb-posix:rename (uiop:native-namestring (merge-pathnames tmp)) (uiop:native-namestring (merge-pathnames path)))
     (fsync-dir (uiop:pathname-directory-pathname path))))
 
 (defun marked-record-p (rec)
@@ -1597,7 +1598,9 @@
                   (pushnew (record-id-hex rec) (node-marks-begun node) :test #'string=)
                   (remhash (record-id-hex rec) (node-marks-drafts node))
                   (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq u) (up:operator-digest u)) changed t))))
-            (when (or changed (not present)) (write-signed-marks node))))))
+            (when (or changed (not present))
+              (handler-case (write-signed-marks node)
+                (error (e) (error "the signed marks cannot be written at ~a (~a): name a file on writable storage with CLD_SIGNED_MARKS" path e))))))))
     (nreverse lines)))
 
 (defun commit-update (node rec update)
@@ -2029,6 +2032,19 @@
 (defvar *own-ledgers-read* (make-hash-table :test 'eq :weakness :key :synchronized t)
   "node -> (ledger id -> T): the ledgers we operate that this process has read back from the relays.")
 
+(defun signed-as-operator (ours)
+  "Of OURS, one key's updates of one ledger, those it signed as the ledger's operator: not what it signed on a
+   dispute fork of its own, from a DisputeEnter up to its DisputeAcquire (MARKED-RECORD-P), which stays on the
+   relays for good when it lost or was replaced (review 2026-12-24).  As deposits-rust's as_operator."
+  (let ((aside (make-hash-table :test #'equalp)))
+    (remove-if (lambda (u)
+                 (let ((type (ignore-errors (op:update-type u))))
+                   ;; by type too: the fork's entry may lie below what was read
+                   (when (and (not (eq type :dispute-acquire))
+                              (or (member type '(:dispute-enter :dispute-armed :dispute-yield)) (gethash (up:update-prev-hash u) aside)))
+                     (setf (gethash (up:chain-hash u) aside) t))))
+               (sort (copy-list ours) #'< :key #'up:update-seq))))
+
 (defun relay-shows-ours-past (node rec)
   "The highest sequence above REC's tip of an update the relays hold under its ledger's operator key, or NIL;
    the relays' own update at our tip's sequence as second value when it is not the one we hold; third, how many
@@ -2039,10 +2055,10 @@
          (ours (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) key)) updates))
          (held (tip rec)))
     (when *cut-read* (fail "the relays could not be read: not signing on ~a before we know what they hold of it" (subseq (record-id-hex rec) 0 8)))
-    (values (let ((past (remove-if-not (lambda (u) (> (up:update-seq u) tip)) ours))) (and past (reduce #'max past :key #'up:update-seq)))
+    (values (let ((past (remove-if-not (lambda (u) (> (up:update-seq u) tip)) (signed-as-operator ours)))) (and past (reduce #'max past :key #'up:update-seq)))
             (and held (find-if (lambda (u) (and (= (up:update-seq u) tip) (not (equalp (up:operator-digest u) (up:operator-digest held)))
                                                 (up:verify-operator-signature u)))
-                               ours))
+                               (signed-as-operator ours)))
             (length ours))))
 
 (defun complete-signed-draft (node rec)

@@ -2493,3 +2493,14 @@ Gate `relay-deletion` (its own file) runs eight attacks with a fault rule on kin
 Only read, not run:
 - Members hold replicas and are not hurt by this.
 - On merge9 a member puts back nothing of another's ledger. The member fill (`member-fill`, not landed) puts it back after 30 minutes as a member's event.
+
+### Signing safety, the review before landing (2026-12-24)
+
+| Finding | State |
+|---|---|
+| A signed-marks path whose name has no dot was never written (cl): `rename-file` kept the `.new`, and the next start began the marks from the data dir | **fixed**, RUN; gate `signed-marks`, "a file whose name has no dot" |
+| A custodian's own replaced or lost dispute fork, still on the relays, read back as another update of the operator's: after a restart it signed nothing more (both) | **fixed**, RUN; `signed-as-operator` / `as_operator`: what a key signed from a DisputeEnter up to its DisputeAcquire is not the operator's. Gate `signed-marks`; `a_custodians_own_abandoned_dispute_stops_no_signing_after_a_restart` |
+| The signer recorded a sequence and its answer was lost; the next request wrote its draft over the only one that completes it (deposits-rust) | **fixed**, RUN; `write_draft_once`; `a_draft_the_signers_mark_names_is_not_written_over` |
+| A marks file that is missing and cannot be written: cl does not start | kept (it must not sign without one); it now names `CLD_SIGNED_MARKS` |
+| A ledger opened while its relays could not be read stayed unsigned until a restart (deposits-rust) | **fixed**, READ, no test: the read is retried for as long as the node runs |
+| Without a mark, a relay that answers in full and leaves out our last update has us sign its sequence twice | open, as above |
