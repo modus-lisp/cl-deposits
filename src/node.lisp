@@ -2778,6 +2778,9 @@
             (if (node-worker node)
                 (enqueue node (lambda () (keep-late-cosignature node data response)))
                 (keep-late-cosignature node data response)))))
+      ;; and one to a rotation_sign after its round: the next count has it (KEEP-RUNG-ANSWER)
+      (let ((rung0 (gethash (w:event-request-id event) (node-rung-requests node))))
+        (when rung0 (keep-rung-answer node rung0 (w:parse-json (ev:event-content event)))))
       (return-from handle-response nil))
     (progn
       (bt:with-lock-held ((waiter-lock wt))
