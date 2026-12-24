@@ -21,20 +21,23 @@
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction #:disclosed-proof #:member-link-in #:content-hashes #:chain-back-from #:member-response-blocks #:+default-dispute-response-blocks+
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
+           #:make-vault-signature-refusal-proof #:verify-vault-signature-refusal #:update-signed-by-p
            #:rotation-rungs #:rotation-answer #:answer-cosign-need #:key-cosignatures #:spend-window #:challenge-op #:spent-vault #:make-uncredited-offer-proof))
 (in-package #:cl-deposits.fraud)
 
 (defparameter +types+
   '((:uncredited-onchain-payment . 1) (:uncredited-lightning-payment . 2) (:stale-cosignature . 3)
     (:dispute-dereliction . 4) (:non-conforming-update . 5)
-    (:equivocation . 8) (:non-conforming-cosignature . 9) (:unauthorized-vault-spend . 10)))
+    (:equivocation . 8) (:non-conforming-cosignature . 9) (:unauthorized-vault-spend . 10)
+    (:vault-signature-refusal . 12)))
 
 (defparameter +type-names+
   '((:uncredited-onchain-payment . "UncreditedOnchainPayment") (:uncredited-lightning-payment . "UncreditedLightningPayment")
     (:stale-cosignature . "StaleCosignature") (:dispute-dereliction . "DisputeDereliction")
     (:non-conforming-update . "NonConformingUpdate")
     (:equivocation . "Equivocation") (:non-conforming-cosignature . "NonConformingCosignature")
-    (:unauthorized-vault-spend . "UnauthorizedVaultSpend")))
+    (:unauthorized-vault-spend . "UnauthorizedVaultSpend")
+    (:vault-signature-refusal . "VaultSignatureRefusal")))
 
 (defun proof-discriminant (type) (or (cdr (assoc type +types+)) (error "unknown proof type ~s" type)))
 (defun e (proof key) (getf (getf proof :evidence) key))
@@ -72,7 +75,12 @@
         (:unauthorized-vault-spend
          ;; DEP-06: the lapsed form appends the challenge and the block that ends its window.
          (cat (s :spent-ledger-id) (int->le (getf ev :governing-quorumbegin-seq) 8) (s :spend-tx-hex) (b :spend-block-hash)
-              (if (getf ev :challenge-update) (cat (s :challenge-update) (b :lapse-block-hash)) (octets))))))))
+              (if (getf ev :challenge-update) (cat (s :challenge-update) (b :lapse-block-hash)) (octets))))
+        ;; DEP-06 gives this type no evidence_bytes: every update the evidence carries, as the
+        ;; dereliction's are.
+        (:vault-signature-refusal
+         (apply #'cat (s :record-update) (s :visibility-update) (s :active-update)
+                (map 'list #'ascii->bytes (getf ev :causal-path))))))))
 
 (defun proof-hash (proof)
   (tagged-hash "deposits/fraud_proof" (octets (proof-discriminant (getf proof :type)))
@@ -333,7 +341,8 @@
   "FAULT-HISTORY is the fault ledger's chain before the fault.  The accused signed
    the fault update: as its operator (DEP-19 §5: the accused 'MUST appear on the
    update as operator_id or in cosignatures'; operator contagion), or with a valid
-   cosignature as a member the governing QuorumBegin names.  And the fault breaks
+   cosignature as a key the governing record seats: a QuorumBegin or (DEP-23 §5) the
+   QuorumRemoval that made the vault since; a member, or for a record (§4) a standby.  And the fault breaks
    the rules, judged as a NonConformingUpdate of the fault ledger's operator
    (binding, operator, conformance and fold)."
   (handler-case
@@ -354,10 +363,14 @@
                            fault-history :prefix-ledger-fn prefix-ledger-fn))
               ((null cosig) (values nil "the accused did not cosign the fault"))
               ((not (up:verify-cosignature fault cosig)) (values nil "the accused's cosignature does not verify"))
-              ((not (and qb-op (eq (op:operation-type qb-op) :quorum-begin) (<= qb-seq seq)))
-               (values nil "no governing QuorumBegin at that sequence"))
-              ((not (member accused (op:field qb-op :quorum-members) :test #'same-x-p))
-               (values nil "the governing QuorumBegin does not name the accused"))
+              ((not (and qb-op (member (op:operation-type qb-op) '(:quorum-begin :quorum-removal)) (<= qb-seq seq)))
+               (values nil "no governing QuorumBegin or QuorumRemoval at that sequence"))
+              ((not (member accused (append (op:field qb-op :quorum-members)
+                                            ;; §4: the standbys sign the records, and nothing else
+                                            (and (member (ignore-errors (op:update-type fault)) '(:quorum-begin :quorum-removal :operator-seat))
+                                                 (op:field qb-op :quorum-standbys)))
+                            :test #'same-x-p))
+               (values nil "the governing record does not name the accused"))
               (t (verify-non-conforming-update
                   (make-non-conforming-update-proof (up:update-operator-id fault) (up:update-ledger-id fault) fault)
                   fault-history :prefix-ledger-fn prefix-ledger-fn))))
@@ -435,12 +448,15 @@
                         :link-sequence (up:update-seq link-update)
                         :record-path (mapcar (lambda (u) (bytes->hex (up:encode-update u))) record-path))))
 
-(defun verify-dispute-dereliction (proof member-history &key declared-updates defrauded-updates
+(defun verify-dispute-dereliction (proof member-history &key declared-updates defrauded-updates verify-original
                                                              (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay))
   "DEP-06's seven checks.  MEMBER-HISTORY: the verifier's copy of the ledger PROOF names (the one
    the accused is convicted on); DECLARED-UPDATES: its copy of member_ledger_id; DEFRAUDED-UPDATES:
-   its copy of the defrauded ledger D.  Fails closed without them.  (values ok reason unknown):
-   UNKNOWN is :UNKNOWN when a copy does not reach what the proof names yet."
+   its copy of the defrauded ledger D.  Fails closed without them.  VERIFY-ORIGINAL (proof) ->
+   (values ok reason unknown) judges an original whose evidence is not on D (a non-conforming
+   cosignature, a vault spend, a refusal: the fault is on another ledger, or on chain); without
+   one such an original is a type this verifier cannot verify, and is rejected.
+   (values ok reason unknown): UNKNOWN is :UNKNOWN when a copy does not reach what the proof names yet."
   (handler-case
       (flet ((no (fmt &rest args) (return-from verify-dispute-dereliction (values nil (apply #'format nil fmt args))))
              (later (fmt &rest args) (return-from verify-dispute-dereliction (values nil (apply #'format nil fmt args) :unknown)))
@@ -471,7 +487,10 @@
                  (d-chain (chain-back-from vis d-updates))       ; newest first, VIS at its head
                  (before-vis (reverse (rest d-chain))))
             (multiple-value-bind (ok why unknown)
-                (verify-proof original :history before-vis :output-in-block output-in-block :prefix-ledger-fn prefix-ledger-fn)
+                (if (and verify-original
+                         (member (getf original :type) '(:non-conforming-cosignature :unauthorized-vault-spend :vault-signature-refusal)))
+                    (funcall verify-original original)
+                    (verify-proof original :history before-vis :output-in-block output-in-block :prefix-ledger-fn prefix-ledger-fn))
               (unless ok (return-from verify-dispute-dereliction
                            (values nil (format nil "the original proof does not verify on what the accused extended: ~a" why) unknown))))
             ;; 2. the disclosure
@@ -771,6 +790,133 @@
                                           ((not answers-readable)
                                            (values nil "no verdict: the places answers go could not be read" :unknown))
                                           (t (values t nil))))))))))))))))
+    (error (c) (values nil (princ-to-string c)))))
+
+;;; DEP-23 §10 VaultSignatureRefusal (§4 "Duty to sign").  A key of a vault saw a final record R
+;;; of that vault (an update it signed reaches R), went on signing past its window, and R's move
+;;; still lacks its signatures.  Everything that dates the refusal is signed by the accused; a key
+;;; that signs nothing anywhere is absent, and no evidence can be built against it.
+
+(defun update-signed-by-p (u key33)
+  "KEY33 signed U: as its operator, or with a cosignature that verifies.  Second value: the
+   cosignature, when that is how."
+  (if (and (equalp (up:update-operator-id u) key33) (ignore-errors (up:verify-operator-signature u)))
+      (values t nil)
+      (let ((c (find key33 (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp)))
+        (and c (ignore-errors (up:verify-cosignature u c)) (values t c)))))
+
+(defun causal-step-p (a b &optional by)
+  "DEP-06 §Broadcast, one link: B was signed after A.  B extends A on A's ledger, or a
+   cosignature on B (BY's, when given) that verifies cites A.  Returns :extends or :cites."
+  (cond ((and (equalp (up:update-ledger-id a) (up:update-ledger-id b)) (= (up:update-seq b) (1+ (up:update-seq a)))
+              (equalp (up:update-prev-hash b) (up:chain-hash a)))
+         :extends)
+        ((let ((h (up:content-hash a)))
+           (find-if (lambda (c) (and (equalp (up:cosig-member-ledger-hash c) h) (or (null by) (equalp (up:cosig-pubkey c) by))
+                                     (ignore-errors (up:verify-cosignature b c))))
+                    (up:update-cosignatures b)))
+         :cites)))
+
+(defun make-vault-signature-refusal-proof (accused33 record-update visibility-update active-update &optional causal-path)
+  "DEP-23 §10, against ACCUSED33 on the ledger of RECORD-UPDATE (R, a final QuorumBegin or
+   QuorumRemoval).  VISIBILITY-UPDATE: an update ACCUSED33 signed whose causal chain reaches R (R
+   itself when it signed R); CAUSAL-PATH: the updates between the two, oldest first.
+   ACTIVE-UPDATE: an update it signed past its window.  Every element is signed: no embedding."
+  (flet ((hex (u) (bytes->hex (up:encode-update u))))
+    (list :type :vault-signature-refusal :accused (bytes->hex accused33) :ledger-id (bytes->hex (up:update-ledger-id record-update))
+          :evidence (list :record-update (hex record-update) :visibility-update (hex visibility-update)
+                          :active-update (hex active-update) :causal-path (mapcar #'hex causal-path)))))
+
+(defun vault-moves (history governing record)
+  "The rung txids of every record in HISTORY (any order, any fork), and of RECORD, that moves the
+   vault GOVERNING made: the next vault record on a chain from it.  A QuorumBegin that rotates
+   nothing names GOVERNING's own outpoint, which is no move."
+  (let ((made (rotation-rungs (op:update-op governing))))
+    (remove-duplicates
+     (loop for u in (cons record history)
+           when (and (member (ignore-errors (op:update-type u)) '(:quorum-begin :quorum-removal))
+                     (> (up:update-seq u) (up:update-seq governing))
+                     (let ((before (find-if (lambda (x) (member (ignore-errors (op:update-type x)) '(:quorum-begin :quorum-removal)))
+                                            (rest (chain-back-from u history)))))
+                       (and before (equalp (up:chain-hash before) (up:chain-hash governing)))))
+             append (remove-if (lambda (txid) (member txid made :test #'equalp)) (rotation-rungs (op:update-op u))))
+     :test #'equalp)))
+
+(defun verify-vault-signature-refusal (proof spent-history &key confirmed-fn answered-fn signable-fn (prefix-ledger-fn #'lg:replay))
+  "DEP-23 §10's checks.  SPENT-HISTORY: the verifier's copy of the ledger PROOF names (any order).
+   CONFIRMED-FN (txid) -> true when that transaction is confirmed on the verifier's chain; without
+   one there is no verdict.  ANSWERED-FN (record-update accused33) -> true when the verifier holds
+   the accused's signatures on the record's rungs.  SIGNABLE-FN (record-update) -> NIL, or why the
+   verifier itself would not sign the record's move (the rungs are not the ones it builds).
+   (values ok reason unknown)."
+  (handler-case
+      (flet ((no (fmt &rest args) (return-from verify-vault-signature-refusal (values nil (apply #'format nil fmt args))))
+             (later (fmt &rest args) (return-from verify-vault-signature-refusal (values nil (apply #'format nil fmt args) :unknown)))
+             (same (a b) (equalp (up:encode-update a) (up:encode-update b))))
+        (let* ((mk (hex->bytes (getf proof :accused)))
+               (id (hex->bytes (getf proof :ledger-id)))
+               (r (up:decode-update (hex->bytes (or (e proof :record-update) (no "no record_update")))))
+               (r-op (op:decode-operation (up:update-message r)))
+               (type (op:operation-type r-op))
+               (vis (up:decode-update (hex->bytes (or (e proof :visibility-update) (no "no visibility_update")))))
+               (active (up:decode-update (hex->bytes (or (e proof :active-update) (no "no active_update")))))
+               (path (map 'list (lambda (x) (up:decode-update (hex->bytes x))) (e proof :causal-path)))
+               (updates (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) id)) spent-history)))
+          ;; 1. R: a record of the ledger named, on our copy of it, final and conforming
+          (unless (member type '(:quorum-begin :quorum-removal)) (no "record_update is not a QuorumBegin or a QuorumRemoval"))
+          (unless (equalp (up:update-ledger-id r) id) (no "record_update is not on the ledger named"))
+          (unless (up:verify-operator-signature r) (no "record_update is not signed by its recorder"))
+          (let* ((pred (or (find-if (lambda (u) (and (= (up:update-seq u) (1- (up:update-seq r)))
+                                                     (equalp (up:chain-hash u) (up:update-prev-hash r))))
+                                    updates)
+                           (later "the update the record extends is not in our copy of the ledger")))
+                 (chain (chain-back-from pred updates))          ; newest first
+                 (prefix (reverse chain))
+                 (ledger (if (= (length prefix) (up:update-seq r))
+                             (funcall prefix-ledger-fn prefix)
+                             (later "our copy of the ledger does not reach back from the record")))
+                 (governing (or (find-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:quorum-begin :quorum-removal))) chain)
+                                (no "the record moves no vault: the ledger has none before it")))
+                 (vault (lg:vault-keys ledger)))
+            (unless (if (eq type :quorum-begin)
+                        (equalp (up:update-operator-id r) (lg:ledger-operator-key ledger))
+                        (member (up:update-operator-id r) vault :test #'equalp))
+              (no "the record is not recorded by the ledger's operator (a QuorumBegin) or a key of its vault (a QuorumRemoval)"))
+            (multiple-value-bind (required signers) (lg:cosign-requirement ledger r-op (up:update-block-height r))
+              (multiple-value-bind (ok why) (up:verify-cosignatures r :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
+                (unless ok (no "the record is not final: ~a" why))))
+            (handler-case (lg:apply-update ledger r)
+              (lg:ledger-error (c) (no "the record does not conform: ~a" c)))
+            (let ((moves (vault-moves updates governing r)))
+              (unless (intersection (rotation-rungs r-op) moves :test #'equalp) (no "the record names no move of the vault"))
+              (let ((why (and signable-fn (funcall signable-fn r))))
+                (when why (no "the record's move is not one a key signs: ~a" why)))
+              ;; 2. the accused holds a key of the vault the record's move spends
+              (unless (member mk vault :test #'equalp) (no "the accused holds no key of the vault the record's move spends"))
+              ;; 3. visibility: an update the accused signed, whose causal chain reaches R
+              (multiple-value-bind (signed cosig) (update-signed-by-p vis mk)
+                (unless signed (no "visibility_update is not signed by the accused"))
+                (let ((steps (append (list r) path (list vis))))
+                  (cond ((same vis r) (when path (no "a causal path from the record to itself")))
+                        (t (loop for (a b . more) on steps while b
+                                 ;; the last link is one the accused signed over: as the operator it
+                                 ;; signs every cosignature, as a cosigner only its own
+                                 unless (if (or more (null cosig))
+                                            (causal-step-p a b)
+                                            (or (eq (causal-step-p a b) :extends) (causal-step-p a b mk)))
+                                   do (no "the causal chain does not lead from the record to visibility_update"))))))
+              ;; 4. active past its own window
+              (unless (update-signed-by-p active mk) (no "active_update is not signed by the accused"))
+              (let ((window (member-response-blocks prefix mk (up:update-seq governing))))
+                (when (< (up:update-block-height active) (+ (up:update-block-height vis) window))
+                  (no "active_update is only ~a blocks past visibility_update; its window is ~a"
+                      (- (up:update-block-height active) (up:update-block-height vis)) window)))
+              ;; 5. answered: the accused's signatures on the record's rungs, whenever given
+              (when (and answered-fn (funcall answered-fn r mk)) (no "answered: the accused signed the record's rungs"))
+              ;; 6. lapsed: an authorised move of that vault confirmed
+              (unless confirmed-fn (later "no chain view: whether a move of the vault confirmed cannot be said"))
+              (when (some confirmed-fn moves) (no "lapsed: a move of the vault has confirmed"))
+              (values t nil)))))
     (error (c) (values nil (princ-to-string c)))))
 
 (defun latest-migration (source-history)
@@ -1268,6 +1414,7 @@
     (:equivocation (verify-equivocation proof history :prefix-ledger-fn prefix-ledger-fn))
     (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn))
     (:dispute-dereliction (values nil "dereliction needs the ledgers it names: verify-dispute-dereliction"))
+    (:vault-signature-refusal (values nil "a refusal needs the verifier's chain: verify-vault-signature-refusal"))
     (:uncredited-onchain-payment
      (if (e proof :source-qb-update)
          (verify-uncredited-migration proof history output-in-block source-chains)
@@ -1286,7 +1433,7 @@
     (loop for (k v) on (getf proof :evidence) by #'cddr
           do (setf (gethash (kebab->snake k) ev)
                    (cond ((eq k :original-proof) (proof->json v))
-                         ((eq k :record-path) (coerce v 'vector))
+                         ((member k '(:record-path :causal-path)) (coerce v 'vector))
                          ((typep v '(vector (unsigned-byte 8))) (bytes->hex v))
                          (t v))))
     (w:json-object "proof_type" (cdr (assoc (getf proof :type) +type-names+))
@@ -1335,7 +1482,7 @@
                  (when (and (null v) (member kk '(:min-sats :max-sats :operator-signature))) (error "~a is false" k))
                  (unless (and (eq v 'null) (member kk '(:min-sats :max-sats :operator-signature)))
                  (setf ev (append ev (list kk (cond ((eq kk :original-proof) (json->proof v))
-                                                     ((eq kk :record-path) (coerce v 'list))
+                                                     ((member kk '(:record-path :causal-path)) (coerce v 'list))
                                                      ((and (member kk +hex-fields+) (stringp v)) (hex->bytes v))
                                                      ;; the earlier JSON form: an array of byte values
                                                      ((and (member kk +hex-fields+) (vectorp v) (every #'integerp v))
@@ -1370,6 +1517,8 @@
       (:equivocation (funcall need id (1- (getf ev :sequence))))
       (:non-conforming-cosignature (funcall need (getf ev :fault-ledger-id) (1- (getf ev :fault-sequence))))
       (:unauthorized-vault-spend (funcall need (getf ev :spent-ledger-id) (getf ev :governing-quorumbegin-seq)))
+      ;; the record is carried; it binds to the ledger through the update it extends
+      (:vault-signature-refusal (let ((s (funcall seq-of :record-update))) (funcall need id (and s (1- s)))))
       (:dispute-dereliction
        (append (funcall need (getf ev :member-ledger-id) (getf ev :member-active-sequence))
                (let ((o (getf ev :original-proof))) (funcall need (and o (getf o :ledger-id)) (funcall seq-of :visibility-update)))))

@@ -229,6 +229,9 @@
   (reported-derelict (make-hash-table :test (quote equal) :synchronized t))    ; "accused:proof-hash" -> t
   (sought (make-hash-table :test (quote equal) :synchronized t))    ; ledger id -> the tip we last looked below for a removal (SEEK-STANDING-REMOVAL)
   (beside (make-hash-table :test (quote equal) :synchronized t))    ; ledger id -> updates an accused operator signed past its last conforming one (newest first; not the ledger's)
+  ;; DEP-23 §4 duty to sign: content hash hex of a record whose move we asked the vault's keys to
+  ;; sign and that lacks its number -> (:id ledger :seq n :signed (x-only ...) :reported (key33 ...))
+  (rung-asks (make-hash-table :test (quote equal) :synchronized t))
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
   (inflight-rotations (make-hash-table :test (quote equalp) :synchronized t)) ; rung-0 txid -> (:rungs signed bytes :qb-height h), rebroadcast and bumped until one confirms
   (spend-answers (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> updates answering spend challenges (Kind 9112)
@@ -2440,7 +2443,9 @@
           when (equal r rung0) collect id into ids
           finally (dolist (id ids) (remhash id (node-rung-requests node))))))
 
-(defun sign-rotation-rungs (node rec qb-update &key (timeout 90))
+(defparameter *rung-sign-timeout* 90 "Seconds whoever gathers a move's rung signatures waits on the vault's keys.")
+
+(defun sign-rotation-rungs (node rec qb-update &key (timeout *rung-sign-timeout*))
   "DEP-03 Rotation ordering, steps 3-4: QB-UPDATE (final, published) names the rungs of the
    pending rotation.  Gather the spent vault's signatures on every rung from its keys
    (rotation_sign, carrying QB-UPDATE: a member signs only rungs a final QuorumBegin names),
@@ -2488,6 +2493,8 @@
           (keep-rung-answer node rung0 resp))
         (count-answers)))
     (let ((have (remove-if-not (lambda (s) (member (first s) keys :test #'equalp)) sigs)))
+      ;; DEP-23 §4 duty to sign: who signed is kept while the move waits (REPORT-REFUSALS)
+      (note-rung-signers node rec qb-update (mapcar #'first have) (>= (length have) need))
       (when (< (length have) need)
         (fail "rotation: only ~a of ~a signatures on its rungs" (length have) need))
       (let ((signed
@@ -3817,7 +3824,7 @@
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
                    ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
                    (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
-                   (check-removal-proofs node rec o) (check-removal-move node rec o))
+                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -6159,8 +6166,10 @@
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
+      (wstep :inactive-operators (lambda () (note-inactive-operators node)))
       (wstep :disclosures (lambda () (drive-disclosures node)))
       (wstep :removals (lambda () (drive-removals node)))
+      (wstep :refusals (lambda () (report-refusals node)))
       (wstep :seats (lambda () (drive-seats node) (drive-first-rotations node)))
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
@@ -7477,6 +7486,7 @@
         (case (getf proof :type)
           (:unauthorized-vault-spend (vault-spend-proof-verdict node proof))
           (:dispute-dereliction (verify-dereliction-here node proof))
+          (:vault-signature-refusal (verify-refusal-here node proof))
           (:non-conforming-cosignature
            (let* ((ev (getf proof :evidence))
                   (fault-id (getf ev :fault-ledger-id))
@@ -7764,6 +7774,11 @@
    stood before it.  One signature per rung (and per rung for a vault-script splice-in)."
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-rotation-sign nil))
+    ;; ADVERSARY :withhold-rungs (a ledger id prefix) — a vault key that signs no move of that
+    ;; ledger's vault while it goes on signing elsewhere (DEP-23 §10, refusal)
+    (let ((p (getf (node-adversary node) :withhold-rungs)))
+      (when (and (stringp p) (<= (length p) (length id)) (string= p id :end2 (length p)))
+        (return-from handle-rotation-sign (respond node event nil :error "red team: we sign no move of this vault"))))
     ;; DEP-23 §4: the record is a QuorumBegin or a QuorumRemoval
     (when (eq (ignore-errors (%op-type (up:decode-update (base64-decode (w:jget params "quorum_begin"))))) :quorum-removal)
       (return-from handle-rotation-sign (handle-removal-sign node event params)))
@@ -8012,9 +8027,10 @@
   "Everyone who signed the non-conforming UPDATE on REC, against every other ledger
    they operate: each cosigner, and the operator (DEP-19 §5; operator contagion
    puts the operator's whole collateral at stake, not just this ledger's)."
-  ;; The governing record a contagion proof names is a QuorumBegin (the fault's cosigners are the
-  ;; members it names), never the QuorumRemoval that answered the fault at the same sequence.
-  (let ((qb (let ((u (governing-quorum-begin rec (up:update-seq update)))) (and u (up:update-seq u)))))
+  ;; The governing record a contagion proof names is the one that seats the fault's cosigners: the
+  ;; latest QuorumBegin or QuorumRemoval below the fault, never the QuorumRemoval that answered
+  ;; the fault at the same sequence.
+  (let ((qb (let ((u (latest-vault-record rec :below (up:update-seq update)))) (and u (up:update-seq u)))))
     (when qb
       (dolist (signer (cons (up:update-operator-id update) (mapcar #'up:cosig-pubkey (remove-if-not (lambda (c) (up:verify-cosignature update c)) (up:update-cosignatures update)))))
         (dolist (target (remove (record-id-hex rec) (ledgers-operated-by node signer) :test #'string=))
@@ -9352,15 +9368,21 @@
 (defvar *held-verdict*)   ; bound by DRIVE-ACCUSATIONS alone: what was made of the proof held
 
 (defun handle-vault-spend-fraud (node proof)
-  "An UnauthorizedVaultSpend against a ledger the accused operates: if we cosign it, verify
-   and dispute (the accused signed a theft of someone's vault)."
+  "An UnauthorizedVaultSpend: it convicts every key that signed the spend (DEP-23 §10).  Verified,
+   it is grounds on every ledger we serve that its accused operates (the seat is vacated for
+   fraud) or whose vault seats a signer (the key is removed, §5 \"wherever it sits\").  Never on
+   the spent ledger: its vault is gone, and no removal's move can be built from it."
   (let* ((ev (getf proof :evidence))
          (accused (hex->bytes (getf proof :accused)))
          (spent-id (getf ev :spent-ledger-id))
+         (signers (fr:proof-accused-keys proof))
          (targets (loop for rec being the hash-values of (node-ledgers node)
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   (not (string-equal (record-id-hex rec) spent-id))   ; the spent ledger, however the proof spells it
-                                  (same-party-p (lg:ledger-operator-key (record-ledger rec)) accused)
+                                  (let ((l (record-ledger rec)))
+                                    (or (same-party-p (lg:ledger-operator-key l) accused)
+                                        (and (lg:one-vault-p l)
+                                             (intersection signers (mapcar #'up:x-only (lg:vault-keys l)) :test #'equalp))))
                                   (serves-p node rec))
                           collect rec)))
     (when targets
@@ -9397,6 +9419,7 @@
     (:non-conforming-cosignature (handle-cosigner-fraud node proof))
     (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))
     (:dispute-dereliction (handle-dereliction-fraud node proof))
+    (:vault-signature-refusal (handle-refusal-fraud node proof))
     (t (handle-operator-fraud node proof))))
 
 ;;; ---------------------------------------------------------------------------

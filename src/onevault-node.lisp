@@ -85,7 +85,7 @@
           (fail "the vault is spent or unknown")))
       t)))
 
-(defun sign-removal-move (node rec update &key (timeout 90))
+(defun sign-removal-move (node rec update &key (timeout *rung-sign-timeout*))
   "The move of the QuorumRemoval UPDATE (final, published): gather the spent vault's signatures on
    every rung (rotation_sign, carrying UPDATE as its record), assemble, verify, broadcast rung 0 and publish every
    rung.  Returns rung 0's txid; signals when too few keys sign (call again)."
@@ -101,7 +101,10 @@
         (when (< (length sigs) need)
           (dolist (resp (send-request node (record-id-hex rec) "rotation_sign"
                                       (w:json-object "quorum_begin" (base64-encode (up:encode-update update)))
-                                      :want (- need (length sigs)) :timeout timeout :successes-only t))
+                                      :want (- need (length sigs)) :timeout timeout :successes-only t
+                                      ;; every other key has said yes or no: nothing more is coming
+                                      :settled (let ((others (mapcar #'bytes->hex (remove me keys :test #'equalp))))
+                                                 (lambda (rs) (subsetp others (mapcar (lambda (r) (gethash "responder" r)) rs) :test #'equal)))))
             (let ((res (w:jget resp "result")))
               (when (and (w:jget resp "success") res)
                 (let* ((res (if (stringp res) (w:parse-json res) res))
@@ -110,6 +113,8 @@
                   (when (and (member pk keys :test #'equalp) (not (assoc pk sigs :test #'equalp))
                              (= (length ss) (length hashes)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes ss))
                     (push (list pk ss) sigs)))))))
+        ;; §4 duty to sign: who signed is kept while the move waits (REPORT-REFUSALS)
+        (note-rung-signers node rec update (mapcar #'first sigs) (>= (length sigs) need))
         (when (< (length sigs) need) (fail "removal: only ~a of ~a signatures on its move" (length sigs) need))
         (let* ((signed (loop for tx in rungs for i from 0
                              collect (rot:attach-witness
@@ -548,19 +553,23 @@
         (handler-case (dispatch-fraud node proof)
           (error (c) (log! node "a removal's ~(~a~) proof not judged: ~a" (getf proof :type) c)))))))
 
+(defun inactivity-reason-p (reason)
+  (and (stringp reason) (string= (substitute #\_ #\- reason) "operator_inactive")))
+
 (defun note-removal-grounds (node rec &key reason proof)
   "We hold verified grounds against REC's operator or a key of its vault (every caller of
    ENTER-DISPUTE has judged them): keep them and, when it is our turn, record the removal."
   (let ((id (record-id-hex rec)))
     (cond ((not (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'equalp)) nil)
-          ((and (null proof) (not (expiry-reason-p reason)))
+          ((and (null proof) (not (expiry-reason-p reason)) (not (inactivity-reason-p reason)))
            (note-dispute node id "grounds (~a) with no proof to carry: no removal" reason))
           (t
            (sb-ext:with-locked-hash-table ((node-pending-removals node))
              (let ((e (or (gethash id (node-pending-removals node)) (list :since (height node) :proofs '() :expired nil))))
-               (if (and proof (not (eq (getf proof :type) :quorum-expired)))
-                   (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=)
-                   (setf (getf e :expired) t))
+               (cond ((and proof (not (eq (getf proof :type) :quorum-expired)))
+                      (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=))
+                     ((inactivity-reason-p reason) (setf (getf e :inactive) t))
+                     (t (setf (getf e :expired) t)))
                (setf (gethash id (node-pending-removals node)) e)))
            ;; §5: a removal extends the last conforming update, so our replica ends there
            (when proof (step-back-to-conforming node rec proof))
@@ -582,7 +591,11 @@
          (reason (cond ((and seat (some (lambda (sp) (proof-accuses-operator-p (cdr sp) ledger)) proofs)) 1)
                        ((and seat (getf entry :expired) (lg:ledger-quorum-expiry ledger)
                              (>= (height node) (lg:ledger-quorum-expiry ledger)))
-                        3)))
+                        3)
+                       ;; §5 check 3: still nothing above the last update's height, a period on
+                       ((and seat (getf entry :inactive)
+                             (>= (height node) (+ (lg:ledger-last-height ledger) lg:+inactivity-blocks+)))
+                        2)))
          (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
                                  vault))
          ;; carry what convicts: every proof against a key removed, and (reason 1) against the operator
@@ -625,9 +638,72 @@
                           (< waited fr::+default-dispute-response-blocks+))
                      nil)
                     ((< waited (* turn *removal-turn-blocks*)) nil)
+                    ;; No move can be built from a vault that is gone (taken, DEP-23 Limits: "T
+                    ;; colluding keys take the vault"), and no key would sign the record.
+                    ((vault-gone-p node rec)
+                     (note-dispute node id "grounds for a removal, but the vault is spent or unknown on our chain: no move can be built") nil)
+                    ;; §5 check 3, DEP-19 §3: absence is said only of a replica the relays show whole
+                    ((and (eql reason 2) (not (eq (absence-currency node rec) :current)))
+                     (note-dispute node id "the operator looks inactive, but the relays do not show our replica current: not judging") nil)
                     (t (note-dispute node id "recording a removal: ~a key(s)~@[, the operator for reason ~a~]" (length removed) reason)
                        (values (record-removal node rec :removed removed :reason reason :proofs proofs))))))
         (error (c) (log! node "removal on ~a not recorded: ~a" (subseq id 0 8) c) nil)))))
+
+(defun vault-gone-p (node rec)
+  "Our chain view says the vault REC's ledger names is not there to spend.  NIL with no chain view."
+  (and (node-chain-fn node)
+       (multiple-value-bind (cur txid vout) (ignore-errors (named-reserves node rec))
+         (and cur txid (null (ignore-errors (funcall (node-chain-fn node) txid vout)))))))
+
+;;; §5 reason 2, DEP-19 §§1-4: the operator recorded nothing for inactivity_blocks.  Absence is
+;;; attested, not proven: each signer says its replica holds nothing above vacate_height, and says
+;;; so only of a replica the relays show whole.  Time is the signed block_height of the ledger's
+;;; last update against the height the removal is signed at; no clock is read.
+
+(defun absence-currency (node rec)
+  "Whether the relays show our replica REC whole: :CURRENT when they hold our tip and nothing
+   signed by the ledger's operator or a key of its vault past it, :BEHIND when they hold such an
+   update, :UNKNOWN otherwise (the lookup failed, or they do not hold our tip)."
+  (handler-case
+      (let* ((ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger)) (mine (tip rec))
+             (signers (cons (lg:ledger-operator-key ledger) (lg:vault-keys ledger)))
+             (near (remove-if-not (lambda (u) (and (member (up:update-operator-id u) signers :test #'equalp)
+                                                   (up:verify-operator-signature u)))
+                                  (ledger-updates-from-relays node (record-id-hex rec) :from ours :to (+ ours *currency-probe-window*)))))
+        (cond ((some (lambda (u) (> (up:update-seq u) ours)) near) :behind)
+              ((and mine (find (up:content-hash mine) near :key #'up:content-hash :test #'equalp)) :current)
+              (t :unknown)))
+    (error () :unknown)))
+
+(defun inactive-operator-p (node rec h)
+  "REC is a one-vault ledger we hold a key of whose operator sits and has recorded nothing for
+   inactivity_blocks at height H, by the signed height of the ledger's last update."
+  (let ((l (record-ledger rec)))
+    (and l (not (record-owned-p rec)) (not (record-fork-p rec)) (lg:one-vault-p l)
+         (lg:ledger-operator-key l) (not (lg:ledger-vacant l)) (not (lg:ledger-seated l))
+         (serves-p node rec)
+         (>= h (+ (lg:ledger-last-height l) lg:+inactivity-blocks+)))))
+
+(defun note-inactive-operators (node)
+  "The watch's step: every ledger we hold a vault key of whose operator has been silent for the
+   inactivity period becomes grounds for a removal (reason 2), recorded in the turn order of any
+   removal.  Returns the ledger ids."
+  ;; ADVERSARY :ignore-fraud — a derelict key lets a silent operator lie too (DISPUTE-EXPIRED-QUORUMS)
+  (unless (getf (node-adversary node) :ignore-fraud)
+    (let ((h (height node)))
+      (when (plusp h)
+        (loop for rec being the hash-values of (node-ledgers node)
+              when (and (inactive-operator-p node rec h)
+                        (not (getf (gethash (record-id-hex rec) (node-pending-removals node)) :inactive)))
+                do (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "operator_inactive")
+                and collect (record-id-hex rec))))))
+
+(defun check-removal-absence (node rec o)
+  "§5 check 3, a signer's part (DEP-19 §3): we say an operator is absent only when the relays show
+   our replica whole.  The heights are the fold's to check."
+  (when (and (eql (op:field o :vacate-reason) 2) (not (eq (absence-currency node rec) :current)))
+    (fail "the relays do not show our replica of ~a current: we do not attest its operator absent" (subseq (record-id-hex rec) 0 8)))
+  t)
 
 (defun drive-removals (node)
   "The watch's step: every pending removal whose turn has come, and every move of a removal we
@@ -813,6 +889,8 @@
           (t (fr:verify-dispute-dereliction proof (record-history rec)
                                             :declared-updates (if (eq m rec) (record-history rec) (record-history m))
                                             :defrauded-updates (defrauded-updates node d)
+                                            ;; an original whose fault is on another ledger, or on chain
+                                            :verify-original (lambda (o) (verify-received-proof node o))
                                             :output-in-block (chain-outputs node)
                                             :prefix-ledger-fn (prefix-ledger-fn d))))))
 
@@ -963,3 +1041,182 @@
   (drain-disclosures node)
   (record-disclosures node)
   (report-derelicts node))
+
+;;; ---------------------------------------------------------------------------
+;;; §4 "Duty to sign", §10 VaultSignatureRefusal.  Whoever gathers a move's signatures (a removal's
+;;; recorder, a rotation's operator) keeps which keys gave theirs.  While the move lacks its
+;;; number, a key that gave none and whose own signatures show it saw the record and went on
+;;; signing past its window is proven (REPORT-REFUSALS).  The proof is grounds to remove that key
+;;; from every other vault it sits in; the vault it froze stays frozen (§Limits: "A freeze is
+;;; punished, not undone").  A key that signs nothing anywhere leaves no evidence to build from.
+
+(defun note-rung-signers (node rec update signers complete)
+  "We asked the keys of the vault the record UPDATE's move spends for their rung signatures, and
+   SIGNERS (x-only) gave valid ones.  COMPLETE: the move has its number, and nobody is owed more."
+  (let ((key (bytes->hex (up:content-hash update))) (asks (node-rung-asks node)))
+    (sb-ext:with-locked-hash-table (asks)
+      (if complete
+          (remhash key asks)
+          (let ((e (or (gethash key asks) (list :id (record-id-hex rec) :seq (up:update-seq update) :signed '() :reported '()))))
+            (dolist (k signers) (pushnew k (getf e :signed) :test #'equalp))
+            (setf (gethash key asks) e))))))
+
+(defun record-move-ladder (node rec update)
+  "The move the record UPDATE (a QuorumBegin or QuorumRemoval) names, rebuilt from REC as it stood
+   before UPDATE: (values rungs prevouts spent-vault).  Signals when REC does not hold that."
+  (let ((seq (up:update-seq update)) (anchor (up:update-prev-hash update)) (o (op:update-op update)))
+    (unless (and (record-ledger rec) (>= (lg:ledger-sequence (record-ledger rec)) (1- seq)))
+      (fail "we do not hold ~a up to seq ~a: its move cannot be rebuilt" (subseq (record-id-hex rec) 0 8) (1- seq)))
+    (let ((view (pre-update-view rec seq)))
+      (unless (equalp (lg:ledger-chain-tip (record-ledger view)) anchor) (fail "the record does not extend our replica"))
+      (multiple-value-bind (rungs prevouts cur)
+          (ecase (op:update-type update)
+            (:quorum-removal (check-removal-proofs node view o) (removal-ladder node view o anchor))
+            (:quorum-begin (expected-ladder node view o (up:update-block-height update) anchor)))
+        (unless (and rungs (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
+          (fail "the rungs are not the move the record names"))
+        (values rungs prevouts cur)))))
+
+(defun rung-signature-held-p (node update key33 prevouts)
+  "We hold KEY33's signature on a rung of the record UPDATE's move: it gave it to us, or it is in
+   the witness of a signed rung we keep (ours, or one published, Kind 9107)."
+  (let ((x (up:x-only key33))
+        (ask (gethash (bytes->hex (up:content-hash update)) (node-rung-asks node)))
+        (held (gethash (first (fr:rotation-rungs (op:update-op update))) (node-inflight-rotations node))))
+    (or (and (member x (getf ask :signed) :test #'equalp) t)
+        (loop for b in (getf held :rungs)
+              thereis (and b (member x (ignore-errors (fr::witness-signer-keys (btx:parse-tx (bw:make-reader b)) prevouts))
+                                     :test #'equalp)
+                           t)))))
+
+(defun verify-refusal-here (node proof)
+  "PROOF, a VaultSignatureRefusal, on our own copy of the ledger it names and our own chain:
+   (values ok why unknown).  The record's move is the one we rebuild, as when we are asked to sign it."
+  (let ((rec (find-record node (getf proof :ledger-id))) (ladder nil))
+    (cond ((or (null rec) (record-fork-p rec)) (values nil "the ledger the record is on is not held" :unknown))
+          ((null (node-tx-height-fn node)) (values nil "no chain view: whether the record's move confirmed cannot be said" :unknown))
+          (t (flet ((ladder (r) (or ladder (setf ladder (multiple-value-list (record-move-ladder node rec r))))))
+               (fr:verify-vault-signature-refusal
+                proof (defrauded-updates node rec)
+                :prefix-ledger-fn (prefix-ledger-fn rec)
+                :signable-fn (lambda (r) (handler-case (progn (ladder r) nil) (error (c) (princ-to-string c))))
+                :answered-fn (lambda (r key33) (rung-signature-held-p node r key33 (second (ladder r))))
+                :confirmed-fn (lambda (txid)
+                                (handler-case (funcall (node-tx-height-fn node) txid)
+                                  (error (c) (return-from verify-refusal-here
+                                               (values nil (format nil "our chain did not answer: ~a" c) :unknown)))))))))))
+
+(defun handle-refusal-fraud (node proof)
+  "A received VaultSignatureRefusal (§10): it convicts a key.  Verified on our copies, it is
+   grounds to remove the key from every vault we hold a key of that seats it, the operator
+   staying.  Not from the vault the record spends: nothing extends a record whose move is not on
+   chain, and once it is the proof has lapsed."
+  (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
+    (when (and accused (stringp id) (not (equalp accused (node-pubkey node))))
+      (let ((targets (loop for rec being the hash-values of (node-ledgers node)
+                           when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
+                                     (not (string-equal (record-id-hex rec) id))
+                                     (lg:one-vault-p (record-ledger rec)) (serves-p node rec)
+                                     (member accused (lg:vault-keys (record-ledger rec)) :test #'equalp))
+                             collect rec))
+            (frozen (let ((rec (find-record node id))) (and rec (record-p rec) (not (record-fork-p rec)) (serves-p node rec)))))
+        (when (or targets frozen)
+          (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
+            (unless unknown (settle-parked-proof node proof))
+            (cond (ok (log! node "fraud proof ~a against ~a verified" (getf proof :type) (subseq (getf proof :accused) 0 8))
+                      ;; §5 "Where a proof is entered": a proof against a key of a ledger we serve
+                      (when frozen (note-disclosure node proof))
+                      (dolist (rec targets)
+                        (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "vault_signature_refusal" :fraud-proof proof)))
+                  ((judge-later-p node proof why unknown))
+                  (t (log! node "fraud proof rejected: ~a" why)))))))))
+
+(defparameter *refusal-reach-hops* 2
+  "How many cosignature links REFUSAL-VISIBILITY follows from the record's ledger: 0 finds what
+   the accused signed there, each hop the ledgers whose updates cite what was reached.")
+
+(defun refusal-visibility (node rec update key33)
+  "An update KEY33 signed whose causal chain reaches the record UPDATE of REC (DEP-19 §8), from
+   the ledgers we hold: (values visibility-update causal-path), the path the updates between the
+   two, oldest first.  UPDATE itself when KEY33 signed it.  NIL when we hold none."
+  (let ((floor (up:update-block-height update)) (seen (make-hash-table :test #'equalp)))
+    (labels ((along (r chain)                     ; CHAIN (newest first, ending at UPDATE) and what extends it on R
+               (let ((head (first chain)) (out (list chain)))
+                 (when (let ((ours (record-update-at r (up:update-seq head)))) (and ours (equalp (up:chain-hash ours) (up:chain-hash head))))
+                   (dolist (u (updates-from r (1+ (up:update-seq head))))
+                     (push (setf chain (cons u chain)) out)))
+                 (nreverse out)))
+             (signed-p (chain)
+               (let ((u (first chain)))
+                 (multiple-value-bind (signed cosig) (fr:update-signed-by-p u key33)
+                   ;; as a cosigner it signed over the link only if the link is the chain's, or its own
+                   (and signed (or (null (rest chain)) (null cosig)
+                                   (eq (fr::causal-step-p (second chain) u) :extends)
+                                   (fr::causal-step-p (second chain) u key33))))))
+             (answer (chain) (values (first chain) (reverse (rest (butlast chain))))))
+      (let ((level (along rec (list update))))
+        (dotimes (hop (1+ *refusal-reach-hops*))
+          (let ((hit (find-if #'signed-p level)))
+            (when hit (return-from refusal-visibility (answer hit))))
+          (let ((cited (make-hash-table :test #'equalp)) (next '()))
+            (dolist (c level)
+              (unless (gethash (up:chain-hash (first c)) seen)
+                (setf (gethash (up:chain-hash (first c)) seen) t (gethash (up:content-hash (first c)) cited) c)))
+            (loop for r being the hash-values of (node-ledgers node)
+                  when (and (record-p r) (not (record-fork-p r)) (record-ledger r))
+                    do (dolist (u (updates-since r floor))
+                         (unless (gethash (up:chain-hash u) seen)
+                           (let ((from (loop for c in (up:update-cosignatures u)
+                                             for chain = (gethash (up:cosig-member-ledger-hash c) cited)
+                                             when (and chain (ignore-errors (up:verify-cosignature u c))) return chain)))
+                             (when from (setf next (append next (along r (cons u from)))))))))
+            (setf level next)
+            (unless level (return nil))))))))
+
+(defun build-refusal-proof (node rec update key33)
+  "The VaultSignatureRefusal against KEY33 for the record UPDATE of REC, from what we hold, or NIL:
+   an update it signed that reaches UPDATE, and one it signed past its window from there."
+  (multiple-value-bind (vis path) (refusal-visibility node rec update key33)
+    (when vis
+      (let* ((gov (latest-vault-record rec :below (up:update-seq update)))
+             (window (fr:member-response-blocks (record-updates-of rec :quorum-add-member) key33 (if gov (up:update-seq gov) 0)))
+             (from (+ (up:update-block-height vis) window))
+             (active (loop for r being the hash-values of (node-ledgers node)
+                           thereis (and (record-p r) (not (record-fork-p r)) (record-ledger r)
+                                        (find-if (lambda (u) (fr:update-signed-by-p u key33)) (updates-since r from))))))
+        (when active (fr:make-vault-signature-refusal-proof key33 update vis active path))))))
+
+(defun report-refusals (node)
+  "The watch's step: for every record whose move we asked the vault's keys to sign and that still
+   lacks its number, prove each key that gave no signature and went on signing (once per key and
+   record).  Returns the proofs published."
+  (let ((out '()))
+    (unless (getf (node-adversary node) :ignore-fraud)
+      (dolist (key (loop for k being the hash-keys of (node-rung-asks node) collect k))
+        (let* ((e (gethash key (node-rung-asks node)))
+               (rec (and e (find-record node (getf e :id))))
+               (update (and rec (not (record-fork-p rec)) (record-update-at rec (getf e :seq)))))
+          (handler-case
+              (cond ((not (and update (string= (bytes->hex (up:content-hash update)) key)))
+                     (remhash key (node-rung-asks node)))           ; the record left our replica
+                    ((move-confirmed-height node update) (remhash key (node-rung-asks node)))
+                    (t
+                     (dolist (k (lg:vault-keys (record-ledger (pre-update-view rec (up:update-seq update)))))
+                       (unless (or (equalp k (node-pubkey node))
+                                   (member (up:x-only k) (getf e :signed) :test #'equalp)
+                                   (member k (getf e :reported) :test #'equalp))
+                         (let ((proof (build-refusal-proof node rec update k)))
+                           (when proof
+                             ;; as any verifier would judge it, before anyone else is asked to
+                             (multiple-value-bind (ok why) (verify-received-proof node proof)
+                               (cond (ok (log! node "REFUSAL: ~a holds a key of ~a's vault, saw the record at seq ~a, signed none of its rungs and went on signing past its window"
+                                               (subseq (bytes->hex k) 0 8) (subseq (record-id-hex rec) 0 8) (up:update-seq update))
+                                         (push k (getf e :reported))
+                                         (push proof out)
+                                         (broadcast-fraud node proof)
+                                         (handler-case (dispatch-fraud node proof)
+                                           (error (c) (log! node "our refusal proof against ~a: ~a" (subseq (bytes->hex k) 0 8) c))))
+                                     (t (note-dispute node (record-id-hex rec) "not reporting ~a for refusing seq ~a's move: ~a"
+                                                      (subseq (bytes->hex k) 0 8) (up:update-seq update) why))))))))))
+            (error (c) (log! node "refusal watch on ~a: ~a" (subseq key 0 8) c))))))
+    (nreverse out)))

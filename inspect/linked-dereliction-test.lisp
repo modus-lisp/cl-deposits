@@ -153,11 +153,17 @@
               (check "the verifier refuses it at the link (check 4)" (and (not ok) (search "link_sequence" why)) why))
             (check "and a node that receives it does nothing" (progn (nd::dispatch-fraud m2 p) (not (disputing-p m2 l1-id))))))))))
 
-(defun ld-convicts (late-enter)
+(defun ld-convicts (late-enter &optional cosigned)
   "The whole road: disclosure, link, visibility, activity past the window.  With LATE-ENTER the
-   derelict records a DisputeEnter of its own after that activity."
+   derelict records a DisputeEnter of its own after that activity.  With COSIGNED the fraud is not
+   an equivocation on D but D's operator's cosignature on a non-conforming update of L2."
   (with-ld-world ()
-    (nd::handle-operator-fraud m0 proof)
+    (when cosigned
+      (let* ((tip (nd:tip l2))
+             (fault (ld-signed m2 l2-id (1+ (up:update-seq tip)) (up:chain-hash tip) *height*
+                               (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx "0bad")) 0 16)) (list a))))
+        (setf proof (fr:make-non-conforming-cosignature-proof (nd:node-pubkey a) (hx id) fault (up:update-seq (nd::record-latest l2 :quorum-begin))))))
+    (if cosigned (nd::handle-cosigner-fraud m0 proof) (nd::handle-operator-fraud m0 proof))
     (let ((disc (first (ld-enters m0 l0))))
       (incf *height*)
       (let ((early (ld-open a la)))            ; D goes on: M0 refuses, M1 and M2 cosign; M1 cites L1 before any link
@@ -327,5 +333,30 @@
         (loop repeat 8 until (lg:ledger-vacant (nd:record-ledger l1))
               do (incf *height* 3) (dolist (k (list m0 m2 a)) (nd::drive-removals k)))
         (check "M1 is removed from its own ledger all the same" (lg:ledger-vacant (nd:record-ledger l1)))))))
+
+(with-gate ("linked dereliction: the fraud a key sat on may be one judged off the defrauded ledger (a non-conforming cosignature)")
+  (multiple-value-bind (p proof disc link vis inside active theirs all bus nodes recs) (ld-convicts nil t)
+    (declare (ignorable disc link vis inside active bus))
+    (destructuring-bind (a m0 m1 m2 s0 s1) nodes
+      (declare (ignorable a s0 s1))
+      (check "the proof M0 held is a NonConformingCosignature against D's operator" (eq (getf proof :type) :non-conforming-cosignature))
+      (check "M0 reports M1's dereliction over it" (and p (equalp (fr::e p :original-proof) proof)))
+      (when p
+        (check "it verifies on M2's node, which judges the original on its copy of the fault ledger" (nd::verify-received-proof m2 p))
+        (multiple-value-bind (ok why) (fr:verify-dispute-dereliction p theirs :declared-updates theirs :defrauded-updates all)
+          (check "a verifier given nothing to judge such an original with rejects it" (and (not ok) (search "original proof does not verify" why) t) why))
+        (multiple-value-bind (ok why)
+            (fr:verify-dispute-dereliction p theirs :declared-updates theirs :defrauded-updates all
+                                                    :verify-original (lambda (o) (declare (ignore o)) (values nil "not a fault")))
+          (check "an original that does not verify convicts nobody of sitting on it" (and (not ok) (search "not a fault" why) t) why))
+        (check "with the original judged, the rest of the seven checks pass"
+               (fr:verify-dispute-dereliction p theirs :declared-updates theirs :defrauded-updates all
+                                                       :verify-original (lambda (o) (nd::verify-received-proof m0 o))))
+        (dolist (k (list m2 a)) (nd::dispatch-fraud k p))
+        (check "L1's keys hold grounds against M1"
+               (let ((l1-id (nd:record-id-hex (third recs))))
+                 (or (lg:ledger-vacant (nd:record-ledger (third recs)))
+                     (every (lambda (k) (gethash l1-id (nd::node-pending-removals k))) (list m2 a)))))
+        (check "M1's own node does nothing with it" (progn (nd::dispatch-fraud m1 p) (zerop (hash-table-count (nd::node-pending-removals m1)))))))))
 
 (report)
