@@ -1821,10 +1821,11 @@
            (op (op:decode-operation (up:update-message (nd:tip la))))
            (u (nd::new-update a la op))
            (data (up::cosign-data u))
-           (round (nd::begin-cosign-round a u signers))
-           (mlh (make-array 32 :element-type '(unsigned-byte 8) :initial-element 7)))
+           (round (nd::begin-cosign-round a la u signers)))
       (flet ((answer (signer request-id &key (over u))
-               (let ((cs (up:sign-cosignature over (nd::node-priv signer) (nd:node-pubkey signer) mlh)))
+               ;; a cosignature is kept only when what it cites can be found: each cites its own ledger
+               (let* ((mlh (nd::member-ledger-hash signer))
+                      (cs (up:sign-cosignature over (nd::node-priv signer) (nd:node-pubkey signer) mlh)))
                  (nd::handle-response a (w:response-event (nd::node-keypair signer) request-id (nd:record-id-hex la) t
                                                           :result (w:json-object "cosign_signature_hex" (u:bytes->hex (up:cosig-signature cs))
                                                                                  "cosigner_pubkey" (u:bytes->hex (nd:node-pubkey signer))
@@ -1903,7 +1904,7 @@
     (let ((st (nd::watch-stats n)))
       (check-equal "two passes counted" (getf st :passes) 2)
       (check-equal "every step of the pass, in order (the vault watch has its own thread)" (mapcar #'car (getf st :last-steps))
-                   '(:parked-proofs :cosigned-gaps :dispute-expired :removals :seats :migration-watch :rotation-rebroadcast))
+                   '(:parked-proofs :cosigned-gaps :dispute-expired :disclosures :removals :seats :migration-watch :rotation-rebroadcast))
       (check "the slow step is measured" (>= (cdr (assoc :migration-watch (getf st :last-steps))) 240))
       (check-equal "totals add both passes" (cddr (assoc :migration-watch (getf st :totals))) 2)
       (check "no step is shown running between passes" (null (getf st :current))))

@@ -925,6 +925,13 @@
                  (fail :quorum-key-repeated "two keys of a vault share an x-only key"))
                (when (member *update-operator* keys :test #'equalp)
                  (fail :operator-holds-vault-key "the operator's key is not among its vault's"))
+               ;; §2: quorum_member_ledger_ids runs parallel to the members and then the standbys,
+               ;; each key's the ledger it was staged with (DEP-06 reads a key's declared ledger here)
+               (let ((ids (f :quorum-member-ledger-ids)))
+                 (when ids
+                   (unless (and (= (length ids) (length keys))
+                                (every (lambda (k id) (equalp id (member-ledger-id (find k staged :key #'member-pubkey :test #'equalp)))) keys ids))
+                     (fail :member-ledger-ids "quorum_member_ledger_ids is not the staged ledger of each member, then each standby"))))
                ;; §4: notice for each key the current vault does not have
                (when (ledger-vault-current-p ledger)
                  (let ((cutoff (or (f :exit-cutoff-height) (- *block-height* +exit-cutoff-margin+))))
@@ -1202,6 +1209,13 @@
            (multiple-value-bind (members* standbys*) (keys-left members standbys removed)
              (unless (and (equalp (f :quorum-members) members*) (equalp (f :quorum-standbys) standbys*))
                (fail :keys-left "quorum_members and quorum_standbys are the keys left, standbys filling emptied seats"))
+             (let ((ids (f :quorum-member-ledger-ids))
+                   (seated (append (ledger-quorum-members ledger) (ledger-quorum-standbys ledger))))
+               (when ids
+                 (unless (and (= (length ids) (+ (length members*) (length standbys*)))
+                              (every (lambda (k id) (equalp id (member-ledger-id (find k seated :key #'member-pubkey :test #'equalp))))
+                                     (append members* standbys*) ids))
+                   (fail :member-ledger-ids "quorum_member_ledger_ids is not the ledger of each key left, members then standbys"))))
              (unless *removal-amounts* (fail :unsupported "no removal amounts"))
              (multiple-value-bind (credits reserves collateral)
                  (funcall *removal-amounts* ledger

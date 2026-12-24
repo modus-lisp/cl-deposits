@@ -137,10 +137,12 @@
       (lg:speculate ledger op (up:update-block-height update) (1+ (lg:ledger-sequence ledger))))
     (multiple-value-bind (required signers) (lg:cosign-requirement ledger op (up:update-block-height update))
       ;; §4: the recorder's own signature counts
-      (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node))
+      (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node rec))
             (up:update-cosignatures update))
       (let ((*extra-cosign-params* (list "recorder" (node-pubkey-hex node))))
-        (solicit-cosignatures node rec update signers required)))
+        ;; our own signature is in: we are not among those still to answer (a round that falls
+        ;; short is then settled when the others have answered, not when the response time is out)
+        (solicit-cosignatures node rec update (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp) required)))
     (commit-update node rec update)
     (settle-ownership node rec)
     update))
@@ -163,6 +165,11 @@
                                 (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys ledger)) removed)
                 (let* ((terms (%strip-nil-fields
                                (list :ledger-hash anchor :quorum-members members :quorum-standbys standbys
+                                     ;; §5: the ledgers of the keys left, members then standbys
+                                     :quorum-member-ledger-ids
+                                     (let ((seated (append (lg:ledger-quorum-members ledger) (lg:ledger-quorum-standbys ledger))))
+                                       (mapcar (lambda (k) (lg:member-ledger-id (find k seated :key #'lg:member-pubkey :test #'equalp)))
+                                               (append members standbys)))
                                      :removed-keys removed :removal-proofs proofs :vacate-reason reason
                                      :vacate-height (case reason (2 (lg:ledger-last-height ledger)) (3 (lg:ledger-quorum-expiry ledger)))
                                      :uncredited (and uncredited
@@ -416,6 +423,8 @@
                    (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=)
                    (setf (getf e :expired) t))
                (setf (gethash id (node-pending-removals node)) e)))
+           ;; §5 "Where a proof is entered": our DisputeEnter, on our own ledger
+           (when (and proof (not (eq (getf proof :type) :quorum-expired))) (note-disclosure node proof))
            (drive-removal node rec)))
     nil))
 
@@ -463,6 +472,8 @@
     (when (and entry (not (record-fork-p rec)))
       (handler-case
           (multiple-value-bind (removed reason proofs) (pending-removal-terms node rec entry)
+            ;; ADVERSARY :hold-removals — a vault key that records no removal (see HANDLE-COSIGN)
+            (when (getf (node-adversary node) :hold-removals) (return-from drive-removal nil))
             (let ((turn (removal-turn node rec removed))
                   (waited (- (height node) (getf entry :since)))
                   (ledger (record-ledger rec)))
@@ -503,3 +514,263 @@
                      (declare (ignore round deciding))
                      (when (and winner (equalp winner (node-pubkey node))) (take-seat node rec)))
                  (error (c) (log! node "seat of ~a not taken: ~a" (subseq (record-id-hex rec) 0 8) c)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; §5 "Where a proof is entered", and DEP-06 DisputeDereliction (§10).  A key that holds verified
+;;; grounds with a proof records a DisputeEnter carrying it on its own declared ledger, once per
+;;; proof.  Every cosignature it gives from then on cites that ledger at or past the record, so
+;;; whoever signs over one has been shown the proof: a node takes a cosignature only when it holds
+;;; what it cites (COSIGNATURE-RESOLVES-P), and judges the proofs it finds recorded up to there as
+;;; it would a broadcast (HEAR-DISCLOSURES).  The discloser watches the co-keys its cosignatures
+;;; reached: one that then cosigned the accused operator again and stayed active past its window
+;;; with no DisputeEnter of its own is reported (REPORT-DERELICTS).  The reach is one hop.
+
+(defun proof-text (proof)
+  "The broadcast text a DisputeEnter carries for PROOF (DEP-02 TLV 345): the one we received, when
+   it is this proof's."
+  (let* ((got *received-broadcast*)
+         (same (and (stringp got)
+                    (ignore-errors (equalp (fr:proof-hash (fr:json->broadcast (w:parse-json got))) (fr:proof-hash proof))))))
+    (if same got (w:json (fr:broadcast->json proof)))))
+
+(defun own-disclosure (node own hash)
+  "Our DisputeEnter on OWN that carries the proof of HASH, or NIL."
+  (find-if (lambda (u) (and (equalp (up:update-operator-id u) (node-pubkey node))
+                            (equalp (op:field (op:update-op u) :fraud-proof-hash) hash)))
+           (record-updates-of own :dispute-enter)))
+
+(defun proof-last-valid-sequence (node proof)
+  "The last sequence of the accused ledger PROOF leaves standing, as far as its evidence says."
+  (let ((ev (getf proof :evidence)))
+    (max 0 (or (case (getf proof :type)
+                 (:equivocation (and (integerp (getf ev :sequence)) (1- (getf ev :sequence))))
+                 (:non-conforming-update (and (integerp (getf ev :fault-sequence)) (1- (getf ev :fault-sequence)))))
+               (replica-tip node (getf proof :ledger-id))
+               0))))
+
+(defun note-disclosure (node proof)
+  "We hold verified grounds with PROOF: it is owed a DisputeEnter of our own ledger (§5).  Never
+   for a proof that accuses us."
+  (unless (ignore-errors (equalp (hex->bytes (getf proof :accused)) (node-pubkey node)))
+    (let ((entry (list (fr:proof-hash proof) (proof-text proof) (getf proof :type) (proof-last-valid-sequence node proof))))
+      (bt:with-lock-held ((node-disclosure-lock node))
+        (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp)))
+    (record-disclosures node)))
+
+(defun record-disclosures (node)
+  "Record a DisputeEnter on our own ledger for every proof noted and not yet there, once per
+   proof.  Not from under that ledger's own append (a cosign round of ours showed us the proof):
+   the append's end, a cosign request and the watch come back here.  Returns what was recorded."
+  (let ((own (own-ledger node)) (done '()))
+    (when (and own (record-owned-p own) (not (record-fork-p own)) (node-pending-disclosures node)
+               (not (sb-thread:holding-mutex-p (record-append-lock own))))
+      (sb-thread:with-recursive-lock ((node-disclosure-record-lock node) :wait-p nil)
+        (loop
+          (let ((entry (bt:with-lock-held ((node-disclosure-lock node)) (pop (node-pending-disclosures node)))))
+            (unless entry (return))
+            (destructuring-bind (hash text type last-valid) entry
+              (handler-case
+                  (unless (own-disclosure node own hash)
+                    (push (append-operation node own (list :type :dispute-enter :last-valid-sequence last-valid
+                                                           :reason (substitute #\_ #\- (string-downcase (symbol-name type)))
+                                                           :fraud-proof-hash hash :fraud-proof text))
+                          done)
+                    (log! node "DisputeEnter recorded on our ledger ~a at seq ~a: it carries the ~(~a~) proof ~a"
+                          (subseq (record-id-hex own) 0 8) (up:update-seq (first done)) type (subseq (bytes->hex hash) 0 8)))
+                (error (c)
+                  (note-dispute node (record-id-hex own) "DisputeEnter for proof ~a not recorded yet: ~a" (subseq (bytes->hex hash) 0 8) c)
+                  (bt:with-lock-held ((node-disclosure-lock node))
+                    (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp))
+                  (return))))))))
+    (nreverse done)))
+
+(defun hear-disclosures (node r cited)
+  "R is a co-key's declared ledger and CITED its update that a cosignature we are taking cites.
+   Every DisputeEnter R records up to there has now been shown to us: queue the proofs they carry,
+   each once, to be judged as a broadcast is (DRAIN-DISCLOSURES).  Our caller may hold a ledger's
+   append lock, so nothing is judged here."
+  (unless (or (getf (node-adversary node) :ignore-fraud) (record-owned-p r))
+    (dolist (u (record-updates-of r :dispute-enter))
+      (when (and (<= (up:update-seq u) (up:update-seq cited)) (not (equalp (up:update-operator-id u) (node-pubkey node))))
+        (let ((key (up:content-hash u)) (heard (node-heard-disclosures node)))
+          (unless (sb-ext:with-locked-hash-table (heard) (prog1 (gethash key heard) (setf (gethash key heard) t)))
+            (multiple-value-bind (proof text) (fr:disclosed-proof u)
+              (when proof
+                (log! node "~a's ledger ~a records a ~(~a~) proof against ~a at seq ~a; its cosignature showed it to us"
+                      (subseq (bytes->hex (up:update-operator-id u)) 0 8) (subseq (record-id-hex r) 0 8) (getf proof :type)
+                      (subseq (or (getf proof :accused) "????????") 0 8) (up:update-seq u))
+                (bt:with-lock-held ((node-disclosure-lock node))
+                  (setf (node-disclosure-queue node) (append (node-disclosure-queue node) (list (cons proof text)))))))))))))
+
+(defvar *draining-disclosures* nil)
+
+(defun drain-disclosures (node)
+  "Judge every proof a cosignature showed us, as a received broadcast, and record the DisputeEnters
+   we owe.  Called where no append lock of ours is held."
+  (when (and (node-disclosure-queue node) (not *draining-disclosures*))
+    (let ((*draining-disclosures* t))
+      (loop
+        (let ((entry (bt:with-lock-held ((node-disclosure-lock node)) (pop (node-disclosure-queue node)))))
+          (unless entry (return))
+          (unless (getf (node-adversary node) :ignore-fraud)
+            (let ((*received-broadcast* (cdr entry)))
+              (handler-case (dispatch-fraud node (car entry))
+                (error (c) (log! node "a recorded proof was not judged: ~a" c)))))))))
+  (when (node-pending-disclosures node) (record-disclosures node))
+  nil)
+
+(defun verify-dereliction-here (node proof)
+  "PROOF, a DisputeDereliction, on our own copies of the three ledgers it names (DEP-06: the
+   verifier's own copy).  (values ok why unknown)."
+  (let* ((ev (getf proof :evidence)) (original (getf ev :original-proof)) (declared (getf ev :member-ledger-id))
+         (rec (find-record node (getf proof :ledger-id)))
+         (d (and original (stringp (getf original :ledger-id)) (find-record node (getf original :ledger-id))))
+         (m (and (stringp declared) (find-record node declared))))
+    (cond ((null original) (values nil "no original proof"))
+          ((null rec) (values nil "the ledger the accused is convicted on is not held" :unknown))
+          ((null d) (values nil "the defrauded ledger is not held" :unknown))
+          ((null m) (values nil "the accused's declared ledger is not held" :unknown))
+          (t (fr:verify-dispute-dereliction proof (record-history rec)
+                                            :declared-updates (if (eq m rec) (record-history rec) (record-history m))
+                                            :defrauded-updates (record-history d)
+                                            :output-in-block (chain-outputs node)
+                                            :prefix-ledger-fn (prefix-ledger-fn d))))))
+
+(defun handle-dereliction-fraud (node proof)
+  "A received DisputeDereliction (DEP-06): it convicts a key on a ledger it operates.  Verified on
+   our copies, it is grounds on every ledger we serve that the key operates (the one the proof
+   names: its seat is vacated for fraud) or whose vault it sits in (the key is removed)."
+  (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
+    (when (and accused (stringp id) (not (equalp accused (node-pubkey node))))
+      (let ((targets (loop for rec being the hash-values of (node-ledgers node)
+                           when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
+                                     (serves-p node rec)
+                                     (let ((l (record-ledger rec)))
+                                       (or (and (string-equal (record-id-hex rec) id) (equalp (lg:ledger-operator-key l) accused)
+                                                (not (lg:ledger-vacant l)))
+                                           (member accused (lg:vault-keys l) :test #'equalp))))
+                             collect rec)))
+        (when targets
+          (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
+            (unless unknown (settle-parked-proof node proof))
+            (cond (ok (log! node "fraud proof ~a against ~a verified" (getf proof :type) (subseq (getf proof :accused) 0 8))
+                      ;; the proof it carries verified with it: we hold that one too, by whatever road
+                      (let ((original (getf (getf proof :evidence) :original-proof)))
+                        (when original (handler-case (dispatch-fraud node original) (error () nil))))
+                      (dolist (rec targets)
+                        (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "dispute_dereliction" :fraud-proof proof)))
+                  ((judge-later-p node proof why unknown))
+                  (t (log! node "fraud proof rejected: ~a" why)))))))))
+
+(defun updates-from (rec seq)
+  "REC's updates from sequence SEQ on, oldest first."
+  (let ((out '())) (do-history (u rec) (when (< (up:update-seq u) seq) (return)) (push u out)) out))
+
+(defun updates-since (rec height)
+  "REC's updates signed at block HEIGHT or later, oldest first (heights never fall along a chain)."
+  (let ((out '())) (do-history (u rec) (when (< (up:update-block-height u) height) (return)) (push u out)) out))
+
+(defparameter *disclosure-height-slack* 12
+  "How far below our DisputeEnter's signed height a co-key's update that took our cosignature may be dated.")
+
+(defun vault-seat-ledger (record-update key33)
+  "The ledger the vault record RECORD-UPDATE (a QuorumBegin or QuorumRemoval) lists for KEY33, or NIL
+   when it does not seat it."
+  (let* ((o (op:update-op record-update))
+         (keys (append (op:field o :quorum-members) (op:field o :quorum-standbys)))
+         (ids (op:field o :quorum-member-ledger-ids))
+         (at (position key33 keys :test #'equalp)))
+    (and at (< at (length ids)) (let ((id (elt ids at))) (and (stringp id) (= (length id) 64) id)))))
+
+(defun report-derelicts-of (node own disc proof)
+  "DISC is our DisputeEnter on OWN carrying PROOF, against the operator of a ledger D we hold.
+   Report every co-key of D's vault that signed over a cosignature of ours citing OWN at or past
+   DISC (the link), then cosigned that operator on D citing its own ledger at or past there
+   (visibility), and stayed active past its window with no DisputeEnter of its own."
+  (let* ((us (node-pubkey node)) (h (fr:proof-hash proof)) (h-hex (bytes->hex h))
+         (d (find-record node (getf proof :ledger-id)))
+         (operator (ignore-errors (hex->bytes (getf proof :accused)))))
+    (when (and d operator (not (record-fork-p d)))
+      (let* ((floor (- (up:update-block-height disc) *disclosure-height-slack*))
+             (ours (updates-from own (up:update-seq disc)))
+             (cited (fr:content-hashes ours))
+             (d-updates (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator)) (updates-since d floor)))
+             (first-record (and d-updates (latest-vault-record d :below (up:update-seq (first d-updates)))))
+             ;; the vault records that govern any of those updates
+             (records (and d-updates
+                           (remove-if (lambda (u) (and first-record (< (up:update-seq u) (up:update-seq first-record))))
+                                      (append (record-updates-of d :quorum-begin) (record-updates-of d :quorum-removal)))))
+             (seats (remove-duplicates
+                     (loop for r in records
+                           append (let ((o (op:update-op r)))
+                                    (loop for k in (append (op:field o :quorum-members) (op:field o :quorum-standbys))
+                                          for lb = (vault-seat-ledger r k)
+                                          when (and lb (not (equalp k us))) collect (cons k lb))))
+                     :test #'equalp)))
+        (loop for (mk . lb) in seats
+              for key = (format nil "~a:~a" (bytes->hex mk) h-hex)
+              for mrec = (find-record node lb)
+              when (and mrec (not (record-fork-p mrec)) (not (eq (gethash key (node-reported-derelict node)) t))
+                        (equalp (lg:ledger-operator-key (record-ledger mrec)) mk) (not (lg:ledger-vacant (record-ledger mrec))))
+                do (let* ((state (list (lg:ledger-sequence (record-ledger mrec)) (lg:ledger-sequence (record-ledger d)))))
+                     ;; nothing moved since we last looked: nothing new to find
+                     (unless (equal state (gethash key (node-reported-derelict node)))
+                       (setf (gethash key (node-reported-derelict node)) state)
+                       (let* ((theirs (remove-if-not (lambda (u) (equalp (up:update-operator-id u) mk)) (updates-since mrec floor)))
+                              (link (find-if (lambda (u) (fr:member-link-in u us cited)) theirs))
+                              (after (and link (fr:content-hashes (member link theirs))))
+                              (vis (and link (find-if (lambda (u) (fr:member-link-in u mk after)) d-updates)))
+                              (gov (and vis (latest-vault-record d :below (up:update-seq vis))))
+                              (seated (and gov (equal (vault-seat-ledger gov mk) lb) (vault-seat-ledger gov us)))
+                              (seen (and seated (fr:member-link-in vis mk after)))
+                              (window (and seen (fr:member-response-blocks (record-updates-of d :quorum-add-member) mk (up:update-seq gov))))
+                              (carries (lambda (u) (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:proof-hash p) h)))))
+                              (active (and seen (find-if (lambda (u) (and (> (up:update-seq u) seen)
+                                                                          (>= (up:update-block-height u) (+ (up:update-block-height vis) window))
+                                                                          (not (lg:establishment-p (op:update-op u)))))
+                                                         theirs))))
+                         (cond ((null active))
+                               ;; its answer, recorded before the activity that would convict it
+                               ((find-if (lambda (u) (and (< seen (up:update-seq u)) (<= (up:update-seq u) (up:update-seq active)) (funcall carries u)))
+                                         theirs)
+                                (setf (gethash key (node-reported-derelict node)) t))
+                               (t
+                                (let ((upto (fr:member-link-in link us cited)) (reported t) (any nil))
+                                  (dolist (target (ledgers-operated-by node mk))
+                                    (let ((trec (find-record node target)))
+                                      (when (and trec (not (record-fork-p trec)) (equalp (lg:ledger-operator-key (record-ledger trec)) mk)
+                                                 (not (lg:ledger-vacant (record-ledger trec))))
+                                        (let ((dp (fr:make-dispute-dereliction-proof
+                                                   mk (hex->bytes target) (hex->bytes lb) proof disc
+                                                   (remove-if-not (lambda (u) (< (up:update-seq disc) (up:update-seq u) (1+ upto))) ours)
+                                                   link gov vis active)))
+                                          ;; as any verifier would judge it, before anyone else is asked to
+                                          (multiple-value-bind (ok why) (verify-dereliction-here node dp)
+                                            (cond (ok (setf any t)
+                                                      (log! node "DERELICTION: ~a signed over our record of ~a's fraud at seq ~a of its ledger ~a, cosigned ~a again at seq ~a, and went on past its ~a blocks with no DisputeEnter"
+                                                            (subseq (bytes->hex mk) 0 8) (subseq (getf proof :accused) 0 8) (up:update-seq link) (subseq lb 0 8)
+                                                            (subseq (record-id-hex d) 0 8) (up:update-seq vis) window)
+                                                      (broadcast-fraud node dp)
+                                                      (handler-case (dispatch-fraud node dp)
+                                                        (error (c) (log! node "our dereliction proof against ~a: ~a" (subseq (bytes->hex mk) 0 8) c))))
+                                                  (t (setf reported nil)
+                                                     (log! node "not reporting ~a on ~a: ~a" (subseq (bytes->hex mk) 0 8) (subseq target 0 8) why))))))))
+                                  (when (and reported any) (setf (gethash key (node-reported-derelict node)) t)))))))))))))
+
+(defun report-derelicts (node)
+  "The watch: for every proof we disclosed, the co-keys that saw it and did nothing (once per key and proof)."
+  (let ((own (own-ledger node)))
+    (when (and own (record-owned-p own) (not (record-fork-p own)) (not (getf (node-adversary node) :ignore-fraud)))
+      (dolist (disc (record-updates-of own :dispute-enter))
+        (when (equalp (up:update-operator-id disc) (node-pubkey node))
+          (let ((proof (fr:disclosed-proof disc)))
+            (when (and proof (not (eq (getf proof :type) :dispute-dereliction)))
+              (handler-case (report-derelicts-of node own disc proof)
+                (error (c) (log! node "dereliction watch on proof ~a: ~a" (subseq (bytes->hex (fr:proof-hash proof)) 0 8) c))))))))))
+
+(defun drive-disclosures (node)
+  "The watch's step: judge what cosignatures showed us, record the DisputeEnters we owe, and
+   report the co-keys our disclosures reached that did nothing."
+  (drain-disclosures node)
+  (record-disclosures node)
+  (report-derelicts node))

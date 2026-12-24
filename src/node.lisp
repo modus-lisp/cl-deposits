@@ -220,6 +220,13 @@
   ;; DEP-23: ledger id hex -> the grounds we hold for a QuorumRemoval not yet recorded
   ;; (NOTE-REMOVAL-GROUNDS): a plist (:since height :proofs (json ...) :expired bool).
   (pending-removals (make-hash-table :test (quote equal) :synchronized t))
+  ;; DEP-23 §5 "Where a proof is entered", DEP-06 DisputeDereliction (onevault-node.lisp)
+  (disclosure-lock (bt:make-lock "disclosures"))
+  (disclosure-record-lock (sb-thread:make-mutex :name "disclosure-record"))
+  (pending-disclosures '())                    ; proof texts we hold verified grounds on, not yet a DisputeEnter of our own ledger
+  (heard-disclosures (make-hash-table :test (quote equalp) :synchronized t))   ; content hash of a co-key's DisputeEnter a cosignature showed us
+  (disclosure-queue '())                       ; those not judged yet: (proof . text)
+  (reported-derelict (make-hash-table :test (quote equal) :synchronized t))    ; "accused:proof-hash" -> t
   (proof-catch-ups (make-hash-table :test (quote equal) :synchronized t)) ; ledger id hex -> catch-up thread (KICK-PROOF-CATCH-UP)
   (inflight-rotations (make-hash-table :test (quote equalp) :synchronized t)) ; rung-0 txid -> (:rungs signed bytes :qb-height h), rebroadcast and bumped until one confirms
   (spend-answers (make-hash-table :test (quote equal) :synchronized t))   ; ledger id hex -> updates answering spend challenges (Kind 9112)
@@ -1621,7 +1628,7 @@
 ;;; cosign_data; late answers land in it (HANDLE-RESPONSE) and a retry of the same update
 ;;; starts from them.
 
-(defstruct cosign-round (started (get-universal-time)) update signers (cosigs '()) (request-ids '()) (lock (bt:make-lock "round")))
+(defstruct cosign-round (started (get-universal-time)) rec update signers (cosigs '()) (request-ids '()) (lock (bt:make-lock "round")))
 
 (defun response-cosignature (response)
   "The cosignature a successful cosign_update response carries, or NIL."
@@ -1632,10 +1639,37 @@
                             :signature (hex->bytes (w:jget res "cosign_signature_hex"))
                             :member-ledger-hash (hex->bytes (w:jget res "member_ledger_hash_hex")))))))
 
-(defun round-add (round c)
-  "Keep C if it is a signer's valid cosignature over the round's cosign_data, one per signer."
+(defparameter *cited-tip-depth* 256 "How far behind its ledger's tip a member may cite it.")
+
+(defun cited-update (rec hash)
+  "REC's update whose content hash is HASH, if within *CITED-TIP-DEPTH* of its tip."
+  (let ((n 0)) (do-history (u rec) (when (equalp hash (up:content-hash u)) (return u)) (when (> (incf n) *cited-tip-depth*) (return nil)))))
+
+(defun cosignature-resolves-p (node rec c signers)
+  "DEP-06 (DisputeDereliction): whether we hold what C cites.  Our signature on the update that
+   takes C says we have seen it, so we take none that cites an update of its signer's declared
+   ledger we cannot find; what that ledger records up to there we have then been shown
+   (HEAR-DISCLOSURES).  A signer with no ledger cites zeros."
+  (let* ((hash (up:cosig-member-ledger-hash c)) (m (find (up:cosig-pubkey c) signers :key #'lg:member-pubkey :test #'equalp))
+         (id (and m (lg:member-ledger-id m))))
+    (or (every #'zerop hash)
+        (and (stringp id) (= (length id) 64)
+             (let* ((r (find-record node id))
+                    (u (or (and r (cited-update r hash))
+                           (progn (ignore-errors (if r (catch-up node r) (setf r (follow-ledger node id))))
+                                  (and r (cited-update r hash))))))
+               (when u (hear-disclosures node r u) t)))
+        (progn (log! node "not taking ~a's cosignature on ~a: it cites ~a, which we cannot find on its ledger ~a"
+                     (subseq (bytes->hex (up:cosig-pubkey c)) 0 8) (if rec (subseq (record-id-hex rec) 0 8) "?") (subseq (bytes->hex hash) 0 8)
+                     (if (and (stringp id) (>= (length id) 8)) (subseq id 0 8) "(none)"))
+               nil))))
+
+(defun round-add (node rec round c)
+  "Keep C if it is a signer's valid cosignature over the round's cosign_data, one per signer, and
+   we hold what it cites."
   (when (and c (member (up:cosig-pubkey c) (cosign-round-signers round) :key #'lg:member-pubkey :test #'equalp)
-             (ignore-errors (up:verify-cosignature (cosign-round-update round) c)))
+             (ignore-errors (up:verify-cosignature (cosign-round-update round) c))
+             (cosignature-resolves-p node rec c (cosign-round-signers round)))
     (bt:with-lock-held ((cosign-round-lock round))
       (unless (member (up:cosig-pubkey c) (cosign-round-cosigs round) :key #'up:cosig-pubkey :test #'equalp)
         (push c (cosign-round-cosigs round))
@@ -1647,13 +1681,13 @@
   ;; evidence that member cosigned (regtest 1213-045621 dormancy: both reference members cosigned
   ;; the receiver's QuorumBegin after three cl members, and the harness, reading the file, saw none).
   (let ((round (gethash data (node-cosign-rounds node))) (c (response-cosignature response)))
-    (when (and round (round-add round c))
+    (when (and round (round-add node (cosign-round-rec round) round c))
       (log! node "late cosignature for ~a seq ~a from ~a kept (~a held)"
             (subseq (bytes->hex (up:update-ledger-id (cosign-round-update round))) 0 8)
             (up:update-seq (cosign-round-update round)) (subseq (bytes->hex (up:cosig-pubkey c)) 0 16)
             (length (cosign-round-cosigs round))))))
 
-(defun begin-cosign-round (node update signers)
+(defun begin-cosign-round (node rec update signers)
   "The round for UPDATE's cosign_data: the one kept from an earlier attempt, or a fresh one."
   (let ((rounds (node-cosign-rounds node)) (now (get-universal-time)))
     (sb-ext:with-locked-hash-table (rounds)
@@ -1663,7 +1697,7 @@
                  (dolist (id (cosign-round-request-ids r)) (remhash id (node-late-cosign-requests node))))
       (let* ((data (up::cosign-data update))
              (round (or (gethash data rounds)
-                        (setf (gethash data rounds) (make-cosign-round :update (up::copy-signed-update update) :signers signers)))))
+                        (setf (gethash data rounds) (make-cosign-round :rec rec :update (up::copy-signed-update update) :signers signers)))))
         (setf (cosign-round-signers round) signers)   ; the requirement may have moved
         round))))
 
@@ -1735,7 +1769,7 @@
    :STALE instead of asking again once it says the draft must be re-dated (APPEND-OPERATION
    re-stamps it: the draft is not ours to keep, we have not signed it)."
   (let* ((data (up::cosign-data update))
-         (round (begin-cosign-round node update signers))
+         (round (begin-cosign-round node rec update signers))
          (params (apply #'w:json-object "sequence_number" (up:update-seq update)
                                 "cosign_data_hex" (bytes->hex data)
                                 "content_hash_hex" (bytes->hex (up:content-hash update))
@@ -1787,7 +1821,7 @@
                                                         (push id (cosign-round-request-ids round)))
                                                       (setf (gethash id (node-late-cosign-requests node)) data))
                                         :timeout (if (zerop attempt) *cosign-response-seconds* 3)))
-                 (round-add round (response-cosignature r))
+                 (round-add node rec round (response-cosignature r))
                  ;; A refusal says why: log it, or a stale-height refusal is invisible to the operator.
                  (when (and (hash-table-p r) (not (response-cosignature r)) (w:jget r "error"))
                    (log! node "cosign of ~a seq ~a (block_height ~a) refused by ~a: ~a"
@@ -1932,6 +1966,7 @@
   ;; cosign round commits as "SEQUENCE (expected N+1, got N)".  Under steady
   ;; traffic a rotation never won that race and only succeeded post-expiry,
   ;; when value-moving operations were being refused and nothing competed.
+  (multiple-value-prog1
   (bt:with-lock-held ((record-append-lock rec))
    ;; again, under the lock: the ledger may have been handed on while we waited, and an update
    ;; signed on a record no longer ours would be a second one at its sequence
@@ -2004,7 +2039,9 @@
       (commit-update node rec update)
       ;; DEP-05 §Cosign Rounds: a different update is signed at this sequence; the stale drafts' rounds are dead.
       (dolist (d stale-drafts) (end-cosign-round node d))
-      (return update)))))))))
+      (return update))))))))
+   ;; what the cosignatures we just signed over have shown us (DEP-06, DisputeDereliction)
+   (drain-disclosures node)))
 
 (defun open-ledger (node &key reserves-id (genesis-block (height node)) (reserves 0) (collateral 0)
                          (ruleset lg:+current-ruleset+))
@@ -2533,7 +2570,9 @@
                               :spending-txid (if rungs txid spending-txid) :new-outpoint-txid txid :new-outpoint-vout funding-vout
                               :amount amount-msats :quorum-expiry expiry :ledger-hash (rs:reserves-ledger-hash reserves)
                               :quorum-members members :collateral-amount collateral-msats
-                              :quorum-member-ledger-ids (mapcar #'lg:member-ledger-id (remove 1 staged :key #'lg:member-role))
+                              ;; DEP-23 §2: parallel to the members and then the standbys
+                              :quorum-member-ledger-ids (flet ((id-of (k) (lg:member-ledger-id (find k staged :key #'lg:member-pubkey :test #'equalp))))
+                                                          (mapcar #'id-of (append members standbys)))
                               :protocol-version (rs:reserves-ruleset reserves)
                               :max-op-expiry-blocks *max-op-expiry-blocks*)))
                (when standbys (setf op (append op (list :quorum-standbys standbys))))
@@ -3534,9 +3573,18 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Inbound: cosign_update (we are a quorum member of this ledger)
 
-(defun member-ledger-hash (node)
-  "The content hash of our own ledger's latest update — what we vouch with."
-  (let ((own (own-ledger node)))
+(defun declared-ledger (node rec)
+  "The ledger of ours that REC's quorum holds us to: the one our seat there names, while we operate
+   it (DEP-05); our own ledger when REC seats us nowhere."
+  (let* ((l (and rec (record-ledger rec)))
+         (seat (and l (flet ((in (ms) (find (node-pubkey node) ms :key #'lg:member-pubkey :test #'equalp)))
+                        (or (in (lg:ledger-quorum-members l)) (in (lg:ledger-quorum-standbys l)) (in (lg:ledger-next-quorum-members l))))))
+         (id (and seat (lg:member-ledger-id seat))) (r (and (stringp id) (find-record node id))))
+    (if (and r (record-owned-p r) (not (record-fork-p r))) r (own-ledger node))))
+
+(defun member-ledger-hash (node &optional rec)
+  "The content hash of the latest update of the ledger we vouch with: the one we declared to REC."
+  (let ((own (declared-ledger node rec)))
     (if (and own (tip own)) (up:content-hash (tip own)) (make-array 32 :element-type '(unsigned-byte 8)))))
 
 (defun handle-cosign (node event params)
@@ -3588,7 +3636,11 @@
                                                 :seq seq :prev-hash prev :message message
                                                 :block-height block-height :block-hash block-hash)))
          (handler-case
-             (progn
+             ;; What a cosignature has shown us is judged first: a proof against this ledger's
+             ;; operator ends our cosigning here.  MLH is read before the checks: read after, a
+             ;; DisputeEnter we record meanwhile would be among what this cosignature cites, and
+             ;; we would seem to extend a ledger with the proof in hand (DEP-06, visibility).
+             (let ((mlh (progn (drain-disclosures node) (member-ledger-hash node rec))))
                (unless (equalp ledger-id (hex->bytes (record-id-hex rec))) (fail "ledger_id mismatch"))
                ;; DEP-18 "advertising is a promise": we never cosign under a ruleset whose rules we
                ;; do not enforce, even if seated.
@@ -3657,6 +3709,9 @@
                    (fail "we hold a proof against this ledger's operator: we cosign only its removal"))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
                  (when (eq (op:operation-type o) :quorum-removal)
+                   ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
+                   ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
+                   (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
                    (check-removal-proofs node rec o) (check-removal-move node rec o))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
@@ -3665,8 +3720,7 @@
                      (check-migration-credit node (record-ledger rec) leaf)))
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
-               (let* ((mlh (member-ledger-hash node))
-                      (c (up:sign-cosignature candidate (node-priv node) (or (seat-key node ledger) (node-pubkey node)) mlh)))
+               (let ((c (up:sign-cosignature candidate (node-priv node) (or (seat-key node ledger) (node-pubkey node)) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)
                  (let ((o (ignore-errors (op:decode-operation message)))) (when (and o (eq (op:operation-type o) :quorum-challenge)) (publish-cosigned-challenge node data o))
@@ -4983,7 +5037,7 @@
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'same-party-p)
             (fail "not a quorum member"))
           (check-offer-term node rec)
-          (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node)))
+          (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node rec)))
             (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
             (unless (equalp (hex->bytes (w:jget params "operator_id")) operator) (fail "not this ledger's operator"))
             ;; Our signature makes the offer evidence against the operator, so it goes only on what the
@@ -5612,7 +5666,7 @@
             (lg:find-deposit ledger deposit-id)
             (unless (<= (+ (lg:total-obligations ledger) amount) (lg:ledger-reserves-amount ledger))
               (fail "invoice would exceed reserves"))
-            (let* ((mlh (member-ledger-hash node))
+            (let* ((mlh (member-ledger-hash node rec))
                    (sig (schnorr:schnorr-sign (node-priv node)
                                               (ln:invoice-cosign-message (record-id-hex rec) hash deposit-id amount mlh)
                                               (random-aux))))
@@ -5999,6 +6053,7 @@
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
+      (wstep :disclosures (lambda () (drive-disclosures node)))
       (wstep :removals (lambda () (drive-removals node)))
       (wstep :seats (lambda () (drive-seats node)))
       ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
@@ -7013,7 +7068,7 @@
       (fail "too early: the payment confirmed at block ~a, and the operator has until block ~a to credit it.  Its newest update is dated block ~a.  Try again once it has signed one at block ~a or later"
             height due (up:update-block-height last) due))
     (multiple-value-bind (ok why)
-        (fr:verify-proof proof :history history :height-of-block (constantly height)
+        (fr:verify-proof proof :history history
                                :output-in-block (lambda (txid vout block)
                                                   (declare (ignore txid vout block))
                                                   (values :paid height (address->spk (getf paid :address)) (getf paid :sats))))
@@ -7311,11 +7366,11 @@
    arms: its embedding is not asked for, the DisputeEnter that carries it being a signed, dated
    update on a fork of the accused ledger): (values ok why), third value :UNKNOWN when we cannot
    judge it yet (evidence we do not hold)."
-  (let* ((id (getf proof :ledger-id))
-         (hob (or (node-height-of-block node) (lambda (h) (declare (ignore h)) (height node)))))
+  (let* ((id (getf proof :ledger-id)))
     (handler-case
         (case (getf proof :type)
           (:unauthorized-vault-spend (vault-spend-proof-verdict node proof))
+          (:dispute-dereliction (verify-dereliction-here node proof))
           (:non-conforming-cosignature
            (let* ((ev (getf proof :evidence))
                   (fault-id (getf ev :fault-ledger-id))
@@ -7329,13 +7384,6 @@
              (if (null rec)
                  (values nil "the accused ledger is not held" :unknown)
                  (case (getf proof :type)
-                   (:dispute-dereliction
-                    (let ((original (getf (getf proof :evidence) :original-proof)))
-                      (if original
-                          (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
-                                                         :source-chains (source-chains-fn node)
-                                                         :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
-                          (values nil "no original proof"))))
                    (t (verify-proof-here node proof :history (reverse (record-history rec))
                                              :prefix-ledger-fn (prefix-ledger-fn rec))))))))
       (error (e) (values nil (format nil "not judged yet: ~a" e) :unknown)))))
@@ -9234,6 +9282,7 @@
   (case (getf proof :type)
     (:non-conforming-cosignature (handle-cosigner-fraud node proof))
     (:unauthorized-vault-spend (handle-vault-spend-fraud node proof))
+    (:dispute-dereliction (handle-dereliction-fraud node proof))
     (t (handle-operator-fraud node proof))))
 
 ;;; ---------------------------------------------------------------------------
@@ -9440,18 +9489,8 @@
                ;; an expiry our own watch enters on, once the wait is over and our copy is judged
                ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
                (not (eq (getf proof :type) :quorum-expired)))
-      (multiple-value-bind (ok why unknown until)
-          (let ((hob (or (node-height-of-block node)
-                         ;; no chain view: trust our own tip for the anchor
-                         (lambda (hash) (declare (ignore hash)) (height node)))))
-            (if (eq (getf proof :type) :dispute-dereliction)
-                (let ((original (getf (getf proof :evidence) :original-proof)))
-                  (if original
-                      (fr:verify-dispute-dereliction proof (reverse (record-history rec)) hob :output-in-block (chain-outputs node)
-                                                     :source-chains (source-chains-fn node)
-                                                     :defrauded-updates (updates-of-ledger node (getf original :ledger-id)))
-                      (values nil "no original proof")))
-                (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))))
+      (multiple-value-bind (ok why unknown)
+          (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))
         (unless unknown (settle-parked-proof node proof))
         (when (fr:migration-proof-p proof)
           (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
