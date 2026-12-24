@@ -80,6 +80,7 @@ CLD_TEST_TWINS=1 lisp_gate twins-wallet-proof inspect/wallet-proof-vector-test.l
 CLD_TEST_TWINS=1 lisp_gate twins-batch inspect/batch-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-hex-case inspect/hex-case-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-partial-set inspect/partial-set-test.lisp
+lisp_gate onevault-vectors inspect/onevault-vector-test.lisp
 lisp_gate onevault inspect/onevault-test.lisp
 lisp_gate onevault-node inspect/onevault-node-test.lisp
 lisp_gate linked-dereliction inspect/linked-dereliction-test.lisp

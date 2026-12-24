@@ -1029,16 +1029,6 @@
                          (remove-if (lambda (x) (>= (up:update-seq x) (up:update-seq (second (nd:record-history l1))))) prefix))))))))))
 
 
-;;; FINDINGS D1: a dereliction proof must bind to a real fraud, disclosed by a seated co-member,
-;;; seen by the accused, and judged on the accused's own window.  The cases are written to
-;;; inspect/vectors/dereliction.json (CL_DEPOSITS_WRITE_VECTORS=1) and re-verified from it here and
-;;; by the reference (deposits-protocol/tests/dereliction_vector.rs).
-
-(defun dereliction-vector-case (name proof expect)
-  (w:json-object "name" name "expect" (if expect "ok" "reject") "proof" (fr:proof->json proof)
-                 "proof_hash" (u:bytes->hex (fr:proof-hash proof))))
-
-
 ;; DEP-03 Rotation ordering and §Fee ladder: the operator records the QuorumBegin naming every
 ;; rung (each anchored at the tip it extends), cosigners rebuild the unsigned ladder byte for byte,
 ;; and only then do members sign the rungs (rotation_sign carries the final QuorumBegin).
