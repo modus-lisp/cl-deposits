@@ -31,23 +31,48 @@
                           (or (lg:ledger-operator-key (record-ledger rec))
                               (fail "no operator to return a stake to"))))))
 
-(defun removal-ladder (node rec o anchor)
+;;; §6: a removal that cannot pay its way takes a splice-in, which the record names.  The move's
+;;; bytes need the outpoint and its value, and the record gives both: a ladder is rebuilt from it
+;;; after the outpoint is spent.  Whoever signs looks the outpoint up first (DEP-20 §4).
+
+(defun removal-splice (node rec o recorder &key check)
+  "The splice-in the QuorumRemoval O names, as (txid vout sats destination), or NIL.  With CHECK the
+   outpoint is confirmed and unspent on our chain and holds what O says.  The destination is what
+   our chain shows, or RECORDER's own key where it shows nothing."
+  (let ((sp (op:field o :splice-in-outpoint)) (msats (op:field o :splice-in-amount)))
+    (when (or sp msats)
+      (unless (and sp msats (= (length sp) 36) (plusp msats) (zerop (mod msats 1000)))
+        (fail "splice_in_outpoint and splice_in_amount_msats do not name a splice-in"))
+      (let* ((txid (subseq sp 0 32)) (vout (be->int sp :start 32))
+             (own (and recorder (chain:pay-to-key (node-chain node) (record-ledger rec) recorder))))
+        (multiple-value-bind (sats dest)
+            (if check
+                (splice-prevout node txid vout (or recorder (node-pubkey node)))
+                (let ((info (and (node-chain-fn node) (ignore-errors (funcall (node-chain-fn node) txid vout)))))
+                  (values (floor msats 1000) (getf info :spk))))
+          (unless (eql msats (* 1000 sats)) (fail "splice_in_amount_msats is not the outpoint's value"))
+          (list txid vout sats (or dest own (fail "the splice-in's destination is unknown"))))))))
+
+(defun removal-ladder (node rec o anchor &key recorder check-splice)
   "DEP-23 §6: the rungs of the move the QuorumRemoval O records, unsigned, built from REC as it
-   stood before O and anchored at ANCHOR (the chain hash O extends).  (values rungs prevouts
-   spent-vault next-vault plan)."
+   stood before O and anchored at ANCHOR (the chain hash O extends).  RECORDER is the key that
+   records O; CHECK-SPLICE looks a splice-in up on our chain (a signer's check).  (values rungs
+   prevouts spent-vault next-vault plan)."
   (multiple-value-bind (cur txid vout sats) (named-reserves node rec)
     (let* ((ledger (record-ledger rec)) (c (node-chain node))
            (case (removal-case ledger o))
            (removed (op:field o :removed-keys))
            (left (remove-if (lambda (k) (member k removed :test #'equalp)) (lg:vault-keys ledger)))
-           (books (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000)))
-      (when (op:field o :splice-in-outpoint) (fail "a removal with a splice-in is not implemented"))
+           (books (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000))
+           (splice (removal-splice node rec o recorder :check check-splice)))
       ;; A vault made by a higher rung holds less than its record says; §6's amounts start from the
       ;; record.  Not handled yet: refuse rather than build a move that cannot be mined.
       (unless (= sats books)
         (fail "the vault holds ~a sats and the ledger says ~a (a bumped rung?): removal from it is not implemented" sats books))
       (let* ((return-spk (and (eq case :absent) (removal-return-spk node rec)))
-             (plan (chain:removal-plan c ledger case (mapcar #'cdr (removal-uncredited o)) (length left) 0 :return-to return-spk))
+             (plan (chain:removal-plan c ledger case (mapcar #'cdr (removal-uncredited o)) (length left)
+                                       (if splice (* 1000 (third splice)) 0)
+                                       :return-to return-spk :splice (op:field o :splice-in-outpoint)))
              (next (vault-of node ledger :operator (lg:ledger-operator-key ledger)
                              :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
                              :ledger-hash (op:field o :ledger-hash) :quorum-expiry (lg:ledger-quorum-expiry ledger)
@@ -58,16 +83,17 @@
                                            (sort (copy-list left) #'bytes< :key (lambda (k) (chain:chain-key c ledger k)))))
                            (:absent (list return-spk))
                            ((:stays :vacant) '())))
-             (rungs (chain:removal-rungs c plan :vault-txid txid :vault-vout vout :next next :stakes stake-spks :anchor anchor)))
-        (values rungs (chain:spent-outputs c cur txid sats) cur next plan)))))
+             (rungs (chain:removal-rungs c plan :vault-txid txid :vault-vout vout :next next :stakes stake-spks :anchor anchor
+                                                :splice (and splice (subseq splice 0 3)))))
+        (values rungs (chain:spent-outputs c cur txid sats splice) cur next plan)))))
 
-(defun check-removal-move (node rec o)
-  "What a key checks before it signs the QuorumRemoval O onto REC's tip: the move O names is, txid
-   for txid, the one §6 builds; its vault is the vault of the keys left; and the vault it spends is
-   there to spend."
+(defun check-removal-move (node rec o recorder)
+  "What a key checks before it signs the QuorumRemoval O, which RECORDER records, onto REC's tip:
+   the move O names is, txid for txid, the one §6 builds; its vault is the vault of the keys left;
+   and the vault it spends, and any splice-in, are there to spend."
   (let ((tip (lg:ledger-chain-tip (record-ledger rec))))
     (unless (equalp (op:field o :ledger-hash) tip) (fail "a removal's ledger_hash is the chain hash it extends"))
-    (multiple-value-bind (rungs prevouts cur next) (removal-ladder node rec o tip)
+    (multiple-value-bind (rungs prevouts cur next) (removal-ladder node rec o tip :recorder recorder :check-splice t)
       (declare (ignore prevouts cur))
       (unless rungs (fail "the removal leaves nothing to build"))
       (unless (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
@@ -94,7 +120,8 @@
    rung.  Returns rung 0's txid; signals when too few keys sign (call again)."
   (let* ((o (op:update-op update))
          (view (pre-update-view rec (up:update-seq update))))
-    (multiple-value-bind (rungs prevouts cur) (removal-ladder node view o (up:update-prev-hash update))
+    (multiple-value-bind (rungs prevouts cur)
+        (removal-ladder node view o (up:update-prev-hash update) :recorder (up:update-operator-id update))
       (let* ((c (node-chain node)) (ledger (record-ledger view))
              (keys (rs:reserves-keys cur)) (need (rs:reserves-threshold cur))
              (me (our-chain-key node ledger))
@@ -119,7 +146,11 @@
         (note-rung-signers node rec update (mapcar #'first sigs) (>= (length sigs) need))
         (when (< (length sigs) need) (fail "removal: only ~a of ~a signatures on its move" (length sigs) need))
         (let* ((signed (loop for tx in rungs for i from 0
-                             collect (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) sigs))))
+                             collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) sigs))))
+                                       ;; a splice-in is the recorder's own (DEP-20 §4): we sign it
+                                       (if (op:field o :splice-in-outpoint)
+                                           (attach-key-path-witness s 1 (key-path-signature node s 1 prevouts))
+                                           s))))
                (bytes (chain:rung-bytes c signed))
                (txid0 (chain:tx-id c (first signed))))
           (dolist (s signed) (unless (chain:verify-move c s prevouts) (fail "the assembled removal does not verify")))
@@ -154,6 +185,34 @@
     (settle-ownership node rec)
     update))
 
+(defvar *removal-splices* (make-hash-table :test #'equal :synchronized t)
+  "\"our key:ledger id\" -> (txid vout): the outpoint of ours a removal we record on that ledger may
+   splice in when its amounts fall short (SET-REMOVAL-SPLICE).  Held in memory only.")
+
+(defun set-removal-splice (node rec txid vout)
+  "Name the outpoint (ours, confirmed: DEP-20 §4) a removal we record on REC may take as its
+   splice-in.  It is used only by a removal that §6 says needs one, and then whole."
+  (setf (gethash (seat-key node rec) *removal-splices*) (list txid vout)))
+
+(defun log-removal-splice (node rec o)
+  "Say what the splice-in of the removal O, just recorded on REC as it stood, brought beyond the
+   least that would do (§6 SHOULD): an outpoint is spent whole, and §6's amounts leave the rest in
+   the move."
+  (let* ((ledger (record-ledger rec)) (case (removal-case ledger o))
+         (x (floor (op:field o :splice-in-amount) 1000))
+         (left (- (length (lg:vault-keys ledger)) (length (op:field o :removed-keys))))
+         (return-spk (and (eq case :absent) (removal-return-spk node rec)))
+         (least (let ((lo 1) (hi x))        ; the plan takes any amount at or above the shortfall
+                  (loop while (< lo hi)
+                        do (let ((mid (floor (+ lo hi) 2)))
+                             (if (ignore-errors (chain:removal-plan (node-chain node) ledger case (mapcar #'cdr (removal-uncredited o)) left
+                                                                    (* 1000 mid) :return-to return-spk :splice (op:field o :splice-in-outpoint)))
+                                 (setf hi mid)
+                                 (setf lo (1+ mid)))))
+                  lo)))
+    (log! node "removal on ~a takes a splice-in of ~a: ~a covers the shortfall, and the ~a beyond it stays in the move's outputs (§6)"
+          (subseq (record-id-hex rec) 0 8) x least (- x least))))
+
 (defun record-removal (node rec &key removed reason proofs uncredited)
   "DEP-23 §5: record a QuorumRemoval on REC's ledger with our key, which must be one of its vault's
    and not among REMOVED.  REASON (1 fraud, 2 inactive, 3 expired) vacates the operator's seat;
@@ -181,8 +240,20 @@
                                      :vacate-height (case reason (2 (lg:ledger-last-height ledger)) (3 (lg:ledger-quorum-expiry ledger)))
                                      :uncredited (and uncredited
                                                       (apply #'cat (loop for (id . msats) in uncredited collect (cat id (int->be msats 8))))))))
-                       (draft (list* :type :quorum-removal terms)))
-                  (multiple-value-bind (rungs prevouts cur next plan) (removal-ladder node rec draft anchor)
+                       (splice nil))
+                  (multiple-value-bind (rungs prevouts cur next plan)
+                      (flet ((ladder () (removal-ladder node rec (list* :type :quorum-removal terms) anchor
+                                                        :recorder (node-pubkey node) :check-splice t)))
+                        (handler-case (ladder)
+                          ;; §6: a removal that cannot meet a MUST takes the splice-in we were given
+                          (cl-deposits.onevault:removal-short (short)
+                            (let ((sp (or (gethash (seat-key node rec) *removal-splices*)
+                                          (fail "~a, and we were named no outpoint to splice in (SET-REMOVAL-SPLICE)" short))))
+                              (setf splice sp
+                                    terms (list* :splice-in-outpoint (splice-outpoint-bytes (first sp) (second sp))
+                                                 :splice-in-amount (* 1000 (splice-prevout node (first sp) (second sp)))
+                                                 terms))
+                              (ladder)))))
                     (declare (ignore prevouts cur))
                     (unless rungs (fail "the removal leaves nothing to build"))
                     (let* ((txid (chain:tx-id (node-chain node) (first rungs)))
@@ -193,9 +264,12 @@
                                       :collateral-amount (cl-deposits.onevault:plan-collateral-msats plan)
                                       :rotation-rungs (apply #'cat (rung-ids node rungs))
                                       terms))
+                           (said (and splice (ignore-errors (log-removal-splice node rec op))))
                            (update (commit-vault-record node rec op height)))
+                      (declare (ignore said))
                       (log! node "removal recorded on ~a at seq ~a: ~a key(s) removed~@[, the operator for reason ~a~]"
                             (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length removed) reason)
+                      (when splice (remhash (seat-key node rec) *removal-splices*))
                       update))))))))
     (values update
             (handler-case (sign-removal-move node rec update)
@@ -229,7 +303,8 @@
             ;; the ledger's own rules, on the replica it extends
             (let ((lg::*update-operator* (up:update-operator-id u)))
               (lg:speculate (record-ledger view) o (up:update-block-height u) (up:update-seq u)))
-            (multiple-value-bind (ours prevouts cur) (removal-ladder node view o (up:update-prev-hash u))
+            (multiple-value-bind (ours prevouts cur)
+                (removal-ladder node view o (up:update-prev-hash u) :recorder (up:update-operator-id u) :check-splice t)
               (unless (and ours (equal (mapcar #'bytes->hex (rung-ids node ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
                 (fail "the rungs are not the move the QuorumRemoval names"))
               (when (removal-vault-gone-p node view) (fail "the vault is spent or unknown"))
@@ -1078,7 +1153,8 @@
       (unless (equalp (lg:ledger-chain-tip (record-ledger view)) anchor) (fail "the record does not extend our replica"))
       (multiple-value-bind (rungs prevouts cur)
           (ecase (op:update-type update)
-            (:quorum-removal (check-removal-proofs node view o) (removal-ladder node view o anchor))
+            (:quorum-removal (check-removal-proofs node view o)
+             (removal-ladder node view o anchor :recorder (up:update-operator-id update)))
             (:quorum-begin (expected-ladder node view o (up:update-block-height update) anchor)))
         (unless (and rungs (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
           (fail "the rungs are not the move the record names"))

@@ -79,11 +79,12 @@
   (:documentation "DEP-03 §Fee ladder: the unsigned rungs of a rotation, rung 0 first.  The vault TXID:VOUT of VAULT-SATS
    and VOTERS keys moves to NEW-VAULT-SPK less EXTRAS ((destination . amount) ...), with SPLICE
    (txid vout amount) added, under ANCHOR.  NIL if rung 0 leaves the new vault below dust."))
-(defgeneric removal-plan (chain ledger case uncredited recipients splice-msats &key return-to)
-  (:documentation "DEP-23 §6: the amounts (an OV plan) of a QuorumRemoval of LEDGER's vault as its books stand."))
-(defgeneric removal-rungs (chain plan &key vault-txid vault-vout next stakes anchor)
+(defgeneric removal-plan (chain ledger case uncredited recipients splice-msats &key return-to splice)
+  (:documentation "DEP-23 §6: the amounts (an OV plan) of a QuorumRemoval of LEDGER's vault as its books stand.  SPLICE is the
+   record's splice_in_outpoint (txid || vout)."))
+(defgeneric removal-rungs (chain plan &key vault-txid vault-vout next stakes anchor splice)
   (:documentation "The unsigned rungs of a removal's move from its PLAN: the vault TXID:VOUT moves to the vault NEXT,
-   paying the destinations STAKES in the plan's order, under ANCHOR."))
+   paying the destinations STAKES in the plan's order, under ANCHOR, with SPLICE (txid vout amount) added."))
 (defgeneric spent-outputs (chain vault txid amount &optional splice)
   (:documentation "What a move's signatures commit to of what it spends: VAULT's output of AMOUNT made by TXID, then
    SPLICE (txid vout amount destination)."))
@@ -91,12 +92,13 @@
 (defmethod rotation-rungs ((c bitcoin) &rest args &key &allow-other-keys)
   (apply #'rot:build-ladder :locktime 0 args))
 
-(defmethod removal-plan ((c bitcoin) ledger case uncredited recipients splice-msats &key return-to)
+(defmethod removal-plan ((c bitcoin) ledger case uncredited recipients splice-msats &key return-to splice)
+  (declare (ignore splice))
   (ov:ledger-removal-plan ledger case uncredited recipients splice-msats :return-spk return-to))
 
-(defmethod removal-rungs ((c bitcoin) plan &key vault-txid vault-vout next stakes anchor)
+(defmethod removal-rungs ((c bitcoin) plan &key vault-txid vault-vout next stakes anchor splice)
   (loop for r in (ov:plan-rungs plan)
-        collect (ov:build-removal :vault-txid vault-txid :vault-vout vault-vout :next-vault-spk (rs:reserves-spk next)
+        collect (ov:build-removal :vault-txid vault-txid :vault-vout vault-vout :splice splice :next-vault-spk (rs:reserves-spk next)
                                   :stake-spks (and (ov:rung-stakes r) stakes) :rung r :anchor anchor)))
 
 (defmethod spent-outputs ((c bitcoin) vault txid amount &optional splice)
@@ -188,7 +190,8 @@
 (register-chain ov:+family+ (make-instance 'bitcoin))
 
 (setf lg:*removal-amounts*
-      (lambda (ledger case uncredited recipients splice-msats)
-        (let ((p (handler-case (removal-plan (ruleset-chain (lg:ledger-active-ruleset ledger)) ledger case uncredited recipients splice-msats)
+      (lambda (ledger case uncredited recipients splice-msats &optional splice)
+        (let ((p (handler-case (removal-plan (ruleset-chain (lg:ledger-active-ruleset ledger)) ledger case uncredited recipients splice-msats
+                                             :splice splice)
                    (error (e) (error 'lg:ledger-error :kind :removal-amounts :detail (princ-to-string e))))))
           (values (ov:plan-credits p) (ov:plan-reserves-msats p) (ov:plan-collateral-msats p)))))

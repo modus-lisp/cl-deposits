@@ -104,7 +104,7 @@
               spare))))
 
 (defvar *removal-amounts* nil
-  "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats)) returning
+  "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats splice-outpoint)) returning
    (values credits reserves-msats collateral-msats) for a QuorumRemoval of LEDGER's vault (DEP-23 §6),
    or signalling when the amounts do not allow it.")
 (defvar *removal-proof-checker* nil
@@ -1267,12 +1267,18 @@
                               (every (lambda (k id) (equalp id (member-ledger-id (find k seated :key #'member-pubkey :test #'equalp))))
                                      (append members* standbys*) ids))
                    (fail :member-ledger-ids "quorum_member_ledger_ids is not the ledger of each key left, members then standbys"))))
+             ;; §5, DEP-20 §4: a splice-in is an outpoint and its value, together
+             (let ((sp (f :splice-in-outpoint)) (x (f :splice-in-amount)))
+               (when (or sp x)
+                 (unless (and sp x (= (length sp) 36) (plusp x) (zerop (mod x 1000)))
+                   (fail :removal-splice "splice_in_outpoint is txid || vout, and splice_in_amount_msats its value"))))
              (unless *removal-amounts* (fail :unsupported "no removal amounts"))
              (multiple-value-bind (credits reserves collateral)
                  (funcall *removal-amounts* ledger
                           (cond ((eql reason 1) :fraud) (reason :absent)
                                 ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays) (t :vacant))
-                          (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0))
+                          (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0)
+                          (f :splice-in-outpoint))
                (unless (and (= (f :amount) reserves) (= (f :collateral-amount) collateral))
                  (fail :removal-amounts (format nil "reserves ~a and collateral ~a recorded, ~a and ~a due"
                                                 (f :amount) (f :collateral-amount) reserves collateral)))

@@ -15,7 +15,7 @@
                     (#:tr #:cl-consensus.taproot-script) (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire)
                     (#:schnorr #:secp256k1-fast.schnorr))
   (:export #:+ruleset+ #:+family+ #:threshold #:shape-p #:+shapes+ #:keys-left
-           #:removal-plan #:plan-rung #:rung-next-vault #:rung-stakes #:plan-credits #:plan-reserves-msats
+           #:removal-plan #:removal-short #:plan-rung #:rung-next-vault #:rung-stakes #:plan-credits #:plan-reserves-msats
            #:plan-collateral-msats #:plan-rungs
            #:succession-seed #:succession-score #:draw-winner #:succession-candidates #:round-end
            #:+succession-blocks+ #:+key-notice-blocks+ #:final-depth #:+dust+
@@ -58,6 +58,11 @@
   credits          ; msats credited to each `uncredited` entry, in its order
   reserves-msats collateral-msats)
 
+;; §6 "needs a splice-in": told from any other failure, so the recorder can supply one
+(define-condition removal-short (error)
+  ((what :initarg :what :reader removal-short-what))
+  (:report (lambda (c s) (format s "removal: ~a; it needs a splice-in" (removal-short-what c)))))
+
 (defun plan-rung (plan i) (nth i (plan-rungs plan)))
 (defun rung-next-vault (rung) (car rung))
 (defun rung-stakes (rung) (cdr rung))
@@ -72,7 +77,7 @@
    Signals an error where §6 says MUST and the amounts do not allow it."
   (let* ((x (or splice 0)) (in (+ vault x)))
     (flet ((fee (i n) (funcall fee-fn i n))
-           (short (what) (error "removal: ~a; it needs a splice-in" what)))
+           (short (what) (error 'removal-short :what what)))
       (ecase case
         (:stays
          (let* ((v0 (- in (fee 0 0)))

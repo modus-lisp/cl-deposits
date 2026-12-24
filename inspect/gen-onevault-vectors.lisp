@@ -2,22 +2,28 @@
 ;;;;   fold_passed_over.json, fold_staging_cosign.json, operator_seat.json   (onevault-vectors.lisp)
 ;;;;   vault_signature_refusal.json, removal_fraud.json                      (the removal world)
 ;;;;   linked_dereliction.json                                               (the linked world)
+;;;;   removal_splice.json                                                   (the first-rotation world)
 ;;;; Run after harness.lisp:  inspect/run-onevault.sh inspect/gen-onevault-vectors.lisp
 ;;;; The first three are a function of their source alone.  The others come from whole nodes over
 ;;;; a mock bus, whose signatures differ from run to run: they are written once and checked from
 ;;;; the file (onevault-vector-test.lisp).  Each expectation is written out by hand below.
+;;;; GV_ONLY names the files to write (comma-separated), to add one and leave the others as they are.
 
 (load (merge-pathnames "onevault-vectors.lisp" (or *load-truename* *default-pathname-defaults*)))
 (load (merge-pathnames "removal-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (load (merge-pathnames "linked-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "first-rotation-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (in-package #:cl-deposits.test)
 
 (setf nd::*rung-sign-timeout* 3)
 
+(defvar *gv-only* (let ((e (uiop:getenv "GV_ONLY"))) (and e (plusp (length e)) (uiop:split-string e :separator ","))))
+
 (defun gv-write (name text)
-  (with-open-file (s (vector-path name) :direction :output :if-exists :supersede) (write-string text s))
-  (format t "wrote ~a~%" (vector-path name)))
+  (when (or (null *gv-only*) (member name *gv-only* :test #'string=))
+    (with-open-file (s (vector-path name) :direction :output :if-exists :supersede) (write-string text s))
+    (format t "wrote ~a~%" (vector-path name))))
 
 (defun gv-hex (u) (u:bytes->hex (up:encode-update u)))
 (defun gv-ledger (updates) (format nil "[~{\"~a\"~^, ~}]" (mapcar #'gv-hex (sort (copy-list updates) #'< :key #'up:update-seq))))
@@ -109,7 +115,44 @@
                               (gv-case "a verifier whose copy of D stops short of the visibility update" :unknown p
                                        "defrauded_below" (format nil "~a" (up:update-seq vis)))))))))
 
+;;; ---------------------------------------------------------------------------
+;;; A removal from a vacant ledger with no stake: its move takes a splice-in
+
+(defun gv-splice-world ()
+  (let* ((*height* 13000) (w (fr-world 7900000 "v")) (id (getf w :id)) (keys (getf w :keys))
+         (bad (third keys)) (rest (remove bad keys))
+         (proof (fr-cosigned-twice w bad))
+         (rk (find 0 rest :key (lambda (n) (nd::removal-turn n (nd:find-record n id) (list (nd:node-pubkey bad))))))
+         (rrec (nd:find-record rk id))
+         (before (copy-list (nd:record-history rrec)))
+         (splice (u:sha256 (hx "5911ce0c"))) (splice-spk (ov:pay-to-key-spk (nd:node-pubkey rk))))
+    (funcall (getf w :fund) splice 0 2000 splice-spk)
+    (nd::set-removal-splice rk rrec splice 0)
+    (dolist (n (remove rk rest)) (nd::handle-operator-fraud n proof))
+    (nd::handle-operator-fraud rk proof)
+    (let* ((r (nd::record-latest rrec :quorum-removal)) (o (op:update-op r)))
+      (unless (op:field o :splice-in-outpoint) (error "no removal with a splice-in was recorded"))
+      (multiple-value-bind (rungs prevouts cur next plan)
+          (nd::removal-ladder rk (nd::pre-update-view rrec (up:update-seq r)) o (up:update-prev-hash r) :recorder (up:update-operator-id r))
+        (declare (ignore cur next))
+        (let ((in (first (btx:tx-inputs (first rungs)))))
+          (gv-write "removal_splice.json"
+                    (format nil "{~%  \"description\": ~s,~%  \"ledger_id\": \"~a\",~%  \"ledger\": ~a,~%  \"removal\": \"~a\",~%  \"recorder\": \"~a\", \"removed_keys\": [\"~a\"],~%  \"quorum_members\": [~{\"~a\"~^, ~}],~%  \"quorum_standbys\": [~{\"~a\"~^, ~}],~%  \"spent_vault\": {\"txid\": \"~a\", \"vout\": ~a, \"sats\": ~a, \"script\": \"~a\"},~%  \"splice_in\": {\"txid\": \"~a\", \"vout\": ~a, \"sats\": ~a, \"script\": \"~a\"},~%  \"reserves_amount_msats\": ~a, \"collateral_amount_msats\": ~a,~%  \"rungs\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+                            "DEP-23 5 and 6: a QuorumRemoval on a vacant ledger with no stake (no vacate_reason; an Equivocation in removal_proofs that the removed key cosigned on both sides), and its move, whose fee a splice-in pays. ledger is every update before it (DEP-02 TLV, hex, oldest first) and ends vacant, its vault holding what is owed and no more; removal extends the last of them, is recorded by a key of the vault and carries splice_in_outpoint (txid in internal byte order, then vout as u32 big-endian) and splice_in_amount_msats. splice_in is that outpoint as the signers find it on chain: a BIP-86 output of the recorder's key. txids here are in internal byte order. The move has one rung: input 0 the vault, input 1 the splice-in, both nSequence 0xfffffffd; output 0 the vault of the four keys left, holding V + X - fee_0, then the anchor; fee_0 is 2 sat/vB over DEP-03's rotation_vsize with a key-path splice-in (46 + 30 x 5 + 43 + 43 + 68). tx is the rung unsigned (no witness)."
+                            id (gv-ledger before) (gv-hex r) (u:bytes->hex (up:update-operator-id r)) (nd:node-pubkey-hex bad)
+                            (mapcar #'u:bytes->hex (op:field o :quorum-members)) (mapcar #'u:bytes->hex (op:field o :quorum-standbys))
+                            (u:bytes->hex (btx:txin-prev-hash in)) (btx:txin-prev-index in) (car (aref prevouts 0)) (u:bytes->hex (cdr (aref prevouts 0)))
+                            (u:bytes->hex splice) 0 (car (aref prevouts 1)) (u:bytes->hex (cdr (aref prevouts 1)))
+                            (ov:plan-reserves-msats plan) (ov:plan-collateral-msats plan)
+                            (loop for tx in rungs
+                                  collect (format nil "{\"txid\": \"~a\", \"outputs\": [~{~a~^, ~}],~%     \"tx\": \"~a\"}"
+                                                  (u:bytes->hex (btx:tx-txid tx))
+                                                  (mapcar (lambda (out) (format nil "{\"sats\": ~a, \"script\": \"~a\"}" (btx:txout-value out) (u:bytes->hex (btx:txout-script out))))
+                                                          (btx:tx-outputs tx))
+                                                  (u:bytes->hex (btx:serialize-tx tx :witness nil)))))))))))
+
 (loop for (name . fn) in *vv-files* do (gv-write name (funcall fn)))
 (gv-removal-world)
 (gv-linked-world)
+(gv-splice-world)
 (uiop:quit 0)

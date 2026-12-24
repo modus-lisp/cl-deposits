@@ -9,6 +9,7 @@
 ;;;;   (:succession :ledger "hex")               -> :round :deciding-height :winner, and whether it is us
 ;;;;   (:take-seat :ledger "hex")                ; record our OperatorSeat if the round draws our key
 ;;;;   (:first-rotation :ledger "hex" :splice "txid:vout" [:collateral-sats N])   ; the watch rotates with it once the staged quorum's notice has run
+;;;;   (:removal-splice :ledger "hex" :splice "txid:vout")   ; an outpoint of ours a removal we record there may splice in, if §6 needs one
 ;;;;   (:remove :ledger "hex" [:keys ("hex" ...)] [:reason 1|2|3] [:proofs "json array"])   ; record a QuorumRemoval
 ;;;;   (:removals)                               ; the grounds we hold for removals not yet recorded; drives them
 ;;;;   (:begin-quorum :ledger "hex" :txid "hex" :vout N :sats N :collateral-sats M)   ; a rotation's: -> :txid its rung 0
@@ -137,6 +138,10 @@
            (nd::set-seat-splice node rec (txid-bytes (subseq sp 0 c)) (parse-integer sp :start (1+ c))
                                 :collateral-msats (and (arg form :collateral-sats) (* 1000 (arg form :collateral-sats))))
            (ok :due (and (nd::first-rotation-due-p node rec) t))))
+        (:removal-splice
+         (let* ((rec (rec! node form)) (sp (arg form :splice)) (c (position #\: sp)))
+           (nd::set-removal-splice node rec (txid-bytes (subseq sp 0 c)) (parse-integer sp :start (1+ c)))
+           (ok)))
         (:remove
          (let ((rec (rec! node form)))
            (multiple-value-bind (u txid)

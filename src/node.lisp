@@ -2321,14 +2321,15 @@
   "The Taproot output of XONLY-INTERNAL tweaked by ROOT (empty: key path only): (values spk parity)."
   (cl-consensus.taproot-script::taproot-output-spk-from-root xonly-internal root))
 
-(defun splice-prevout (node txid vout)
-  "DEP-20 §4: a splice-in outpoint, confirmed to the policy depth and unspent: (values sats spk)."
+(defun splice-prevout (node txid vout &optional (owner (node-pubkey node)))
+  "DEP-20 §4: a splice-in outpoint, confirmed to the policy depth and unspent: (values sats spk).
+   A chain view that names no script is read as paying OWNER's key."
   (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout))))
     (unless info (fail "splice-in outpoint ~a:~a is spent or unknown" (bytes->hex txid) vout))
     (unless (>= (or (getf info :confirmations) 0) (deposit-depth node))
       (fail "not yet: the splice-in outpoint has ~a of ~a confirmations" (or (getf info :confirmations) 0) (deposit-depth node)))
     (values (getf info :value-sats)
-            (or (getf info :spk) (p2tr-spk (up:x-only (node-pubkey node)) (octets))))))
+            (or (getf info :spk) (p2tr-spk (up:x-only owner) (octets))))))
 
 (defun rotation-collateral (ledger vault-sats fee-sats)
   "DEP-20 §3 Amounts: collateral bears all of FEE-SATS, the vault's part of the rotation fee (the fee
@@ -3833,7 +3834,7 @@
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
                    ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
                    (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
-                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o))
+                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o recorder))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -8152,7 +8153,7 @@
       (and (equalp (lg:ledger-chain-tip (record-ledger view)) anchor)
            (let ((rungs (ignore-errors
                          (ecase (op:update-type ans)
-                           (:quorum-removal (removal-ladder node view o anchor))
+                           (:quorum-removal (removal-ladder node view o anchor :recorder (up:update-operator-id ans)))
                            (:quorum-begin (expected-ladder node view o (up:update-block-height ans) anchor))))))
              (and (find (btx:serialize-tx tx :witness nil) rungs
                         :key (lambda (r) (btx:serialize-tx r :witness nil)) :test #'equalp)

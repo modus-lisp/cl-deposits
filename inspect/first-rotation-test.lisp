@@ -2,67 +2,9 @@
 ;;;; takes the seat, stages a quorum without itself, and rotates the vault away from its own key;
 ;;;; and §8.1: a winner that misses either deadline is passed over.
 
+(load (merge-pathnames "first-rotation-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+
 (in-package #:cl-deposits.test)
-
-(defvar *height* 1000)
-
-(defun fr-world (seed tag)
-  "An operator, five keys (3 + 2) and two nodes new to the vault on one relay and one chain; the
-   operator is removed for fraud and the removal's move confirmed.  Returns a plist."
-  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
-         (utxos (make-hash-table :test #'equal))                      ; "txid:vout" -> chain-fn's plist
-         (confirmed (make-hash-table :test #'equalp))                 ; txid -> the height it confirmed at
-         (sent (make-hash-table :test #'equalp))                      ; txid -> bytes broadcast
-         (key (lambda (txid vout) (format nil "~a:~a" (u:bytes->hex txid) vout)))
-         (cf (lambda (txid vout &optional mempool) (declare (ignore mempool)) (gethash (funcall key txid vout) utxos)))
-         (txh (lambda (txid) (gethash txid confirmed)))
-         (bh (lambda (h) (u:sha256 (u:int->be (+ seed h) 8))))
-         (bf (lambda (bytes) (setf (gethash (btx:tx-txid (btx:parse-tx (cl-consensus.wire:make-reader bytes))) sent) bytes) t))
-         (fund (lambda (txid vout sats &optional spk)
-                 (setf (gethash (funcall key txid vout) utxos) (list* :value-sats sats :confirmations 6 (and spk (list :spk spk))))))
-         (confirm (lambda (txid height)          ; mine a broadcast transaction
-                    (let ((tx (btx:parse-tx (cl-consensus.wire:make-reader (or (gethash txid sent) (error "~a was not broadcast" (u:bytes->hex txid)))))))
-                      (dolist (in (btx:tx-inputs tx)) (remhash (funcall key (btx:txin-prev-hash in) (btx:txin-prev-index in)) utxos))
-                      (loop for out in (btx:tx-outputs tx) for i from 0
-                            do (setf (gethash (funcall key txid i) utxos)
-                                     (list :value-sats (btx:txout-value out) :confirmations 6 :spk (btx:txout-script out))))
-                      (setf (gethash txid confirmed) height)
-                      tx))))
-    (flet ((node (k) (nd:make-node :priv (tk k) :bus bus :height-fn hf :chain-fn cf :tx-height-fn txh :block-hash-fn bh :broadcast-fn bf)))
-      (let* ((a (node (+ seed 11111111111111115001)))
-             (keys (loop for i from 1 to 5 collect (node (+ seed 22222222222222225002 (* i 1111)))))
-             (fresh (loop for i from 1 to 2 collect (node (+ seed 33333333333333335003 (* i 1111)))))
-             (la (nd:open-ledger a :reserves-id (format nil "genesis:first-rotation-~a" tag) :reserves 15600000 :collateral 23400000))
-             (id (nd:record-id-hex la))
-             (funding (u:sha256 (u:int->be seed 8))))
-        (dolist (m (append keys fresh)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
-        (loop for m in keys for i from 0
-              do (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :ruleset "one-vault-v10"
-                                                        :role (if (< i 3) 0 1) :succession-max 100000000000))
-        (funcall fund funding 1 39000)
-        (nd:begin-quorum a la :funding-txid funding :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000 :ruleset "one-vault-v10")
-        (let* ((w1 (nd:make-wallet :priv (tk (+ seed 55555555555555559977)) :bus bus)) (d1 (nd:wallet-open-deposit w1 id)))
-          (nd:credit-onchain a la d1 10000000 :txid (u:sha256 (hx "f1c0ffee")))
-          ;; the operator signs two updates onto its tip; each key's node judges the proof, and the
-          ;; one whose turn it is records the removal
-          (let* ((tip (first (nd:record-history la)))
-                 (mk (lambda (tag)
-                       (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
-                                                       :seq (1+ (up:update-seq tip)) :prev-hash (up:chain-hash tip) :block-height *height*
-                                                       :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
-                         (up:sign-operator u (nd::node-priv a))
-                         u)))
-                 (proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) (funcall mk "01") (funcall mk "02")))
-                 (first-key (find 0 keys :key (lambda (n) (nd::removal-turn n (nd:find-record n id) '())))))
-            (dolist (n (remove first-key keys)) (nd::handle-operator-fraud n proof))
-            (nd::handle-operator-fraud first-key proof)
-            (let* ((removal (or (nd::record-latest (nd:find-record first-key id) :quorum-removal) (error "no removal was recorded")))
-                   (txid (op:field (op:update-op removal) :new-outpoint-txid))
-                   (h (+ *height* 2)))
-              (funcall confirm txid h)
-              (list :bus bus :a a :keys keys :fresh fresh :la la :id id :d1 d1 :removal removal :h h
-                    :deciding (+ h 3)                                  ; signet: final_depth 3
-                    :fund fund :confirm confirm :sent sent :bh bh))))))))
 
 (defmacro check-refused (label needle &body body)
   "BODY signals, and what it says holds NEEDLE."
@@ -308,10 +250,7 @@
           (up:sign-operator early (nd::node-priv w1))
           (check "signed a block earlier the same update conforms: nothing is proven"
                  (not (fr:verify-proof (fr:make-non-conforming-update-proof (nd:node-pubkey w1) (u:hex->bytes id) early) :history history))))
-        ;; the removal.  The vault of a ledger whose operator has not rotated holds no collateral,
-        ;; so the removal's move needs a splice-in, which REMOVAL-LADDER does not build yet: the
-        ;; record the node's grounds ask for is put to its proof check and to the fold here, not
-        ;; signed between nodes.
+        ;; the removal: what the node's grounds ask for, put to its proof check and to the fold
         (check "every honest key's node verified the proof" (every (lambda (n) (fr-logged-p n "fraud proof NON-CONFORMING-UPDATE")) honest))
         (let* ((l (nd:record-ledger hrec)) (convicted (mapcar #'nd:node-pubkey (cons w1 blind)))
                (hh (u:sha256 (hx "a1"))))
@@ -340,7 +279,89 @@
                   (check "so is one that vacates the winner's seat for fraud"
                          (and (lg::ledger-p v) (left-p v) (lg:ledger-vacant v) (null (lg:ledger-seated v)) (null (lg:ledger-operator-key v)))
                          (format nil "~a" v)))
-                (check "without the proof neither is" (and (stringp (removal :vacant nil "[]")) (stringp (removal :fraud 1 "[]"))))))))))))
+                (check "without the proof neither is" (and (stringp (removal :vacant nil "[]")) (stringp (removal :fraud 1 "[]")))))
+              ;; between nodes.  The vault of a ledger whose operator has not rotated holds no
+              ;; collateral, so the removal's move takes a splice-in from the key that records it.
+              (let* ((rk (find 0 honest :key (lambda (n) (nd::removal-turn n (nd:find-record n id) removed))))
+                     (rrec (nd:find-record rk id))
+                     (old (multiple-value-bind (r txid vout sats) (nd::named-reserves rk rrec)
+                            (declare (ignore txid vout))
+                            (cons sats (rs:reserves-spk r))))
+                     (splice (u:sha256 (hx "5911ce0b"))) (splice-spk (ov:pay-to-key-spk (nd:node-pubkey rk))))
+                (dolist (n honest) (nd::drive-removals n))
+                (check "no removal is recorded: the vault cannot pay the move's fee, and the key whose turn it is was named no splice-in"
+                       (and (every (lambda (n) (= (lg:ledger-sequence (fr-ledger w n)) before)) honest)
+                            (fr-logged-p rk "it needs a splice-in, and we were named no outpoint")))
+                (funcall (getf w :fund) splice 0 3000 splice-spk)
+                (check-equal "an outpoint of its own is named on the control socket"
+                             (cl-deposits.daemon:handle-command rk (list :removal-splice :ledger id
+                                                                         :splice (format nil "~a:0" (u:bytes->hex (reverse splice)))))
+                             "(:STATUS :OK)")
+                (dolist (n honest) (nd::drive-removals n))
+                (let* ((u (nd::record-latest rrec :quorum-removal)) (o (op:update-op u))
+                       (txid (op:field o :new-outpoint-txid))
+                       (bytes (gethash txid (getf w :sent)))
+                       (tx (and bytes (btx:parse-tx (cl-consensus.wire:make-reader bytes))))
+                       (fee (* 2 (ov:removal-vsize 5 0 t))))
+                  (check-equal "the removal is recorded by that key, on the update before the fault"
+                               (list (u:bytes->hex (up:update-operator-id u)) (up:update-seq u)) (list (nd:node-pubkey-hex rk) (1+ before)))
+                  (check-equal "it removes the winner and the two keys that cosigned the fault, with no vacate_reason: the seat was lost at D + s"
+                               (list (sort (mapcar #'u:bytes->hex (op:field o :removed-keys)) #'string<) (op:field o :vacate-reason))
+                               (list (sort (mapcar #'u:bytes->hex convicted) #'string<) nil))
+                  (check-equal "and names the splice-in: the outpoint and its value"
+                               (list (u:bytes->hex (op:field o :splice-in-outpoint)) (op:field o :splice-in-amount))
+                               (list (u:bytes->hex (u:cat splice (u:int->be 0 4))) 3000000))
+                  (check "T keys of the five-key vault signed the record" (>= (length (up:update-cosignatures u)) 3))
+                  (check "its move was signed and broadcast" (and tx t))
+                  (when tx
+                    (check-equal "two inputs, the vault and the splice-in, replaceable"
+                                 (mapcar (lambda (in) (list (u:bytes->hex (btx:txin-prev-hash in)) (btx:txin-prev-index in) (btx:txin-sequence in)))
+                                         (btx:tx-inputs tx))
+                                 (list (list (u:bytes->hex (op:field (op:update-op governing) :new-outpoint-txid)) 0 #xfffffffd)
+                                       (list (u:bytes->hex splice) 0 #xfffffffd)))
+                    (check-equal "two outputs: the vault of the two keys left takes V + X - fee, and the anchor"
+                                 (mapcar #'btx:txout-value (btx:tx-outputs tx)) (list (- (+ (car old) 3000) fee) 0))
+                    (check-bytes "anchored at the update the removal extends" (rot:anchor-of tx) (up:update-prev-hash u))
+                    (check "both inputs verify under cl-consensus: the vault's by its keys, the splice-in by the recorder's"
+                           (let ((spent (vector old (cons 3000 splice-spk))))
+                             (and (rot:verify-spend tx 0 spent) (rot:verify-spend tx 1 spent))))
+                    (check-equal "the ledger's reserves are the new vault, and it has no collateral"
+                                 (list (lg:ledger-reserves-amount (fr-ledger w rk)) (lg:ledger-collateral-amount (fr-ledger w rk)))
+                                 (list (* 1000 (- (+ (car old) 3000) fee)) 0))
+                    (check "reserves did not fall" (>= (lg:ledger-reserves-amount (fr-ledger w rk)) (* 1000 (car old))))
+                    (check "the recorder said what the outpoint brought beyond the shortfall"
+                           (fr-logged-p rk (format nil "takes a splice-in of 3000: ~a covers the shortfall" fee)))
+                    (funcall (getf w :confirm) txid (+ d s 1))
+                    (check "once it is mined, every honest key finds the spend answered by the record"
+                           (every (lambda (n) (nd::authorised-spend-p n (nd:find-record n id) tx)) honest)))
+                  (check "the honest replicas agree, and their vault is the two keys left" (and (fr-agree-p w honest) (equalp (lg:vault-keys (fr-ledger w rk)) (mapcar #'nd:node-pubkey honest))))
+                  ;; §7: vacant again from the height the winner was passed over; round 2 goes on
+                  (check "the removed winner is no key of the vault, and its seat is lost"
+                         (every (lambda (n) (nd::passed-over-p n (nd:find-record n id))) honest))
+                  (setf *height* (+ d s 3))
+                  (check-equal "round 2's deciding block is the height round 1 ended at"
+                               (subseq (multiple-value-list (nd:succession-round rk rrec)) 0 2) (list 2 (+ d s)))
+                  ;; §7: a removal changes only who is seated when a LATER deciding block is mined.
+                  ;; Round 2's was mined at D + s, where the fault was signed: it may draw a key
+                  ;; since removed, which can take no seat, and the round after draws from the keys left.
+                  (let* ((left (mapcar #'nd:node-pubkey honest))
+                         (rounds (loop for r from 2 to 4
+                                       do (setf *height* (+ d (* (1- r) s) 3))
+                                       collect (nth-value 2 (nd:succession-round rk rrec))
+                                       do (dolist (n honest) (nd::drive-seats n))
+                                       until (lg:ledger-vacant (fr-ledger w rk))
+                                       until (member (lg:ledger-operator-key (fr-ledger w rk)) left :test #'equalp)))
+                         (su (nd::record-latest rrec :operator-seat)))
+                    (check "the draw goes on: no round seats a removed key, and the first that draws one of the two keys left seats it"
+                           (and (every (lambda (k) (member k convicted :test #'equalp)) (butlast rounds))
+                                (member (car (last rounds)) left :test #'equalp)
+                                (equalp (up:update-operator-id su) (car (last rounds))))
+                           (format nil "~a" (mapcar (lambda (k) (and k (subseq (u:bytes->hex k) 0 8))) rounds)))
+                    (check-equal "its OperatorSeat names that round's deciding block, and both keys left signed it"
+                                 (list (op:field (op:update-op su) :deciding-block-height) (length (up:update-cosignatures su)))
+                                 (list (+ d (* (length rounds) s)) 2))
+                    (check "every honest node has it as the operator"
+                           (every (lambda (n) (equalp (lg:ledger-operator-key (fr-ledger w n)) (up:update-operator-id su))) honest))))))))))))
 
 (with-gate ("a key that cosigned the staging signs no seat for the next round at D + s")
   (let* ((*height* 8000) (w (fr-world 7400000 "d")) (id (getf w :id)) (keys (getf w :keys)) (a (getf w :a))
@@ -431,5 +452,102 @@
           (check "and still operates the ledger" (nd:record-owned-p wrec))
           (bus:bus-publish (getf w :bus) (w:update-event (nd::node-keypair w1) held))
           (check "once the update is published every node holds the staging, and agrees" (fr-agree-p w (cons a keys))))))))
+
+;;; §6 and Limits: a vacant ledger with no stake cannot pay a fee, so a removal there takes a
+;;; splice-in from the key that records it (DEP-20 §4: every signer looks the outpoint up itself).
+(with-gate ("a vacant ledger with no stake: a key is removed by a removal with a splice-in")
+  (let* ((*height* 12000) (w (fr-world 7700000 "f")) (id (getf w :id)) (keys (getf w :keys))
+         (vacating (getf w :removal)) (bad (third keys)) (rest (remove bad keys))
+         (proof (fr-cosigned-twice w bad))
+         (rk (find 0 rest :key (lambda (n) (nd::removal-turn n (nd:find-record n id) (list (nd:node-pubkey bad))))))
+         (rrec (nd:find-record rk id)) (signers (remove rk keys))
+         (seqs (lambda () (mapcar (lambda (n) (lg:ledger-sequence (fr-ledger w n))) keys)))
+         (before (funcall seqs))
+         (owed (lg:total-obligations (nd:record-ledger rrec)))
+         (old (multiple-value-bind (r txid vout sats) (nd::named-reserves rk rrec)
+                (declare (ignore txid vout))
+                (cons sats (rs:reserves-spk r))))
+         (splice (u:sha256 (hx "5911ce0a"))) (splice-spk (ov:pay-to-key-spk (nd:node-pubkey rk)))
+         (fee (* 2 (ov:removal-vsize 5 0 t)))
+         (cf (nd::node-chain-fn rk)))
+    (check-equal "the ledger is vacant and its vault holds only what is owed: no stake"
+                 (list (and (lg:ledger-vacant (nd:record-ledger rrec)) t) (lg:ledger-collateral-amount (nd:record-ledger rrec)) (* 1000 (car old)))
+                 (list t 0 owed))
+    (dolist (n (remove rk rest)) (nd::handle-operator-fraud n proof))
+    (nd::handle-operator-fraud rk proof)
+    (check-equal "the proof convicts the key that cosigned both updates, and asks for it to leave the vault"
+                 (multiple-value-bind (removed reason) (nd::pending-removal-terms rk rrec (gethash id (nd::node-pending-removals rk)))
+                   (list (mapcar #'u:bytes->hex removed) reason))
+                 (list (list (nd:node-pubkey-hex bad)) nil))
+    (check-equal "with no splice-in named the removal is not recorded" (funcall seqs) before)
+    (check "and the log of the key whose turn it is says why"
+           (fr-logged-p rk "not recorded: node: removal: nothing pays the fee; it needs a splice-in, and we were named no outpoint"))
+    (funcall (getf w :fund) splice 0 2000 splice-spk)
+    (nd::set-removal-splice rk rrec splice 0)
+    ;; DEP-20 §4: the outpoint is confirmed, unspent and of the stated value on each signer's own chain
+    (loop for (label needle lie) in (list (list "spent" "is spent or unknown" nil)
+                                          (list "unconfirmed" "splice-in outpoint is unconfirmed"
+                                                (list :value-sats 2000 :confirmations 0 :spk splice-spk))
+                                          (list "of another value" "splice_in_amount_msats is not the outpoint's value"
+                                                (list :value-sats 1999 :confirmations 6 :spk splice-spk)))
+          do (dolist (n signers)
+               (setf (nd::node-chain-fn n)
+                     (let ((lie lie))
+                       (lambda (txid vout &optional mempool)
+                         (if (and (equalp txid splice) (eql vout 0)) lie (funcall cf txid vout mempool))))))
+             (nd::drive-removals rk)
+             (check-equal (format nil "an outpoint ~a on the signers' chain: the record gathers no signature but its recorder's" label)
+                          (funcall seqs) before)
+             (check "each signer's log says why" (every (lambda (n) (fr-logged-p n needle)) signers)))
+    (dolist (n signers) (setf (nd::node-chain-fn n) cf))
+    (nd::drive-removals rk)
+    (let* ((u (nd::record-latest rrec :quorum-removal)) (o (op:update-op u))
+           (txid (op:field o :new-outpoint-txid))
+           (bytes (gethash txid (getf w :sent)))
+           (tx (and bytes (btx:parse-tx (cl-consensus.wire:make-reader bytes)))))
+      (check-equal "with the outpoint there, the removal is recorded by the key whose turn it is, and every key's node takes it"
+                   (list (u:bytes->hex (up:update-operator-id u)) (funcall seqs))
+                   (list (nd:node-pubkey-hex rk) (mapcar #'1+ before)))
+      (check-equal "it removes the convicted key and no operator"
+                   (list (mapcar #'u:bytes->hex (op:field o :removed-keys)) (op:field o :vacate-reason))
+                   (list (list (nd:node-pubkey-hex bad)) nil))
+      (check-equal "and names the splice-in: the outpoint and its value"
+                   (list (u:bytes->hex (op:field o :splice-in-outpoint)) (op:field o :splice-in-amount))
+                   (list (u:bytes->hex (u:cat splice (u:int->be 0 4))) 2000000))
+      (check "its move was signed and broadcast: one rung" (and tx (= (length (fr:rotation-rungs o)) 1)))
+      (when tx
+        (check-equal "input 0 is the vault and input 1 the splice-in, both replaceable"
+                     (mapcar (lambda (in) (list (u:bytes->hex (btx:txin-prev-hash in)) (btx:txin-prev-index in) (btx:txin-sequence in)))
+                             (btx:tx-inputs tx))
+                     (list (list (u:bytes->hex (op:field (op:update-op vacating) :new-outpoint-txid)) 0 #xfffffffd)
+                           (list (u:bytes->hex splice) 0 #xfffffffd)))
+        (check-equal "output 0, the vault of the four keys left, is V + X - fee; the anchor is last, and there is no other"
+                     (mapcar #'btx:txout-value (btx:tx-outputs tx)) (list (- (+ (car old) 2000) fee) 0))
+        (check-bytes "anchored at the update the removal extends" (rot:anchor-of tx) (up:update-prev-hash u))
+        (check "both inputs verify under cl-consensus: the vault's by its keys, the splice-in by the recorder's key"
+               (let ((spent (vector old (cons 2000 splice-spk))))
+                 (and (rot:verify-spend tx 0 spent) (rot:verify-spend tx 1 spent))))
+        (check "the splice-in paid the fee: reserves are the new vault and cover what is owed"
+               (let ((l (fr-ledger w rk)))
+                 (and (= (lg:ledger-reserves-amount l) (* 1000 (- (+ (car old) 2000) fee))) (>= (lg:ledger-reserves-amount l) owed)
+                      (zerop (lg:ledger-collateral-amount l)))))
+        (check "the recorder said what the outpoint brought beyond the shortfall"
+               (fr-logged-p rk (format nil "takes a splice-in of 2000: ~a covers the shortfall, and the ~a beyond it" fee (- 2000 fee))))
+        (funcall (getf w :confirm) txid (+ *height* 1))
+        (check "once it is mined and the outpoint spent, every key left finds the spend answered by the record"
+               (every (lambda (n) (nd::authorised-spend-p n (nd:find-record n id) tx)) rest)))
+      (check "the ledger is still vacant, and its vault is the four keys left"
+             (every (lambda (n) (let ((l (fr-ledger w n)))
+                                  (and (lg:ledger-vacant l) (null (set-exclusive-or (lg:vault-keys l) (mapcar #'nd:node-pubkey rest) :test #'equalp)))))
+                    rest))
+      (check "the splice-in named is spent with the removal: nothing is left to use again"
+             (null (gethash (nd::seat-key rk rrec) nd::*removal-splices*)))
+      ;; §7: the removal does not alter the rounds; it changes who can be drawn
+      (let* ((winner (fr-drive-seats w (+ (getf w :deciding) 3)))
+             (su (nd::record-latest rrec :operator-seat)))
+        (check "the draw proceeds: round 1 seats one of the four keys left, with T of their signatures"
+               (and (member winner rest) su (>= (length (up:update-cosignatures su)) 3)
+                    (eql (op:field (op:update-op su) :deciding-block-height) (getf w :deciding))))
+        (check "the keys left agree" (fr-agree-p w rest))))))
 
 (report)

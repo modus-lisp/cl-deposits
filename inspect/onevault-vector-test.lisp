@@ -149,6 +149,78 @@
                    (mapcar (lambda (tx) (u:bytes->hex (btx:tx-txid tx))) (nd::removal-ladder node rec o (up:update-prev-hash r)))
                    (mapcar (lambda (g) (w:jget g "txid")) rungs)))))
 
+(with-gate ("one-vault vectors: a removal with a splice-in and its move (DEP-23 §5, §6; DEP-20 §4)")
+  (let* ((v (vt-read "removal_splice.json")) (updates (vt-updates (w:jget v "ledger"))) (l (lg:replay updates))
+         (r (up:decode-update (hx (w:jget v "removal")))) (o (op:update-op r))
+         (rungs (coerce (w:jget v "rungs") 'list))
+         (txs (mapcar (lambda (g) (btx:parse-tx (cl-consensus.wire:make-reader (hx (w:jget g "tx"))))) rungs))
+         (tx (first txs))
+         (sv (w:jget v "spent_vault")) (sp (w:jget v "splice_in"))
+         (removed (vt-keys (w:jget v "removed_keys")))
+         (fee (* 2 (+ 46 (* 30 5) 43 43 68))))
+    (check-equal "the ledger is the one named" (u:bytes->hex (lg:ledger-id l)) (w:jget v "ledger_id"))
+    (check "it is vacant, with no collateral, and its reserves are what it owes"
+           (and (lg:ledger-vacant l) (null (lg:ledger-operator-key l)) (zerop (lg:ledger-collateral-amount l))
+                (= (lg:ledger-reserves-amount l) (lg:total-obligations l))))
+    (check "the removal extends its last update" (equalp (up:update-prev-hash r) (lg:ledger-chain-tip l)))
+    (check-equal "it is recorded by a key of the vault, vacates nothing, and removes one key of the vault"
+                 (list (and (member (up:update-operator-id r) (lg:vault-keys l) :test #'equalp) (u:bytes->hex (up:update-operator-id r)))
+                       (op:field o :vacate-reason) (mapcar #'u:bytes->hex (op:field o :removed-keys))
+                       (and (subsetp removed (lg:vault-keys l) :test #'equalp) t))
+                 (list (w:jget v "recorder") nil (coerce (w:jget v "removed_keys") 'list) t))
+    (multiple-value-bind (required signers) (lg:cosign-requirement l o (up:update-block-height r))
+      (check "signed by T of the vault's keys" (and (= required 3) (vt-signed-p r (mapcar #'lg:member-pubkey signers) required))))
+    (let ((proofs (nd::removal-proofs-of (op:field o :removal-proofs))))
+      (check "its proof is an Equivocation whose two updates the removed key cosigned"
+             (and (equal (mapcar (lambda (p) (getf p :type)) proofs) '(:equivocation))
+                  (member (up:x-only (first removed)) (fr:proof-accused-keys (first proofs)) :test #'equalp) t))
+      (check "which verifies against the ledger" (every (lambda (p) (fr:verify-proof p :history updates)) proofs)))
+    (check-equal "the keys left are four" (list (mapcar #'u:bytes->hex (op:field o :quorum-members)) (mapcar #'u:bytes->hex (op:field o :quorum-standbys)))
+                 (list (coerce (w:jget v "quorum_members") 'list) (coerce (w:jget v "quorum_standbys") 'list)))
+    (check-equal "three members, the first standby in the emptied seat, and one standby"
+                 (list (length (op:field o :quorum-members)) (length (op:field o :quorum-standbys))) '(3 1))
+    (check-equal "the amounts it names" (list (op:field o :amount) (op:field o :collateral-amount))
+                 (list (w:jget v "reserves_amount_msats") (w:jget v "collateral_amount_msats")))
+    (check-equal "splice_in_outpoint is the txid, then vout as u32 big-endian; splice_in_amount_msats the outpoint's value"
+                 (list (u:bytes->hex (op:field o :splice-in-outpoint)) (op:field o :splice-in-amount))
+                 (list (format nil "~a~8,'0x" (w:jget sp "txid") (w:jget sp "vout")) (* 1000 (w:jget sp "sats"))))
+    (check-equal "the splice-in is a BIP-86 output of the recorder's key"
+                 (w:jget sp "script") (u:bytes->hex (ov:pay-to-key-spk (up:update-operator-id r))))
+    (check-equal "one rung, and rotation_rungs is its txid" (mapcar #'u:bytes->hex (fr:rotation-rungs o)) (list (w:jget (first rungs) "txid")))
+    (check-equal "tx is the transaction of that txid" (u:bytes->hex (btx:tx-txid tx)) (w:jget (first rungs) "txid"))
+    (check-bytes "new_outpoint_txid is its txid" (op:field o :new-outpoint-txid) (btx:tx-txid tx))
+    (check-equal "version 2, nLockTime 0; input 0 the vault the ledger names, input 1 the splice-in, both nSequence 0xfffffffd"
+                 (list (btx:tx-version tx) (btx:tx-locktime tx)
+                       (mapcar (lambda (in) (list (u:bytes->hex (btx:txin-prev-hash in)) (btx:txin-prev-index in) (btx:txin-sequence in))) (btx:tx-inputs tx)))
+                 (list 2 0 (list (list (w:jget sv "txid") (w:jget sv "vout") #xfffffffd) (list (w:jget sp "txid") (w:jget sp "vout") #xfffffffd))))
+    (check-equal "that vault holds the ledger's reserves, and no stake"
+                 (* 1000 (w:jget sv "sats")) (lg:ledger-reserves-amount l))
+    (check "the rung's outputs are the file's"
+           (equal (mapcar (lambda (out) (list (btx:txout-value out) (u:bytes->hex (btx:txout-script out)))) (btx:tx-outputs tx))
+                  (map 'list (lambda (j) (list (w:jget j "sats") (w:jget j "script"))) (w:jget (first rungs) "outputs"))))
+    (check-equal "two outputs: output 0 = V + X - fee_0, and the anchor at the removal's previous_hash"
+                 (list (mapcar #'btx:txout-value (btx:tx-outputs tx)) (u:bytes->hex (rot:anchor-of tx)))
+                 (list (list (- (+ (w:jget sv "sats") (w:jget sp "sats")) fee) 0) (u:bytes->hex (up:update-prev-hash r))))
+    (check-equal "reserves_amount is 1000 x output 0, at least what is owed; collateral_amount is 0"
+                 (list (op:field o :amount) (>= (op:field o :amount) (lg:total-obligations l)) (op:field o :collateral-amount))
+                 (list (* 1000 (btx:txout-value (first (btx:tx-outputs tx)))) t 0))
+    (check "without the splice-in the vault cannot pay the fee: the amounts need one"
+           (handler-case (progn (ov:ledger-removal-plan l :vacant nil 4 0) nil) (ov:removal-short () t)))
+    ;; the move a key rebuilds from its own replica, with no chain to ask once the outpoint is spent
+    (let* ((node (nd:make-node :priv (tk 99000000000000000018) :bus (bus:make-mock-bus) :height-fn (constantly (up:update-block-height r))))
+           (rec (nd::make-record :id-hex (w:jget v "ledger_id") :ledger (lg:make-ledger))))
+      (dolist (u updates) (nd::accept-update node rec u))
+      (multiple-value-bind (ours prevouts) (nd::removal-ladder node rec o (up:update-prev-hash r) :recorder (up:update-operator-id r))
+        (check-equal "a node rebuilds the same rung from the ledger and the removal"
+                     (mapcar (lambda (tx) (u:bytes->hex (btx:tx-txid tx))) ours) (list (w:jget (first rungs) "txid")))
+        (check-equal "and what its signatures commit to: the vault's output and the splice-in's"
+                     (map 'list (lambda (p) (list (car p) (u:bytes->hex (cdr p)))) prevouts)
+                     (list (list (w:jget sv "sats") (w:jget sv "script")) (list (w:jget sp "sats") (w:jget sp "script"))))))
+    (check "the fold takes the removal: the ledger is vacant still, and its vault the four keys left"
+           (progn (lg:apply-update l r)
+                  (and (lg:ledger-vacant l) (= (length (lg:vault-keys l)) 4) (not (member (first removed) (lg:vault-keys l) :test #'equalp))
+                       (= (lg:ledger-reserves-amount l) (op:field o :amount)))))))
+
 (with-gate ("one-vault vectors: VaultSignatureRefusal (DEP-06 type 12)")
   (let* ((v (vt-read "vault_signature_refusal.json")) (ledger (vt-updates (w:jget v "ledger"))) (n 0) (seen '()))
     (loop for c across (w:jget v "cases")
