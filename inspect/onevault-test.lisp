@@ -351,7 +351,7 @@
                 (dolist (k nm) (add c k 0 280 w)) (dolist (k s) (add c k 1 280 w))
                 (check-equal "its first rotation seats a new key: 4 of 5" (lg:cosign-requirement c (list :type :quorum-begin :quorum-members nm :quorum-standbys s) 500) 4)
                 (check-equal "it cannot keep its own key in the vault"
-                             (let ((c2 (lg:copy-ledger v))) (dolist (k m) (add c2 k 0 280 w)) (dolist (k s) (add c2 k 1 280 w)) (begin c2 m s 500 :by w))
+                             (let ((c2 (lg:copy-ledger v))) (dolist (k m) (add c2 k 0 280 w)) (dolist (k s) (add c2 k 1 280 w)) (begin c2 m s 400 :by w))
                              :operator-holds-vault-key)
                 (check-equal "its new key needs notice too" (begin (lg:copy-ledger c) nm s 500 :by w :amount 50000000 :collateral 12500000 :cutoff 400) :key-notice)
                 (let ((r (begin c nm s 600 :by w :amount 50000000 :collateral 12500000)))
@@ -359,6 +359,78 @@
                   (check "the succession is over" (and (null (lg:ledger-seated c)) (null (lg:ledger-drawn c)) (equalp (lg:ledger-operator-key c) w)))
                   (check "and the ledger takes deposits again"
                          (lg::ledger-p (ovl-apply c (list :type :deposit-open :deposit-id (u:int->be 8 16) :descriptor "pk(y)") :height 610 :by w))))))
+            ;; passed over is the ledger's rule (§8.1, §8.5): D = 270, so D + s = 414 and D + 2s + w = 702
+            (let* ((w (second m)) (nm (list (first m) (third m) (first extra))) (seat (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 270))
+                   (four (let ((c (lg:copy-ledger v))) (dolist (k nm) (add c k 0 280 w)) (add c (first s) 1 280 w) c))
+                   (full (let ((c (lg:copy-ledger four))) (add c (second s) 1 413 w) c)))
+              (flet ((kind (x) (if (lg::ledger-p x) :taken x))
+                     (unstage (ledger key height)
+                       (ovl-apply ledger (list :type :quorum-remove-member :quorum-member key :operator-signature (u:cat h h)) :height height :by w)))
+                (check-equal "a seat signed at D + s is late; a block earlier it is taken"
+                             (list (kind (ovl-apply (lg:copy-ledger (absent)) seat :height 414 :by w)) (kind (ovl-apply (lg:copy-ledger (absent)) seat :height 413 :by w)))
+                             '(:passed-over :taken))
+                (check-equal "the staging is complete a block before D + s, and not at D + s"
+                             (list (kind (add (lg:copy-ledger four) (second s) 1 413 w)) (kind (add (lg:copy-ledger four) (second s) 1 414 w)))
+                             '(:taken :passed-over))
+                (check-equal "a winner that staged nothing in time stages nothing after" (kind (add (lg:copy-ledger v) (first m) 0 414 w)) :passed-over)
+                (check-equal "nor does it rotate" (kind (begin (lg:copy-ledger four) nm s 600 :by w :amount 50000000 :collateral 12500000)) :passed-over)
+                (check-equal "a quorum that holds its own key is no staging"
+                             (kind (let ((c (lg:copy-ledger v))) (dolist (k m) (add c k 0 280 w)) (dolist (k s) (add c k 1 280 w)) (add c (first extra) 1 414 w)))
+                             :passed-over)
+                (check-equal "a staging complete and undone below D + s is none at D + s"
+                             (kind (let ((c (lg:copy-ledger full))) (unstage c (second s) 413) (add c (second s) 1 414 w)))
+                             :passed-over)
+                (check-equal "staged in time, it goes on staging past D + s"
+                             (kind (let ((c (lg:copy-ledger full))) (unstage c (second s) 500) (add c (second extra) 1 500 w)))
+                             :taken)
+                (check-equal "and rotates a block before D + 2s + w, and not at it"
+                             (list (kind (begin (lg:copy-ledger full) nm s 701 :by w :amount 50000000 :collateral 12500000))
+                                   (kind (begin (lg:copy-ledger full) nm s 702 :by w :amount 50000000 :collateral 12500000)))
+                             '(:taken :passed-over))
+                (check-equal "at D + 2s + w it stages nothing either" (kind (add (lg:copy-ledger full) (second extra) 1 702 w)) :passed-over)
+                (check-equal "a passed-over winner still sits, and the next round's seat is taken over it"
+                             (kind (ovl-apply (lg:copy-ledger four) (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 414)
+                                              :height 420 :by (third m)))
+                             :taken)
+                (let ((p (ov:ledger-removal-plan four :vacant nil 4 2000000)) (lg:*removal-proof-checker* nil))
+                  (check-equal "and so is a removal, by another key or by its own (a vacant vault's fee is spliced in)"
+                               (mapcar (lambda (by)
+                                         (kind (ovl-apply (lg:copy-ledger four)
+                                                          (list :type :quorum-removal :reserves-id "v2" :spending-txid h :new-outpoint-txid h :new-outpoint-vout 0
+                                                                :ledger-hash h :removed-keys (list (third m)) :removal-proofs "[]"
+                                                                :quorum-members (list (first m) (second m) (first s)) :quorum-standbys (rest s)
+                                                                :amount (ov:plan-reserves-msats p) :collateral-amount (ov:plan-collateral-msats p)
+                                                                :splice-in-outpoint (u:cat h (u:int->be 0 4)) :splice-in-amount 2000000)
+                                                          :height 500 :by by :seq 9)))
+                                       (list (first m) w))
+                               '(:taken :taken)))
+                ;; §8.4: the update that leaves a full quorum staged is signed by T of the vault's keys
+                (flet ((needs (ledger op) (let ((r (multiple-value-list (lg:cosign-requirement ledger op 300)))) (list (first r) (length (second r)))))
+                       (adding (key role) (list :type :quorum-add-member :quorum-member key :role role))
+                       (removing (key) (list :type :quorum-remove-member :quorum-member key)))
+                  (check-equal "a staging update that leaves the quorum short: 2 of the 3 members" (needs v (adding (first m) 0)) '(2 3))
+                  (check-equal "the one that completes it: 3 of the 5 vault keys" (needs four (adding (second s) 1)) '(3 5))
+                  (check-equal "one that would complete it with the winner's own key does not" (needs four (adding w 1)) '(2 3))
+                  (check-equal "re-staging a key of a full quorum completes it again" (needs full (adding (second s) 1)) '(3 5))
+                  (check-equal "an update that leaves it short again: the members" (needs full (removing (second s))) '(2 3))
+                  (check-equal "a removal that leaves a full quorum: the vault's keys"
+                               (needs (let ((c (lg:copy-ledger full))) (add c (second extra) 1 300 w) c) (removing (second extra))) '(3 5))
+                  (check-equal "an operator that has rotated stages as ever: the members"
+                               (needs (let ((c (lg:copy-ledger full))) (begin c nm s 600 :by w :amount 50000000 :collateral 12500000) c) (adding (second extra) 1))
+                               '(2 3))
+                  ;; signatures: the three members are keys 2-4 of OV-KEYS, the winner the third key
+                  (let* ((privs (ov-keys 12)) (o (adding (second s) 1))
+                         (u (up:make-signed-update :operator-id w :ledger-id h :seq 9 :prev-hash h :block-height 300 :block-hash h
+                                                   :message (op:encode-operation (append o (list :quorum-member-signature (u:cat h h) :member-ledger-id "x"))))))
+                    (flet ((signed-by (&rest ns)
+                             (setf (up:update-cosignatures u) (mapcar (lambda (n) (up:sign-cosignature u (nth n privs) (nth n pubs) h)) ns))
+                             (multiple-value-bind (required signers) (lg:cosign-requirement four o 300)
+                               (and (up:verify-cosignatures u :quorum (mapcar #'lg:member-pubkey signers) :threshold required) t))))
+                      (check "two members alone do not complete a winner's staging" (not (signed-by 1 3)))
+                      (check "nor one member and one standby" (not (signed-by 1 4)))
+                      (check "with the winner's own signature they are T" (signed-by 1 3 2))
+                      (check "two members and a standby are T" (signed-by 1 3 5))
+                      (check "a key outside the vault does not count" (not (signed-by 1 3 7))))))))
             ;; a winner passed over: the next takes the seat over it
             (let ((c (lg:copy-ledger v)))
               (ovl-apply c (list :type :operator-seat :removal-hash h :deciding-block-hash h :deciding-block-height 270) :height 276 :by (second m))

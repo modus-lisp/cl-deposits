@@ -275,9 +275,7 @@
 
 (defun full-staging-p (ledger winner)
   "§8.4: LEDGER's staged keys are a quorum of one of §2's shapes without WINNER's key."
-  (multiple-value-bind (ms ss) (staged-seats (lg:ledger-next-quorum-members ledger))
-    (and (lg:one-vault-shape-p (length ms) (length ss))
-         (not (member winner (append ms ss) :test #'equalp)))))
+  (lg:staged-full-p (lg:ledger-next-quorum-members ledger) winner))
 
 (defvar *cosigned-staging* (make-hash-table :test #'equal :synchronized t)
   "\"our key:ledger id\" -> (winner deciding-height): we cosigned an update of that round's winner
@@ -356,8 +354,10 @@
    succession is in a later round than the one its OperatorSeat names.  NIL where we cannot tell."
   (let ((seated (lg:ledger-seated (record-ledger rec))))
     (and seated (not (record-fork-p rec))
-         (multiple-value-bind (round deciding) (ignore-errors (succession-round node rec height))
-           (and round (> deciding (getf seated :height)))))))
+         ;; the ledger's own rule first (LG:SEAT-LAPSE): what the fold refuses at HEIGHT, we do
+         (or (and (lg:seat-lapse (record-ledger rec) height) t)
+             (multiple-value-bind (round deciding) (ignore-errors (succession-round node rec height))
+               (and round (> deciding (getf seated :height))))))))
 
 (defun lost-seat-p (node rec)
   "We operate REC from a seat we were passed over in (§8.1, §8.5): we stop operating it, and what

@@ -270,6 +270,78 @@
     (check "its own watch rotates nothing, and drops the rotation it planned" (and (lg:ledger-seated (fr-ledger w w1)) (null (nd:pending-rotation w1 wrec))))
     (fr-check-next-round w w1 end "D + 2s + w")))
 
+;;; §8.1 as a ledger rule: what a passed-over winner signs is non-conforming, whoever cosigns it.
+(with-gate ("passed over: a late staging cosigned anyway is proven, and its signers removed")
+  (let* ((*height* 9000) (w (fr-world 7500000 "e")) (id (getf w :id)) (keys (getf w :keys))
+         (d (getf w :deciding)) (s ov:+succession-blocks+) (w1 (fr-drive-seats w (+ d 3))) (wrec (nd:find-record w1 id))
+         (plan (fr-plan w w1)) (blind (subseq (remove w1 keys) 0 2)) (honest (subseq (remove w1 keys) 2)))
+    (fr-stage w w1 (subseq plan 0 4))
+    (setf *height* (+ d s))
+    ;; a winner that goes on regardless, and publishes what its own fold refuses
+    (setf (getf (nd:node-adversary w1) :keep-seat) t (getf (nd:node-adversary w1) :sign-invalid) t)
+    (dolist (n blind) (setf (getf (nd:node-adversary n) :cosign-blind) t))
+    (let ((before (lg:ledger-sequence (fr-ledger w (first honest)))))
+      (fr-stage w w1 (subseq plan 4))
+      (let* ((fault (first (nd:record-history wrec)))
+             (h1 (first honest)) (hrec (nd:find-record h1 id)) (history (reverse (nd:record-history hrec)))
+             (proof (fr:make-non-conforming-update-proof (nd:node-pubkey w1) (u:hex->bytes id) fault))
+             (governing (nd::record-latest hrec :quorum-removal)))
+        (check-equal "the winner's fifth key, signed at D + s, gathers T signatures: its own and two keys that sign whatever chains"
+                     (list (up:update-seq fault) (up:update-block-height fault)
+                           (sort (mapcar (lambda (c) (u:bytes->hex (up:cosig-pubkey c))) (up:update-cosignatures fault)) #'string<))
+                     (list (1+ before) (+ d s) (sort (mapcar #'nd:node-pubkey-hex (cons w1 blind)) #'string<)))
+        (check "no honest replica takes it" (every (lambda (n) (= (lg:ledger-sequence (fr-ledger w n)) before)) honest))
+        (check "they call it non-conforming" (every (lambda (n) (fr-logged-p n "NON-CONFORMING")) honest))
+        (multiple-value-bind (ok why) (fr:verify-proof proof :history history)
+          (check "the update is a NonConformingUpdate of the winner: the fold refuses it" (and ok (search "PASSED-OVER" why) t) (format nil "~a ~a" ok why)))
+        (check "each key that cosigned it is proven by a NonConformingCosignature"
+               (every (lambda (n) (fr:verify-non-conforming-cosignature
+                                 (fr:make-non-conforming-cosignature-proof (nd:node-pubkey n) (u:hex->bytes id) fault (up:update-seq governing)) history))
+                      blind))
+        (check "a key that did not sign it is not"
+               (not (fr:verify-non-conforming-cosignature
+                     (fr:make-non-conforming-cosignature-proof (nd:node-pubkey h1) (u:hex->bytes id) fault (up:update-seq governing)) history)))
+        ;; the same update a block earlier is the winner's to sign
+        (let ((early (up:make-signed-update :operator-id (nd:node-pubkey w1) :ledger-id (u:hex->bytes id) :seq (up:update-seq fault)
+                                            :prev-hash (up:update-prev-hash fault) :block-height (+ d s -1) :block-hash (funcall (getf w :bh) (+ d s -1))
+                                            :message (up:update-message fault))))
+          (up:sign-operator early (nd::node-priv w1))
+          (check "signed a block earlier the same update conforms: nothing is proven"
+                 (not (fr:verify-proof (fr:make-non-conforming-update-proof (nd:node-pubkey w1) (u:hex->bytes id) early) :history history))))
+        ;; the removal.  The vault of a ledger whose operator has not rotated holds no collateral,
+        ;; so the removal's move needs a splice-in, which REMOVAL-LADDER does not build yet: the
+        ;; record the node's grounds ask for is put to its proof check and to the fold here, not
+        ;; signed between nodes.
+        (check "every honest key's node verified the proof" (every (lambda (n) (fr-logged-p n "fraud proof NON-CONFORMING-UPDATE")) honest))
+        (let* ((l (nd:record-ledger hrec)) (convicted (mapcar #'nd:node-pubkey (cons w1 blind)))
+               (hh (u:sha256 (hx "a1"))))
+          (multiple-value-bind (removed reason proofs) (nd::pending-removal-terms h1 hrec (gethash id (nd::node-pending-removals h1)))
+            (check "its grounds ask for the three keys that signed the fault to leave the vault"
+                   (and (= (length removed) 3) (null (set-difference removed convicted :test #'equalp)) (null reason)
+                        (search "NonConformingUpdate" proofs) t))
+            (multiple-value-bind (ms ss) (lg:keys-left (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l))
+                                                       (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys l)) removed)
+              (flet ((removal (case reason proofs)
+                       (let* ((plan (ov:ledger-removal-plan l case nil 2 5000000))
+                              (o (append (list :type :quorum-removal :reserves-id "v2" :spending-txid hh :new-outpoint-txid hh :new-outpoint-vout 0
+                                               :ledger-hash (lg:ledger-chain-tip l) :removed-keys removed :removal-proofs proofs
+                                               :quorum-members ms :quorum-standbys ss
+                                               :amount (ov:plan-reserves-msats plan) :collateral-amount (ov:plan-collateral-msats plan)
+                                               :splice-in-outpoint (u:cat hh (u:int->be 0 4)) :splice-in-amount 5000000)
+                                         (and reason (list :vacate-reason reason)))))
+                         (handler-case (progn (nd::check-removal-proofs h1 hrec o)
+                                              (let ((lg::*update-operator* (nd:node-pubkey h1))) (lg:speculate l o *height* (1+ before))))
+                           (error (e) (princ-to-string e)))))
+                     (left-p (v) (equalp (lg:vault-keys v) (mapcar #'nd:node-pubkey (remove-if (lambda (n) (member n (cons w1 blind))) keys)))))
+                (let ((v (removal :vacant nil proofs)))
+                  (check "that removal, on the update before the fault and carrying the proof, is the ledger's: two keys are left"
+                         (and (lg::ledger-p v) (left-p v)) (format nil "~a" v)))
+                (let ((v (removal :fraud 1 proofs)))
+                  (check "so is one that vacates the winner's seat for fraud"
+                         (and (lg::ledger-p v) (left-p v) (lg:ledger-vacant v) (null (lg:ledger-seated v)) (null (lg:ledger-operator-key v)))
+                         (format nil "~a" v)))
+                (check "without the proof neither is" (and (stringp (removal :vacant nil "[]")) (stringp (removal :fraud 1 "[]"))))))))))))
+
 (with-gate ("a key that cosigned the staging signs no seat for the next round at D + s")
   (let* ((*height* 8000) (w (fr-world 7400000 "d")) (id (getf w :id)) (keys (getf w :keys)) (a (getf w :a))
          (d (getf w :deciding)) (s ov:+succession-blocks+) (w1 (fr-drive-seats w (+ d 3))) (wrec (nd:find-record w1 id))
@@ -305,5 +377,59 @@
         (bus:bus-publish (getf w :bus) (w:update-event (nd::node-keypair w1) held))
         (check "once the update is published every node holds the staging, and agrees" (fr-agree-p w (cons a keys)))
         (check "and reads round 1 from its replica" (every (lambda (n) (nd::round-progress (nd:find-record n id) (nd:node-pubkey w1) d)) others))))))
+
+;;; §8.4: the update that completes a winner's staging is signed by T of the vault's keys, so any
+;;; T signers of the next round's seat include one that knows the staging was complete.
+(with-gate ("the staging is completed by T keys of the vault, and they sign no seat for the next round")
+  (let* ((*height* 9500) (w (fr-world 7600000 "f")) (id (getf w :id)) (keys (getf w :keys)) (a (getf w :a))
+         (d (getf w :deciding)) (s ov:+succession-blocks+) (w1 (fr-drive-seats w (+ d 3))) (wrec (nd:find-record w1 id))
+         (plan (fr-plan w w1)) (l (nd:record-ledger wrec))
+         (standbys (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys l)))
+         ;; the other four keys, standbys first: the first two are never a majority of the members
+         (others (stable-sort (remove w1 (copy-list keys)) #'> :key (lambda (n) (if (member (nd:node-pubkey n) standbys :test #'equalp) 1 0))))
+         (signers (subseq others 0 2)) (rest (subseq others 2)))
+    (flet ((mute (ns v) (dolist (n ns) (setf (getf (nd:node-adversary n) :refuse-cosign) v))))
+      (fr-stage w w1 (subseq plan 0 4))
+      (check-equal "the update that would complete the staging asks for 3 of the vault's 5 keys"
+                   (let ((r (multiple-value-list (lg:cosign-requirement l (list :type :quorum-add-member :quorum-member (nd:node-pubkey (car (fifth plan)))
+                                                                                   :role (cdr (fifth plan)))
+                                                                        *height*))))
+                     (list (first r) (length (second r))))
+                   '(3 5))
+      (mute (cdr others) t)
+      (check-refused "with one key beside the winner's it is not completed" "cosignatures" (fr-stage w w1 (subseq plan 4)))
+      (check "nothing was staged" (= (length (lg:ledger-next-quorum-members l)) 4))
+      (mute (cdr others) nil)
+      ;; two keys that are no majority of the members sign it with the winner; it is not published
+      (mute rest t)
+      (check-refused "with two it is: T keys of the vault, the winner's own among them" "held back"
+        (let ((nd::*before-publish-hook* (lambda (n r u) (declare (ignore r u)) (when (eq n w1) (error "held back")))))
+          (fr-stage w w1 (subseq plan 4))))
+      (mute rest nil)
+      (let ((held (first (nd:record-history wrec))))
+        (check-equal "the winner's signature and theirs are on it"
+                     (sort (mapcar (lambda (c) (u:bytes->hex (up:cosig-pubkey c))) (up:update-cosignatures held)) #'string<)
+                     (sort (mapcar #'nd:node-pubkey-hex (cons w1 signers)) #'string<))
+        (check "the winner's replica holds a full staging" (lg:staged-full-p (lg:ledger-next-quorum-members (nd:record-ledger wrec)) (nd:node-pubkey w1)))
+        (setf *height* (+ d s 3))
+        (let* ((k2 (nth-value 2 (nd:succession-round (first rest) (nd:find-record (first rest) id))))
+               (seat (list :type :operator-seat :removal-hash (up:content-hash (getf w :removal))
+                           :deciding-block-hash (funcall (getf w :bh) (+ d s)) :deciding-block-height (+ d s))))
+          (check-equal "the two keys that did not sign read round 2 from their replicas"
+                       (mapcar (lambda (n) (subseq (multiple-value-list (nd:succession-round n (nd:find-record n id))) 0 2)) rest)
+                       (make-list 2 :initial-element (list 2 (+ d s))))
+          (check "and would sign its winner's seat"
+                 (every (lambda (n) (or (equalp (nd:node-pubkey n) k2) (nd::check-operator-seat n (nd:find-record n id) seat k2))) rest))
+          (check-equal "the two that signed read round 1 still"
+                       (mapcar (lambda (n) (multiple-value-list (nd:succession-round n (nd:find-record n id)))) signers)
+                       (make-list 2 :initial-element (list 1 d (nd:node-pubkey w1))))
+          (dolist (n signers)
+            (check-refused "and sign no OperatorSeat for round 2" "is not round 1" (nd::check-operator-seat n (nd:find-record n id) seat k2)))
+          (dolist (n keys) (nd::drive-seats n))
+          (check "so no seat for round 2 gathers T signatures: the winner is still the operator everywhere"
+                 (every (lambda (n) (equalp (lg:ledger-operator-key (fr-ledger w n)) (nd:node-pubkey w1))) keys))
+          (check "and still operates the ledger" (nd:record-owned-p wrec))
+          (bus:bus-publish (getf w :bus) (w:update-event (nd::node-keypair w1) held))
+          (check "once the update is published every node holds the staging, and agrees" (fr-agree-p w (cons a keys))))))))
 
 (report)

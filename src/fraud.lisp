@@ -367,7 +367,14 @@
                (values nil "no governing QuorumBegin or QuorumRemoval at that sequence"))
               ((not (member accused (append (op:field qb-op :quorum-members)
                                             ;; §4: the standbys sign the records, and nothing else
-                                            (and (member (ignore-errors (op:update-type fault)) '(:quorum-begin :quorum-removal :operator-seat))
+                                            (and (or (member (ignore-errors (op:update-type fault)) '(:quorum-begin :quorum-removal :operator-seat))
+                                                     ;; §8.4: and the update that completes a drawn operator's staging
+                                                     (ignore-errors
+                                                      (lg:staging-completes-p
+                                                       (funcall prefix-ledger-fn
+                                                                (sort (remove-if-not (lambda (u) (< (up:update-seq u) seq)) (copy-list fault-history))
+                                                                      #'< :key #'up:update-seq))
+                                                       (op:update-op fault))))
                                                  (op:field qb-op :quorum-standbys)))
                             :test #'same-x-p))
                (values nil "the governing record does not name the accused"))

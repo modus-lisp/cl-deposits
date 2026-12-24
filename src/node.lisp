@@ -2025,8 +2025,10 @@
     ;; Would it apply?  Check on a copy before asking anyone to cosign it.
     ;; ADVERSARY :sign-invalid — an operator that asks its quorum to cosign an
     ;; operation its own validator rejects (red team #1).
+    ;; ADVERSARY :keep-seat — a passed-over winner asks for what the fold now refuses (§8.1).
     (unless (or *forging* (getf (node-adversary node) :sign-invalid) (getf (node-adversary node) :omit-commitments)
-                (getf (node-adversary node) :falsify-commitments))
+                (getf (node-adversary node) :falsify-commitments)
+                (and (getf (node-adversary node) :keep-seat) (lg:seat-lapse (record-ledger rec) height)))
       ;; The request was judged before we had the append lock: another one may since have taken its
       ;; nonce.  An operation that no longer conforms is never signed.
       (let ((why (or (cf:descriptor-refusal (record-ledger rec) op) (strict-member-refusal op)
@@ -2053,8 +2055,8 @@
         (unless allowed (fail "~a is not cosignable past quorum_expiry" (op:operation-type op)))
         (when (plusp required)
           ;; DEP-23 §4: the recorder's own signature counts when its key is a vault key (a drawn
-          ;; operator's first rotation, §8.5)
-          (when (and (lg:record-p op) (member (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp))
+          ;; operator's first rotation, §8.5, and the update that completes its staging, §8.4)
+          (when (and (lg:vault-signed-p (record-ledger rec) op) (member (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp))
             (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node rec))
                   (up:update-cosignatures update))
             (setf signers (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp)))
@@ -3824,7 +3826,7 @@
                    (fail "we hold a proof against this ledger's operator: we cosign only its removal"))
                  ;; DEP-23 §8.1: a drawn operator that was passed over is no operator, read at the
                  ;; height its update is signed at
-                 (when (and (not recorder) (passed-over-p node rec block-height))
+                 (when (and (not recorder) (not (getf (node-adversary node) :cosign-blind)) (passed-over-p node rec block-height))
                    (fail "the drawn operator was passed over before block_height ~a: the seat is the next round's" block-height))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
                  (when (eq (op:operation-type o) :quorum-removal)

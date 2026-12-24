@@ -34,7 +34,7 @@
            #:speculate #:fill-balance-commitments #:commitment-targets
            ;; DEP-23
            #:one-vault-p #:+one-vault-shapes+ #:one-vault-shape-p #:keys-left #:ledger-quorum-standbys #:ledger-vacant
-           #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p
+           #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p #:vault-signed-p #:staging-completes-p #:seat-lapse #:staged-full-p
            #:member-role #:member-succession-max #:member-added-height #:*removal-amounts* #:*removal-proof-checker*
            #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys
            #:key-notice-blocks #:succession-blocks #:inactivity-blocks #:dispute-response-blocks))
@@ -837,6 +837,33 @@
                             (format nil "~a: deposit ~a declared (~a, ~a), holds (~a, ~a)"
                                     (op:operation-type o) (bytes->hex id) b l bal lock))))))))
 
+(defun staged-full-p (staged winner)
+  "DEP-23 §8.4: STAGED (member records) is a quorum of one of §2's shapes without WINNER's key."
+  (let ((standbys (count 1 staged :key #'member-role)))
+    (and (one-vault-shape-p (- (length staged) standbys) standbys)
+         (not (member winner staged :key #'member-pubkey :test #'equalp)))))
+
+(defun seat-lapse (ledger height)
+  "DEP-23 §8.1, §8.5: why an update LEDGER's seated winner signs at HEIGHT comes after it was passed
+   over, or NIL.  At D + s or later it needs its staging of a full quorum from updates signed below
+   D + s; at D + 2s + w or later nothing of its is taken: its rotation was due below that."
+  (let ((seated (ledger-seated ledger)))
+    (when seated
+      (let* ((d (getf seated :height)) (r (ledger-active-ruleset ledger))
+             (s (succession-blocks r)) (w (key-notice-blocks r)))
+        (cond ((>= height (+ d (* 2 s) w))
+               (format nil "the drawn operator was passed over at ~a: no rotation of its was recorded below it" (+ d (* 2 s) w)))
+              ((and (>= height (+ d s)) (not (getf seated :staged)))
+               (format nil "the drawn operator was passed over at ~a: it had staged no full quorum below it" (+ d s))))))))
+
+(defun %note-staging (ledger)
+  "The seated winner's staging as the updates signed below D + s leave it (SEAT-LAPSE reads it)."
+  (let ((seated (ledger-seated ledger)))
+    (when (and seated (< *block-height* (+ (getf seated :height) (succession-blocks (ledger-active-ruleset ledger)))))
+      (let ((full (staged-full-p (ledger-next-quorum-members ledger) (getf seated :key))))
+        ;; a fresh list: a copied ledger shares the old one
+        (setf (ledger-seated ledger)
+              (list* :key (getf seated :key) :height (getf seated :height) (and full (list :staged t))))))))
 
 (defun %one-vault-gate (ledger o)
   "DEP-23: which operations a ledger takes.  The removal and the seat exist only under a one-vault
@@ -848,7 +875,10 @@
                (fail :ledger-vacant (format nil "a vacant ledger does not take ~(~a~)" type)))
               ((and (ledger-seated ledger)
                     (not (member type '(:quorum-removal :operator-seat :quorum-add-member :quorum-remove-member :quorum-begin))))
-               (fail :awaiting-first-rotation (format nil "the drawn operator has not rotated: no ~(~a~) yet" type))))
+               (fail :awaiting-first-rotation (format nil "the drawn operator has not rotated: no ~(~a~) yet" type)))
+              ;; §8.1, §8.5: what a passed-over winner signs is no update of this ledger
+              ((and (ledger-seated ledger) (member type '(:quorum-add-member :quorum-remove-member :quorum-begin)))
+               (let ((why (seat-lapse ledger *block-height*))) (when why (fail :passed-over why)))))
         (when (member type '(:quorum-removal :operator-seat))
           (fail :one-vault-only (format nil "~(~a~) exists only under a one-vault ruleset" type))))))
 
@@ -865,6 +895,7 @@
       ;; a lock it had cosigned.  Nor is a MigrationCredit: it draws on its accept's reservation and is
       ;; backed by the migration output it records (DEP-20 §8.3).
       (when (eq (op:operation-type o) :quorum-begin) (%check-obligations-covered ledger "QuorumBegin"))
+      (when (member (op:operation-type o) '(:quorum-add-member :quorum-remove-member)) (%note-staging ledger))
       (%touch ledger o)
       (when targets (check-balance-commitments ledger o targets required)))))
 
@@ -1266,6 +1297,10 @@
        (unless (or (ledger-vacant ledger) (ledger-seated ledger)) (fail :not-vacant "the ledger has an operator"))
        (unless (member *update-operator* (vault-keys ledger) :test #'equalp)
          (fail :seat-not-a-vault-key "the seat goes to a key of the vault"))
+       ;; §8.1: a round whose seat is not recorded below D + s has ended
+       (let ((d (f :deciding-block-height)))
+         (when (and (integerp d) (>= *block-height* (+ d (succession-blocks (ledger-active-ruleset ledger)))))
+           (fail :passed-over (format nil "an OperatorSeat for the round decided at ~a, signed at ~a: that round had ended" d *block-height*))))
        (setf (ledger-operator-key ledger) *update-operator*
              (ledger-seated ledger) (list :key *update-operator* :height (f :deciding-block-height))
              (ledger-vacant ledger) nil
@@ -1509,16 +1544,35 @@
     (remove-if (lambda (k) (member k have :test #'equalp))
                (append (cl-deposits.operation:field op :quorum-members) (cl-deposits.operation:field op :quorum-standbys)))))
 
+(defun staging-completes-p (ledger op)
+  "DEP-23 §8.4: OP is a drawn operator's QuorumAddMember or QuorumRemoveMember, before its first
+   rotation, that leaves a full quorum staged."
+  (let ((seated (ledger-seated ledger)) (key (cl-deposits.operation:field op :quorum-member)))
+    (and seated
+         (member (cl-deposits.operation:operation-type op) '(:quorum-add-member :quorum-remove-member))
+         (staged-full-p (append (remove key (ledger-next-quorum-members ledger) :key #'member-pubkey :test #'equalp)
+                                (and (eq (cl-deposits.operation:operation-type op) :quorum-add-member)
+                                     (list (make-quorum-member :pubkey key :role (cl-deposits.operation:field op :role)))))
+                        (getf seated :key)))))
+
+(defun vault-signed-p (ledger op)
+  "DEP-23 §4, §8.4: OP is signed by the keys of LEDGER's vault, standbys included, and its recorder's
+   own signature counts: a record, or the update that completes a drawn operator's staging."
+  (and (or (record-p op) (staging-completes-p ledger op)) t))
+
 (defun cosign-requirement (ledger op height)
   "DEP-23 §4: (values required-sigs signers allowed-p); SIGNERS are member records.  A record
    needs T signatures by the vault's keys, standbys included, at any height; a QuorumBegin that
    seats a key the vault does not have needs T + 1; a first QuorumBegin, T of the keys it seats.
+   The update that completes a drawn operator's staging (§8.4) needs T of the vault's keys too.
    The recorder's own signature counts when its key is a vault key, which the caller sees to.
    Any other update is cosigned by a majority of the members, and after quorum_expiry only an
    establishment is (ALLOWED-P NIL otherwise)."
   (let* ((vault (vault-key-members ledger))
          (type (cl-deposits.operation:operation-type op)))
-    (cond ((record-p op)
+    (cond ((and vault (staging-completes-p ledger op))
+           (values (majority-threshold (length vault)) vault t))
+          ((record-p op)
            (if vault
                (values (+ (majority-threshold (length vault))
                           (if (and (eq type :quorum-begin) (new-vault-keys ledger op)) 1 0))
