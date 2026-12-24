@@ -1864,17 +1864,12 @@
   "node -> (ledger id -> T): the ledgers we operate that this process has read back from the relays.")
 
 (defun signed-as-operator (ours)
-  "Of OURS, one key's updates of one ledger, those it signed as the ledger's operator: not what it signed on a
-   dispute fork of its own, from a DisputeEnter up to its DisputeAcquire (MARKED-RECORD-P), which stays on the
-   relays for good when it lost or was replaced (review 2026-12-24).  As deposits-rust's as_operator."
-  (let ((aside (make-hash-table :test #'equalp)))
-    (remove-if (lambda (u)
-                 (let ((type (ignore-errors (op:update-type u))))
-                   ;; by type too: the fork's entry may lie below what was read
-                   (when (and (not (eq type :dispute-acquire))
-                              (or (member type '(:dispute-enter :dispute-armed :dispute-yield)) (gethash (up:update-prev-hash u) aside)))
-                     (setf (gethash (up:chain-hash u) aside) t))))
-               (sort (copy-list ours) #'< :key #'up:update-seq))))
+  "Of OURS, one key's updates of one ledger, those it signed as the ledger's operator, by sequence: all of
+   them.  merge9 set aside what the key signed on a dispute fork of its own (from a DisputeEnter up to its
+   DisputeAcquire).  One vault has no fork: a DisputeEnter is an update of the ledger we operate, a statement
+   of grounds (DEP-23 §5), and what we sign after it is that ledger's too.  Setting it aside would leave
+   every update after our first DisputeEnter unread, and a restored operator free to sign them twice."
+  (sort (copy-list ours) #'< :key #'up:update-seq))
 
 (defun relay-shows-ours-past (node rec)
   "The highest sequence above REC's tip of an update the relays hold under its ledger's operator key, or NIL;

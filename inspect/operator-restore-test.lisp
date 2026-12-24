@@ -88,6 +88,32 @@
         (or-report w a2 ms id x "older backup, active quorum"
                    (lambda () (nd:credit-onchain a2 (nd:find-record a2 id) (w-dep w) *credit* :txid (u:sha256 (hx "c2")))))))))
 
+;;; One vault: a DisputeEnter is an update of the ledger we operate (DEP-23 §5), not the first of a fork.  merge9
+;;; reads back "what we signed as operator" and sets a fork's updates aside, from its DisputeEnter on; here that
+;;; set aside our own statement of grounds.  The relays hold it and not the update below it: it cannot be
+;;; applied, and it is all that says we signed past the backup.
+(with-gate ("operator restore: an older backup, the relay holds only our DisputeEnter above it")
+  (multiple-value-bind (w a ms la) (or-world (format nil "or-de-~a" (scratch-id)))
+    (let* ((id (w-id w)) (dir (or-dir w (gen-priv w 0))) (bak (format nil "~a.bak/" (string-right-trim "/" dir)))
+           (text "{\"type\":\"none\"}") (bus (w-bus w)))
+      (or-copy dir bak)                                  ; the backup: three members staged
+      (nd:add-member a la (nd:node-pubkey (fourth ms)) :member-ledger-id (nd::node-member-ledger-hex (fourth ms)) :membership-blocks 1000)
+      (let ((lost (first (nd:record-history la))))
+        (nd::append-operation a la (list :type :dispute-enter :last-valid-sequence 0 :reason "equivocation"
+                                         :fraud-proof-hash (u:sha256 (sb-ext:string-to-octets text :external-format :utf-8)) :fraud-proof text))
+        (check "the DisputeEnter is an update of the ledger, signed by its operator"
+               (eq (op:update-type (first (nd:record-history la))) :dispute-enter))
+        (nd:stop-node a) (or-copy bak dir)
+        (setf (bus::mock-bus-events bus)
+              (remove-if (lambda (e) (let ((u (ignore-errors (w:event->update e)))) (and u (equalp (up:content-hash u) (up:content-hash lost)))))
+                         (bus::mock-bus-events bus)))
+        (let* ((a2 (w-node w (gen-priv w 0) :dir t))
+               (refused (handler-case (progn (nd:add-member a2 (nd:find-record a2 id) (nd:node-pubkey (fifth ms)) :member-ledger-id (nd::node-member-ledger-hex (fifth ms)) :membership-blocks 1000) nil)
+                          (error (e) (format t "~&  the restored operator: REFUSED: ~a~%" e) t)))
+               (mine (first (nd:record-history (nd:find-record a2 id)))))
+          (check "the restored operator signs nothing at the sequence it used: the relays show its DisputeEnter above"
+                 (and refused (< (up:update-seq mine) (up:update-seq lost)))))))))
+
 ;;; (a) an empty dir: the operator opens "its ledger" again with the parameters it opened it with
 (with-gate ("operator restore: an empty dir, the relay whole")
   (multiple-value-bind (w a ms la) (or-world (format nil "or-empty-~a" (scratch-id)))
