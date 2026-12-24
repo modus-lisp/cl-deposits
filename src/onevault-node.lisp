@@ -639,6 +639,8 @@
                     ((null turn) (remhash id (node-pending-removals node)) nil)   ; we are convicted, or left the vault
                     ;; §5 check 2: the operator acts first on a key of its vault
                     ((and (null reason) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
+                          ;; §7: a seated winner that was passed over left the ledger vacant
+                          (not (passed-over-p node rec))
                           (< waited (lg:dispute-response-blocks (lg:ledger-active-ruleset ledger))))
                      nil)
                     ((< waited (* turn *removal-turn-blocks*)) nil)
