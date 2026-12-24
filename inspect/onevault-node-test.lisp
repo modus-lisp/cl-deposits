@@ -80,6 +80,21 @@
              (m0 (first members)) (m1 (second members)) (m2 (third members)) (s0 (first standbys)) (s1 (second standbys))
              (r0 (nd:find-record m0 id)))
         (nd:credit-onchain a la d1 10000000 :txid (u:sha256 (hx "c0ffee77")))
+        (flet ((equivocation (cosigners &optional prev)   ; the operator signs two updates onto its tip, COSIGNERS both
+                 (let* ((tip (first (nd:record-history la)))
+                        (mk (lambda (tag)
+                              (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
+                                                              :seq (1+ (up:update-seq tip)) :prev-hash (or prev (up:chain-hash tip)) :block-height *height*
+                                                              :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
+                                (dolist (c cosigners)
+                                  (push (up:sign-cosignature u (nd::node-priv c) (nd:node-pubkey c) (nd::member-ledger-hash c)) (up:update-cosignatures u)))
+                                (up:sign-operator u (nd::node-priv a))   ; over the cosignatures as they stand
+                                u))))
+                   (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) (funcall mk "01") (funcall mk "02"))))
+               (proofs (&rest ps) (format nil "[~{~a~^,~}]" (mapcar (lambda (p) (w:json (fr:proof->json p))) ps))))
+         (let ((against-m2 (equivocation (list m2))) (against-m1 (equivocation (list m1)))
+               ;; convicts by its shape, but its two updates follow nothing of this ledger
+               (unbound (equivocation (list m2) (u:sha256 (hx "0bad")))))
         (flet ((seqs () (mapcar (lambda (n) (lg:ledger-sequence (nd:record-ledger (nd:find-record n id)))) (cons a keys)))
                (vault-of (seq n)       ; the vault the update at SEQ made, on N's replica
                  (let ((view (nd::pre-update-view (nd:find-record n id) (1+ seq))))
@@ -89,14 +104,23 @@
                (signed-rungs (txid) (let ((held (some (lambda (m) (gethash txid (nd::node-inflight-rotations m))) keys)))
                                       (and held (mapcar (lambda (b) (btx:parse-tx (cl-consensus.wire:make-reader b))) (getf held :rungs))))))
           (check-signals "the operator cannot record a removal: it holds no key of the vault" nd:node-error
-            (nd:record-removal a la :removed (list (nd:node-pubkey m2)) :proofs "stand-in"))
+            (nd:record-removal a la :removed (list (nd:node-pubkey m2)) :proofs (proofs against-m2)))
           (check-signals "a key cannot remove itself" error
-            (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m0)) :proofs "stand-in"))
+            (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m0)) :proofs (proofs against-m2)))
+          (check-signals "a removal whose proof is no proof is not recorded" error
+            (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs "stand-in"))
+          (check-signals "nor one whose proof convicts another key" error
+            (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs (proofs against-m1)))
+          (check "a proof that convicts by its shape passes the recorder's own fold"
+                 (nd::removal-proofs-convict (nd:record-ledger r0) (proofs unbound) (list (nd:node-pubkey m2)) nil nil))
+          (check-signals "but its evidence does not verify, and the vault's keys do not sign" error
+            (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs (proofs unbound)))
+          (check-equal "no replica moved" (seqs) (make-list 6 :initial-element (lg:ledger-sequence (nd:record-ledger la))))
           (check-signals "a removal with no proof is not recorded" error
             (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2))))
           (let ((before (lg:ledger-sequence (nd:record-ledger la)))
                 (old (vault-of (lg:ledger-sequence (nd:record-ledger la)) m0)))
-            (multiple-value-bind (u txid) (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs "stand-in")
+            (multiple-value-bind (u txid) (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs (proofs against-m2))
               (let* ((o (op:decode-operation (up:update-message u))) (l (nd:record-ledger la)))
                 (check-bytes "the removal is recorded by the member, not the operator" (up:update-operator-id u) (nd:node-pubkey m0))
                 (check-equal "every node took it, the operator onto its own chain" (seqs) (make-list 6 :initial-element (1+ before)))
@@ -129,9 +153,27 @@
           (let* ((before (lg:ledger-sequence (nd:record-ledger la)))
                  (owed (lg:total-obligations (nd:record-ledger la)))
                  (old (vault-of (up:update-seq (nd::latest-vault-record (nd:find-record m1 id))) m1)))
-            (multiple-value-bind (u txid) (nd:record-removal m1 (nd:find-record m1 id) :reason 1 :proofs "stand-in")
+            (multiple-value-bind (u txid first-key)
+                ;; nobody is asked to record it: the proof reaches each key's node as a broadcast does,
+                ;; each judges it, and the one whose turn it is records the removal
+                (let* ((proof (equivocation '())) (left (list m0 m1 s0 s1))
+                       (first-key (find 0 left :key (lambda (n) (nd::removal-turn n (nd:find-record n id) '())))))
+                  (nd::handle-operator-fraud a proof)
+                  (check-equal "the accused operator's node does nothing with the proof" (lg:ledger-sequence (nd:record-ledger la)) before)
+                  ;; the keys whose turn it is not hold the proof first
+                  (dolist (n (remove first-key left)) (nd::handle-operator-fraud n proof))
+                  (check-equal "they wait their turn" (lg:ledger-sequence (nd:record-ledger la)) before)
+                  (check-signals "and cosign nothing more of the operator's" error
+                    (nd:credit-onchain a la d1 1000 :txid (u:sha256 (hx "c0ffee7a"))))
+                  (nd::handle-operator-fraud first-key proof)
+                  (let ((u (nd::latest-vault-record (nd:find-record m0 id))))
+                    (check "no key's node is left with grounds to act on"
+                           (progn (dolist (n left) (nd::drive-removals n))
+                                  (every (lambda (n) (zerop (hash-table-count (nd::node-pending-removals n)))) left)))
+                    (check "the removal carries the proof" (search (fr::e proof :update-a-hex) (op:field (op:update-op u) :removal-proofs)))
+                    (values u (op:field (op:update-op u) :new-outpoint-txid) first-key)))
               (let* ((l (nd:record-ledger la)) (signed (signed-rungs txid)) (tx (first signed)))
-                (check-bytes "recorded by another member" (up:update-operator-id u) (nd:node-pubkey m1))
+                (check-bytes "recorded by the vault key whose turn it was, once" (up:update-operator-id u) (nd:node-pubkey first-key))
                 (check-equal "every node took it" (seqs) (make-list 6 :initial-element (1+ before)))
                 (check "the ledger is vacant on every node"
                        (every (lambda (n) (let ((x (nd:record-ledger (nd:find-record n id)))) (and (lg:ledger-vacant x) (null (lg:ledger-operator-key x)))))
@@ -175,7 +217,8 @@
                                                (list :type :operator-seat :removal-hash (up:content-hash u)
                                                      :deciding-block-hash (funcall bh d1) :deciding-block-height d1)
                                                *height*)))
-                  (let* ((su (nd:take-seat winner wrec)) (so (op:decode-operation (up:update-message su))))
+                  (let* ((su (progn (dolist (n left) (nd::drive-seats n))    ; the watch's step, on every key's node
+                                    (nd::record-latest wrec :operator-seat))) (so (op:decode-operation (up:update-message su))))
                     (check-bytes "the winner records its OperatorSeat" (up:update-operator-id su) expected)
                     (check-bytes "naming the removal" (op:field so :removal-hash) (up:content-hash u))
                     (check "three keys of the vault signed it" (>= (length (up:update-cosignatures su)) 3))
@@ -193,6 +236,32 @@
                     (setf *height* (+ d1 ov:+succession-blocks+))
                     (check "a winner that has not staged a full quorum by D + s is passed over: round 2 draws another key"
                            (multiple-value-bind (round d2 w2) (nd:succession-round other (nd:find-record other id) (+ d1 ov:+succession-blocks+ 3))
-                             (and (= round 2) (= d2 (+ d1 ov:+succession-blocks+)) w2 (not (equalp w2 expected)))))))))))))))
+                             (and (= round 2) (= d2 (+ d1 ov:+succession-blocks+)) w2 (not (equalp w2 expected)))))))))))))))))
+
+(with-gate ("onevault nodes: a lapsed quorum ends in a removal, not a fork")
+  (let* ((*height* 2000) (bus (bus:make-mock-bus)) (hf (lambda () *height*))
+         (a (nd:make-node :priv (tk 11111111111111113191) :bus bus :height-fn hf))
+         (keys (loop for i from 1 to 5 collect (nd:make-node :priv (tk (+ 22222222222222223292 (* i 1111))) :bus bus :height-fn hf)))
+         (la (nd:open-ledger a :reserves-id "genesis:onevault-expiry" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la)))
+    (dolist (m keys) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (loop for m in keys for i from 0
+          do (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :ruleset "one-vault-v10"
+                                                    :role (if (< i 3) 0 1) :succession-max 100000000000))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "70f1")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000
+                          :ruleset "one-vault-v10" :expiry-blocks 100)
+    (let ((expiry (lg:ledger-quorum-expiry (nd:record-ledger la))) (before (lg:ledger-sequence (nd:record-ledger la))))
+      (dolist (n keys) (nd:dispute-expired-quorums n :grace 3))
+      (check-equal "before the expiry nobody acts" (lg:ledger-sequence (nd:record-ledger la)) before)
+      (setf *height* (+ expiry 4))
+      (dolist (n keys) (nd:dispute-expired-quorums n :grace 3))
+      (let* ((l (nd:record-ledger la)) (u (nd::latest-vault-record la)) (o (op:update-op u)))
+        (check "no key's node forked the ledger" (notany (lambda (n) (nd:find-fork n id (nd:node-pubkey n))) keys))
+        (check-equal "one removal is recorded, by the expiry watch" (lg:ledger-sequence l) (1+ before))
+        (check-equal "for reason 3, at the quorum_expiry" (list (op:field o :vacate-reason) (op:field o :vacate-height)) (list 3 expiry))
+        (check "it removes no key and carries no proof" (and (null (op:field o :removed-keys)) (null (op:field o :removal-proofs))))
+        (check "the ledger is vacant" (and (lg:ledger-vacant l) (null (lg:ledger-operator-key l))))
+        (check-equal "the books hold only what is owed: the stake goes back to the operator" (lg:ledger-collateral-amount l) 0)
+        (dolist (n keys) (nd:dispute-expired-quorums n :grace 3) (nd::drive-removals n))
+        (check-equal "and the watch records nothing more" (lg:ledger-sequence (nd:record-ledger la)) (1+ before))))))
 
 (report)

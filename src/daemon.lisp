@@ -5,6 +5,11 @@
 ;;;;   (:open-ledger :reserves-id "s" :reserves-msat N :collateral-msat M [:ruleset "name"|"none"] [:genesis-block N])
 ;;;;   (:add-member :ledger "hex" :member "pubkey hex" [:membership-blocks N] [:dispute-response-blocks N])
 ;;;;   (:prepare-quorum :ledger "hex" [:expiry-blocks N] [:ruleset "s"])  -> :address to fund
+;;;;   DEP-23 (a one-vault ledger; :add-member takes [:role 0|1] [:succession-max-msat N]):
+;;;;   (:succession :ledger "hex")               -> :round :deciding-height :winner, and whether it is us
+;;;;   (:take-seat :ledger "hex")                ; record our OperatorSeat if the round draws our key
+;;;;   (:remove :ledger "hex" [:keys ("hex" ...)] [:reason 1|2|3] [:proofs "json array"])   ; record a QuorumRemoval
+;;;;   (:removals)                               ; the grounds we hold for removals not yet recorded; drives them
 ;;;;   (:begin-quorum :ledger "hex" :txid "hex" :vout N :sats N :collateral-sats M)   ; a rotation's: -> :txid its rung 0
 ;;;;   (:deposit-open :ledger "hex" :descriptor "pk(...)")
 ;;;;   (:credit :ledger "hex" :deposit "hex" :msat N :txid "hex" [:vout N])
@@ -156,8 +161,27 @@
            (nd:add-member node rec (hex->bytes (arg form :member)) :member-ledger-id (arg form :member-ledger)
                           :membership-blocks (arg form :membership-blocks 4320)
                           :dispute-response-blocks (arg form :dispute-response-blocks)
-                          :dormancy-blocks (arg form :dormancy-blocks) :dormancy-notice-blocks (arg form :dormancy-notice-blocks))
+                          :dormancy-blocks (arg form :dormancy-blocks) :dormancy-notice-blocks (arg form :dormancy-notice-blocks)
+                          :role (arg form :role) :succession-max (arg form :succession-max-msat))
            (ok :staged (length (lg:ledger-next-quorum-members (nd:record-ledger rec))))))
+        (:succession
+         (let ((rec (rec! node form)))
+           (multiple-value-bind (round deciding winner) (nd:succession-round node rec)
+             (ok :round round :deciding-height deciding :winner (and winner (bytes->hex winner))
+                 :ours (and winner (equalp winner (nd:node-pubkey node)) t)))))
+        (:take-seat
+         (let ((rec (rec! node form)))
+           (ok :seq (up:update-seq (nd:take-seat node rec)))))
+        (:remove
+         (let ((rec (rec! node form)))
+           (multiple-value-bind (u txid)
+               (nd:record-removal node rec :removed (mapcar #'hex->bytes (arg form :keys)) :reason (arg form :reason)
+                                           :proofs (arg form :proofs))
+             (ok :seq (up:update-seq u) :txid (and txid (bytes->hex txid))))))
+        (:removals
+         (nd::drive-removals node)
+         (ok :pending (loop for id being the hash-keys of (nd::node-pending-removals node) using (hash-value e)
+                            collect (list :ledger id :since (getf e :since) :proofs (length (getf e :proofs)) :expired (getf e :expired)))))
         (:trim-staged   ; DEP-11 §Rotating without a silent member
          (let ((rec (rec! node form)))
            (ok :seated (nd:trim-staged node rec))))

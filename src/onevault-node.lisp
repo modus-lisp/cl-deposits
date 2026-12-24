@@ -2,9 +2,8 @@
 ;;;;
 ;;;; A QuorumRemoval is not the operator's to record: a key of the vault writes it, the vault's keys
 ;;;; sign it, and then sign the move it names.  Every node that signs rebuilds the move from its own
-;;;; replica (§6) and signs nothing else.  The proofs a removal carries are checked by
-;;;; LG:*REMOVAL-PROOF-CHECKER*, which nothing sets yet: until then a signer sees only that a proof
-;;;; is there.
+;;;; replica (§6) and signs nothing else.  The proofs a removal carries are judged by the node's
+;;;; own verifier (the last section).
 
 (in-package #:cl-deposits.node)
 
@@ -88,7 +87,7 @@
 
 (defun sign-removal-move (node rec update &key (timeout 90))
   "The move of the QuorumRemoval UPDATE (final, published): gather the spent vault's signatures on
-   every rung (removal_sign, carrying UPDATE), assemble, verify, broadcast rung 0 and publish every
+   every rung (rotation_sign, carrying UPDATE as its record), assemble, verify, broadcast rung 0 and publish every
    rung.  Returns rung 0's txid; signals when too few keys sign (call again)."
   (let* ((o (op:update-op update))
          (view (pre-update-view rec (up:update-seq update))))
@@ -100,8 +99,8 @@
              (sigs (and (member me keys :test #'equalp)
                         (list (list me (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes))))))
         (when (< (length sigs) need)
-          (dolist (resp (send-request node (record-id-hex rec) "removal_sign"
-                                      (w:json-object "quorum_removal" (base64-encode (up:encode-update update)))
+          (dolist (resp (send-request node (record-id-hex rec) "rotation_sign"
+                                      (w:json-object "quorum_begin" (base64-encode (up:encode-update update)))
                                       :want (- need (length sigs)) :timeout timeout :successes-only t))
             (let ((res (w:jget resp "result")))
               (when (and (w:jget resp "success") res)
@@ -197,7 +196,7 @@
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-removal-sign nil))
     (handler-case
-        (let* ((u (up:decode-update (base64-decode (or (w:jget params "quorum_removal") (fail "no quorum_removal")))))
+        (let* ((u (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no record")))))
                (o (op:decode-operation (up:update-message u))))
           (when (record-fork-p rec) (fail "not a base ledger"))
           (unless (eq (op:operation-type o) :quorum-removal) (fail "not a QuorumRemoval"))
@@ -230,7 +229,7 @@
                                   "signer" (node-pubkey-hex node)
                                   "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:tier-sighash tx 0 prevouts leaf) (random-aux)))) ours)
                                                        'vector)))))))
-      (error (e) (log! node "refused removal_sign for ~a: ~a" (subseq id 0 8) e)
+      (error (e) (log! node "refused rotation_sign for the removal on ~a: ~a" (subseq id 0 8) e)
         (respond node event nil :error (princ-to-string e))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -345,3 +344,162 @@
                      (max (height node) (up:update-block-height (tip rec))))))
         (log! node "we took the seat of ~a in round ~a (deciding block ~a)" (subseq (record-id-hex rec) 0 8) round deciding)
         update))))
+
+;;; ---------------------------------------------------------------------------
+;;; §5 on the node's existing fraud machinery.  The node already finds faults, publishes their
+;;; proofs and judges the proofs of others; every path that ended in a dispute fork
+;;; (ENTER-DISPUTE) ends, on a one-vault ledger, in NOTE-REMOVAL-GROUNDS.  The proofs a removal
+;;; carries are judged by the same verifier a broadcast proof is (VERIFY-RECEIVED-PROOF).
+
+(defparameter *removal-turn-blocks* 2
+  "Blocks each vault key waits on the key before it, in the order REMOVAL-TURN gives, before it
+   records the removal itself.  One recorder at a time: two removals at one sequence split the
+   vault's signatures.")
+
+(defun removal-proofs-of (text)
+  "The proofs in a removal_proofs TEXT (a JSON array of DEP-06 proofs); signals when it is not one."
+  (let ((j (handler-case (w:parse-json text) (error () (fail "removal_proofs is not JSON")))))
+    (unless (and (vectorp j) (not (stringp j))) (fail "removal_proofs is not a JSON array"))
+    (map 'list (lambda (p) (let ((proof (ignore-errors (fr:json->proof p))))
+                             (unless (and proof (getf proof :type)) (fail "removal_proofs holds something that is not a proof"))
+                             proof))
+         j)))
+
+(defun proof-accuses-operator-p (proof ledger)
+  "PROOF accuses LEDGER's operator, on LEDGER."
+  (let ((op (lg:ledger-operator-key ledger)))
+    (and op (stringp (getf proof :accused)) (string-equal (getf proof :accused) (bytes->hex op))
+         (stringp (getf proof :ledger-id)) (string-equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))))))
+
+(defun removal-proofs-convict (ledger text removed operator-accused-p uncredited)
+  "LG:*REMOVAL-PROOF-CHECKER*, DEP-23 §5 check 1 as far as the proofs alone say it: TEXT holds a
+   proof whose evidence convicts each of REMOVED, one accusing LEDGER's operator on LEDGER when
+   OPERATOR-ACCUSED-P, and one of an uncredited payment when UNCREDITED.  Whether each proof's
+   evidence holds is judged against a history, which the fold has not: the node's part
+   (CHECK-REMOVAL-PROOFS)."
+  (let* ((proofs (removal-proofs-of text))
+         (convicted (loop for p in proofs append (fr:proof-accused-keys p))))
+    (dolist (k removed)
+      (unless (member (up:x-only k) convicted :test #'equalp)
+        (lg::fail :removal-proofs (format nil "no proof convicts the removed key ~a" (subseq (bytes->hex k) 0 16)))))
+    (when (and operator-accused-p (notany (lambda (p) (proof-accuses-operator-p p ledger)) proofs))
+      (lg::fail :removal-proofs "no proof accuses the operator"))
+    (when (and uncredited (notany (lambda (p) (member (getf p :type) '(:uncredited-onchain-payment :uncredited-lightning-payment))) proofs))
+      (lg::fail :removal-proofs "uncredited payments, and no proof of one"))
+    t))
+
+(setf lg:*removal-proof-checker* 'removal-proofs-convict)
+
+(defun check-removal-proofs (node rec o &key unknown-ok)
+  "§5 check 1, the evidence: every proof the QuorumRemoval O carries verifies on our own replicas
+   and chain, by the verifier a broadcast proof meets.  A proof we cannot judge yet is refused
+   unless UNKNOWN-OK (a replica taking a record the vault's keys already signed)."
+  (declare (ignorable rec))
+  (let ((text (op:field o :removal-proofs)))
+    (when text
+      (dolist (proof (removal-proofs-of text) t)
+        (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
+          (unless (or ok (and unknown unknown-ok))
+            (fail "a removal's ~(~a~) proof ~:[does not verify~;cannot be judged here yet~]: ~a" (getf proof :type) unknown why)))))))
+
+(defun note-removal-grounds (node rec &key reason proof)
+  "We hold verified grounds against REC's operator or a key of its vault (every caller of
+   ENTER-DISPUTE has judged them): keep them and, when it is our turn, record the removal."
+  (let ((id (record-id-hex rec)))
+    (cond ((not (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'equalp)) nil)
+          ((and (null proof) (not (expiry-reason-p reason)))
+           (note-dispute node id "grounds (~a) with no proof to carry: no removal" reason))
+          (t
+           (sb-ext:with-locked-hash-table ((node-pending-removals node))
+             (let ((e (or (gethash id (node-pending-removals node)) (list :since (height node) :proofs '() :expired nil))))
+               (if (and proof (not (eq (getf proof :type) :quorum-expired)))
+                   (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=)
+                   (setf (getf e :expired) t))
+               (setf (gethash id (node-pending-removals node)) e)))
+           (drive-removal node rec)))
+    nil))
+
+(defun pending-removal-terms (node rec entry)
+  "What the grounds in ENTRY ask of REC's ledger as it stands: (values removed-keys vacate-reason
+   proofs-text), all NIL when they ask nothing more (the removal is recorded, or the operator
+   rotated the keys out)."
+  (let* ((ledger (record-ledger rec))
+         (seat (and (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger)) (not (lg:ledger-seated ledger))))
+         (proofs (loop for s in (getf entry :proofs)
+                       for p = (ignore-errors (fr:json->proof (w:parse-json s)))
+                       when p collect (cons s p)))
+         (vault (lg:vault-keys ledger))
+         (reason (cond ((and seat (some (lambda (sp) (proof-accuses-operator-p (cdr sp) ledger)) proofs)) 1)
+                       ((and seat (getf entry :expired) (lg:ledger-quorum-expiry ledger)
+                             (>= (height node) (lg:ledger-quorum-expiry ledger)))
+                        3)))
+         (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
+                                 vault))
+         ;; carry what convicts: every proof against a key removed, and (reason 1) against the operator
+         (carried (remove-if-not (lambda (sp)
+                                   (or (and (eql reason 1) (proof-accuses-operator-p (cdr sp) ledger))
+                                       (intersection (mapcar #'up:x-only removed) (fr:proof-accused-keys (cdr sp)) :test #'equalp)))
+                                 proofs)))
+    (values removed reason (and carried (format nil "[~{~a~^,~}]" (mapcar #'car carried))))))
+
+(defun removal-turn (node rec removed)
+  "Our place among the keys that may record a removal of REMOVED on REC's tip: 0 records now,
+   each later place waits *REMOVAL-TURN-BLOCKS* more.  Every node orders the keys alike from the
+   tip they share."
+  (let* ((ledger (record-ledger rec)) (tip (lg:ledger-chain-tip ledger))
+         (keys (remove-if (lambda (k) (member k removed :test #'equalp)) (lg:vault-keys ledger)))
+         (order (sort (copy-list keys) #'bytes< :key (lambda (k) (sha256 (cat tip k))))))
+    (position (node-pubkey node) order :test #'equalp)))
+
+(defun holds-proof-against-operator-p (node rec)
+  "We hold verified grounds that convict REC's sitting operator of fraud."
+  (let ((entry (gethash (record-id-hex rec) (node-pending-removals node))))
+    (and entry (eql (nth-value 1 (pending-removal-terms node rec entry)) 1))))
+
+(defun drive-removal (node rec)
+  "Record the removal REC's pending grounds ask for, if it is ours to record now.  Returns the
+   update, or NIL."
+  (let* ((id (record-id-hex rec)) (entry (gethash id (node-pending-removals node))))
+    (when (and entry (not (record-fork-p rec)))
+      (handler-case
+          (multiple-value-bind (removed reason proofs) (pending-removal-terms node rec entry)
+            (let ((turn (removal-turn node rec removed))
+                  (waited (- (height node) (getf entry :since)))
+                  (ledger (record-ledger rec)))
+              (cond ((and (null removed) (null reason)) (remhash id (node-pending-removals node)) nil)
+                    ((null turn) (remhash id (node-pending-removals node)) nil)   ; we are convicted, or left the vault
+                    ;; §5 check 2: the operator acts first on a key of its vault
+                    ((and (null reason) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
+                          (< waited fr::+default-dispute-response-blocks+))
+                     nil)
+                    ((< waited (* turn *removal-turn-blocks*)) nil)
+                    (t (note-dispute node id "recording a removal: ~a key(s)~@[, the operator for reason ~a~]" (length removed) reason)
+                       (values (record-removal node rec :removed removed :reason reason :proofs proofs))))))
+        (error (c) (log! node "removal on ~a not recorded: ~a" (subseq id 0 8) c) nil)))))
+
+(defun drive-removals (node)
+  "The watch's step: every pending removal whose turn has come, and every move of a removal we
+   recorded that still lacks signatures."
+  (dolist (id (loop for k being the hash-keys of (node-pending-removals node) collect k))
+    (let ((rec (find-record node id)))
+      (if rec (drive-removal node rec) (remhash id (node-pending-removals node)))))
+  (loop for rec being the hash-values of (node-ledgers node)
+        do (ignore-errors
+            (when (and (not (record-fork-p rec)) (lg:one-vault-p (record-ledger rec)))
+              (let ((u (latest-vault-record rec)))
+                (when (and u (eq (%op-type u) :quorum-removal) (equalp (up:update-operator-id u) (node-pubkey node))
+                           (let ((e (gethash (op:field (op:update-op u) :new-outpoint-txid) (node-inflight-rotations node))))
+                             (not (and e (first (getf e :rungs))))))
+                  (sign-removal-move node rec u)))))))
+
+(defun drive-seats (node)
+  "The watch's step (§8.4): take the seat of every vacant ledger whose current round draws our key."
+  (loop for rec being the hash-values of (node-ledgers node)
+        do (let ((l (record-ledger rec)))
+             (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (lg:ledger-vacant l) (not (lg:ledger-seated l))
+                        (member (node-pubkey node) (lg:vault-keys l) :test #'equalp))
+               (handler-case
+                   (multiple-value-bind (round deciding winner) (succession-round node rec)
+                     (declare (ignore round deciding))
+                     (when (and winner (equalp winner (node-pubkey node))) (take-seat node rec)))
+                 (error (c) (log! node "seat of ~a not taken: ~a" (subseq (record-id-hex rec) 0 8) c)))))))

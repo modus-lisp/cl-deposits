@@ -245,7 +245,8 @@
                                              :collateral-amount collateral :protocol-version ruleset :quorum-standbys standbys)
                                        (when cutoff (list :exit-cutoff-height cutoff)))
                         :height height :by by))
-           (removal (ledger by height &key removed reason vacate-height proofs members standbys amount (collateral 0) uncredited)
+           (removal (ledger by height &key removed reason vacate-height proofs members standbys amount (collateral 0) uncredited
+                     &aux (lg:*removal-proof-checker* nil))   ; the fold alone: what a proof says is the node's check
              (ovl-apply ledger (append (list :type :quorum-removal :reserves-id "v2" :spending-txid h :new-outpoint-txid h :new-outpoint-vout 0
                                              :amount amount :ledger-hash h :quorum-members members :collateral-amount collateral)
                                        (when removed (list :removed-keys removed)) (when proofs (list :removal-proofs proofs))

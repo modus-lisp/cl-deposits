@@ -238,6 +238,9 @@
   (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   (answer-by nil)                              ; what is to be answered -> height (ANSWER-BY)
   (dereliction-answered (make-hash-table :test #'equal :synchronized t))   ; ledger id -> when we were last accused of not disputing it
+  ;; DEP-23: ledger id hex -> the grounds we hold for a QuorumRemoval not yet recorded
+  ;; (NOTE-REMOVAL-GROUNDS): a plist (:since height :proofs (json ...) :expired bool).
+  (pending-removals (make-hash-table :test (quote equal) :synchronized t))
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   ;; DEP-03 Rotation ordering: our rotation_sign requests (event id -> the rotation's rung 0), and the
@@ -391,7 +394,7 @@
    spent and refused an honest rotation (signet soak, 2026-10-22)."
   (or (= (ev:event-kind event) w:+kind-update+)
       (and (= (ev:event-kind event) w:+kind-request+)
-           (member (w:event-action event) '("cosign_update" "rotation_sign" "removal_sign" "acquisition_sign") :test #'equal))))
+           (member (w:event-action event) '("cosign_update" "rotation_sign" "acquisition_sign") :test #'equal))))
 
 (defun fast-event-ledger (event)
   "The ledger an event on the replica lane concerns, by its 16-hex prefix: an update's d
@@ -3031,7 +3034,6 @@
     ("cosign_invoice"        :ledger-operator :any)
     ("consent_request"       :evidence        :any)
     ("rotation_sign"         :evidence        :any)
-    ("removal_sign"          :evidence        :any)
     ("acquisition_sign"      :evidence        :any)
     ("confiscation_sign"     :evidence        :any)
     ("lottery_subset_attest" :evidence        :any)
@@ -3133,7 +3135,6 @@
         ((string= action "confiscation_sign") (handle-confiscation-sign node event params))
         ((string= action "theft_sign") (handle-theft-sign node event params))
         ((string= action "rotation_sign") (handle-rotation-sign node event params))
-        ((string= action "removal_sign") (handle-removal-sign node event params))
         ((string= action "acquisition_sign") (handle-acquisition-sign node event params))
         ((string= action "cosign_offer") (handle-cosign-offer node event params))
         ((string= action "lottery_subset_attest") (handle-lottery-subset-attest node event params))
@@ -3188,7 +3189,10 @@
              (when (and (> (up:update-seq update) next) (not (record-owned-p rec))) (catch-up node rec))
              (cond ((> (up:update-seq update) (1+ (lg:ledger-sequence (record-ledger rec))))
                     (unless (record-owned-p rec) (hold-early node rec update)))
-                   (t (accept-update node rec update) (settle-ownership node rec))))))
+                   (t (when (eq (%op-type update) :quorum-removal)
+                        ;; §5: a replica takes no removal whose proof it can judge and finds false
+                        (check-removal-proofs node rec (op:update-op update) :unknown-ok t))
+                      (accept-update node rec update) (settle-ownership node rec))))))
     (if (record-owned-p rec)
         (bt:with-lock-held ((record-append-lock rec)) (take))
         (take))))
@@ -3439,11 +3443,19 @@
       (when (eq r :applied) (apply-early node rec))
       r)))
 
+(defun serves-p (node rec)
+  "We cosign REC's ledger: a member of its quorum, or (DEP-23) any key of its vault."
+  (let ((l (record-ledger rec)))
+    (and (member (node-pubkey node)
+                 (if (lg:one-vault-p l) (lg:vault-keys l) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l)))
+                 :test #'equalp)
+         t)))
+
 (defun report-conflict (node rec update)
   "Same sequence, different content, both signed by the operator: equivocation, whether UPDATE's
    rival is the one we applied or another we hold and could not apply (HOLD-EARLY)."
   (when (and (not (record-fork-p rec))            ; a fork's is not the operator's
-             (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p))
+             (serves-p node rec))
     (let* ((seq (up:update-seq update))
            (applied (and (<= seq (lg:ledger-sequence (record-ledger rec))) (record-update-at rec seq)))
            ;; By what the operator signed, not CONTENT-HASH, which also covers each cosignature's
@@ -4248,8 +4260,12 @@
                    (fail "member policy: we do not cosign a rotation past quorum_expiry"))
                  (unless (getf (node-adversary node) :cosign-blind)
                    (let ((why (credit-depth-refusal node rec o))) (when why (fail "~a" why))))
+                 ;; DEP-23 §4: who holds a proof against the operator signs nothing more of its own
+                 (when (and (lg:one-vault-p ledger) (not recorder) (holds-proof-against-operator-p node rec))
+                   (fail "we hold a proof against this ledger's operator: we cosign only its removal"))
                  (when (eq (op:operation-type o) :quorum-begin) (check-quorum-begin-vault node rec o params block-height))
-                 (when (eq (op:operation-type o) :quorum-removal) (check-removal-move node rec o))
+                 (when (eq (op:operation-type o) :quorum-removal)
+                   (check-removal-proofs node rec o) (check-removal-move node rec o))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -7777,6 +7793,8 @@
       ;; before the expiry judgement: a replica missing what we cosigned is not current
       (wstep :cosigned-gaps (lambda () (chase-cosigned-gaps node)))
       (wstep :dispute-expired (lambda () (dispute-expired-quorums node)))
+      (wstep :removals (lambda () (drive-removals node)))
+      (wstep :seats (lambda () (drive-seats node)))
       (wstep :drive-disputes (lambda () (drive-disputes node :parallel t :rearms nil)))
       (wstep :drive-rearms (lambda () (drive-rearms node)))
       (wstep :dereliction (lambda () (drive-dereliction node)))
@@ -9697,6 +9715,11 @@
 
 (defun %enter-dispute (node rec last-valid-seq &key (reason "fraud") anchor-block-hash anchor-block-height fraud-proof-hash fraud-proof)
   "ENTER-DISPUTE, under its lock."
+  ;; DEP-23 §5: a one-vault ledger is never forked.  Grounds against its operator or a key of its
+  ;; vault end in a QuorumRemoval that a vault key records.
+  (when (and (record-ledger rec) (lg:one-vault-p (record-ledger rec)))
+    (note-removal-grounds node rec :reason reason :proof fraud-proof)
+    (return-from %enter-dispute nil))
   ;; Nothing left to dispute: the vault was confiscated, and that confiscation is the dispute's
   ;; end (its lottery, and any re-arm round, are what remain).  A restart forgot this: its forks
   ;; had yielded, so the ledger looked undisputed and expired, and the node opened a second
@@ -12069,6 +12092,9 @@
    stood before it.  One signature per rung (and per rung for a vault-script splice-in)."
   (let* ((id (w:event-ledger-id event)) (rec (find-record node id)))
     (unless rec (return-from handle-rotation-sign nil))
+    ;; DEP-23 §4: the record is a QuorumBegin or a QuorumRemoval
+    (when (eq (ignore-errors (%op-type (up:decode-update (base64-decode (w:jget params "quorum_begin"))))) :quorum-removal)
+      (return-from handle-rotation-sign (handle-removal-sign node event params)))
     (handler-case
         (let* ((qu (restored-in node id (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no quorum_begin"))))))
                (o (op:decode-operation (up:update-message qu)))
@@ -13761,8 +13787,10 @@
     (and (not (record-owned-p rec)) (not (record-fork-p rec))
          ;; never the expiry a custodian inherited and has not replaced (DEP-06 §Phase 4)
          (lg:ledger-quorum-expiry ledger) (lg:ledger-expiry-ground-p ledger)
-         (member (node-pubkey node) (lg:ledger-quorum-members ledger) :key #'lg:member-pubkey :test #'same-party-p)
+         (serves-p node rec)
          (> h (+ (lg:ledger-quorum-expiry ledger) (or grace (expiry-dispute-wait node rec))))
+         ;; DEP-23: an expiry vacates the seat once; a vacant ledger has no operator to expire
+         (not (and (lg:one-vault-p ledger) (or (lg:ledger-vacant ledger) (null (lg:ledger-operator-key ledger)))))
          (not (live-fork node (record-id-hex rec) (node-pubkey node))))))
 
 (defun expiry-disputed-p (node rec)
@@ -16523,7 +16551,7 @@
             (getf proof :type) (subseq id 0 8))
       (return-from handle-operator-fraud nil))
     (when (and rec (not (record-owned-p rec))
-               (member (node-pubkey node) (lg:ledger-quorum-members (record-ledger rec)) :key #'lg:member-pubkey :test #'same-party-p)
+               (serves-p node rec)
                (not (blocking-fork node id (not (eq (getf proof :type) :quorum-expired))))
                ;; an expiry our own watch enters on, once the wait is over and our copy is judged
                ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
