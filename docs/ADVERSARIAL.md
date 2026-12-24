@@ -1003,6 +1003,9 @@ Run on whole nodes in both implementations, each failing without its fix: cl gat
 | A stranger's update makes an honest ledger look broken to somebody running `recovery start`, `agree` or `prepare` | **fixed (deposits-rust)** | The commands signed a dispute at a sequence the stranger chose. A gap in one page of updates did the same, and `prepare` found every ledger broken at sequence 1. They now read the verified chain, and only a rule break or a second update of the operator's is a fault. Test `only_the_operators_own_fault_is_one`, over `verified_chain.json` |
 | A stranger's arm names a member's coin, so that the member refuses to sign for it in a cooperative refund | **fixed (deposits-rust)** | The signer and `recovery refund` read pledged coins from every arm published, the last one winning. They now read the lottery's participants. Test `an_excluded_arm_takes_no_participants_coin`. cl has no such request |
 | An outsider calls its depositors' money its own stake, and is seated in the new quorum | **fixed (both; DEP-06 "Whom it seats", 2026-12-17)** | What it has at stake was read from the newest `QuorumBegin` it signed on each ledger advertised as its, with no `LedgerOpen` and no chain. It could copy its real vault's `QuorumBegin` into ledgers that do not exist, reserves 0 and collateral all of it, and each id counted the whole vault again. The ledger's whole chain now proves it, read only where the lead shows something at stake, and a vault counts once at the least any ledger shows. Outsiders alone never reach the new vault's threshold, so this bought a seat, not the vault. cl `inspect/acquire-test.lisp`, deposits-rust `a_stake_is_what_the_ledgers_own_chain_declares` |
+| An operator whose quorum lapsed signs its expiry dispute away | **fixed (both; DEP-05 "A replica that is behind", 2026-12-17)** | A member disputes an expired quorum only on a replica that is current, and took the highest sequence the operator had signed for the ledger's tip. One update at a far sequence, or at the next one, following our tip or not, and no member ever disputed: run on three in-process members in both implementations, none did even at expiry + 8064. From expiry + 720 the operator's signature alone spends a three-member vault (checked with the script interpreter). Now only an update that follows our tip says that we are behind, and only while our tip still moves; after 144 blocks more the chain decides, and it is asked in every case: while a vault we hold on record is unspent the quorum was not renewed. Nobody else's message holds a dispute off, before or after. In deposits-rust a relay read that failed also counted as "nothing past our tip", and a member disputed early on it. **What it costs:** a member whose chain view does not answer disputes nothing for as long as that lasts, and only its own operator's log says so, with the block from which one signature takes the vault; if every member's is down, nobody disputes. A member whose relays do not finish a read waits likewise. Vector `expired_replica.json`; cl `inspect/lapse-test.lisp`, deposits-rust `node/lapse_tests.rs` |
+| After the wait, anybody makes a member dispute an expiry on its old copy | **fixed (both; DEP-05 "A replica that is behind", 2026-12-17)** | Once `quorum_expiry + wait` was past, a `QuorumExpired` proof, which anybody can publish, and in deposits-rust another member's `DisputeEnter` too, made a member enter on the copy it held, with none of the checks of its own watch: not whether the relays have the operator's next update, nor whether the vault it knows was spent. So a member that had missed a rotation disputed an honest operator. Now only its own watch enters on this ground. The checks and the 144 blocks to catch up end at `min(wait + 144, bound)`, vector `expired_replica.json` (`waits`). Gate `lapse` ("a stranger's proof of the expiry has nobody dispute on an old copy"), `lapse_tests.rs` |
+| Other places that trust the highest sequence seen | **read 2026-12-17: one hole ("One update at a huge sequence keeps an equivocation from ever being judged"), the rest sound** | Catch-up for a cosign request is bounded at 4 sequences past our tip in both; cl's and deposits-rust's other fetches go by windows past our own tip, or over the gaps of our own log; a judge's walk past a spend (`relay-updates-past`) ends at the first empty page or after 1000, so a stranger can slow it but not stop it. Read, not run |
 | One update at a huge sequence keeps an equivocation from ever being judged | **fixed (deposits-rust, 2026-12-17); cl never had it. The top number is refused in both (DEP-02)** | To see which updates belong to a ledger, deposits-rust's equivocation judge went through every number from 0 to the highest sequence in the history, and that history holds everyone's updates. A stranger's one signed update at 2^64 - 2 (or the accused's own) and the judge never answered. A node that gathers evidence of an equivocation hands it all the relays hold of the ledger (`fetch_equivocation_inline_evidence`; run on a whole node: no answer in 20 s on the old code), so an equivocating operator kept itself from being convicted, and the task that asked hung. It now walks the sequences it was given updates at. cl's `bound-hashes` walks the updates. Nothing refused an update at 2^64 - 1 either, where `sequence_number + 1` leaves the range in deposits-rust (four entry points of its judge were run with one in the history: none panicked or wrapped; the other sums are only read). Decoding now refuses it in both, for an update and for the five operations that name a sequence (a stranger's `DisputeEnter` with that `last_valid_sequence` overflowed `settled_by_custody_change` by reading, while a member decides whether to cosign), vector `sequence_bounds.json`. An arm's `seq` in a manifest is only compared, printed and published again, in both (read). deposits-rust `a_huge_sequence_holds_up_no_judge`, `an_equivocation_is_found_beside_a_huge_sequence` |
 | One consent request takes a cl member's memory | **fixed (cl, 2026-12-17); deposits-rust never had it** | A consent request names the asker's tip, `ledger_sequence`. Where the asker has a dispute fork of the ledger, cl caught that fork up to the number it was given, and a relay read names every sequence in its range, a string each: one request naming 2^64 - 2 asked for 18,446,744,073,709,551,605 of them (the test stops it there; no node's memory was filled). A fork's catch-up now goes by windows of 200 while each adds something. Both implementations refuse a `ledger_sequence` no ledger can have, in `consent_request` and `acquisition_sign`, before anything is read: cl ignored what was no integer, deposits-rust what did not fit 64 bits, and it added 1 to the highest. The other requests that name a sequence or a range are bounded (read). cl `inspect/acquire-test.lisp`, deposits-rust `a_request_names_no_sequence_a_ledger_cannot_have` |
 | A member dates a fork back, with a payment on it, and the winner stands convicted of not crediting it | **fixed (both, 2026-12-16; ruling 14, DEP-06 §Residue)** | Any member's fork that held an entry, a record and an arm after it counted as "on record before the acquire". Forks are not cosigned, so a member that took no part in the lottery could sign one afterwards under old heights; the winner had never seen it and the proof held. A winner now owes what is on its own chain and what is beneath an arm its lottery drew among, as the leaf its claim reveals names them: `previous_hash` must lead from the arm to the record and on to the entry. One key's several arms with one commitment count only for what is beneath each. Shared vector `unhonoured_obligation.txt` (`late-backdated-on-a-fork`, `late-beneath-an-uncounted-arm`, `late-on-a-gapped-fork`, `late-on-a-second-fork`, `late-on-both-forks`); on whole nodes cl `inspect/winner-residue-test.lisp`, deposits-rust `a_winner_owes_what_is_beneath_the_arms_its_lottery_counted`. **What remains, as ruled:** a participant can take its own record out of the count by signing a second fork, so a depositor only it recorded can lose to a winner it colludes with. A lottery of one shows only the winner's key, and a subset's leaf only those that revealed, so nobody else's record binds there. |
@@ -1273,7 +1276,7 @@ Gate `vectors` (inspect/witness-binding-test.lisp): the vector, and on whole nod
 release by a key. On the old code three members of three dispute the ledger. Beside the vector, 36,000 random
 descriptors with random witnesses were judged by both without a difference; what Rust couldn't read then
 (heights, balances and the like) was left out of those. `inspect/compare-witness.sh RUST-TREE [SEED]`
-runs 4,500 of them again.
+runs 5,500 of them again, with a state each (decision 40, below).
 
 What changed in each program, and whether an update that its nodes took becomes invalid:
 
@@ -1305,6 +1308,221 @@ for steps of each cost.
 
 Open: the request `transfer_complete` of Rust takes only `sha256(...)` (read, not tried), so a wallet can't ask
 for another release there, though the ledger would take it.
+
+**What a descriptor reads of the ledger** (branch `state-descriptors`, decision 40, ruled 2026-12-22). DEP-16 lets
+a deposit's descriptor read its balance, the blocks since its last activity and since its opening, and the
+height. deposits-rust read none of these: any descriptor that did had no verdict there. cl read them, but its
+"activity" was any operation naming the deposit, a credit and a fee collection among them, where DEP-16 says
+the last *authorized* one; so an operator could keep an heir's `blocks_since_activity_at_least(4320)` from ever
+coming by collecting a fee. cl read the rolling windows, the spending by path and the last credit as 0, so a
+"30 days' cap" capped nothing; a release condition could read the balance too (as 0), where DEP-09 lets it read
+only the height. And a `pk_h(H)` with no key of its own beside it can be satisfied by no witness at all.
+
+| | Before | Now | Taken before, invalid now |
+|---|---|---|---|
+| Balance, activity, age, height of a deposit | Rust: no verdict | read, as DEP-16 §Value functions has them, of the deposit before the operation | no: Rust refused, now judges |
+| `blocks_since_activity`, `older` | cl: since any operation naming the deposit | since its last signed activity (DEP-20 §8), as DEP-16's "last authorized operation" says: a fix to cl, no ruling | **yes**: one a credit or fee collection had held back |
+| A rolling window, the spending by path, the last credit | cl: read as 0 | no verdict, and a descriptor naming one is not valid (DEP-16 rule 8) | **yes**: one that a 0 let through |
+| A release condition that reads more than the height | cl: read as 0 | authorizes nothing (DEP-09) | **yes** |
+| `pk_h(H)` with no key that hashes to H | valid, never satisfied | not valid (DEP-16 rule 9) | no: a `DepositOpen` is refused, never convicted (§descriptor validity) |
+| A reading no ledger records, in cl | 0 | no verdict: members refuse, nobody is convicted, a replica does not apply it and publishes no proof | no |
+
+None of it is on record: no recorded deposit reads state, has more than one key, or uses `pk_h` (the scan of all
+20.2 million signet updates and 108,000 of regtest, above). **Proven:** `witness_binding.json` has 30 new cases (a
+state for each deposit, the height for each release; 128 in all), `descriptor_validity.json` 19 (110), both
+passed by both programs (the vector has 35 new cases now, below). `inspect/compare-witness.sh` now gives each random case a state of its own, reads
+state among its terms, and has release conditions: 5,500 cases a seed, 1,180 of them authorized and 57 no
+verdict under seed 20261217, the same answer from both.
+
+The comparison found one more difference, on seed 5: cl evaluated all of a function's arguments before it
+checked any, deposits-rust checks each as it takes it, so `max(operation_type(), blocks_since_received())` was
+no verdict in cl and refused in Rust. It decides only which of two faults comes first, and mattered only once a
+reading could be no verdict. cl now takes them as Rust does, DEP-16 §Errors says so, and the vector has five
+cases of it (133 in all). Nine seeds, 49,500 cases, then gave the same answer from both.
+
+`blocks_since_received` is in both programs and not in DEP-16; it is refused with the rolling windows for this
+release (DEP-16 rule 8), one word past the ruling, agreed and put to the user.
+
+**A `pk_h` whose hash is computed** (`pk_h(operation_arg(owner))`) is not judged by rule 9, and can do nothing:
+it is satisfied by nothing. `pk_h` wants a hash value, and no value function gives one (they give integers,
+symbols, paths, keys and subtrees), nor does any operation's argument (bytes, integers, symbols, in both
+programs). So it always ends the evaluation, and the descriptor authorizes nothing wherever it is reached, in
+both alike; an `or` beside it still can. A depositor can lock up only its own deposit this way, as with a
+keyless literal; an operator or anyone else can't use it. Rule 9 could refuse it too, lexically; not done.
+
+**Modifications** (`insert`, `replace`, `delete` at a path, DEP-16 §Modification) are carried by no ledger
+operation, in either program: the only change of a descriptor on a ledger is `DepositKeyRotate`, which both
+present to the descriptor as `update` with `sub_op` `replace` and the whole new text, and whose new descriptor is
+held to validity, rules 8 and 9 included. So nobody can do anything with them today. DEP-16 named the
+operation types `insert`, `replace`, `delete`, where both programs say `update`, so a descriptor written to
+DEP-16's names never matched a rotation: a depositor guarding its rotations with `branch(replace, …)` had left
+them to `branch(else, …)`. Fixed in the spec on `receive-witness` (DEP-17 §operations on a ledger lists what
+each ledger operation is presented as; DEP-16 says `update`, and that a later path modification must be held
+to validity too), with six rotation cases in witness_binding.json, the same answer from both programs.
+
+**Counts of `thresh` and `multi`** (found by the reviewer, 2026-12-22; fixed on `count-bounds`) were a cl/Rust
+split that convicts an honest operator. cl read a count as the integer; the reference's pinned miniscript as
+`num() as usize`, so -1 was 2^64 - 1 and 2^64 + 1 was 1. A deposit's descriptor was protected (validity refuses
+a count outside u32 at DepositOpen and DepositKeyRotate in both), but a TransferLock's completion script was
+validity-checked by neither, and is judged at the TransferComplete. **Run** on whole nodes (cl operator and
+members; Rust members and judge in deposits-node count_bounds_tests), on the pre-fix heads, which are what
+merge9 and master carry in both programs (miniscript pin 0aa0efe; cl's `(num)`; no check at the lock):
+- `thresh(-1,false)`, `multi(-1,[K])`: every member of both cosigns the lock. A cl operator completes it with
+  an empty witness and cl members cosign. A Rust member refuses that completion (InvalidWitness), and once cl
+  members commit it, the Rust judge proves it a NonConformingUpdate and the member disputes it.
+- `thresh(2^64,false)`, `multi(2^64,[K])`: the other way. A Rust member cosigns the completion and the judge finds
+  it conforming; a cl operator will not complete it, a cl member refuses it and the cl fold fails it (that a cl
+  judge then convicts is read from the replica's code, not run).
+So in a mixed quorum a depositor could stall a payment for nothing, and in a quorum of one program have the other
+program's judges convict its operator. **Fixed in both, guarded twice**: a count outside 0 to 2^32 - 1 is an
+evaluation error at the parse (cl `count-num`; rust-miniscript babe43f, its branch `count-bounds`, pinned), and
+validity refuses it before any evaluation, now also for a TransferLock's completion script, at the lock, by
+operator and members (a refusal, no fraud ground; DEP-16, DEP-09). witness_binding.json gains 37 count cases
+(old cl fails 6, old Rust 8); inspect/count-bounds-test.lisp (19 of 26 checks fail on the old code) and
+count_bounds_tests (fails without the lock check). The random comparison (compare-witness) missed it on nine
+clean seeds because it drew counts from 0 to 3 only; its generator now draws integers at the machine words' edges
+in counts, integers and paths, and finds 53 differences in 5,500 cases between the old programs.
+**Recorded data** (the Dec 17 scan of every DepositOpen, DepositKeyRotate and TransferLock on regtest and on
+signet, now and its seven pre-reset archives): no `thresh` or `multi` anywhere, so the split never fired. What
+today's validity refuses: `pk(v6-1234)` (4 regtest opens, known) and 410 TransferLocks under `sha256(00)`, a
+one-byte digest (369 regtest, 41 signet). Both programs judge a completion of one as satisfied by nothing, before
+the fix and after (three vector cases), so they agree on that history; from now on such a lock is refused.
+**Other places a script or descriptor arrives:** an offer's descriptor (validated in both before the offer is
+made); invoice, on-chain and exit locks carry none; a pointlock, a courier's or a bridge's release is a
+TransferLock's completion script (now validated). **Open, for the user:** the descriptors of a dormancy
+migration's manifest open deposits on the receiving ledger (MigrationCredit) with no validity check there, in
+both; they were valid at their source ledger's open unless opened before that rule. Not refused on purpose: a
+receiver refusing them would strand a migrating deposit's money (coordinator, 2026-12-22). Read only.
+**Who made the `sha256(00)` locks:** the red team's `:forge-lock` daemon command (src/daemon.lisp), an operator's
+lock with no depositor witness, which colluding members cosign so a fault lands; every one of the 410 has an
+empty witness. It now locks under a valid `sha256` of a random digest, so its one fault is the missing witness
+(the forging operator skips its own refusals and a blind member skips its own, so the scenarios still land).
+A pending lock under a script nothing satisfies fails back at its timeout in both (TransferFail reads no script).
+**Deposits the new rules would refuse, already open:** on record, only the four regtest `pk(v6-1234)` opens,
+which were never credited (no operation on the log names them but their opens): nothing is held. In general a
+descriptor is judged at its entry only, so a deposit opened before a rule keeps every path it had: it spends,
+exits and rotates (a rotation to a valid descriptor is authorized by the current one) as before; it migrates as
+recorded, the manifest unvalidated. Two kinds lose a path. A count out of bounds authorized something in one
+program before (cl `thresh(-1,…)`, Rust `multi(2^64,…)`) and now nothing in both; validity refuses such a
+deposit descriptor at its open in both, and none is recorded (every recorded descriptor is `pk(K)` or `pk(v6-1234)`). A reading no
+ledger records gives no verdict where the evaluation reaches it (state-descriptors); none is recorded either.
+`pk(v6-1234)` authorized nothing in either program before these rules too.
+
+**Uncompressed keys in the evaluators** (the reviewer, 2026-12-22; fixed on `count-bounds`): the reference's
+term parser read a 130-hex word as a key (`bitcoin::PublicKey::from_str`), cl as a name, so `pk(04…)` with its
+signature, `multi(1,[04…])` and `or(pk(04…),true)` held there and nowhere here. Validity refuses such a word in
+both, and now at the lock too, so it could reach money only through a completion script recorded before; the
+scan of every recorded descriptor and script (regtest, signet and its seven archives) finds only 66-hex keys and
+64-hex digests, so none did. Fixed in rust-miniscript f95f894 (a 130-hex word is no key literal; pinned): 7 cases
+in witness_binding.json, old Rust differs on all 7. The reviewer's 257 validity cases, which both programs judged
+alike, are in descriptor_validity.json (367), so that agreement is held by the vector.
+
+**Receive authorization (DEP-08)** was a cl/Rust split, fixed on `receive-witness`. A deposit opened with
+`receive_requires_sig` asks its operator not to make offers, invoices or incoming transfers into it without
+a `receive_witness` of its descriptor. deposits-rust's handlers checked one; cl's checked none, and cl's
+`deposit_open` wrote the flag nil whatever the wallet asked, so a deposit opened through a cl operator silently
+lost the owner's choice, and a cl lottery winner or custodian of a Rust ledger credited flagged deposits freely.
+No member or judge sees the witness, so nobody was ever convicted or refused a cosignature over it: money moved
+in without consent, and with a descriptor reading `balance_at_most`, an unsolicited credit could close the
+deposit's spending path (a freeze). Now cl's operator keeps the flag and refuses the three requests without the
+witness (`cf:receive-refusal`), the witness and the operation it signs are in DEP-08, and both programs judge
+receive_witness.json (39 cases, signed by cl, judged directly by each) the same; each operator is tested on all
+three paths (inspect/receive-witness-test.lisp, 11 checks fail on the old handlers; deposits-node
+receive_witness_tests). Still open, by ruling not ours: the flag binds only the operator (decision for v10: carry
+the witness in the crediting operation); a migration drops it (decision 54: the manifest has no place for it);
+credits that need no request (a payment to an earlier offer's address, an earlier lock completing, an earlier
+invoice paid, a migration) arrive whatever the flag, as DEP-08 now says.
+
+**The receive witness was a bearer pass** (found by the reviewer, `receive-witness` heads; fixed on `receive-bound`).
+It signed `receive(deposit_id, nonce, expiry)` and nothing else: no ledger, no network, no amount, no request,
+and no operator kept its nonce. One witness admitted every invoice and offer to that deposit, of any amount, until
+its expiry, on any ledger where a deposit of the same descriptor was flagged (the id is the descriptor's hash); and
+cl's `receive-witness` signed expiry #xffffffff by default, so "until its expiry" was for ever. Run by the reviewer
+(scratch-review/wal/rw-attack.lisp; Rust `review_receive_witness_binds_little`): five requests on one witness, all
+made. Now the witness signs `ledger_id`, `network`, `kind` and the request (an invoice's `amount_msats`; an offer's
+`max_sats`, `min_sats`, `blocks_valid` and `descriptor`; a transfer's `transfer_id`); the operator refuses an
+expiry past tip + `max_op_expiry_blocks` and keeps each accepted nonce, per ledger and deposit, on disk (synced,
+renamed, directory synced) until its expiry, before it acts, so a restart refuses it too; wallets sign tip + 144 and
+nothing defaults to #xffffffff (cl node, Rust example, web wallet). An invoice's payment hash and an offer's id,
+address and deadline are the operator's, chosen after the request, so they are not bound: the spent nonce keeps
+the witness to one request (accepted by the coordinator). Vector receive_witness.json: 56 cases and 10 operator
+sequences (the reviewer's replays, restarts between two uses), byte-identical in the three repos; the web wallet's
+`buildReceiveOp` gives the pinned sighashes and round-trips through `authorize-receive`. Fails without it: cl, no
+spend 11 checks, nonce in memory only 4, no window 4; Rust, no spend the node test and 9 sequence steps, memory
+only 4 steps, no window the node test and the vector. Only read, not run: the web wallet's browser specs
+(tests/browser/*.spec.mjs, edited, no Playwright here). Not changed: a request sent twice unchanged is one Nostr
+event, which the Rust operator answers once from its cache, so the second sees the first answer, not a refusal.
+Rust's `make_offer` cuts `blocks_valid` to 32 bits where cl keeps the integer; the witness binds what was asked.
+
+**Receive nonces across instances, reorganisations, resends** (reviewer, rb-attack.lisp on cl 9ce380c; Rust read).
+Each operator process read the nonce store once and rewrote it from memory: two processes on one data dir each
+took one witness ("PROCESS 1, nonce 7: taken / PROCESS 2: taken") and wrote over the other's spends, and nothing
+held the data dir (cl's cld.pid is :supersede). Fixed in both: the daemon takes an exclusive flock(2) on the data
+dir before it reads anything there (cl `lock-data-dir`, cld.lock; Rust `lock_data_dir`, deposits-node.lock, in
+`run`; other Rust commands that open the dir are short-lived and take none), and the store is the file, read under
+its own lock before each check and appended (synced), a last line cut short by a crash dropped, any other bad line
+an error. That lock covers every other file a second process would have overwritten there (invoices, offers,
+routes, records); not audited file by file. Instances that share no store (hot spares with their own dirs, a new
+custodian, a restore from an older backup) each take a witness once: a transfer's lock is on the ledger, so it
+is refused again; an offer or invoice leaves nothing on the ledger until paid, so each instance can make one, on
+the signed terms, until the witness expires (144 blocks). DEP-08 says so. A stronger bound would record the
+witness's nonce on the ledger at the request (a wire change: for the user). Reorganisations: a pruned nonce came
+back if the tip fell to its expiry; now a witness needs 6 blocks to go and its nonce is kept 6 past its expiry, so
+a fall of up to 12 blocks finds it spent (vector sequence "a reorganisation within the margin"; it is judged with
+the file rewritten at every spend, since an append-only file filters by the current tip and loses nothing until it
+is compacted). Resends: an unchanged resend is one Nostr event (same id: the operator dedups by event id and the
+wallet fetches the first answer); the same request delivered to the handler twice makes one invoice, the second
+refused on the spent nonce (deposits-node `one_request_delivered_twice_makes_one_invoice`, both ways). Fails
+without: cl, memory per instance 6 checks, no margin 3; Rust, memory per instance 3 tests (6 sequence steps), no
+margin the sequences and the vector.
+
+**Offer terms were cut in Rust** (`blocks_valid` `as u32`: 2^32 + 144 made an offer open 144 blocks where cl
+refused it; `min_sats` 0 was taken by Rust and refused by cl; cl defaulted a missing `min_sats` to 1 and
+`blocks_valid` to 144 where Rust refused). Now DEP-10 §Offers gives each its range and both refuse alike, never cut
+or defaulted (cl `cf:offer-terms-refusal`, Rust `offer_terms_refusal`); vector offer_terms.json (25 cases: 2^32 - 1,
+2^32, 2^32 + 1, 2^32 + 144, 2^64, fractions, strings, missing, min 0, the largest max_sats). Fails without: a 32-bit
+cut, 3 cases in cl and the vector in Rust. Read, alike in both, left: a hex digest or key of decimal digits only is
+read as a number, so `sha256(<64 decimal digits>)` cannot be written (about 1 digest in 10^13).
+
+**A torn last line in the nonce file survived one read** (reviewer, `rb-nonce.lisp` on cl b8d79f5 / Rust 1b829c4;
+fixed on `receive-bound`). Both programs dropped a last line with no newline when reading. Neither cut it off
+before the next append, so the next spend was written onto the fragment.
+- cl, an entry cut mid-way: the merged line refused every later receive, "not a nonce entry", for good.
+- cl, a whole entry without its newline: two entries on one line, of which `read-from-string` read the first,
+  so a nonce was taken twice.
+- Rust, either case: later spends were refused, and at restart `ReceiveNonces::open` failed, which made the
+  daemon fatal at init. It would not start.
+Fixed in both:
+- Before any append, under the store's lock, the file is truncated back to its last complete line and synced
+  (cl `cut-torn-tail`, Rust `cut_torn_tail`).
+- cl's reader refuses anything after the form on a line.
+- A store that does not read refuses every receive with the same words in both programs ("the receive nonce
+  file does not read (...): receives are refused until it is repaired"). The node stays up, and Rust's `open`
+  logs it and no longer fails. *Chosen* that way, not a refusal to start: a node that will not start also
+  stops its cosigning and disputes, which a bad receive store has no reason to stop. It never fails open.
+- A nonce on record refuses its witness whether live or not.
+- Compaction drops an entry only when it is dead at the lower of this spend's tip and the previous spend's,
+  so one reading of a tip too high (the reviewer's purge, from a backend's height) purges nothing. Two
+  successive high readings still purge: the vector records that too.
+Vector `receive_nonce_file.json` has 10 file states and sequences, byte-identical in all three repos: a clean
+file, an entry cut mid-way, a whole entry without its newline, only a partial first line, empty, a junk line,
+an entry with more on its line, two entries on one line, a tip too high once, and dead at two readings.
+- cl `inspect/receive-witness-test.lisp`: 19 failures on the old code, 0 now.
+- Rust `receive_nonce_file_vector`: the old code panics at its first unreadable case; it passes now.
+The refusal messages now agree word for word in two places, pinned by tests in both programs:
+- A JSON `false` term of `make_offer` is "... must be an integer from ..." in cl as in Rust; cl used to say
+  "Missing ...". `offer_terms.json` now carries every refusal's `why`, 32 cases.
+- A key that is no point, or a key or signature not of its length or not hex, is "the receive_witness names
+  no key, or no signature, it could" in Rust as in cl; Rust used to say "does not satisfy the deposit's
+  descriptor".
+
+**A migration and a confiscation's residue open a deposit without the flag; one opened first keeps it.** Both
+credits open the deposit they credit only when it is not open (cl `ledger.lisp` :migration-credit and
+`acquire.lisp` residue; Rust `ledger_state.rs` MigrationCredit and `residue.rs`). Run: cl swept-migration-test
+"a migration keeps the flag of a deposit opened on the receiver first" (both ways) and winner-residue-test "a
+residue credit keeps the flag of a deposit its depositor opened first"; Rust
+`a_migration_keeps_the_flag_of_a_deposit_opened_first` (fold, cl's migrated case) and
+`a_residue_credit_keeps_the_flag_of_a_deposit_opened_first` (whole nodes). DEP-08 says what a depositor does.
 
 ## One event from a stranger that ends a node (2026-12-17)
 
@@ -1926,6 +2144,17 @@ Rust (from the sweep above, READ): `proof_hash` over the text as in cl; refuses 
 
 None of this is fixed here. The answer that covers the family is one rule at the door, "hex from outside is decoded, and what is kept, keyed and hashed is its lower-case encoding, or it is refused", and which of the two is the user's to rule for fields under `proof_hash`.
 
+### Closed (decision 67, ruled 2026-12-23): hex in a proof is lower-case, or it is no proof
+
+deposits-rust verified a proof with one hex field in capitals (accused, `ledger_id`, a carried update, a member's key, an `original_fraud_hash`), each under another `proof_hash`, and for `ledger_id`, `member_pubkey` and `original_fraud_hash` under another `same_fault` (RUN, its table). cl's reader took such a field by its bytes: **all 56 variants of the vector were admitted as the lower-case proof** (RUN, gate `proof-hex-case`, 57 checks failing first). One rule now, on the proof's JSON before anything is read from it (`fr::json->proof`): a string that is hex digits only with a digit in upper case, anywhere in the proof or in a proof it carries, and it is no proof. Vector `proof_hex_case.json`, shared. `same_fault`'s definition is unchanged.
+
+## One payment recorded in two texts (2026-12-23; RUN, gate `winner-residue`)
+
+Each member keeps the text of a proof it heard first, and one proof has many texts (its accused in the other form, a carried update's copy, the same JSON written again). **Two members that lost, each with another text of one uncredited payment's proof on record: nothing is lost.** A judge's records hold both texts (only the several arms of one key are intersected; the counted armers' records are taken together), the winner owes the payment once, by its outpoint, credits it once, and a winner that withholds it is convicted on either text. What stays by text, as ruled, until v10:
+
+- **A third text.** An accuser that brings a text of the proof that is on nobody's record gets no conviction until it brings a recorded one, which it can read off the relay: a delay, not a loss.
+- **One member, two texts under one commitment.** A member that signs two forks under one arm's commitment with two texts of one proof has cancelled its own record: its own loss (ruling of 2026-12-22 on what only the signer can bring about).
+
 ## A fault the member never disputed (2026-12-22)
 
 Rust's `batch_rules` and `fault_search` tests failed once in two or three runs of the lib, more often with the
@@ -2016,3 +2245,251 @@ Review of the first version (2026-12-22):
 Still open, and to go in the release notes: strangers' spends still wait behind each other, so 64 junk ledgers, each
 spend needing 256 slow rebuilds, refuse an honest stranger's spend a place and hold its theft without a verdict for
 that long. Only our own vaults have priority.
+
+## A read that ended without its EOSE, and a reader one fetch behind for half an hour (2026-12-23)
+
+Two Rust tests failed once each in a loaded workspace run on receive-bound 5f67625 (merge9 db9849e
+merged in). A clean rerun passed both. Both were read rather than called load.
+
+`what_we_signed_is_found_below_a_flood_or_nothing_is_signed`: `not_signed_on_relay`, the check
+that we have not already signed at a sequence, said Ok just after `client.disconnect()`, where the
+test wants "cannot tell". The cause is the test. In nostr-relay-pool 0.37, `disconnect` only sends
+the relay's task a Terminate; the relay stays Connected until the task acts on it. A read made in
+that window reaches the relay and gets its EOSE, so it is a real answer. Reproduced with the new
+code: 24 loaded copies of 40 reads each straight after `disconnect` gave 1 Ok in 960, every Ok
+EOSE-backed. The test now waits until no relay is connected.
+
+New test `a_dropped_read_is_no_answer_wherever_it_drops`, against a scripted relay. The relay
+drops the connection on connect, at the request, mid-stream, after the last event before EOSE,
+and never sends EOSE at all. Every case gives "cannot tell". A control that does send EOSE gives
+"we already signed".
+
+These cases passed on the old code too. Reading the pool's code turned up a hole they do not
+reach. `Relay::fetch_events` (nostr-relay-pool 0.37.0, src/relay/inner.rs:1438) reads its
+notifications with `while let Ok(n) = rx.recv()`. A lagged or closed broadcast channel (2048 per
+relay; each event is two notifications) therefore ends the loop with `Ok(())`. The fetch then
+returns whatever had come, as if the relay had sent EOSE. `read_whole` takes an empty such page
+as "no more", and a partial one as the page. So a reader that fell behind, on a busy host or
+beside other reads over the same fetch client, could conclude "we have not signed this" from
+part of a read. That is the path to signing twice.
+
+Fixed in Rust: `read_whole` now reads its pages with its own `fetch_page` and `read_page`. These
+return Ok only after the subscription's own EOSE, and Err on lag, a closed channel, a disconnect,
+Shutdown, the relay's CLOSED, or a timeout. Unit tests `read_page_tests` cover each case. With
+the lag arm changed back to the pool's behaviour (Ok with what came), they fail.
+
+Only read, not made to fail: lag through the real pool. It needs the fetch task to be held off
+for 2048 notifications, and the pool gives no hook for that. Explored with 8-16 concurrent reads
+of a 300-1500-event relay that ignores limits: they only timed out, and gave no Ok.
+
+cl needs no change. `bus-held` counts a read whole only on `on-eose`, with the relay still
+connected and the subscription still held (`relay-has-sub-p`, which tells EOSE from CLOSED).
+Its events come from the relay's own reader, with no broadcast channel between that can lag.
+
+`an_event_dated_ahead_does_not_deafen_a_reader`, wallet side: the view stayed at seq 5 when the
+test wanted 6. Stressed at 48 runs, 16 at a time: 6 stayed at 5 for a full 60 s of refreshes,
+with no error from the relay. The cause is the test again. Each broadcast came from a `publisher`
+that was dropped as soon as `broadcast_ledger_update` returned. That call returns before the relay
+confirms; the transport's outbox resends until it does, and a dropped transport resends nothing.
+The event never reached the relay. The test now waits until the relay holds each event, then
+refreshes until the view catches up, with a 60 s deadline in place of the 500 ms sleep. 48 runs:
+48 pass, none needing a second refresh. `a_relay_that_is_away_is_not_one_with_nothing_new` dropped
+its publisher the same way, and failed once in the next lib run ("never read again"). It now waits
+the same way; 32 loaded runs of the two tests passed. `a_forged_lock_releases_no_preimage` also
+drops a publisher, but losing its forged locks can only make it pass for nothing; left as is,
+only read.
+
+The wallet's reader is not deafened: `newest` is capped at now (view.rs).
+
+The node is: `LotteryUpdates` (armers.rs), the cache of a disputed ledger's updates, set
+`newest_ts` to the largest `created_at` fetched, with no cap. Its next incremental fetch asks
+from `newest_ts - 600`. Anyone can republish an authentic update of the ledger dated next year.
+The overlap check passes, because that update is already held, so no whole refetch follows.
+After that, every incremental fetch asks from next year and reads nothing new. Only the armer
+operations' sweep, every 30 minutes, and the missing-link fetch it triggers still reach the
+ledger. Fixed: `newest_ts` is capped at now in `new` and `merge_checked`. Test
+`an_event_dated_ahead_does_not_move_the_next_fetch_past_now` fails without the fix.
+
+Only read: the other `since` cursors in the node (missed proofs, rung harvests, spend
+challenges) all start from our own clock.
+
+### Every read through the pool's fetch, classed (2026-12-23)
+
+Every non-test caller of the pool's fetch in deposits-nostr and deposits-node
+(`fetch_events` on a Client or a Relay; no caller uses `fetch_events_from` or `stream_events*`):
+55 calls. Each is one of three classes. (a) It now goes through `fetch_page` / `fetch_whole` /
+`fetch_answered`, which take a read only after each relay's EOSE. (b) Its short read can only miss
+something whose absence decides nothing, or only delays. (c) Absence or wholeness matters and it
+still used the pool's fetch. Every (c) was moved, so all of them are now (a).
+
+Moved, (c) to (a):
+- deposits-nostr: `read_whole` (moved earlier); `updates_held_by` (what the relay holds, for
+  heal); `fetch_subkey_list` (a short read was "no list": the node took requests from revoked
+  subkeys, and the wallet's attest commands rewrote the list without them); `fetch_custody_lottery_reveals`;
+  `fetch_rotation_txs`; `fetch_ledger_ids_operated_by` (which ledgers a fraud proof is acted on for);
+  `history_pages` (the wallet's view and `fetch_ledger_updates_since`: "whole" now also needs
+  EOSE).
+- deposits-node: `walk_relay` (missed proofs; its mark moves only on a whole read);
+  `harvest_rung_signatures` (its cursor moved past a short read, losing signatures for good);
+  `auto_import_joined_ledgers`; `fetch_ledger_updates_window` (the armer set's reads);
+  `catch_up_joined_ledger`; `catch_up_owned_ledger`; `fetch_uncredited_payment_proofs`;
+  `fetch_fraud_proof_type_for_ledger`; `revealed_lottery_preimages` (the 20101 requests).
+- `fetch_custody_lottery_reveals` is also paged by `read_whole` on member-fill. If that lands
+  after this, its version replaces this one.
+
+Left as (b), each with its reason in `deposits-node/tests/pool_fetch_gate.rs`: our own previous
+dates; discovery of ads; polling fallbacks to live subscriptions; signatures counted toward a
+threshold, where a miss only waits; CLI listings and the archivist; finding one item is enough.
+`fetch_dispute_acts` reads strangers' acts as far as they come, by design: a flood must not hold
+a verdict off. The members' acts are read whole. `fetch_challenge_answers` is the same: its
+strangers' part was moved to `fetch_whole` at first, and `large_answers_hide_no_members_answer`
+failed. A slow flood of strangers' answers then made the whole read fail, members' answers with
+it. It was moved back to (b).
+
+The gate: `pool_fetch_gate` scans the non-test source of both crates and fails on any pool fetch
+that is not listed with its reason, and on any listed entry that is gone. A probe call added to
+agent.rs failed it.
+
+Still open, decision needed: five (c) reads now fail cleanly on a short read, but their callers
+still take the failure as "nothing there". `fetch_uncredited_payment_proofs` returns no proofs,
+so nobody is owed at confiscation. `fetch_fraud_proof_type_for_ledger` returns None, which falls
+back to another fault's evidence or the punitive shape; a builder and a voter that fail
+differently build different shapes. `fetch_ledger_updates_window` ends the walk on an error.
+`revealed_lottery_preimages` skips that source. `harvest_rung_signatures` waits, which is
+harmless. Making "cannot tell" defer the act (no confiscation built on a failed read) changes
+confiscation timing in both programs. cl's behaviour on the same failures is not yet read.
+Options: (1) propagate cannot-tell and defer, in both programs, with a shared vector of read
+outcomes; (2) leave as is and record it. Recommended: (1).
+
+### The lottery cache dated ahead, RUN (2026-12-23)
+
+`a_republished_update_dated_ahead_hides_no_later_arm` (armers.rs) runs it on a node. A dispute:
+an entry and member 11's arm. The node reads the dispute's updates once. Then anyone republishes
+an authentic update of the ledger, dated next year, and member 12 arms now. The node's next read
+(`lottery_updates`, which `lottery_armer_set` is built from) did not have member 12's arm: 8
+updates, the arm missing. It would not have it until the 30-minute sweep. With the cap at now, it
+has it. That is the failing-first check: it fails with `not_ahead` disabled, passes with it.
+
+What that does to the node, read only:
+- `lottery_armer_set` gives a set without the arm. `check_confiscation_confirmed` then rebuilds a
+  lottery address that the confiscation did not pay, so the node never triggers its reveal.
+  `lottery_recovery`'s claim computes the winner from the wrong set.
+- If the confiscation confirms inside the deaf window, the set is cached as final
+  (`set_is_final`), and stays wrong until a restart. The node then does not reveal, and forfeits
+  its armer share when the CSV runs out.
+- A second republish restarts the window, for anyone who keeps doing it.
+- Not read: whether it also misses its own rearm round or another deadline.
+
+So: a row, not a condition.
+
+cl, read: every `:since` cl takes from a relay event's date is capped at its own clock. The
+wallet's ledger read does it (src/node.lisp:7497-7500, `(min now (reduce #'max events
+:key #'ev:event-created-at ...))`). read-missed's mark is `unix-now` (src/missed.lisp:215-232);
+the subscription start is the own clock (src/node.lisp:343). cl has no cache like
+`LotteryUpdates`, so this was a Rust-only difference. No spec text says "never ask from past
+your own clock". Proposed for DEP-08 or DEP-03's reading rules; not added, since that is the
+coordinator's call.
+
+### A run whose tree moved under it (2026-12-23)
+
+q19, the Rust workspace "on 5f67625", ran in /mnt/lisp/wt/rust-rbound, the worktree I edit. It
+started at 07:44. From about 07:55 I edited whole_read_tests.rs, wallet_verify_tests.rs,
+armers.rs and deposits-nostr/src/lib.rs in that same tree. Cargo compiled whichever crates it
+reached after that from the edited files, so its 2,196/0 is of no one commit: it does not count.
+From now on, runs go from a detached worktree pinned at the head under test
+(/mnt/lisp/wt/pin-rbound-<head>), which nothing edits.
+
+## A read that did not finish, taken for an answer; and one second holding more than a relay gives (2026-12-23)
+
+Decision (1) (the coordinator's ruling): a failed read is never "nothing there"; "cannot tell" is carried up and the act deferred. Then the reviewer's break (RUN by it): a relay giving 500 at once and a stranger's 600 events under the ledger's tag in ONE second leave every tag-wide read paged by time unfinished for as long as the relay keeps them, so a deferral on such a read is a deferral for good. Ruled (coordinator): the paging rule in DEP-04 ("A read that must be whole is by name"); reads whose deciding authors are not known in advance go to the user as **decision 69**.
+
+| Read (Rust) | Before (b51a055, RUN) | Now (f2c5211) | How shown |
+|---|---|---|---|
+| fault evidence (9101 type + dispute-carried evidence) | both unfinished: `None`, the builder built PUNITIVE | dispute read unfinished: `Err`, the builder waits, the voter refuses; the 9101 read is best effort | RUN `no_fault_from_a_dispute_read_that_did_not_finish`; old answers RUN on b51a055 ("OLD fault: A None, B None") |
+| reveals (9106, 20101) | unfinished: "0 preimages", an answer | each disputant by author first; whole when every armer's reveal is in hand; else unheard = no answer | RUN `reveals_by_author_first_and_no_answer_from_an_unheard_source`; old "OLD revealed: 0 preimages" |
+| uncredited proofs | unfinished: "0 proofs", the arm went on | unchanged in outcome (decision 69): asked again 3 times, then taken, logged "read short". **Open: a flood can hide a depositor's proof from the arm** | RUN `who_is_owed_stays_best_effort_and_waits_for_nobody`; old "OLD owed: 0 proofs" |
+| update walks (armer set, evidence, catch-up, import) | stepped past a crowded second, cut taken silently | same outcome, `UpdatesWindow.whole` false and logged; no new wait, nothing newly taken as whole | RUN `a_one_second_flood_leaves_the_update_walks_as_merge9_left_them` (600 in one second, relay cap 500); old "OLD lottery: 0 updates" from a relay that never finished |
+| `fetch_whole` | EOSE only: a relay's silent cap came back "finished" | asks with a limit; a page of min(limit, 100) or more is "more may exist" | RUN `a_page_a_relay_capped_is_not_whole` (relay cap 150) |
+| subkey list (10301) | (b51a055 already EOSE) | whole by author, limit 20 | RUN `no_subkey_list_from_a_read_that_did_not_finish` |
+
+What stays open: the author-scoped update walks and wallet history (rows 6, 8, 9–12, 16) are branch `author-scoped-reads`; decision 69 (13, 14, reveals with an armer unrevealed: a non-revealer, or anyone for it, holds the answer off with one second of junk under the tag).
+
+**cl, READ only** (Explore helper, 2026-12-23), not changed here:
+- `record-obligations` (node.lisp ~8877) ignores the `:cut` of its 9101 fetch and `arm-dispute` arms anyway. Under decision 69 this is the same best-effort behaviour as Rust's: recorded, not changed.
+- `prepare-confiscation` / `send-prepared-confiscations` (node.lisp ~10638-10678) sign and broadcast a one-signature-tier spend without `need-dispute-read`. **Open, to fix** (the shape rests on the dispute, which is read by name): failing test first, on its own branch.
+- `claim-or-yield` (~11838) yields on held reveals without `:yield-evidence`: recorded only.
+- Subkeys: cl has no Kind 10301 revocation (`speaks-for-p`, `requester-owns-p`); Rust's subkey list read is now whole-or-no-answer. Not RUN yet: a revoked subkey accepted after a lagged read (branch `subkey-revocation`).
+- Harvest: cl keeps no harvest cursor; Rust's moves only on a finished page. READ only.
+
+## The reviewer's break of receive-bound f2c5211: reveals no one read by name, a stranger's reveal in our name, a relay capping below 100 (2026-12-23)
+
+| Break (reviewer, RUN on f2c5211) | Fix (Rust 5f9e6a6) | Failing first, RUN |
+|---|---|---|
+| B1: Rust's 9106 was signed with its messaging key ("author=719a… operator_x=0390… same=false"); by-name reads never found it, and the tag-wide page capped at 500 under 600 junk came back "finished": the revealer counted as a non-revealer. A wrong answer from a stranger, not a stall | authored by the operator key (DEP-06 §Phase 3, vector `reveal_author.json`, cl gate "a reveal is authored by its member's key"); each disputant read by name, by `d` and `l`, and by the delegate its own 39100 ads name; the coordinator's rule: the read by name decides; unheard only if everyone's read is not whole and (its read by name failed, or messaging-key reveals honoured, `DEPOSITS_LEGACY_REVEALS`) | `a_rust_reveal_is_read_by_its_disputants_name_below_a_flood`, `a_delegate_signed_reveal_is_read_by_the_delegate_its_ads_name`: fail on f2c5211, pass on 5f9e6a6 |
+| B2 (on merge9): a stranger's 9106 naming our member key made `have_revealed_lottery` true; we never published ours | only our own counts: our key, our content signature, our preimage (`CustodyLotteryReveal::is_own`) | `a_strangers_reveal_in_our_name_does_not_stop_ours`: fails on f2c5211, passes |
+| G4: `read_whole` assumed every relay gives 100 at once ("cap 99: finished=true has-target=false") | a short page ends a read only if this relay gave more before (learned per URL; NIP-11 is not compiled into our nostr-relay-pool); else the oldest second is asked alone and what is older read on; `fetch_whole`/`fetch_best_effort` through it | `read_whole_does_not_assume_a_relay_cap` (caps 1, 20, 99, 100, 500): fails on f2c5211 (cap 1), passes; `a_page_a_relay_capped_is_not_whole` |
+| small: per-author reveal errors at debug; `publish_subkey_list` dated after a short read of the previous list | warn; the previous list read whole (replaceable: EOSE) or nothing published | `a_subkey_list_is_dated_past_the_previous_one` passes on f2c5211 too: the tie needs a short read the test does not make (a guard, not a failing-first) |
+
+READ, "have we already…" in Rust (anything taking a stranger's event naming us as proof we acted): `have_revealed_lottery` (fixed, B2); yield backfill adopts only an update of ours whose signature verifies (`yield_backfill.rs`); `not_signed_on_relay` decodes with `decode_authentic` and matches our operator id; `updates_held_by` asks by our own keys; DisputeEnter/Armed/Acquire "already" checks are of our local forks and journal. cl: `reveals-of` is filled only by `handle-reveal`, which verifies the content signature and the member's own commitment; it does not look at the event's author (a genuine reveal of ours relayed by another counts as ours in cl, not in Rust, which republishes: harmless, recorded).
+
+G3 (a configured relay that is down drops out of a "whole" read), READ, not built: cl `bus-fetch` reads the relays connected when it starts (cut only when none is, or one drops during); `bus-held` asks one connected relay. Rust `read_whole`/`fetch_answered`/`fetch_dispute_whole` likewise skip a relay not connected and say "not finished" only when none is. The two agree: ruling 42's "whole" was built as "of the relays connected". Sent to the coordinator with the availability count before building.
+
+## The reviewer's recheck of receive-bound 5f9e6a6: a co-disputant crowds out an ad; a learned relay cap that lies (2026-12-23)
+
+Held (reviewer, RUN): B2; B1's forged or stale adverts, two reveals, the cap as an attack on others; fetch_whole and fetch_best_effort through read_whole.
+
+| Break (RUN on 5f9e6a6) | Fix (Rust 7f941d3) | Test |
+|---|---|---|
+| every disputant's 39100s in ONE read bounded at 64 x authors: M's 1,000 newer ads pushed A's older one, naming A's delegate, past the bound; Ok with finished=false was not a failure; A's delegate-signed reveal below a stranger's crowded second: "legacy=0: Ok((false, true))", an honest older-node armer judged a non-revealer | each disputant's ads by themselves (64 each); an Err makes that disputant Cut, its own heap is its own loss | `a_co_disputant_cannot_crowd_out_the_ad_naming_a_delegate` |
+| `read_whole` learned the largest page a URL ever gave, process-wide, never lowered: a relay that gave 700 once and now caps at 50 or 59: "events=50 finished=true has-target=false"; the same for caps that differ per filter | nothing learned: a short page is followed by its oldest second alone, and when that is as many as this relay gave this filter in this read, by the filter's newest one more; else the second may hold more than seen (not finished). Ends on an empty page. At most 16 + 3*ceil(max_events/32) requests per relay per read; a relay never giving more than one is "cannot tell" after 16, logged | `a_relay_cap_that_changes_or_differs_per_filter_is_not_trusted`, `a_relay_giving_one_at_a_time_is_cannot_tell_quickly`, `read_whole_does_not_assume_a_relay_cap` (1, 20, 99, 100, 500) |
+| `sign_as_operator` fell back to the transport key without a signer | an error when the operator is another key (finding 110) | |
+
+READ, other reads of several named authors in one bounded request (this batch): none left. `updates_held_by` asks our two keys together (both ours); the reveals by name, the challenge answers by member, the judge's dispute acts and have_revealed_lottery ask each author by itself.
+
+**Ruled (coordinator, decision 72 to the user for the number): a relay a node reads MUST give at least 20 events per answer to any filter.** cl assumed 100 (`*least-cap*`, "no relay gives fewer than this"); Rust 100 (`RELAY_CAP`) until 5f9e6a6, then nothing. Both now 20 (Rust `RELAY_GIVES_AT_LEAST`, cl `*least-cap*`), with vector `relay_gives_at_least.json` (8 cases) in both: on cl's old `missed.lisp` the gate FAILS 5 of them (RUN); Rust `relay_gives_at_least_vector` and `fewer_than_a_relay_must_give_is_all_there_is` pass. A relay seen giving fewer where more existed: Rust marks its URL for the rest of the process and logs it; cl makes that read :CROWDED (cl keeps no mark across reads, and does not log: a difference only for a relay that breaks the MUST). cl's "each relay is walked by itself" gate used a relay giving 5: now one giving 20.
+
+Before the ruling, what stayed undecidable without an assumption: a filter that matches only n events, all in one second, from a relay that gives it no more than n in this read, cannot be told from one that caps it at n: NIP-01 has no cursor in a second, and caps may differ per filter. The commonest case is a single event; its read says "not finished". Callers that take a read by name past its bound as the author's own loss (challenge answers, reveals) are unaffected; those that need finished (an answer of nobody's name, `updates_at_seq`, recovery's checks) say "cannot tell" for it.
+
+## The reviewer's third pass of receive-bound (Rust d247dd0, cl c5dc631): a second asked alone given less (2026-12-23)
+
+Held (reviewer, RUN): cl and Rust agree case by case on 36 boundary cases, adjacent crowded seconds, a 4,800-event honest history (finishes in both), `sign_as_operator`; their 5f9e6a6 run is the failing-first evidence for the co-disputant test.
+
+Break, Rust only (RUN on d247dd0): `read_whole` called the oldest second, asked alone, crowded only when `c >= 20 && c >= gave` (the most the relay gave earlier in this read). A relay within the MUST whose answer to one second alone is smaller than an earlier page (25 a page, 20 with `since`), or whose cap drops mid-read (25, then 20): "got 31/46 finished=true", 15 events missing and called whole; cl: :CROWDED on both. Fixed (Rust next head), as cl: crowded iff that second alone holds 20 or more, or fewer than we already hold of it; nothing remembered from earlier in the read decides. Tests: `a_smaller_answer_to_one_second_alone_is_crowded` (both layouts), `no_read_within_the_least_cap_is_called_whole_short` (the reviewer's sweep, caps 20-25 x crowds 19-30, adjacent seconds); both layouts added to `relay_gives_at_least.json` (now 10 cases, fields `newer`, `cap_alone`, `cap_after_two`), cl's gate passes them (cl never asks with `since`).
+
+The look for any other value remembered from earlier in a read or the process deciding "whole" (grep of gave/learned/max-seen/caps, both programs): Rust `read_whole`'s `gave` removed; its `too_small` mark only ever makes reads NOT whole; `too_many`/`ceiling` size pages only. But two more copies of the old assumption were found: Rust `missed.rs` `LEAST_CAP` 100 (the walk of missed proofs, cl's `read-pages` port) and `heal.rs` `RELAY_CAP` 100, cl `relay-gaps.lisp` `*gap-relay-cap*` 100: all now the one number (Rust `RELAY_GIVES_AT_LEAST`, cl 20; the cl gate checks `*gap-relay-cap*` against the vector's `least_cap`). Rust's missed walk also gains cl's two checks (a short page under 20 followed by anything new: :Crowded; a one-second answer with fewer than held of it: :Crowded), and cl's `read-pages` the second (`of-second`). Rust missed 11/11, heal 16/16 after.
+
+Cost, no change: Rust at cap 20 takes about 45 s for 4,800 events (the reviewer's measure).
+
+Found by the landing set on bc82e13 (RUN, 2 Rust failures, both mine): (1) Rust's process-wide mark of a relay "seen giving fewer than 20" was set by an event dated in the past that arrived between a short page and the request below it (`an_event_dated_ahead_does_not_deafen_a_reader`: publish_old backdates; every later read of that relay then said "not whole", for the rest of the process). Anyone can backdate an event, or delete its own mid-read: a permanent mark is an availability attack. Now the mark is per read, as cl's: that read is not whole and stops, the next asks again (DEP-04 says so). (2) `whole_read_tests`' dropping relay sent everything it held whatever was asked (no `until`, no limit): the request below a short page found something there. That test relay now answers as NIP-01 says. cl `relay-retraction` gate: "the relay did not come up" after 600 s (its beacon start, under the host's load, the log gone with its scratch dir): rerun in the next landing set.
+
+`sign_as_operator` with no operator set signs with the transport key (wallets, tools, test transports): now said in its doc, with test `sign_as_operator_tests`; with an operator set to another key and no signer it is an error.
+
+## A publisher withdraws what is on a ledger's record (2026-12-23)
+
+| What goes wrong | Now | How it is held |
+|---|---|---|
+| Beacon, under the devnet relay, honours NIP-09 deletions by an event's author and NIP-40 `expiration`. An operator deletes one of its own updates after its members cosigned it; a member deletes its own DisputeEnter (or arm) after others relied on it. **Run** against the relay as it runs on merge9 (`RELAY_WITHDRAWAL_RULE=0`): the relay then holds updates 0 1 2 4 5 of 0..6, and a judge with no replica reads 3 of the 6 updates of the operator's chain. | **fixed** in the devnet relay (not deployed: the next relay restart) | `devnet/beacon-relay.lisp` *permanent-kinds*: 9100 (updates, a DisputeEnter and an arm among them), 9101 (fraud proof), 9103 (dispute notice), 9104 (recovery agreement), 9106 (lottery reveal), 9107 (rotation rung), 9111 (spend challenge), 9112 (its answer). None is taken with an expiration tag, and no kind 5 is taken that names one held. Not 9115 (a responder delegation must expire, and is never published), 20101/20102 (ephemeral), 39100/39102 (adverts, the author's to replace). Gate `relay-withdrawal`: whole, both deletions refused and logged; 5 of 6 checks fail without the rule. |
+
+Run (gate `relay-withdrawal`, second case):
+- On today's relay a deletion is permanent damage. Beacon keeps the deleted id against its author, so the operator sending the same event again is refused.
+- The rule, installed later on the same store, does not lift an old deletion.
+- Only another's event of the update (a member's fill, a re-send under another key) puts it back. A judge then reads whole.
+
+**Broken by the reviewer (2026-12-23), run; fixed.** The first rule (8a03482) refused only a deletion naming an event the store already held. Beacon keeps a deleted id against its author whether it holds it or not, and applies a deletion in its writer after the policy has passed both events.
+- A deletion sent before its update: the relay held 0 1 2 4 5.
+- Forty updates, each raced by its deletion from another connection: 16 of 41 were held, and 17 were taken with no refusal logged and then deleted.
+- The rule also ran after the fault rules (a rule matching kind 5 skipped it) and failed open on an error.
+- Missing kinds: 9103 and 9104.
+
+The fix is in devnet/beacon-relay.lisp; beacon is another project and is not edited:
+- The relay takes no deletion at all, and the import skips them. Neither program publishes one, so beacon's store never sees a kind 5.
+- 9103 and 9104 are added to the permanent kinds.
+- The check runs before the fault rules, and an error inside it refuses the event.
+
+Gate `relay-deletion` (its own file) runs eight attacks with a fault rule on kind 5 present: a deletion first, the same batch in both orders, two connections, an `a` tag, an upper-case id, a deletion first with the event from another sender, and forty updates raced from threads.
+- Fix in place: every update stays, 10 of 10 checks pass.
+- Against 8a03482's relay: 7 of 10 checks fail; in the threaded race, 1 of 41 is held.
+
+Only read, not run:
+- Members hold replicas and are not hurt by this.
+- On merge9 a member puts back nothing of another's ledger. The member fill (`member-fill`, not landed) puts it back after 30 minutes as a member's event.

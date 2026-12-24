@@ -24,7 +24,7 @@
 (defun span-start (s) (or (span-acquired s) 0))
 
 (defun span-holds-p (s u)
-  (and (equalp (up:update-operator-id u) (span-custodian s))
+  (and (same-party-p (up:update-operator-id u) (span-custodian s))
        (or (null (span-end s)) (<= (up:update-seq u) (span-end s)))
        (or (null (span-acquired s)) (> (up:update-seq u) (span-acquired s))
            (and (gethash (up:content-hash u) (span-fork s)) t))))
@@ -38,7 +38,7 @@
 (defun custody-disputant-p (custody u)
   "U was signed by a disputant of the operator in force: not on the chain, nor another fork of the
    custodian's own (the disputes it lost before it won)."
-  (and (not (equalp (up:update-operator-id u) (custody-operator custody))) (not (custody-on-chain-p custody u))))
+  (and (not (same-party-p (up:update-operator-id u) (custody-operator custody))) (not (custody-on-chain-p custody u))))
 
 (defun %enter-lvs (u)
   ;; one that does not decode is no entry (review 2026-12-23)
@@ -206,7 +206,7 @@
    members' entries, and from the others' only when no member has entered."
   (let* ((qb (custody-quorum-begin-at custody updates seq))
          (o (and qb (ignore-errors (op:update-op qb)))))
-    (and o (member (up:update-operator-id u) (op:field o :quorum-members) :test #'equalp) t)))
+    (and o (member (up:update-operator-id u) (op:field o :quorum-members) :test #'same-party-p) t)))
 
 (defun quorum-begin-vaults (qb)
   "The vault outpoint, (txid vout), of every rung of the QuorumBegin update QB (DEP-03 §Fee ladder)."
@@ -283,7 +283,7 @@
         (loop
           (let* ((cur (car (last custody)))
                  (next (dolist (a acquires)
-                         (when (and (> (up:update-seq a) (span-start cur)) (not (equalp (up:update-operator-id a) (span-custodian cur))))
+                         (when (and (> (up:update-seq a) (span-start cur)) (not (same-party-p (up:update-operator-id a) (span-custodian cur))))
                            (multiple-value-bind (fork lvs) (%fork-to-acquire updates a)
                              (when (and fork (>= lvs (span-start cur))
                                         ;; off this chain: onto its update there, or UPDATES lacks that one
@@ -466,7 +466,7 @@
         updates
         (let ((acquired (span-start next)) (tips (make-hash-table :test #'equalp)) (known (make-hash-table :test #'equalp))
               (gone (make-hash-table :test #'equalp)))
-          (flet ((later-p (u) (or (and (> (up:update-seq u) acquired) (equalp (up:update-operator-id u) (span-custodian next)))
+          (flet ((later-p (u) (or (and (> (up:update-seq u) acquired) (same-party-p (up:update-operator-id u) (span-custodian next)))
                                   (some (lambda (s) (span-holds-p s u)) beyond))))
             (dolist (u updates)
               (when (>= (up:update-seq u) acquired) (setf (gethash (up:chain-hash u) known) t))

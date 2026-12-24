@@ -19,21 +19,27 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:op #:cl-deposits.operation) (#:lg #:cl-deposits.ledger)
                     (#:d16 #:cl-deposits.dep16) (#:d17 #:cl-deposits.dep17))
-  (:export #:violation #:authorized-p #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
+  (:export #:violation #:unjudged-p #:authorized-p #:receive-refusal #:offer-terms-refusal #:json-term #:+receive-reorg-margin+ #:receive-args #:receive-preimage #:nonce-verdict #:operation-deposit-id #:signed-sighash #:cosign-expiry-verdict #:op-expiry-for #:expiry-window-refusal #:+default-max-op-expiry-blocks+
            #:descriptor-refusal #:pending-id-refusal #:repeated-hash-refusal #:script-hash #:lock-timeout-refusal #:lock-timeout-over #:lock-timeout-cap #:+default-max-transfer-timeout-blocks+))
 (in-package #:cl-deposits.conformance)
 
 (defun field (o name) (ignore-errors (op:field o name)))
 
 (defun snapshot (d height)
+  "What a deposit's descriptor reads of D, its state before the operation, at HEIGHT (DEP-16 §Value
+   functions): the balance, the blocks since its last authorized operation (its last signed activity,
+   DEP-20 §8) and since it was opened, and the height.  No ledger records a rolling window, the spending
+   by path or the last credit: a reading of one has no verdict, and a descriptor that has one is not
+   valid (§Descriptor validity)."
   (d16:make-snapshot :balance (lg:deposit-balance d)
-                     :blocks-since-activity (max 0 (- height (lg:deposit-last-activity-block d)))
+                     :blocks-since-activity (max 0 (- height (lg::deposit-last-signed-activity d)))
                      :blocks-since-open (max 0 (- height (lg:deposit-opened-at-block d)))
-                     :blocks-since-received (max 0 (- height (lg:deposit-last-received-block d)))
+                     :blocks-since-received :unread :rolling :unread :cumulative :unread
                      :height height))
 
 (defun authorized-p (o d height)
-  "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?"
+  "Does deposit D's descriptor authorize operation O with O's witness, at HEIGHT?  Second value: what it
+   read that no ledger records, when it did, and then there is no verdict."
   (let ((desc (lg:deposit-descriptor d)) (witness (field o :witness)))
     (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
       (and id
@@ -65,6 +71,11 @@
       (batch-violation ledger o height)
       (or (operator-violation ledger o) (depositor-violation ledger o height))))
 
+(defun unjudged-p (violation)
+  "Whether VIOLATION, of CF:VIOLATION, is no verdict (DEP-16 §Errors): grounds to refuse a cosignature,
+   never to convict."
+  (and (stringp violation) (eql 0 (search "Unjudged:" violation))))
+
 (defun batch-violation (ledger o height)
   "DEP-02 §Batch: every inner operation judged exactly as if it stood alone, in order, against the
    state the ones before it left.  An inner operation the fold refuses ends the walk: the fold
@@ -86,7 +97,9 @@
             ((and expiry (< expiry height)) (format nil "ExpiryPassed: expiry ~a is below height ~a" expiry height))
             ((and (integerp nonce) (lg:nonce-live-p (lg:deposit-nonces d) nonce height))
              (format nil "NonceReplay: nonce ~a" nonce))
-            ((not (authorized-p o d height)) "Unauthorized: the depositor's witness does not authorize this operation")))))
+            (t (multiple-value-bind (ok unread) (authorized-p o d height)
+                 (cond (unread (format nil "Unjudged: the descriptor reads ~a, which no ledger records" unread))
+                       ((not ok) "Unauthorized: the depositor's witness does not authorize this operation"))))))))
 
 ;;; DEP-05 §Operation expiry window: cosign policy, never conformance.  Within the quorum's window a
 ;;; member MUST cosign an otherwise valid depositor-signed operation; past it a member MAY refuse, and
@@ -236,9 +249,16 @@
 
 (defun descriptor-refusal (ledger o)
   "NIL, or why a DepositOpen or DepositKeyRotate O may not be cosigned on LEDGER: its descriptor
-   is invalid, or longer than the smallest max_descriptor_bytes a quorum member declared."
+   is invalid, or longer than the smallest max_descriptor_bytes a quorum member declared; or a
+   TransferLock: its completion script is invalid."
   (when (eq (op:operation-type o) :batch)
     (return-from descriptor-refusal (some (lambda (leaf) (descriptor-refusal ledger leaf)) (field o :ops))))
+  (when (eq (op:operation-type o) :transfer-lock)
+    ;; DEP-16 §Descriptor validity holds for every script a ledger carries: a completion script the two
+    ;; programs could judge differently (thresh(-1, false)) must not have money put behind it.
+    (return-from descriptor-refusal
+      (let ((v (d16:descriptor-violation (field o :completion-script))))
+        (when v (format nil "UnparseableDescriptor: the completion script: ~a" v)))))
   (let ((text (case (op:operation-type o)
                 (:deposit-open (field o :descriptor))
                 (:deposit-key-rotate (field o :new-descriptor)))))
@@ -272,3 +292,100 @@
   "The DEP-17 operation sighash O's depositor signs, or NIL for operations no depositor signs."
   (multiple-value-bind (id type args nonce expiry) (d17:operation->dep16 o)
     (when id (d17:operation-sighash (d17:operation-preimage id type args nonce expiry)))))
+
+
+;;; DEP-08 §Receive authorization: a deposit opened with receive_requires_sig takes no new offer, invoice or
+;;; incoming transfer without a witness of its descriptor.  An operator's rule: no member sees the witness, and
+;;; no judge convicts on it.  As deposits-rust has it (Dep16Authorizer::authorize_receive), pinned by
+;;; inspect/vectors/receive_witness.json.
+
+(defun strict-hex (text n)
+  "TEXT as N bytes of hex, either case, or NIL."
+  (and (stringp text) (= (length text) (* 2 n)) (every (function d16::hex-char-p) text) (hex->bytes text)))
+
+(defun json-term (object key)
+  "OBJECT's KEY as OFFER-TERMS-REFUSAL reads it: NIL when absent or JSON null, :FALSE when JSON false
+   (the parser reads false as NIL, and false is a value given, not a parameter missing), else the value."
+  (multiple-value-bind (v present) (and (hash-table-p object) (gethash key object))
+    (cond ((not present) nil) ((eq v 'null) nil) ((null v) :false) (t v))))
+
+(defun offer-terms-refusal (max-sats min-sats blocks-valid)
+  "NIL when a make_offer's terms are in range (DEP-10 §Offers), else why not.  Each is a JSON integer:
+   1 <= min_sats < max_sats <= floor((2^64 - 1) / 1000), and 1 <= blocks_valid <= 2^32 - 1.  One missing
+   or out of range is refused, never cut or defaulted (the lifetime's own bound, 1008, is policy after)."
+  (flet ((int (name v lo hi)
+           (unless (and (integerp v) (<= lo v hi))
+             (return-from offer-terms-refusal
+               (if (null v)
+                   (format nil "Missing ~a parameter" name)
+                   (format nil "~a must be an integer from ~a to ~a" name lo hi))))))
+    (int "max_sats" max-sats 2 (floor (1- (expt 2 64)) 1000))
+    (int "min_sats" min-sats 1 (floor (1- (expt 2 64)) 1000))
+    (int "blocks_valid" blocks-valid 1 (1- (expt 2 32)))
+    (unless (< min-sats max-sats) "min_sats must be less than max_sats")))
+
+(defparameter +receive-reorg-margin+ 6
+  "DEP-08: a receive witness needs this many blocks to go before its expiry, and an operator keeps its
+   spent nonce this many blocks past it, so a reorganisation of up to twice this depth (DEP-02's 6) takes
+   no witness twice.")
+
+(defun receive-args (ledger-id network request)
+  "The arguments of the DEP-17 operation `receive` (DEP-08 §Receive Authorization): the ledger's id, the
+   network, the kind of request and what it asks.  REQUEST is (:invoice amount-msats), (:offer max-sats
+   min-sats blocks-valid descriptor) or (:transfer transfer-id).  One witness, one request."
+  (check-type ledger-id (vector (unsigned-byte 8) 32))
+  (check-type network string)
+  (append `(("ledger_id" . (:bytes ,ledger-id)) ("network" . (:symbol ,network)))
+          (ecase (first request)
+            (:invoice (destructuring-bind (amount) (rest request)
+                        `(("amount_msats" . (:int ,amount)) ("kind" . (:symbol "invoice")))))
+            (:offer (destructuring-bind (max-sats min-sats blocks-valid descriptor) (rest request)
+                      `(("blocks_valid" . (:int ,blocks-valid)) ("descriptor" . (:bytes ,(ascii->bytes descriptor)))
+                        ("kind" . (:symbol "offer")) ("max_sats" . (:int ,max-sats)) ("min_sats" . (:int ,min-sats)))))
+            (:transfer (destructuring-bind (transfer-id) (rest request)
+                         `(("kind" . (:symbol "transfer")) ("transfer_id" . (:bytes ,transfer-id))))))))
+
+(defun receive-preimage (deposit-id ledger-id network request nonce expiry)
+  "The DEP-17 preimage a receive_witness signs: see RECEIVE-ARGS."
+  (d17:operation-preimage (d17::pad-deposit-id deposit-id) "receive" (receive-args ledger-id network request) nonce expiry))
+
+(defun receive-refusal (d witness height &key ledger-id network request (window +default-max-op-expiry-blocks+))
+  "NIL when WITNESS, the parsed receive_witness {nonce, expiry, signatures: {key hex: signature hex}}, lets
+   deposit D on the ledger LEDGER-ID of NETWORK receive REQUEST (see RECEIVE-ARGS) at HEIGHT, else why not.
+   It signs the DEP-17 operation `receive` of D's id, zero-padded, with RECEIVE-ARGS, its nonce and its
+   expiry; it is judged under D's descriptor, which reads D as it stands at HEIGHT.  An expiry past
+   HEIGHT + WINDOW (the quorum's max_op_expiry_blocks) is refused: the operator keeps a spent nonce until
+   its expiry, and none for ever.  Whether the nonce was spent already is the operator's to say
+   (ND::SPEND-RECEIVE-NONCE)."
+  (let ((nonce (and (hash-table-p witness) (gethash "nonce" witness)))
+        (expiry (and (hash-table-p witness) (gethash "expiry" witness)))
+        (sigs (and (hash-table-p witness) (gethash "signatures" witness))))
+    (cond ((member witness (quote (nil null))) "the deposit requires a receive_witness")
+          ((not (and (typep nonce '(integer 0 18446744073709551615)) (typep expiry '(integer 0 4294967295))
+                     (hash-table-p sigs) (loop for v being the hash-values of sigs always (stringp v))))
+           "the receive_witness has not the shape {nonce, expiry, signatures}")
+          ((< expiry (+ height +receive-reorg-margin+))
+           (format nil "the receive_witness expires too soon (expiry ~a < tip ~a + ~a)" expiry height +receive-reorg-margin+))
+          ((> expiry (+ height window))
+           (format nil "the receive_witness expiry ~a is past tip ~a + max_op_expiry_blocks ~a" expiry height window))
+          (t
+           ;; Keyed by key; of two texts for one key (in two cases) the later in byte order stands, as in the
+           ;; reference's map.
+           (let ((keyed '()))
+             (dolist (k (sort (loop for k being the hash-keys of sigs collect k) #'string<))
+               (let ((key (strict-hex k 33)) (sig (strict-hex (gethash k sigs) 64)))
+                 (unless (and key sig (ignore-errors (d17::parse-pubkey key) t))
+                   (return-from receive-refusal "the receive_witness names no key, or no signature, it could"))
+                 (setf keyed (cons (cons key sig) (remove key keyed :key #'car :test #'equalp)))))
+             (multiple-value-bind (ok unread)
+                 (handler-case
+                     (d16:evaluate (d16:parse-descriptor (lg:deposit-descriptor d))
+                                   (d16:make-operation :deposit-id (d17::pad-deposit-id (lg:deposit-id d)) :op-type "receive"
+                                                       :args (receive-args ledger-id network request)
+                                                       :nonce nonce :expiry expiry)
+                                   (snapshot d height) (d16:make-witness :signatures keyed))
+                   (d16:eval-error () nil)
+                   (d16:unread-reading (c) (values nil (d16:unread-what c)))
+                   (error () nil))
+               (cond (unread (format nil "the descriptor reads ~a, which no ledger records" unread))
+                     ((not ok) "the receive_witness does not satisfy the deposit's descriptor"))))))))

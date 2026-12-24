@@ -102,7 +102,10 @@
          (let* ((rec (rec! node form)) (h (nd:height node))
                 (o (list :type :transfer-lock :transfer-nonce (cl-deposits.node::random-aux)
                          :source-deposit-id (hex->bytes (arg form :from)) :destination-deposit-id (hex->bytes (arg form :to))
-                         :amount (arg form :msat) :fee 0 :completion-script "sha256(00)" :timeout-height (+ h 100)
+                         :amount (arg form :msat) :fee 0 :timeout-height (+ h 100)
+                         ;; a valid script, so that its one fault is the missing witness: sha256(00) was a
+                         ;; one-byte digest, refused at the lock since 2026-12-22 (410 recorded)
+                         :completion-script (format nil "sha256(~a)" (bytes->hex (sha256 (cl-deposits.node::random-aux))))
                          :transfer-id (cl-deposits.node::random-aux) :nonce (get-universal-time) :expiry (+ h 144) :witness '()))
                 (u (let ((nd::*forging* t)) (nd:append-operation node rec o))))
            (ok :seq (cl-deposits.update:update-seq u))))

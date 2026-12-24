@@ -91,7 +91,7 @@
 
 (with-gate ("the thief seats a quorum of its own over a coin of its own: no honest member joins or cosigns it")
   (let* ((w (acquired-world "seated")) (id (w-id w)) (win (winner w)) (thief (first (remove win (rest (w-nodes w))))) (tf (false-acquire w thief)) (out (add-outsider w 50)))
-    (remhash (nd::fork-key id (nd:node-pubkey win)) (nd::node-ledgers thief))   ; its own node has no scruples
+    (remhash (nd::fork-key id (nd:node-pubkey win)) (nd::node-ledgers thief))   ; its own node would not do this
     (let ((joined (loop for m in (list win (find-if (lambda (m) (not (member m (list win thief (first (w-nodes w)))))) (w-nodes w)) out)
                         count (handler-case (nd:add-member thief tf (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 100)
                                 (nd:node-error () nil)))))

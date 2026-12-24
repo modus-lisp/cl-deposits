@@ -2170,4 +2170,21 @@
     (check-equal "its QuorumBegins" begins (list 4 13 17))
     (dolist (from (rest begins)) (check-equal (format nil "stands from ~a to the fork point" from) (nd::stands-through chain hash from) 17))))
 
+;;; vectors/reveal_author.json (deposits-rust reveal_author_vector): a reveal is authored by its
+;;; member's operator key, tagged l and member, its content signed over the reveal message.
+(with-gate ("lottery: a reveal is authored by its member's key (reveal_author.json)")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "reveal_author.json"))))
+         (secret (tk (parse-integer (gethash "member_secret" v) :radix 16)))
+         (kp (cl-nostr.keys:keypair-from-secret secret))
+         (member (gethash "member_pubkey" v)) (l (gethash "ledger_id" v)) (pre (hx (gethash "preimage" v)))
+         (msg (w:reveal-message l pre))
+         (e (w:reveal-event kp member l pre (secp256k1-fast.schnorr:schnorr-sign secret msg (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)))))
+    (check-equal "the reveal message" (u:bytes->hex msg) (gethash "reveal_message" v))
+    (check-equal "member_pubkey of the key" (u:bytes->hex (up:compressed-pubkey secret)) member)
+    (check-equal "authored by the member's key" (cl-nostr.event:event-pubkey e) (gethash "author" v))
+    (check-equal "its kind" (cl-nostr.event:event-kind e) (gethash "kind" v))
+    (loop for want across (coerce (gethash "tags" v) 'vector)
+          do (check (format nil "tagged ~a" (elt want 0))
+                    (member (coerce want 'list) (cl-nostr.event:event-tags e) :test #'equal)))))
+
 (report)

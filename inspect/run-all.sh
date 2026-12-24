@@ -26,6 +26,10 @@ lisp_gate () {  # name, then test files
 bash inspect/pinned-libs.sh || exit 2   # results against other libraries are not evidence
 echo "== cl-deposits offline gate suite =="
 run_gate compile bash inspect/compile-gate.sh
+run_gate relay-refusals bash inspect/relay-refusals-test.sh
+lisp_gate relay-withdrawal inspect/relay-withdrawal-test.lisp
+lisp_gate relay-deletion inspect/relay-deletion-test.lisp
+lisp_gate relay-retraction inspect/relay-retraction-test.lisp
 lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
@@ -33,6 +37,7 @@ lisp_gate chaos    inspect/chaos-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
+lisp_gate lapse    inspect/lapse-test.lisp
 lisp_gate winner-residue inspect/winner-residue-test.lisp
 lisp_gate swept-migration inspect/swept-migration-test.lisp
 lisp_gate expiry-wait inspect/expiry-wait-test.lisp
@@ -40,9 +45,14 @@ lisp_gate rule-break inspect/rule-break-test.lisp
 lisp_gate reader-poison inspect/reader-poison-test.lisp
 lisp_gate key-forms inspect/key-forms-test.lisp
 lisp_gate accused-form inspect/accused-form-test.lisp
+lisp_gate acquirer-form inspect/key-forms-test.lisp inspect/acquirer-form-test.lisp
+lisp_gate proof-hex-case inspect/proof-hex-case-test.lisp
+lisp_gate recorded-texts inspect/key-forms-test.lisp inspect/acquirer-form-test.lisp inspect/recorded-texts-test.lisp
 lisp_gate hex-case inspect/hex-case-test.lisp
 lisp_gate partial-set inspect/partial-set-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
+lisp_gate receive-witness inspect/receive-witness-test.lisp
+lisp_gate count-bounds inspect/count-bounds-test.lisp
 lisp_gate unjudgeable-entry inspect/unjudgeable-entry-test.lisp
 lisp_gate outcome-queue inspect/outcome-queue-test.lisp
 lisp_gate proposer-shape inspect/proposer-shape-test.lisp

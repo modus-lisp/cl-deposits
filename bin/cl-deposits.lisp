@@ -15,6 +15,9 @@
 (let* ((dir (uiop:ensure-directory-pathname (or (env "CLD_DIR") (error "set CLD_DIR"))))
        (keyfile (merge-pathnames "node.key" dir)))
   (ensure-directories-exist dir)
+  ;; one process per data dir, before anything there is read: a second would act on what this one writes
+  ;; (receive nonces, invoices, routes, records) and write over it
+  (cl-deposits.node::lock-data-dir dir)
   (last-words (merge-pathnames "death.log" dir))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))   ; fixed; MAKE-NODE takes an even-Y copy

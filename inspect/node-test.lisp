@@ -1081,7 +1081,11 @@
         (check-signals "past expiry, value-moving operations are uncosignable" nd:node-error
           (nd:credit-onchain a la dw 1 :txid (u:sha256 (hx "78"))))
         (check-equal "member b disputes the expired quorum" (nd:check-expired-quorums b) (list id))
-        (check "the QuorumExpired proof made c and d fork too"
+        ;; DEP-05 "A replica that is behind": anybody can publish the proof, so each enters by its own watch
+        (check "the QuorumExpired proof alone has nobody else enter"
+               (notany (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) (list c d)))
+        (dolist (m (list c d)) (nd:check-expired-quorums m))
+        (check "their own watch does"
                (every (lambda (m) (nd:find-fork m id (nd:node-pubkey m))) (list c d)))
         ;; DEP-06 §Enter (signet 2026-11-19, deposits-rust ref4 on 5effb9e8): the accused operator
         ;; received the same proof and must open no fork of its own ledger and sign nothing.
@@ -1934,7 +1938,7 @@
     (flet ((drive () (dolist (m (list b c d)) (nd:drive-disputes m))))
       (let ((expiry (lg:ledger-quorum-expiry (nd:record-ledger la))))
         (let ((*height* (+ expiry 4)))
-          (let ((nd::*drive-dispute-on-enter* nil)) (dolist (m (list b c)) (nd:dispute-expired-quorums m :grace 3)))
+          (let ((nd::*drive-dispute-on-enter* nil)) (dolist (m (list b c d)) (nd:dispute-expired-quorums m :grace 3)))
           ;; Q = 3, but only b and c arm; c will withhold its reveal.
           (nd:arm-dispute b (nd:find-fork b id (nd:node-pubkey b)) :replacement (nd:pledge-collateral b id))
           (nd:arm-dispute c (nd:find-fork c id (nd:node-pubkey c)) :replacement (nd:pledge-collateral c id))
@@ -2065,6 +2069,8 @@
     ;; b's wallet: X is the smallest coin, so every first pick takes it (5cdf9f09:0's role).
     (loop for (txid sats) in (list (list x 30000) (list y 60000) (list z 90000))
           do (setf (gethash (cons (coerce txid 'list) 0) chain) (cons sats bspk)))
+    ;; both vaults unspent: no rotation renewed the quorum
+    (dolist (tag '("f12091" "f12092")) (setf (gethash (cons (coerce (u:sha256 (hx tag)) 'list) 0) chain) (cons 39000 nil)))
     (let ((*height* (+ (max (lg:ledger-quorum-expiry (nd:record-ledger l1)) (lg:ledger-quorum-expiry (nd:record-ledger l2))) 4)))
       (let ((nd::*drive-dispute-on-enter* nil)) (nd:dispute-expired-quorums b :grace 3))
       (let ((f1 (nd:find-fork b id1 (nd:node-pubkey b))) (f2 (nd:find-fork b id2 (nd:node-pubkey b))))
@@ -4824,6 +4830,33 @@
                                   (coerce (gethash "chain" c #()) 'list)))))
     (check-equal "verified_chain: every case read" n 15)))
 
+;;; named_form.json (shared with deposits-rust, which writes it): a member, or the operator, names members' keys
+;;; in their other parity form on updates nobody cosigned.  Every case reads as the ledger alone (DEP-02 "Keys are
+;;; compared by x"; review 2026-12-23: one member's word cut every reader off at the first cosigned update).
+(with-gate ("the form a member names decides nothing: the shared named_form vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "named_form.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for updates = (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))
+          do (incf n)
+             (multiple-value-bind (ledger chain) (nd::verified-ledger updates (gethash "ledger_id" c))
+               (check-equal (format nil "named_form: ~a" (gethash "name" c))
+                            (list (and ledger t) (and ledger (u:bytes->hex (lg:ledger-operator-key ledger)))
+                                  (mapcar (lambda (u) (u:bytes->hex (up:chain-hash u))) chain))
+                            (list (and (gethash "verified" c) t) (gethash "operator" c) (coerce (gethash "chain" c #()) 'list)))))
+    (check-equal "named_form: every case read" n 22)))
+
+;;; cosigner_twice.json (shared with deposits-rust, which writes it): one party's cosignature under both forms of its key.
+(with-gate ("each cosigner once, by x: the shared cosigner_twice vector")
+  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "cosigner_twice.json")))) (n 0))
+    (loop for c across (gethash "cases" v)
+          for updates = (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c))
+          do (incf n)
+             (check-equal (format nil "cosigner_twice: ~a" (gethash "name" c))
+                          (list (and (up:authentic-p (car (last updates))) t)
+                                (length (nth-value 1 (nd::verified-ledger updates (gethash "ledger_id" c)))))
+                          (list (and (gethash "authentic" c) t) (gethash "held" c))))
+    (check-equal "cosigner_twice: every case read" n 6)))
+
 ;;; The same cases off a relay: what a wallet with no replica takes, and from whom.
 (with-gate ("wallet reads: a forged lock is no lock, only the operator answers, an unverified ledger moves nothing")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
@@ -5031,7 +5064,7 @@
       (setf (nd::node-bus d) (make-instance '%down-bus))
       (check-equal "a lookup that fails: unknown" (nd::replica-currency d (nd:find-record d id)) :unknown)
       (check-equal "and unknown is not current: d does not judge" (nd:dispute-expired-quorums d :grace 3) '())
-      (check "it says the relays do not show it current" (search "do not show our replica current" (gethash id (nd::node-dispute-notes d))))
+      (check "it says that the relays have not finished" (search "the relays have not finished" (gethash id (nd::node-dispute-notes d))))
       (setf (nd::node-bus d) bus)
       ;; the relays lost our tip: nothing shows the replica current
       (let* ((saved (bus:mock-bus-events bus))

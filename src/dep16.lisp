@@ -21,12 +21,23 @@
   (:export #:parse-descriptor #:encode-descriptor #:decode-descriptor #:descriptor-id
            #:encode-term #:decode-value #:decode-witness #:encode-witness #:decode-snapshot #:encode-snapshot
            #:decode-operation #:evaluate #:eval-error #:make-witness #:make-snapshot #:make-operation
-           #:witness-from-stack #:+max-witness-trials+ #:+max-evaluation-steps+ #:authorizes-p #:descriptor-violation))
+           #:witness-from-stack #:+max-witness-trials+ #:+max-evaluation-steps+ #:authorizes-p #:descriptor-violation #:unread-reading #:unread-what))
 (in-package #:cl-deposits.dep16)
 
 (define-condition eval-error (error) ((detail :initarg :detail :reader detail))
   (:report (lambda (c s) (format s "dep16: ~a" (detail c)))))
 (defun fail (fmt &rest args) (error 'eval-error :detail (apply #'format nil fmt args)))
+(define-condition unread-reading (error) ((what :initarg :what :reader unread-what))
+  (:report (lambda (c s) (format s "dep16: reads ~a, which is not recorded" (unread-what c)))))
+
+(defun reading (st key what)
+  "What snapshot ST holds under KEY.  :UNREAD, something no ledger records: no verdict (DEP-16 §Errors).
+   :RELEASE, any reading but the height in a release condition: it authorizes nothing (DEP-09)."
+  (let ((x (getf st key)))
+    (case x
+      (:unread (error 'unread-reading :what what))
+      (:release (fail "a release condition reads ~a" what))
+      (t x))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Registries (declaration order = id)
@@ -186,18 +197,26 @@
 
 (defun num () (let ((n (next))) (unless (integerp n) (fail "expected an integer, found ~s" n)) n))
 
+(defun count-num ()
+  "A count (thresh, multi, price_schema): an integer 0 to 2^32 - 1, any other an evaluation error.  Kept as
+   the integer itself, thresh(-1, false) held here where the reference, reading the count as a machine word,
+   refused it; multi(2^64, [K]) the other way (2026-12-22)."
+  (let ((k (num)))
+    (unless (typep k '(integer 0 4294967295)) (fail "a count is 0 to 2^32 - 1, not ~a" k))
+    k))
+
 (defun parse-obligation-body (name)
   (flet ((v () (parse-vterm)))
     (cond ((string= name "pk") (prog1 (list :pk (v)) (expect :rp)))
           ((string= name "pk_h") (prog1 (list :pk-h (v)) (expect :rp)))
           ((string= name "pk_any") (prog1 (list :pk-any (v)) (expect :rp)))
           ((member name '("multi" "pk_threshold") :test #'string=)
-           (let ((k (num))) (expect :comma) (prog1 (list :multi k (v)) (expect :rp))))
+           (let ((k (count-num))) (expect :comma) (prog1 (list :multi k (v)) (expect :rp))))
           ((string= name "hashlock") (prog1 (list :hashlock (v)) (expect :rp)))
           ((string= name "pointlock") (prog1 (list :pointlock (v)) (expect :rp)))
           ((string= name "attest")
            (let ((key (v))) (expect :comma)
-             (let ((schema (let ((w (word))) (expect :lp) (unless (string= w "price_schema") (fail "unknown schema ~a" w)) (let ((n (num))) (expect :rp) (list :price-within-bps n)))))
+             (let ((schema (let ((w (word))) (expect :lp) (unless (string= w "price_schema") (fail "unknown schema ~a" w)) (let ((n (count-num))) (expect :rp) (list :price-within-bps n)))))
                (expect :rp) (list :attest key schema))))
           (t (fail "unknown obligation ~a" name)))))
 
@@ -211,7 +230,7 @@
           (t (expect :lp)
              (cond ((string= name "and") (list :and (parse-bterm-list)))
                    ((string= name "or") (list :or (parse-bterm-list)))
-                   ((string= name "thresh") (let ((k (num))) (expect :comma) (list :thresh k (parse-bterm-list))))
+                   ((string= name "thresh") (let ((k (count-num))) (expect :comma) (list :thresh k (parse-bterm-list))))
                    ((string= name "not") (let ((b (parse-bterm))) (expect :rp) (list :not b)))
                    ((string= name "if") (let ((c (parse-bterm))) (expect :comma) (let ((th (parse-bterm))) (expect :comma) (let ((el (parse-bterm))) (expect :rp) (list :if c th el)))))
                    ((string= name "match") (parse-match))
@@ -358,6 +377,8 @@
   (let ((bad (find-if-not #'descriptor-char-ok-p text)))
     (when bad (return-from descriptor-violation
                 (format nil "character ~s is outside the descriptor character set" bad))))
+  (let ((w (unrecorded-reading text)))
+    (when w (return-from descriptor-violation (format nil "`~a` reads what no ledger records" w))))
   ;; Words: a 66-hex-digit word is a compressed key, none is 130 (uncompressed).
   (let ((i 0) (n (length text)))
     (loop while (< i n)
@@ -375,8 +396,45 @@
             (when body
               (or (polarity-violation body t)
                   (let ((u (term-unresolved body names))) (when u (format nil "name `~a` does not resolve" u)))
-                  (thresh-violation body)))))
+                  (thresh-violation body)
+                  (keyless-pk-h d)))))
     (eval-error (e) (detail e))))
+
+(defparameter +unrecorded-readings+
+  '("rolling_window" "cumulative_spent_via" "blocks_since_received"
+    "rolling_amount_below" "rolling_amount_below_pct" "blocks_since_received_at_least")
+  "What no ledger records (a rolling window, the spending by path, the last credit), and what reads it: a
+   descriptor in which one of these words stands is not valid (DEP-16 §Descriptor validity).")
+
+(defun unrecorded-reading (text)
+  "The first word of TEXT that names a reading no ledger records, if any."
+  (let ((i 0) (n (length text)))
+    (loop while (< i n)
+          do (if (word-char-p (char text i))
+                 (let ((start i))
+                   (loop while (and (< i n) (word-char-p (char text i))) do (incf i))
+                   (let ((w (subseq text start i)))
+                     (when (member w +unrecorded-readings+ :test #'string=) (return w))))
+                 (incf i)))))
+
+(defun keyless-pk-h (d)
+  "Why D has a pk_h no witness can satisfy, if it has: its hash, a literal or a name bound to one, is not
+   the hash160 of a key a pk, pk_any or multi of D names, nor of tr's internal key (DEP-16 §The stack: a
+   pk_h is satisfied only by the signature of a key that another obligation names)."
+  (let ((keys (descriptor-targets d)) (env (getf d :constants)))
+    (labels ((value (vt) (case (first vt) (:lit (second vt)) (:var (cdr (assoc (second vt) env :test #'string=)))))
+             (tm (x)
+               (case (first x)
+                 ((:and :or) (some #'tm (second x))) (:thresh (some #'tm (third x))) (:not (tm (second x)))
+                 (:if (some #'tm (rest x)))
+                 (:match (or (loop for (nil . b) in (third x) thereis (tm b)) (tm (fourth x))))
+                 (:prove (let ((ob (second x)))
+                           (when (eq (first ob) :pk-h)
+                             (let ((v (value (second ob))))
+                               (when (and v (not (and (eq (first v) :hash)
+                                                      (some (lambda (k) (key-hashes-to k (cons (second v) (third v)))) keys))))
+                                 "a pk_h names no key of the descriptor: no witness satisfies it"))))))))
+      (tm (getf d :body)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Canonical bytes (DEP-17)
@@ -683,10 +741,13 @@
     (:var (or (cdr (assoc (second vt) env :test #'string=)) (fail "unresolved variable ~a" (second vt))))
     (:op (check-arity (second vt) (third vt))
          (when (member (second vt) '("operation_subtree" "ast_ref") :test #'string=) (charge +reflective-charge+))
-         (let* ((fn (second vt)) (args (loop with n = (cdr (assoc fn +arity+ :test #'string=)) for a in (third vt) for i from 0
-                                              while (cond ((string= fn "path")) (n (< i n)))    ; what it takes, and no more
-                                              collect (eval-v a env d op st))))
-           (flet ((i (k) (as-int (nth k args))))
+         ;; Each argument is evaluated when it is taken, in order, and what it is checked at once, as the
+         ;; reference does: an argument of the wrong kind ends the evaluation before the next is read
+         ;; (which, a reading no ledger records, would make it no verdict).  What it does not take is
+         ;; never evaluated.
+         (let* ((fn (second vt)) (terms (third vt)) (got (make-array (length terms) :initial-element nil)))
+           (flet ((arg (k) (or (aref got k) (setf (aref got k) (eval-v (nth k terms) env d op st))))
+                  (i (k) (as-int (or (aref got k) (setf (aref got k) (eval-v (nth k terms) env d op st))))))
              (cond ((string= fn "add") (list :int (sat (+ (i 0) (i 1)))))
                    ((string= fn "sub") (list :int (sat (- (i 0) (i 1)))))
                    ((string= fn "mul") (list :int (sat (* (i 0) (i 1)))))
@@ -697,24 +758,26 @@
                    ((string= fn "bps") (list :int (bps (i 0) (i 1))))
                    ((string= fn "operation_type") (list :symbol (getf op :op-type)))
                    ((string= fn "operation_arg")
-                    (let ((name (second (nth 0 args)))) (or (cdr (assoc name (getf op :args) :test #'string=)) (fail "operation has no arg ~a" name))))
+                    (let ((name (second (arg 0)))) (or (cdr (assoc name (getf op :args) :test #'string=)) (fail "operation has no arg ~a" name))))
                    ((string= fn "operation_path") (or (cdr (assoc "path" (getf op :args) :test #'string=)) (fail "operation has no path")))
                    ((string= fn "operation_subtree") (or (cdr (assoc "subtree" (getf op :args) :test #'string=)) (fail "operation has no subtree")))
-                   ((string= fn "blocks_since_activity") (list :int (getf st :blocks-since-activity)))
-                   ((string= fn "blocks_since_open") (list :int (getf st :blocks-since-open)))
-                   ((string= fn "blocks_since_received") (list :int (or (getf st :blocks-since-received) 0)))
-                   ((string= fn "deposit_balance") (list :int (getf st :balance)))
+                   ((string= fn "blocks_since_activity") (list :int (reading st :blocks-since-activity "the deposit's last activity")))
+                   ((string= fn "blocks_since_open") (list :int (reading st :blocks-since-open "the deposit's age")))
+                   ((string= fn "blocks_since_received") (list :int (or (reading st :blocks-since-received "the deposit's last credit") 0)))
+                   ((string= fn "deposit_balance") (list :int (reading st :balance "the balance")))
                    ((string= fn "rolling_window")
-                    (let ((field (second (nth 0 args))) (period (i 1)))
-                      (list :int (or (third (find-if (lambda (r) (and (string= (first r) field) (= (second r) period))) (getf st :rolling))) 0))))
+                    (let* ((field (let ((f (arg 0))) (if (eq (first f) :symbol) (second f) (fail "rolling_window field not a symbol"))))
+                           (period (i 1)) (rolling (reading st :rolling "a rolling window")))
+                      (list :int (or (third (find-if (lambda (r) (and (string= (first r) field) (= (second r) period))) rolling)) 0))))
                    ((string= fn "cumulative_spent_via")
-                    (list :int (or (cdr (assoc (as-path (nth 0 args)) (getf st :cumulative) :test #'equal)) 0)))
-                   ((string= fn "path") (list :path (mapcar #'as-int args)))
+                    (let* ((path (as-path (arg 0))) (spent (reading st :cumulative "the spending by path")))
+                      (list :int (or (cdr (assoc path spent :test #'equal)) 0))))
+                   ((string= fn "path") (list :path (loop for k below (length terms) collect (i k))))
                    ((string= fn "ast_ref")
-                    (multiple-value-bind (node kind) (node-at d (as-path (nth 0 args)))
+                    (multiple-value-bind (node kind) (node-at d (as-path (arg 0)))
                       (cond ((null node) (fail "path out of range")) ((eq kind :key) (list :key node)) (t (list :subtree node)))))
                    ((string= fn "ast_shape_at")
-                    (multiple-value-bind (node kind) (node-at d (as-path (nth 0 args)))
+                    (multiple-value-bind (node kind) (node-at d (as-path (arg 0)))
                       (cond ((null node) (fail "path out of range")) ((eq kind :key) (list :symbol "internal_key")) (t (list :symbol (shape node))))))
                    (t (fail "unknown value function ~a" fn))))))))
 
@@ -731,23 +794,26 @@
   (when (string= pred "subtree_at") (charge +reflective-charge+))
   (flet ((amount () (as-int (or (cdr (assoc "amount" (getf op :args) :test #'string=)) (fail "operation has no amount"))))
          (a (k) (as-int (nth k args)))
-         (rolled (period) (or (third (find-if (lambda (r) (and (string= (first r) "amount_out") (= (second r) period))) (getf st :rolling))) 0))
+         (rolled (period) (or (third (find-if (lambda (r) (and (string= (first r) "amount_out") (= (second r) period))) (reading st :rolling "a rolling window"))) 0))
+         (activity () (reading st :blocks-since-activity "the deposit's last activity"))
+         (age () (reading st :blocks-since-open "the deposit's age"))
+         (balance () (reading st :balance "the balance"))
          (dest () (or (cdr (assoc "destination" (getf op :args) :test #'string=)) (fail "operation has no destination"))))
-    (cond ((string= pred "older") (>= (getf st :blocks-since-activity) (a 0)))
-          ((string= pred "after") (>= (getf st :height) (a 0)))
+    (cond ((string= pred "older") (>= (activity) (a 0)))
+          ((string= pred "after") (>= (reading st :height "the height") (a 0)))
           ((string= pred "amount_at_most") (<= (amount) (a 0)))
           ((string= pred "amount_in_range") (and (>= (amount) (a 0)) (<= (amount) (a 1))))
-          ((string= pred "amount_at_most_pct") (<= (amount) (pct (getf st :balance) (a 0))))
+          ((string= pred "amount_at_most_pct") (<= (amount) (pct (balance) (a 0))))
           ((string= pred "destination_is") (equalp (dest) (nth 0 args)))
           ((string= pred "destination_in") (let ((set (nth 0 args))) (unless (eq (first set) :list) (fail "destination_in expects a list")) (and (member (dest) (second set) :test #'equalp) t)))
-          ((string= pred "balance_at_least") (>= (getf st :balance) (a 0)))
-          ((string= pred "balance_at_most") (<= (getf st :balance) (a 0)))
-          ((string= pred "blocks_since_activity_at_least") (>= (getf st :blocks-since-activity) (a 0)))
-          ((string= pred "blocks_since_open_below") (< (getf st :blocks-since-open) (a 0)))
-          ((string= pred "blocks_since_open_at_least") (>= (getf st :blocks-since-open) (a 0)))
-          ((string= pred "blocks_since_received_at_least") (>= (or (getf st :blocks-since-received) 0) (a 0)))
+          ((string= pred "balance_at_least") (>= (balance) (a 0)))
+          ((string= pred "balance_at_most") (<= (balance) (a 0)))
+          ((string= pred "blocks_since_activity_at_least") (>= (activity) (a 0)))
+          ((string= pred "blocks_since_open_below") (< (age) (a 0)))
+          ((string= pred "blocks_since_open_at_least") (>= (age) (a 0)))
+          ((string= pred "blocks_since_received_at_least") (>= (or (reading st :blocks-since-received "the deposit's last credit") 0) (a 0)))
           ((string= pred "rolling_amount_below") (<= (rolled (a 1)) (a 0)))
-          ((string= pred "rolling_amount_below_pct") (<= (rolled (a 1)) (pct (getf st :balance) (a 0))))
+          ((string= pred "rolling_amount_below_pct") (<= (rolled (a 1)) (pct (balance) (a 0))))
           ;; subtree_at(c, p): is C what stands at the path P
           ((string= pred "subtree_at")
            (multiple-value-bind (node kind) (node-at d (as-path (nth 1 args)))
@@ -801,10 +867,12 @@
 (defun authorizes-p (text op st stack)
   "Does the descriptor TEXT authorize OP under the snapshot ST, with a ledger witness STACK?  The one way
    in for a deposit's descriptor and for a transfer's release condition.  What does not parse, or ends in
-   an evaluation error, authorizes nothing."
+   an evaluation error, authorizes nothing.  One that reads what no ledger records authorizes nothing
+   either, and has no verdict: second value, what it read."
   (handler-case (let ((d (parse-descriptor text)))
                   (evaluate d op st (witness-from-stack stack d op)))
-    (eval-error () nil)))
+    (eval-error () nil)
+    (unread-reading (c) (values nil (unread-what c)))))
 
 (defun evaluate (d op st w &key (budget +max-evaluation-steps+))
   "Does descriptor D authorize operation OP given snapshot ST and witness W?"

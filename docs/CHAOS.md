@@ -207,7 +207,7 @@ Build references: cl next-deploy9 = 6b378e9, deposits-rust next-deploy9 = eb7bbb
 | **The harness's default Rust build dirs were deleted in the disk cleanup**; regtest and signet now take `DEPOSITS_RUST` and per-node `version` files pointing at `cargo-target/*-bin/<sha>` | Dec 8 | **Note** |
 | **19 of 56 red-team scenarios had not appeared in any regtest run since Nov 5**, across yield-evidence-v9, the nonce window, claim collateral and the race fixes | Dec 12 | **Running** (regtest, Dec 12) |
 | **A redeploy started the idle red-team pool (cld7–55)**: 0 CPU but ~75 GB RSS | Dec 11 | **Fixed** operationally (stopped; the attack loops wake them) |
-| **A mainnet miner (`scruple`, 48 threads, nice 19) and other jobs share the host**; load ~85–105 on 116 cores with the deposits slice at ~4–10 | Dec 11 | **Note:** deposits runs in `deposits.slice`, CPUQuota 6400% |
+| **Other CPU-heavy jobs share the host**; load ~85–105 on 116 cores with the deposits slice at ~4–10 | Dec 11 | **Note:** deposits runs in `deposits.slice`, CPUQuota 6400% |
 | **proof-lag ran 4.6x slower in one run** (571 s vs 124 s), its ledger forming 9 min after start on a freshly brought-up network | Dec 9 | **Unexplained;** later runs 190–257 s |
 
 ### Found while writing the seven new red-team scenarios (branch `redteam-new`, Dec 12)
