@@ -58,14 +58,31 @@
     (setf (gethash txid (w-txs w)) (list tx (- *height* 10)) (gethash (okey txid 0) (w-utxos w)) (list txid sats spk))
     txid))
 
-(defun w-block (height) (u:sha256 (hx (format nil "~8,'0x" height))))
+(defvar *forks* (make-hash-table) "height -> two hex digits: the block there was replaced by another.")
+(defun w-block (height) (u:sha256 (hx (format nil "~8,'0x~@[~a~]" height (gethash height *forks*)))))
+
+(defvar *block-reads* 0 "How many blocks a node's chain was asked to read whole.")
+(defvar *utxo-scans* 0 "How many UTXO-set scans a node's chain was asked for.")
+(defun w-block-outputs (w height)
+  "ND:NODE-BLOCK-OUTPUTS-FN over W's chain: the block at HEIGHT, its parent, every output in it."
+  (when (<= height *height*)
+    (incf *block-reads*)
+    (values (w-block height) (w-block (1- height))
+            (loop for e being the hash-values of (w-txs w) using (hash-key txid)
+                  when (eql (second e) height)
+                    append (loop for o in (btx:tx-outputs (first e)) for i from 0
+                                 collect (list txid i (btx:txout-value o) (btx:txout-script o)))))))
+
 
 (defvar *chain-read* t "Whether a node's chain answers what it holds at an output.")
 
 (defun w-output (w)
   "FR:NO-CHAIN-VIEW's contract over W's chain, whose block at each height is W-BLOCK of it."
   (lambda (txid vout block)
-    (let ((h (position block (loop for h to *height* collect (w-block h)) :test #'equalp)) (e (gethash txid (w-txs w))))
+    (let* ((e (gethash txid (w-txs w)))
+           (h (if block
+                  (position block (loop for h to *height* collect (w-block h)) :test #'equalp)
+                  (or (and e (second e) (<= (second e) *height*) (second e)) -1))))   ; of no block: whichever holds it
       (cond ((not *chain-read*) (values :unread "the chain is down"))
             ((null h) (values :no-block *height*))
             ((and e (eql (second e) h) (nth vout (btx:tx-outputs (first e))))
@@ -80,12 +97,23 @@
                           :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
                           :tx-confs-fn (lambda (txid) (confs w txid)) :output-in-block (w-output w)
                           :broadcast-fn (lambda (b) (w-broadcast w b))
-                          :utxos-fn (lambda (addr) (declare (ignore addr))
-                                      (loop for k being the hash-keys of (w-utxos w) using (hash-value u)
+                          :block-outputs-fn (lambda (h) (w-block-outputs w h))
+                          ;; the coins at ADDR; our own when it is no address this world can read
+                          :utxos-fn (lambda (addr)
+                                      (incf *utxo-scans*)
+                                      (loop with spk = (or (ignore-errors (nd:address->spk addr)) spk)
+                                            for k being the hash-keys of (w-utxos w) using (hash-value u)
                                             when (and (equalp (third u) spk) (not (gethash k (w-spent w))))
                                               collect (list :txid (first u) :vout (cdr k) :sats (second u) :confirmations (confs w (first u))))))))
     (when dir (nd:load-data-dir n))
     n))
+
+(defun w-restart (w n priv)
+  "NODE N's process dies; a fresh one loads its data dir."
+  (nd:stop-node n)
+  (let ((m (w-node w priv :dir t)))
+    (setf (w-nodes w) (substitute m n (w-nodes w)))
+    m))
 
 (defun gen-priv (w i) (+ 10000000000000000000 (* 1000 (sxhash (w-name w))) (* 7919 i)))
 
@@ -125,5 +153,19 @@
 
 (defun owe (w sats seed &key (wallet (w-wallet w)))
   "A wallet pays SATS to an offer W's operator never credits: (list offer descriptor txid block sats)."
+  ;; an honest operator credits what is owed before it signs anything that would prove it was left out
+  (setf (getf (nd::node-adversary (first (w-nodes w))) :withhold-credit) t)
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
     (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
+
+(defun spoiled (proof)
+  "Copies of PROOF that anybody can make: each with its hash, and one thing the hash leaves out spoiled."
+  (remove-if-not (lambda (c) (equalp (fr:proof-hash c) (fr:proof-hash proof)))
+                 (append (loop for (k v) on (getf proof :evidence) by #'cddr
+                               unless (eq k :source-chain)
+                                 collect (let ((c (copy-list proof)) (ev (copy-list (getf proof :evidence))))
+                                           (setf (getf ev k) (typecase v (string "00") (integer (1+ v)) (t (make-array 32 :element-type '(unsigned-byte 8) :initial-element 9)))
+                                                 (getf c :evidence) ev)
+                                           c))
+                         (when (fr:migration-proof-p proof)
+                           (loop for chain in '("00" #("zz") #("00")) collect (let ((c (copy-list proof))) (setf (getf c :evidence) (append (list :source-chain chain) (getf proof :evidence))) c))))))

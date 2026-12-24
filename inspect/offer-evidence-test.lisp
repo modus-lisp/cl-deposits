@@ -67,4 +67,317 @@
           (check "the operator is removed for fraud" (and rm (eql (op:field (op:update-op rm) :vacate-reason) 1)))
           (check "the removal carries the proof" (and rm (search "UncreditedOnchainPayment" (op:field (op:update-op rm) :removal-proofs)))))))))
 
+;;; merge9's gates of the offer watch and of what an offer is owed, on a one-vault ledger.
+;; The depositor's own proof, by the wallet's own function, over the bus: no wallet had one.
+(with-gate ("a depositor proves with its wallet that it was never credited")
+  (multiple-value-bind (w a ms la) (offer-world "proves")
+    (setf (getf (nd::node-adversary a) :withhold-credit) t)
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (offer (nd:wallet-make-offer wallet (w-id w) 3000)) (other (nd:wallet-make-offer wallet (w-id w) 3000)))
+      (multiple-value-bind (txid block) (pay-offer w offer 3000)
+        (let* ((paid *height*)
+               (tx (w:json-object "vout" (list (w:json-object "scriptpubkey" "6a") (w:json-object "scriptpubkey_address" (w:jget offer "funding_address") "value" 3000))
+                                  "status" (w:json-object "confirmed" t "block_height" paid "block_hash" (u:bytes->hex (reverse block)))))
+               (payments (mapcar (lambda (p) (list* :vout 0 (cddr p))) (nd:payments-in tx (list (w:jget offer "funding_address"))))))
+          (flet ((prove (offers) (handler-case (nd:wallet-prove-payment wallet (w-id w) offers desc txid payments) (nd:node-error (e) (princ-to-string e))))
+                 (event () (bus:bus-fetch (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+)))))
+            (check-equal "the explorer's answer names the output" (mapcar (lambda (p) (getf p :vout)) (nd:payments-in tx (list (w:jget offer "funding_address")))) '(1))
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f0")))
+            (let ((early (prove (list offer)))) (check "before its time to credit is up: too early" (and (stringp early) (search "too early" early)) early))
+            (mine w 80)
+            (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1")))
+            (setf (nd::wallet-ledgers wallet) (make-hash-table :test #'equal))
+            (let ((unsigned (w:parse-json (w:json offer))))
+              (remhash "operator_signature" unsigned)
+              (check "an offer its operator did not sign" (search "did not sign" (prove (list unsigned)))))
+            (check "another offer than the one paid" (search "pays none" (prove (list other))))
+            (check "and nothing was sent" (null (event)))
+            (let ((proofs (prove (list other offer))))
+              (check "then it is proven" (and (consp proofs) (= (length proofs) 1)) proofs)
+              (check "and published" (event))
+              (dolist (m ms) (nd::handle-fraud m (first (event))))
+              ;; DEP-23 §5: no fork and no confiscation; the proof is grounds for the operator's removal (the gate above)
+              (check "every member holds it as grounds against the operator" (every (lambda (m) (disputes-it w m)) ms) (last-log (first ms) "proof")))))))))
+
+;; DEP-10 §Completion.  The evidence against an operator is its cosigned offer and any output that pays
+;; the offer's address by its deadline: no completion need ever have been sent, and what the operator
+;; remembers of the offer is nothing to a verifier.  This operator kept its offers in memory, credited
+;; only when told, and only the first payment: restarted, or paid twice, it left a real payment
+;; uncredited and the proof of it was true.
+(with-gate ("an operator credits every payment its offers are owed, told or not, and across a restart")
+  (multiple-value-bind (w a ms la) (offer-world "watched" :dirs t)
+    (declare (ignorable ms la))
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (offer (nd:wallet-make-offer wallet (w-id w) 4000))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (credits (lambda (n) (length (nd::record-updates-of (base n w) :onchain-credit)))))
+      (pay-offer w offer 3000 :seed "b1")
+      (check-equal "a payment nobody named is credited by the watch" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 3000000))
+      (pay-offer w offer 2000 :seed "b2")
+      (check-equal "and so is a second payment to the same offer" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 5000000))
+      (incf *height*)
+      (check-equal "neither of them twice" (list (nd::drive-offer-watch a) (funcall credits a)) '(0 2))
+      (let ((a (w-restart w a (gen-priv w 0))))
+        (check "the restarted operator still holds the offer"
+               (gethash (u:hex->bytes (w:jget offer "offer_id")) (nd::record-offers (base a w))))
+        (let ((txid (pay-offer w offer 1500 :seed "b3")))
+          (check "and honours a completion of a third payment"
+                 (ignore-errors (nd:wallet-complete-offer wallet (w-id w) (w:jget offer "offer_id") (u:bytes->hex (reverse txid)) 0)))
+          (check-equal "crediting it" (funcall balance a) 6500000)
+          (incf *height*)
+          (check-equal "once: its watch finds nothing left to credit" (list (nd::drive-offer-watch a) (funcall credits a)) '(0 3))
+          ;; what the payments it had credited before the restart are known by
+          (nd::complete-offer a (base a w) (u:hex->bytes (w:jget offer "offer_id")) txid 0)
+          (check-equal "a completion repeated credits nothing more" (funcall credits a) 3))
+        ;; past the deadline nothing is owed
+        (setf *height* (+ (w:jget offer "deadline_block") 1))
+        (pay-offer w offer 4000 :seed "b4")
+        (check-equal "a payment confirmed after the deadline is not credited, however far the watch reads"
+                     (list (loop repeat 12 sum (nd::drive-offer-watch a)) (funcall balance a) (nd::ow-scanned (nd::offer-watch-state a)))
+                     (list 0 6500000 *height*))))))
+
+;; The watch reads each block once and matches its outputs against every watched address.  It used to
+;; ask bitcoind for the coins at each offer's address, a scantxoutset per offer per block: that flushes
+;; the chainstate under cs_main (regtest, 2026-12: getblockcount waited 13 s behind back-to-back scans)
+;; and cannot see a payment that was spent before it looked.
+(with-gate ("the offer watch reads blocks: a spent payment, a reorganisation, a restart, and no call per offer")
+  (multiple-value-bind (w a ms la) (offer-world "blocks" :dirs t)
+    (declare (ignorable ms la))
+    (clrhash *forks*)
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (drain (lambda (n) (loop repeat 20 sum (nd::drive-offer-watch n))))
+           (offer (nd:wallet-make-offer wallet (w-id w) 4000)))
+      (funcall drain a)
+      ;; paid, and spent again before the watch looks
+      (let ((txid (pay-offer w offer 3000 :seed "c1")))
+        (setf (gethash (okey txid 0) (w-spent w)) t)
+        (check "the coin is gone from the UTXO set" (null (w-utxo w txid 0)))
+        (check-equal "a payment spent before the watch saw it is credited" (list (nd::drive-offer-watch a) (funcall balance a)) '(1 3000000)))
+      ;; chain calls: one read per new block, whatever the number of offers, and no UTXO scan
+      (flet ((reads (blocks)
+               (setf *block-reads* 0 *utxo-scans* 0)
+               (dotimes (i blocks) (incf *height*) (nd::drive-offer-watch a))
+               (list *block-reads* *utxo-scans*)))
+        (check-equal "one offer: five blocks are five reads and no UTXO scan" (reads 5) '(5 0))
+        (dotimes (i 12) (nd:wallet-make-offer wallet (w-id w) 300))   ; with the first, within the half of the room unbacked promises may hold
+        (check-equal "thirteen offers" (hash-table-count (nd::record-offers (base a w))) 13)
+        (check-equal "thirteen offers: five blocks are still five reads and no UTXO scan" (reads 5) '(5 0))
+        (setf *block-reads* 0)
+        (nd::drive-offer-watch a)
+        (check-equal "and a pass with no new block reads none" *block-reads* 0))
+      ;; a reorganisation: the block we scanned is replaced by one that pays the offer
+      (let ((h *height*) (before (funcall balance a)))
+        (setf (gethash h *forks*) "aa")
+        (let ((txid (w-fund w (hx "c2") 2000 (nd:address->spk (w:jget offer "funding_address")))))
+          (setf (second (gethash txid (w-txs w))) h))
+        (incf *height*)
+        (funcall drain a)
+        (check-equal "a payment in the block that replaced one we had scanned is credited" (- (funcall balance a) before) 2000000)
+        (check-equal "and the scan is back at the tip" (nd::ow-scanned (nd::offer-watch-state a)) *height*))
+      ;; a credit that fails for now (no cosigner answers) is kept, not lost and not in the scan's way
+      (let ((before (funcall balance a)))
+        (dolist (m ms) (nd:stop-node m))
+        (pay-offer w offer 1200 :seed "c4")
+        (check-equal "with its quorum silent the payment is read and not credited"
+                     (list (nd::drive-offer-watch a) (length (nd::ow-owed (nd::offer-watch-state a))) (nd::ow-scanned (nd::offer-watch-state a)))
+                     (list 0 1 *height*))
+        (loop for m in ms for i from 1 do (w-restart w m (gen-priv w i)))
+        (check-equal "it is not tried again before a new block" (nd::drive-offer-watch a) 0)
+        (incf *height*)
+        (check-equal "and is credited at the next, the quorum back"
+                     (list (nd::drive-offer-watch a) (- (funcall balance a) before) (nd::ow-owed (nd::offer-watch-state a)))
+                     (list 1 1200000 nil)))
+      (let ((scanned (nd::ow-scanned (nd::offer-watch-state a))) (before (funcall balance a)))
+        (nd:stop-node a)
+        (pay-offer w offer 1500 :seed "c3")
+        (incf *height* 60)
+        (let ((a (w-node w (gen-priv w 0) :dir t)))
+          (setf (w-nodes w) (cons a (rest (w-nodes w))))
+          (check-equal "the restarted watch knows where it stopped" (nd::ow-scanned (nd::offer-watch-state a)) scanned)
+          (setf *block-reads* 0)
+          (nd::drive-offer-watch a)
+          (check-equal "it reads a bounded number of blocks a pass" *block-reads* nd::*offer-watch-blocks-per-pass*)
+          (funcall drain a)
+          (check-equal "and credits what was paid while it was down" (- (funcall balance a) before) 1500000)
+          (check-equal "having read each block once" *block-reads* 61)
+          ;; the scan on record lost: it starts again from the offers' own heights, and credits nothing twice
+          (setf (nd::node-offer-watch a) (nd::make-offer-watch))
+          (let ((credits (length (nd::record-updates-of (base a w) :onchain-credit))))
+            (check-equal "a scan started over credits nothing twice"
+                         (list (funcall drain a) (length (nd::record-updates-of (base a w) :onchain-credit)) (nd::ow-scanned (nd::offer-watch-state a)))
+                         (list 0 credits *height*))))))))
+
+(with-gate ("bitcoind that does not know a transaction is told from one that did not answer")
+  (flet ((why (says)
+           (uiop:with-temporary-file (:pathname p :stream s :direction :output)
+             (format s "echo '~a' >&2; exit 5~%" says) (finish-output s)
+             (multiple-value-list (funcall (cl-deposits.daemon:bitcoin-cli-tx-fn (format nil "sh ~a" (namestring p))) (u:sha256 (hx "01")))))))
+    (check-equal "unknown" (third (why "error code: -5: No such mempool or blockchain transaction. Use gettransaction for wallet transactions.")) nil)
+    (check "not answered" (search "Could not connect" (or (third (why "error: Could not connect to the server")) "")))
+    (check "nor when it says nothing" (third (why "")))))
+
+;;; An offer paid again and again (2026-12-16, found by review; docs/ADVERSARIAL.md).  Every output that
+;;; pays an offer's address by its deadline is owed its own credit, and the promise accounting holds the
+;;; offer's maximum once.  Whoever held one offer paid it until the credits filled the reserves, then
+;;; once more: the honest operator could not credit that payment, all three members disputed it on the
+;;; proof, and the confiscation paid the payer back.  An operator now credits what its room holds, and
+;;; 1 msat out of a slack nothing else may take when it holds nothing: DEP-06 judges that a credit names
+;;; the output, not its amount.  What is owed for such a payment is still open, for a ruling.
+(with-gate ("an offer paid past the ledger's room is credited what the room holds, and convicts no one")
+  (multiple-value-bind (w a ms la) (offer-world "repeat")
+    (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+           (id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la)))
+           (max (floor res 2000))
+           (offer (nd:wallet-make-offer payer id max)) (desc (nd::wallet-descriptor payer))
+           (paid (loop for i from 1 to 5 collect (multiple-value-list (pay-offer w offer max :seed (format nil "e~a" i)))))
+           (credits (lambda () (loop for u in (reverse (nd::record-history la))
+                                     when (eq (op:update-type u) :onchain-credit) collect (op:field (op:update-op u) :amount)))))
+      (check-equal "a stranger gets one offer for half the room" max 7800)
+      (check-signals "and no more than that" nd:node-error (nd:wallet-make-offer payer id (1+ max)))
+      (loop repeat 85 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "five payments: one in full, what the room had left, then 1 msat each from the slack"
+                   (funcall credits) (list (* 1000 max) (- (* 1000 max) nd::*repeat-credit-slack-msat*) 1 1 1))
+      (check-equal "none is left owed" (nd::ow-owed (nd::offer-watch-state a)) nil)
+      (check "the operator says what it holds back for the payer" (last-log a "owed back to its payer on the chain"))
+      (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)) id)   ; any later update of the operator's
+      (let ((proofs (loop for p in paid collect (offer-proof w offer desc (first p) (second p) max))))
+        (check-equal "no payment's proof convicts"
+                     (loop for p in proofs count (nd::verify-proof-here (first ms) p :history (reverse (nd:record-history la)))) 0)
+        (dolist (p proofs) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
+        (check-equal "and no member disputes the operator" (count-if (lambda (m) (disputes-it w m)) ms) 0))
+      ;; the limit: the slack is that many payments.  Past it the payment cannot be credited and convicts, as before.
+      (check-equal "the slack left" (- res (lg:total-obligations (nd:record-ledger la))) (- nd::*repeat-credit-slack-msat* 3))
+      (let ((nd::*repeat-credit-slack-msat* 0))
+        (setf (lg:ledger-reserves-amount (nd:record-ledger la)) (lg:total-obligations (nd:record-ledger la)))
+        (multiple-value-bind (txid block) (pay-offer w offer max :seed "e9")
+          (loop repeat 80 do (nd::drive-offer-watch a) (mine w 1))
+          (check-equal "with no slack left a payment stays owed" (length (nd::ow-owed (nd::offer-watch-state a))) 1)
+          (let ((other (nd:make-wallet :priv (tk (gen-priv w 96)) :bus (w-bus w))))
+            (check-signals "which the operator signs nothing to prove" nd:node-error (nd:wallet-open-deposit other id))
+            (setf (getf (nd::node-adversary a) :withhold-credit) t)
+            (nd:wallet-open-deposit other id))
+          (check "and still convicts (OPEN: what such a payment is owed needs a ruling)"
+                 (nd::verify-proof-here (first ms) (offer-proof w offer desc txid block max) :history (reverse (nd:record-history la)))))))))
+
+;;; The slack as a setting, and the operator told while there is time (2026-12-16).
+(with-gate ("the slack is a setting, and the operator is told when half of it is gone")
+  (check-equal "1,000,000 msat unless it is set" (mapcar #'nd::slack-setting '(nil "" "x" "-1" "18446744073709551616")) (loop repeat 5 collect 1000000))
+  (check-equal "what is set, zero too" (mapcar #'nd::slack-setting '("0" "1000" "18446744073709551615")) (list 0 1000 (1- (expt 2 64))))
+  (check-equal "said at half, and at each half of that, once"
+               (let ((last nil)) (loop for left from 10 downto 0 when (nd::slack-alarm-p 10 left last) do (setf last left) and collect left)) '(5 2 1 0))
+  (check "a slack of nothing says nothing" (not (nd::slack-alarm-p 0 0 nil)))
+  (multiple-value-bind (w a ms la) (offer-world "alarm")
+    (declare (ignore ms))
+    (let* ((nd::*repeat-credit-slack-msat* 6) (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w)))
+           (id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (floor res 2000)) (offer (nd:wallet-make-offer payer id max))
+           (said (lambda () (last-log a "SLACK RUNNING OUT")))
+           (pay (lambda (i) (pay-offer w offer max :seed (format nil "a~a" i)) (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1)))))
+      (dolist (i '(1 2 3 4)) (funcall pay i))
+      (check "a full ledger and two payments past it: a third is gone, nothing said" (not (funcall said)))
+      (funcall pay 5)
+      (check "a third payment: half is gone, and it says so" (and (funcall said) (search "3 of 6 msat left" (funcall said))) (funcall said))
+      (funcall pay 6)
+      (check "not again at once" (search "3 of 6" (funcall said)))
+      (funcall pay 7)
+      (check "again when half of that is gone" (search "1 of 6" (funcall said)) (funcall said))))
+  ;; Raised under a promise already made: whoever pays what was promised is credited it, not 999 sats less.
+  (multiple-value-bind (w a ms la) (offer-world "raised")
+    (declare (ignore ms))
+    (let* ((id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (1- (floor res 2000)))
+           (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (dep (nd:wallet-open-deposit payer id)) (offer nil)
+           (credits (lambda () (loop for u in (reverse (nd::record-history la))
+                                     when (eq (op:update-type u) :onchain-credit) collect (op:field (op:update-op u) :amount)))))
+      (let ((nd::*repeat-credit-slack-msat* 1000))
+        (setf offer (nd:wallet-make-offer payer id max))
+        (nd:credit-onchain a la dep (- res (* 1000 max) 1000) :txid (u:sha256 (hx "c0"))))   ; the rest of the room
+      (pay-offer w offer max :seed "c1")
+      (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "the first payment whole, out of the slack" (second (funcall credits)) (* 1000 max))
+      (check "and the operator is told what is left" (last-log a "1000 of 1000000 msat left"))
+      (pay-offer w offer max :seed "c9")
+      (loop repeat 8 do (nd::drive-offer-watch a) (mine w 1))
+      (check-equal "a second payment of one takes 1 msat" (third (funcall credits)) 1)))
+  ;; A payment whose credit failed when it was read, tried again after its offer closed, is held as a
+  ;; promise: that room is its own to use.
+  (multiple-value-bind (w a ms la) (offer-world "late")
+    (declare (ignore ms))
+    (let* ((id (w-id w)) (res (lg:ledger-reserves-amount (nd:record-ledger la))) (max (1- (floor res 2000)))
+           (payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (dep (nd:wallet-open-deposit payer id))
+           (offer (nd:wallet-make-offer payer id max)) (owed (- res nd::*repeat-credit-slack-msat*)))
+      (nd:credit-onchain a la dep (- owed (* 1000 max)) :txid (u:sha256 (hx "c0")))
+      (let ((txid (pay-offer w offer max :seed "c1")) (h (nd::height a)) (st (nd::offer-watch-state a)))
+        (mine w (+ 100 (- (w:jget offer "deadline_block") h)))
+        (setf (nd::ow-scanned st) (nd::height a) (nd::ow-hashes st) nil
+              (nd::ow-owed st) (list (list (hx (w:jget offer "offer_id")) txid 0 max h))))
+      (nd::drive-offer-watch a)
+      (check-equal "a payment credited after its offer closed is credited whole"
+                   (lg:total-obligations (nd:record-ledger la)) owed))))
+
+;;; One payment, credited once (2026-12-16, found by review).  A wallet names its payment (complete_offer)
+;;; as the operator's watch reads the block.  Each found the output uncredited before the append lock
+;;; and neither looked again under it: two OnchainCredits naming one outpoint, both cosigned, and 3000
+;;; sats paid stood as 6000 on every replica.  An honest wallet does this by accident.
+(with-gate ("a payment named by its wallet as the watch reads it is credited once")
+  (multiple-value-bind (w a ms la) (offer-world "once" :dirs t)
+    (declare (ignorable ms))
+    (let* ((wallet (w-wallet w)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+           (offer (nd:wallet-make-offer wallet (w-id w) 4000)) (oid (w:jget offer "offer_id"))
+           (balance (lambda (n) (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base n w)) dep))))
+           (credits (lambda () (length (nd::record-updates-of la :onchain-credit)))))
+      (nd::drive-offer-watch a)
+      (let ((txid (pay-offer w offer 3000 :seed "d1")) (answers '()))
+        ;; a cosigner's answer takes a third of a second, as on a real relay
+        (sb-int:encapsulate 'nd::handle-cosign 'slow (lambda (f &rest r) (sleep 0.3) (apply f r)))
+        (unwind-protect
+             (let ((threads (append (list (bt:make-thread (lambda () (nd::drive-offer-watch a))))
+                                    ;; the wallet's own request, through the node's handler, twice over
+                                    (loop repeat 2 collect (bt:make-thread (lambda () (push (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid)) 0)) answers))))
+                                    (list (bt:make-thread (lambda () (nd::drive-offer-watch a)))))))
+               (mapc #'bt:join-thread threads))
+          (sb-int:unencapsulate 'nd::handle-cosign 'slow))
+        (check-equal "one credit on the ledger" (funcall credits) 1)
+        (check-equal "3000 sats paid are 3000 sats owed, at the operator and at a member"
+                     (list (funcall balance a) (funcall balance (first ms))) '(3000000 3000000))
+        (check-equal "and the offer's own record holds it once" (length (getf (gethash (u:hex->bytes oid) (nd::record-offers (base a w))) :credits)) 1)
+        ;; a crash between the credit and its record: the ledger holds the credit, the offer file does not
+        (let ((txid2 (pay-offer w offer 1000 :seed "d2")))
+          (sb-int:encapsulate 'nd::save-offers 'crash (lambda (f &rest r) (declare (ignore f r)) (error "the process died here")))
+          (unwind-protect (nd::drive-offer-watch a) (sb-int:unencapsulate 'nd::save-offers 'crash))
+          (check-equal "the second payment's credit is on the ledger" (funcall credits) 2)
+          (let ((a (w-restart w a (gen-priv w 0))))
+            (check-equal "restarted, the offer's record does not hold it"
+                         (length (getf (gethash (u:hex->bytes oid) (nd::record-offers (base a w))) :credits)) 1)
+            (setf (nd::node-offer-watch a) (nd::make-offer-watch))      ; and the watch reads the block again
+            (loop repeat 20 do (nd::drive-offer-watch a))
+            (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid2)) 0))
+            (check-equal "and still it is credited once"
+                         (list (length (nd::record-updates-of (base a w) :onchain-credit))
+                               (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)))
+                         '(2 4000000))
+            ;; Member policy (never judged): no cosignature for a second credit of a payment to an offer.
+            ;; A credit that names no address is the operator's own word, and may repeat its outpoint.
+            (let ((la (base a w)) (seed (u:sha256 (hx "5eed"))))
+              (check-signals "the members cosign no second credit of the same payment to the same address" nd:node-error
+                (nd:credit-onchain a la dep 1000 :txid txid2 :vout 0 :funding-address (w:jget offer "funding_address")))
+              (check-equal "nothing was committed" (length (nd::record-updates-of la :onchain-credit)) 2)
+              (check "a credit naming no address is cosigned" (nd:credit-onchain a la dep 1000 :txid seed))
+              (check "and again, for the same outpoint, as ledgers were seeded" (nd:credit-onchain a la dep 1000 :txid seed))
+              (check-equal "both on every replica" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base (first ms) w)) dep)) 4002000))))))))
+
+(with-gate ("a spoiled copy of a proof ends no wait of the true one, whichever came first")
+  ;; every field of the evidence that the proof's hash leaves out, a member for each
+  (let ((left 1) (n 0))
+    (loop while (plusp left) for round from 0 do
+      (multiple-value-bind (w a ms la) (offer-world (format nil "spoiled-~a" round))
+        (let* ((owed (owe w 3000 "a1")) (proof (progn (mine w 80) (nd:credit-onchain a la (w-dep w) 1000 :txid (u:sha256 (hx "f1"))) (apply #'offer-proof w owed)))
+               (tries (loop for c in (spoiled proof) collect (list :after proof c) collect (list :before c proof)))
+               (now (get-universal-time)))
+          (loop for m in ms for (order . proofs) in (nthcdr n tries)
+                do (let ((*chain-read* nil)) (dolist (p proofs) (nd::dispatch-fraud m p)))
+                   (nd::rejudge-parked-proofs m (+ now 90))
+                   (check (format nil "copy ~a, come ~(~a~) the true one: the member disputes" (floor n 2) order) (disputes-it w m))
+                   (incf n))
+          (setf left (- (length tries) n)))))
+    (check "there are some" (>= n 6))))
+
 (report)
