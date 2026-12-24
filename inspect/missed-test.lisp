@@ -425,3 +425,40 @@
                  (when (gethash "whole" c)
                    (check-equal (format nil "~a: every event" (gethash "name" c)) n all)))))))
 
+;;; What a flood may not stop either, whoever sends it: the vote, the winner's claim, and the round after a
+;;; lottery nobody claimed.  deposits-rust's `flood_stall_tests.rs`, where it did (found 2026-12-17); a node here
+;;; confiscates, claims and arms from the ledger and the forks it holds.
+(defun flood-dispute (w by n)
+  "N events under the dispute's tags, all newer than its own: nothing has to be in them."
+  (loop with now = (nd::unix-now) for i below n
+        do (bus:bus-publish (w-bus w)
+                            (cl-nostr.event:build-event (nd::node-keypair by) w:+kind-update+ (format nil "junk ~a" i)
+                                                        :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 10 (floor i 25))))))
+
+(dolist (whose '(:stranger :member))
+  (dolist (claimed '(t nil))
+    (with-gate ((format nil "missed: a ~(~a~)'s flood stops neither the vote nor ~:[a later round~;the winner's claim~]" whose claimed))
+      (deaf-world (format nil "stall-~(~a~)-~a" whose claimed)
+        (lambda (w m o)
+          (let* ((id (w-id w)) (c (find-if-not (lambda (n) (or (eq n m) (eq n o))) (rest (w-nodes w))))
+                 (by (if (eq whose :member) c (w-node w 424242424244)))
+                 (nd::*most-of-one* 300) (*page* 50) (nd::*rearm-sign-timeout* 5))
+            (nd:read-dispute m id) (mine w 8)
+            (flood-dispute w by 1500)
+            (check "confiscated, all three members signing"
+                   (loop repeat 4 thereis (handler-case (nd::confiscate o id) (error (e) (format t "~&    not yet: ~a~%" e) nil))))
+            (mine w 1)
+            (if claimed
+                (check "the winner claims"
+                       (loop repeat 12
+                             do (dolist (n (list m o c)) (nd:drive-disputes n)) (mine w 1)
+                             thereis (some (lambda (n) (nd::record-latest (nd:find-fork n id (nd:node-pubkey n)) :dispute-acquire)) (list m o c))))
+                (progn
+                  (dolist (n (list m o)) (nd:drive-disputes n))   ; two reveal, and nobody claims
+                  (let ((lottery (nd::current-lottery m id)))
+                    (check "nobody has claimed it" lottery)
+                    (mine w 60)
+                    (check "the next round is drawn"
+                           (and lottery
+                                (loop repeat 160 thereis (gethash (okey (btx:tx-txid lottery) 0) (w-spent w))
+                                      do (dolist (n (list m o)) (ignore-errors (nd::drive-rearm n id))) (mine w 2)))))))))))))
