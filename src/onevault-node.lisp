@@ -21,21 +21,22 @@
     (loop for i from 0 below (length b) by 24
           collect (cons (subseq b i (+ i 16)) (be->int b :start (+ i 16) :end (+ i 24))))))
 
-(defun removal-return-spk (rec)
+(defun removal-return-spk (node rec)
   "Where an absent operator's stake returns: the collateral_return its last QuorumBegin named, or
    its own key."
   (let* ((qb (record-latest rec :quorum-begin))
          (named (and qb (op:field (op:update-op qb) :collateral-return))))
     (or named
-        (cl-deposits.onevault:pay-to-key-spk (or (lg:ledger-operator-key (record-ledger rec))
-                                                 (fail "no operator to return a stake to"))))))
+        (chain:pay-to-key (node-chain node) (record-ledger rec)
+                          (or (lg:ledger-operator-key (record-ledger rec))
+                              (fail "no operator to return a stake to"))))))
 
 (defun removal-ladder (node rec o anchor)
   "DEP-23 §6: the rungs of the move the QuorumRemoval O records, unsigned, built from REC as it
    stood before O and anchored at ANCHOR (the chain hash O extends).  (values rungs prevouts
    spent-vault next-vault plan)."
   (multiple-value-bind (cur txid vout sats) (named-reserves node rec)
-    (let* ((ledger (record-ledger rec))
+    (let* ((ledger (record-ledger rec)) (c (node-chain node))
            (case (removal-case ledger o))
            (removed (op:field o :removed-keys))
            (left (remove-if (lambda (k) (member k removed :test #'equalp)) (lg:vault-keys ledger)))
@@ -45,23 +46,20 @@
       ;; record.  Not handled yet: refuse rather than build a move that cannot be mined.
       (unless (= sats books)
         (fail "the vault holds ~a sats and the ledger says ~a (a bumped rung?): removal from it is not implemented" sats books))
-      (let* ((return-spk (and (eq case :absent) (removal-return-spk rec)))
-             (plan (cl-deposits.onevault:ledger-removal-plan ledger case (mapcar #'cdr (removal-uncredited o)) (length left) 0
-                                                             :return-spk return-spk))
-             (next (rs:build-reserves :operator (lg:ledger-operator-key ledger)
-                                      :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
-                                      :ledger-hash (op:field o :ledger-hash) :quorum-expiry (lg:ledger-quorum-expiry ledger)
-                                      :ruleset (lg:ledger-active-ruleset ledger)
-                                      :network (intern (string-upcase (node-network node)) :keyword)))
+      (let* ((return-spk (and (eq case :absent) (removal-return-spk node rec)))
+             (plan (chain:removal-plan c ledger case (mapcar #'cdr (removal-uncredited o)) (length left) 0 :return-to return-spk))
+             (next (vault-of node ledger :operator (lg:ledger-operator-key ledger)
+                             :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
+                             :ledger-hash (op:field o :ledger-hash) :quorum-expiry (lg:ledger-quorum-expiry ledger)
+                             :ruleset (lg:ledger-active-ruleset ledger)))
              (stake-spks (ecase case
-                           (:fraud (mapcar #'cl-deposits.onevault:pay-to-key-spk (sort (copy-list left) #'bytes< :key #'up:x-only)))
+                           ;; §6: the shares in the order of the keys on chain
+                           (:fraud (mapcar (lambda (k) (chain:pay-to-key c ledger k))
+                                           (sort (copy-list left) #'bytes< :key (lambda (k) (chain:chain-key c ledger k)))))
                            (:absent (list return-spk))
                            ((:stays :vacant) '())))
-             (rungs (loop for r in (cl-deposits.onevault:plan-rungs plan)
-                          collect (cl-deposits.onevault:build-removal
-                                   :vault-txid txid :vault-vout vout :next-vault-spk (rs:reserves-spk next)
-                                   :stake-spks (and (cl-deposits.onevault:rung-stakes r) stake-spks) :rung r :anchor anchor))))
-        (values rungs (vector (cons sats (rs:reserves-spk cur))) cur next plan)))))
+             (rungs (chain:removal-rungs c plan :vault-txid txid :vault-vout vout :next next :stakes stake-spks :anchor anchor)))
+        (values rungs (chain:spent-outputs c cur txid sats) cur next plan)))))
 
 (defun check-removal-move (node rec o)
   "What a key checks before it signs the QuorumRemoval O onto REC's tip: the move O names is, txid
@@ -72,18 +70,23 @@
     (multiple-value-bind (rungs prevouts cur next) (removal-ladder node rec o tip)
       (declare (ignore prevouts cur))
       (unless rungs (fail "the removal leaves nothing to build"))
-      (unless (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
+      (unless (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
         (fail "rotation_rungs is not the move DEP-23 §6 builds"))
-      (unless (and (equalp (op:field o :new-outpoint-txid) (btx:tx-txid (first rungs))) (eql (op:field o :new-outpoint-vout) 0)
+      (unless (and (equalp (op:field o :new-outpoint-txid) (chain:tx-id (node-chain node) (first rungs)))
+                   (eql (op:field o :new-outpoint-vout) (chain:vault-vout (node-chain node) (first rungs) next))
                    (equalp (op:field o :spending-txid) (op:field o :new-outpoint-txid)))
         (fail "rung 0 is not the removal's new outpoint"))
-      (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) (rs:reserves-spk next))
+      (unless (ignore-errors (chain:vault-named-p (node-chain node) next (op:field o :reserves-id)))
         (fail "reserves_id is not the vault of the keys left"))
-      (dolist (tx rungs) (check-relayable tx))
-      (let ((in (first (btx:tx-inputs (first rungs)))))
-        (when (and (node-chain-fn node) (null (funcall (node-chain-fn node) (btx:txin-prev-hash in) (btx:txin-prev-index in))))
-          (fail "the vault is spent or unknown")))
+      (dolist (tx rungs) (check-relayable node tx))
+      (when (removal-vault-gone-p node rec) (fail "the vault is spent or unknown"))
       t)))
+
+(defun removal-vault-gone-p (node rec)
+  "The vault REC names, which a removal's move spends, is not unspent in our chain view."
+  (multiple-value-bind (cur txid vout) (named-reserves node rec)
+    (declare (ignore cur))
+    (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))))
 
 (defun sign-removal-move (node rec update &key (timeout *rung-sign-timeout*))
   "The move of the QuorumRemoval UPDATE (final, published): gather the spent vault's signatures on
@@ -92,45 +95,44 @@
   (let* ((o (op:update-op update))
          (view (pre-update-view rec (up:update-seq update))))
     (multiple-value-bind (rungs prevouts cur) (removal-ladder node view o (up:update-prev-hash update))
-      (let* ((leaf (rs:reserves-leaf cur))
+      (let* ((c (node-chain node)) (ledger (record-ledger view))
              (keys (rs:reserves-keys cur)) (need (rs:reserves-threshold cur))
-             (hashes (mapcar (lambda (tx) (rot:leaf-sighash tx 0 prevouts leaf)) rungs))
-             (me (up:x-only (node-pubkey node)))
+             (me (our-chain-key node ledger))
              (sigs (and (member me keys :test #'equalp)
-                        (list (list me (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes))))))
+                        (list (list me (mapcar (lambda (tx) (chain:sign-rung c tx 0 prevouts cur (chain-secret node))) rungs))))))
         (when (< (length sigs) need)
           (dolist (resp (send-request node (record-id-hex rec) "rotation_sign"
                                       (w:json-object "quorum_begin" (base64-encode (up:encode-update update)))
                                       :want (- need (length sigs)) :timeout timeout :successes-only t
                                       ;; every other key has said yes or no: nothing more is coming
-                                      :settled (let ((others (mapcar #'bytes->hex (remove me keys :test #'equalp))))
+                                      :settled (let ((others (mapcar #'bytes->hex (mapcar #'up:x-only (remove (node-pubkey node) (rs:reserves-voters cur) :test #'equalp)))))
                                                  (lambda (rs) (subsetp others (mapcar (lambda (r) (gethash "responder" r)) rs) :test #'equal)))))
             (let ((res (w:jget resp "result")))
               (when (and (w:jget resp "success") res)
                 (let* ((res (if (stringp res) (w:parse-json res) res))
-                       (pk (up:x-only (hex->bytes (w:jget res "signer"))))
+                       (pk (chain:chain-key c ledger (hex->bytes (w:jget res "signer"))))
                        (ss (mapcar #'hex->bytes (coerce (or (w:jget res "signatures") #()) 'list))))
                   (when (and (member pk keys :test #'equalp) (not (assoc pk sigs :test #'equalp))
-                             (= (length ss) (length hashes)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes ss))
+                             (= (length ss) (length rungs)) (every (lambda (tx sg) (chain:verify-rung c tx 0 prevouts cur pk sg)) rungs ss))
                     (push (list pk ss) sigs)))))))
         ;; §4 duty to sign: who signed is kept while the move waits (REPORT-REFUSALS)
         (note-rung-signers node rec update (mapcar #'first sigs) (>= (length sigs) need))
         (when (< (length sigs) need) (fail "removal: only ~a of ~a signatures on its move" (length sigs) need))
         (let* ((signed (loop for tx in rungs for i from 0
-                             collect (rot:attach-witness
-                                      tx 0 cur (mapcar (lambda (k) (let ((e (assoc k sigs :test #'equalp))) (and e (nth i (second e))))) keys))))
-               (bytes (mapcar #'btx:serialize-tx signed)))
-          (dolist (s signed) (unless (rot:verify-spend s 0 prevouts) (fail "the assembled removal does not verify")))
-          (note-rotation-rungs node (btx:tx-txid (first signed)) bytes (up:update-block-height update))
+                             collect (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) sigs))))
+               (bytes (chain:rung-bytes c signed))
+               (txid0 (chain:tx-id c (first signed))))
+          (dolist (s signed) (unless (chain:verify-move c s prevouts) (fail "the assembled removal does not verify")))
+          (note-rotation-rungs node txid0 bytes (up:update-block-height update))
           (when (node-broadcast-fn node)
             (handler-case (funcall (node-broadcast-fn node) (first bytes))
-              (error (c) (log! node "removal ~a broadcast failed: ~a" (subseq (bytes->hex (btx:tx-txid (first signed))) 0 16) c))))
+              (error (e) (log! node "removal ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e))))
           (loop for b in bytes for i from 0
                 do (bus:bus-publish (node-bus node) (w:rotation-tx-event (node-keypair node) (record-id-hex rec)
                                                                          (up:update-seq update) (bytes->hex b) i)))
           (log! node "removal on ~a (seq ~a): its move is signed by ~a keys and broadcast"
                 (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length sigs))
-          (btx:tx-txid (first signed)))))))
+          txid0)))))
 
 (defun commit-vault-record (node rec op height)
   "Chain OP, a record a vault key writes (§4), onto REC with our key: checked against our replica,
@@ -183,13 +185,13 @@
                   (multiple-value-bind (rungs prevouts cur next plan) (removal-ladder node rec draft anchor)
                     (declare (ignore prevouts cur))
                     (unless rungs (fail "the removal leaves nothing to build"))
-                    (let* ((txid (btx:tx-txid (first rungs)))
+                    (let* ((txid (chain:tx-id (node-chain node) (first rungs)))
                            (op (list* :type :quorum-removal
                                       :reserves-id (rs:reserves-address next) :spending-txid txid :new-outpoint-txid txid
-                                      :new-outpoint-vout 0
+                                      :new-outpoint-vout (chain:vault-vout (node-chain node) (first rungs) next)
                                       :amount (cl-deposits.onevault:plan-reserves-msats plan)
                                       :collateral-amount (cl-deposits.onevault:plan-collateral-msats plan)
-                                      :rotation-rungs (apply #'cat (mapcar #'btx:tx-txid rungs))
+                                      :rotation-rungs (apply #'cat (rung-ids node rungs))
                                       terms))
                            (update (commit-vault-record node rec op height)))
                       (log! node "removal recorded on ~a at seq ~a: ~a key(s) removed~@[, the operator for reason ~a~]"
@@ -228,18 +230,16 @@
             (let ((lg::*update-operator* (up:update-operator-id u)))
               (lg:speculate (record-ledger view) o (up:update-block-height u) (up:update-seq u)))
             (multiple-value-bind (ours prevouts cur) (removal-ladder node view o (up:update-prev-hash u))
-              (unless (and ours (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
+              (unless (and ours (equal (mapcar #'bytes->hex (rung-ids node ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
                 (fail "the rungs are not the move the QuorumRemoval names"))
-              (let ((in (first (btx:tx-inputs (first ours)))))
-                (when (and (node-chain-fn node) (null (funcall (node-chain-fn node) (btx:txin-prev-hash in) (btx:txin-prev-index in))))
-                  (fail "the vault is spent or unknown")))
-              (dolist (tx ours) (check-relayable tx))
-              (let ((leaf (rs:reserves-leaf cur)))
+              (when (removal-vault-gone-p node view) (fail "the vault is spent or unknown"))
+              (dolist (tx ours) (check-relayable node tx))
+              (progn
                 (log! node "signing the ~a rungs of the removal on ~a (seq ~a)" (length ours) (subseq id 0 8) (up:update-seq u))
                 (respond node event t
                          :result (w:json-object
                                   "signer" (node-pubkey-hex node)
-                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:leaf-sighash tx 0 prevouts leaf) (random-aux)))) ours)
+                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (chain:sign-rung (node-chain node) tx 0 prevouts cur (chain-secret node)))) ours)
                                                        'vector)))))))
       (error (e) (log! node "refused rotation_sign for the removal on ~a: ~a" (subseq id 0 8) e)
         (respond node event nil :error (princ-to-string e))))))
@@ -290,7 +290,7 @@
   "We are about to cosign O, an update of REC's operator at HEIGHT.  When that operator was drawn
    and has not rotated, keep whether its staging stands complete, before D + s, after O."
   (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
-    (when (and seated (< height (+ (getf seated :height) cl-deposits.onevault:+succession-blocks+)))
+    (when (and seated (< height (+ (getf seated :height) (chain:succession-blocks (node-chain node)))))
       (let ((after (ignore-errors (lg:speculate l o height seq))))
         (when after
           (if (full-staging-p after (getf seated :key))
@@ -300,7 +300,7 @@
 (defun round-progress (rec winner deciding-height &optional node)
   "What REC holds of WINNER's round: (values seated-and-staged rotated), read at the heights the
    updates were signed at (§8.1).  With NODE, a staging we cosigned complete counts as held."
-  (let* ((s cl-deposits.onevault:+succession-blocks+)
+  (let* ((s (if node (chain:succession-blocks (node-chain node)) cl-deposits.onevault:+succession-blocks+))
          (seat (record-latest rec :operator-seat
                               :test (lambda (u) (and (equalp (up:update-operator-id u) winner)
                                                      (eql (op:field (op:update-op u) :deciding-block-height) deciding-height)
@@ -321,7 +321,8 @@
   (let* ((removal (vacating-removal rec))
          (h (and removal (move-confirmed-height node removal))))
     (when h
-      (let ((d (cl-deposits.onevault:final-depth (intern (string-upcase (node-network node)) :keyword)))
+      (let ((d (chain:final-depth (node-chain node))) (s (chain:succession-blocks (node-chain node)))
+            (w (chain:key-notice-blocks (node-chain node)))
             (id (hex->bytes (record-id-hex rec)))
             (drawn '()))
         (loop for round from 1
@@ -340,7 +341,8 @@
                                   (fail "no block at height ~a in our chain view" deciding)))
                         (winner (cl-deposits.onevault:draw-winner id hash candidates)))
                    (multiple-value-bind (staged rotated) (if winner (round-progress rec winner deciding node) (values nil nil))
-                     (setf end (cl-deposits.onevault:round-end deciding :winner winner :seated-and-staged staged :rotated rotated))
+                     (setf end (cl-deposits.onevault:round-end deciding :winner winner :seated-and-staged staged :rotated rotated
+                                                                :succession s :notice w))
                      (when (or (null end) (< height end))
                        (return (values round deciding winner)))
                      (when winner (push winner drawn)))))))))
@@ -594,7 +596,7 @@
                         3)
                        ;; §5 check 3: still nothing above the last update's height, a period on
                        ((and seat (getf entry :inactive)
-                             (>= (height node) (+ (lg:ledger-last-height ledger) lg:+inactivity-blocks+)))
+                             (>= (height node) (+ (lg:ledger-last-height ledger) (lg:inactivity-blocks (lg:ledger-active-ruleset ledger)))))
                         2)))
          (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
                                  vault))
@@ -635,7 +637,7 @@
                     ((null turn) (remhash id (node-pending-removals node)) nil)   ; we are convicted, or left the vault
                     ;; §5 check 2: the operator acts first on a key of its vault
                     ((and (null reason) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
-                          (< waited fr::+default-dispute-response-blocks+))
+                          (< waited (lg:dispute-response-blocks (lg:ledger-active-ruleset ledger))))
                      nil)
                     ((< waited (* turn *removal-turn-blocks*)) nil)
                     ;; No move can be built from a vault that is gone (taken, DEP-23 Limits: "T
@@ -682,7 +684,7 @@
     (and l (not (record-owned-p rec)) (not (record-fork-p rec)) (lg:one-vault-p l)
          (lg:ledger-operator-key l) (not (lg:ledger-vacant l)) (not (lg:ledger-seated l))
          (serves-p node rec)
-         (>= h (+ (lg:ledger-last-height l) lg:+inactivity-blocks+)))))
+         (>= h (+ (lg:ledger-last-height l) (lg:inactivity-blocks (lg:ledger-active-ruleset l)))))))
 
 (defun note-inactive-operators (node)
   "The watch's step: every ledger we hold a vault key of whose operator has been silent for the
@@ -754,7 +756,7 @@
          (full-staging-p l (node-pubkey node))
          (every (lambda (m) (or (member (lg:member-pubkey m) vault :test #'equalp)
                                 (and (lg:member-added-height m)
-                                     (<= (+ (lg:member-added-height m) lg:+key-notice-blocks+) (height node)))))
+                                     (<= (+ (lg:member-added-height m) (chain:key-notice-blocks (node-chain node))) (height node)))))
                 (lg:ledger-next-quorum-members l)))))
 
 (defun drive-first-rotations (node)
@@ -990,7 +992,8 @@
                               (gov (and vis (latest-vault-record d :below (up:update-seq vis))))
                               (seated (and gov (equal (vault-seat-ledger gov mk) lb) (vault-seat-ledger gov us)))
                               (seen (and seated (fr:member-link-in vis mk after)))
-                              (window (and seen (fr:member-response-blocks (record-updates-of d :quorum-add-member) mk (up:update-seq gov))))
+                              (window (and seen (fr:member-response-blocks (record-updates-of d :quorum-add-member) mk (up:update-seq gov)
+                                                                         (lg:ledger-active-ruleset (record-ledger d)))))
                               (carries (lambda (u) (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:proof-hash p) h)))))
                               (active (and seen (find-if (lambda (u) (and (> (up:update-seq u) seen)
                                                                           (>= (up:update-block-height u) (+ (up:update-block-height vis) window))
@@ -1052,7 +1055,7 @@
 
 (defun note-rung-signers (node rec update signers complete)
   "We asked the keys of the vault the record UPDATE's move spends for their rung signatures, and
-   SIGNERS (x-only) gave valid ones.  COMPLETE: the move has its number, and nobody is owed more."
+   SIGNERS (chain keys) gave valid ones.  COMPLETE: the move has its number, and nobody is owed more."
   (let ((key (bytes->hex (up:content-hash update))) (asks (node-rung-asks node)))
     (sb-ext:with-locked-hash-table (asks)
       (if complete
@@ -1073,19 +1076,20 @@
           (ecase (op:update-type update)
             (:quorum-removal (check-removal-proofs node view o) (removal-ladder node view o anchor))
             (:quorum-begin (expected-ladder node view o (up:update-block-height update) anchor)))
-        (unless (and rungs (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
+        (unless (and rungs (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
           (fail "the rungs are not the move the record names"))
         (values rungs prevouts cur)))))
 
 (defun rung-signature-held-p (node update key33 prevouts)
   "We hold KEY33's signature on a rung of the record UPDATE's move: it gave it to us, or it is in
    the witness of a signed rung we keep (ours, or one published, Kind 9107)."
-  (let ((x (up:x-only key33))
+  (let ((x (let ((rec (find-record node (bytes->hex (up:update-ledger-id update)))))
+             (chain:chain-key (node-chain node) (and rec (record-ledger rec)) key33)))
         (ask (gethash (bytes->hex (up:content-hash update)) (node-rung-asks node)))
         (held (gethash (first (fr:rotation-rungs (op:update-op update))) (node-inflight-rotations node))))
     (or (and (member x (getf ask :signed) :test #'equalp) t)
         (loop for b in (getf held :rungs)
-              thereis (and b (member x (ignore-errors (fr::witness-signer-keys (btx:parse-tx (bw:make-reader b)) prevouts))
+              thereis (and b (member x (ignore-errors (chain:spend-signers (node-chain node) (chain:parse-tx (node-chain node) b) prevouts))
                                      :test #'equalp)
                            t)))))
 
@@ -1179,7 +1183,8 @@
   (multiple-value-bind (vis path) (refusal-visibility node rec update key33)
     (when vis
       (let* ((gov (latest-vault-record rec :below (up:update-seq update)))
-             (window (fr:member-response-blocks (record-updates-of rec :quorum-add-member) key33 (if gov (up:update-seq gov) 0)))
+             (window (fr:member-response-blocks (record-updates-of rec :quorum-add-member) key33 (if gov (up:update-seq gov) 0)
+                                                (lg:ledger-active-ruleset (record-ledger rec))))
              (from (+ (up:update-block-height vis) window))
              (active (loop for r being the hash-values of (node-ledgers node)
                            thereis (and (record-p r) (not (record-fork-p r)) (record-ledger r)
@@ -1203,7 +1208,7 @@
                     (t
                      (dolist (k (lg:vault-keys (record-ledger (pre-update-view rec (up:update-seq update)))))
                        (unless (or (equalp k (node-pubkey node))
-                                   (member (up:x-only k) (getf e :signed) :test #'equalp)
+                                   (member (chain:chain-key (node-chain node) (record-ledger rec) k) (getf e :signed) :test #'equalp)
                                    (member k (getf e :reported) :test #'equalp))
                          (let ((proof (build-refusal-proof node rec update k)))
                            (when proof

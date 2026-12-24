@@ -282,9 +282,3 @@
                                         (or (lg:ledger-reference-feerate ledger) rot:+default-feerate+)
                                         (plusp splice-msats) :return-spk return-spk)
                 :uncredited uncredited :recipients recipients))
-
-(setf lg:*removal-amounts*
-      (lambda (ledger case uncredited recipients splice-msats)
-        (let ((p (handler-case (ledger-removal-plan ledger case uncredited recipients splice-msats)
-                   (error (e) (error 'lg:ledger-error :kind :removal-amounts :detail (princ-to-string e))))))
-          (values (plan-credits p) (plan-reserves-msats p) (plan-collateral-msats p)))))

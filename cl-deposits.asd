@@ -25,6 +25,7 @@
      (:file "reserves") ; DEP-03: the Taproot reserves output and its tapscript tiers
      (:file "rotation") ; DEP-03: spending the reserves — rotation, recovery, anchors
      (:file "onevault") ; DEP-23: one multisig vault, removal, succession by draw
+     (:file "chain")    ; the chain under the node: Bitcoin by the three files above
      (:file "wire")     ; DEP-04: ledger updates, requests, responses, ads as Nostr events
      (:file "bus")      ; where events go: in-process bus (gates), Nostr relays (devnet)
      (:file "outbox")   ; updates a relay has not confirmed, sent again until it does

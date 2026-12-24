@@ -5,7 +5,7 @@
   (:export #:octets #:cat #:hex->bytes #:bytes->hex #:canonical-hex-p #:sha256 #:tagged-hash
            #:be->int #:le->int #:int->be #:int->le #:bytes< #:zero-bytes-p
            #:ascii->bytes #:bytes->ascii #:base64-decode #:base64-encode #:txid-bytes #:txid-hex
-           #:run-program-guarded #:launch-program-guarded #:program-unanswered #:*program-deadline* #:*scan-deadline* #:deadline-of))
+           #:run-program-guarded #:launch-program-guarded #:program-unanswered #:*program-deadline* #:*scan-deadline* #:deadline-of #:random-aux))
 (in-package #:cl-deposits.util)
 
 (deftype octets () '(simple-array (unsigned-byte 8) (*)))
@@ -370,3 +370,8 @@
     (if (eq (car result) :error) (error (cdr result)) (cdr result))))
 
 
+(defun random-aux ()
+  "32 bytes from the OS.  CL's RANDOM is deterministic in a fresh image — three
+   daemons once started with the same key because of it."
+  (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8))
+    (let ((a (make-array 32 :element-type '(unsigned-byte 8)))) (read-sequence a in) a)))

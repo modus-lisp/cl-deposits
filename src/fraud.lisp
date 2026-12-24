@@ -386,7 +386,8 @@
 ;;; closed.  No height anyone but the accused wrote opens or closes the window.  The reach is one
 ;;; hop: the discloser's cosignature on the accused's own ledger.
 
-(defparameter +default-dispute-response-blocks+ 144 "DEP-11's default when a member declared none.")
+(defparameter +default-dispute-response-blocks+ 144
+  "DEP-11's default when a member declared none (LG:DISPUTE-RESPONSE-BLOCKS reads it by ruleset).")
 
 (defun disclosed-proof (enter)
   "The proof the DisputeEnter ENTER carries (TLV 345) and cites (TLV 344), or NIL.  Second value:
@@ -418,15 +419,26 @@
     (loop for x = u then (let ((p (gethash (up:update-prev-hash x) by-hash))) (and p (< (up:update-seq p) (up:update-seq x)) p))
           while x collect x)))
 
-(defun member-response-blocks (chain member33 record-seq)
-  "MEMBER's own dispute_response_blocks: from its latest QuorumAddMember at or before RECORD-SEQ."
+(defun chain-ruleset (chain)
+  "The ruleset the updates CHAIN last name: a LedgerOpen's or QuorumBegin's, or a QuorumUpgrade's."
+  (let ((found nil) (at -1))
+    (dolist (u chain found)
+      (let* ((o (and (> (up:update-seq u) at) (ignore-errors (op:update-op u))))
+             (v (and o (case (op:operation-type o)
+                         ((:ledger-open :quorum-begin) (op:field o :protocol-version))
+                         (:quorum-upgrade (op:field o :new-protocol-version))))))
+        (when v (setf found v at (up:update-seq u)))))))
+
+(defun member-response-blocks (chain member33 record-seq &optional (ruleset (chain-ruleset chain)))
+  "MEMBER's own dispute_response_blocks: from its latest QuorumAddMember at or before RECORD-SEQ,
+   else the default of RULESET (the ledger's; read from CHAIN when not given)."
   (let ((found nil) (at -1))
     (dolist (u chain)
       (when (and (<= at (up:update-seq u) record-seq) (eq (ignore-errors (op:update-type u)) :quorum-add-member))
         (let ((o (ignore-errors (op:update-op u))))
           (when (and o (equalp (op:field o :quorum-member) member33))
             (setf found (op:field o :dispute-response-blocks) at (up:update-seq u))))))
-    (or found +default-dispute-response-blocks+)))
+    (or found (lg:dispute-response-blocks ruleset))))
 
 (defun make-dispute-dereliction-proof (member33 ledger-id32 declared-ledger-id32 original-proof disclosure-update record-path
                                        link-update quorum-begin-update visibility-update member-active-update)
@@ -575,7 +587,7 @@
         (loop for i from 0 below (length r) by 32 collect (subseq r i (+ i 32)))
         (list (op:field o :new-outpoint-txid)))))
 
-(defun spent-vault (history governing-seq)
+(defun spent-vault (history governing-seq &key (make-vault #'rs:build-reserves))
   "(values reserves rung-txids vout operator33 ruleset) for the QuorumBegin at GOVERNING-SEQ in
    HISTORY (the spent ledger's chain, any order), or NIL.  The vault is output VOUT of whichever
    rung confirmed (DEP-03 §Fee ladder); RULESET is the one that QuorumBegin names, which judges
@@ -601,9 +613,9 @@
     (when (and qb operator)
       (let* ((terms (if (op:field qb :protocol-version) qb (and prior (op:update-op prior))))
              (ruleset (and terms (op:field terms :protocol-version))))
-        (values (rs:build-reserves :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
-                                   :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (and terms (op:field terms :quorum-expiry))
-                                   :ruleset (or ruleset lg:+current-ruleset+))
+        (values (funcall make-vault :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
+                                    :ledger-hash (op:field qb :ledger-hash) :quorum-expiry (and terms (op:field terms :quorum-expiry))
+                                    :ruleset (or ruleset lg:+current-ruleset+))
                 (rotation-rungs qb) (op:field qb :new-outpoint-vout) operator ruleset)))))
 
 ;;; DEP-06 §Spend challenge.  An anchored spend names, by its anchor H, the one place in the
@@ -907,7 +919,7 @@
                                    do (no "the causal chain does not lead from the record to visibility_update"))))))
               ;; 4. active past its own window
               (unless (update-signed-by-p active mk) (no "active_update is not signed by the accused"))
-              (let ((window (member-response-blocks prefix mk (up:update-seq governing))))
+              (let ((window (member-response-blocks prefix mk (up:update-seq governing) (lg:ledger-active-ruleset ledger))))
                 (when (< (up:update-block-height active) (+ (up:update-block-height vis) window))
                   (no "active_update is only ~a blocks past visibility_update; its window is ~a"
                       (- (up:update-block-height active) (up:update-block-height vis)) window)))
@@ -1664,6 +1676,8 @@
   (cons (up:x-only (up:update-operator-id update))
         (loop for c in (up:update-cosignatures update)
               when (ignore-errors (up:verify-cosignature update c)) collect (up:x-only (up:cosig-pubkey c)))))
+
+(defmethod cl-deposits.chain:spend-signers ((c cl-deposits.chain:bitcoin) tx spent) (witness-signer-keys tx spent))
 
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence: its accused, plus the

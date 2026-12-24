@@ -36,7 +36,8 @@
            #:one-vault-p #:+one-vault-shapes+ #:one-vault-shape-p #:keys-left #:ledger-quorum-standbys #:ledger-vacant
            #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p
            #:member-role #:member-succession-max #:member-added-height #:*removal-amounts* #:*removal-proof-checker*
-           #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys))
+           #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys
+           #:key-notice-blocks #:succession-blocks #:inactivity-blocks #:dispute-response-blocks))
 (in-package #:cl-deposits.ledger)
 
 (define-condition ledger-error (error)
@@ -64,7 +65,7 @@
   (and ruleset (member rule (cdr (assoc ruleset +ruleset-rules+ :test #'string=))) t))
 
 (defun reserves-family (ruleset)
-  (and (ruleset-rule-p ruleset :one-vault) "one-vault-v1"))
+  (when (ruleset-rule-p ruleset :one-vault) "one-vault-v1"))
 
 (defun one-vault-p (ledger)
   "Is LEDGER's active ruleset one of DEP-23's?"
@@ -74,6 +75,23 @@
 (defun one-vault-shape-p (members standbys) (and (member (cons members standbys) +one-vault-shapes+ :test #'equal) t))
 (defconstant +inactivity-blocks+ 144 "DEP-11 inactivity_blocks (default).")
 (defconstant +key-notice-blocks+ 144 "DEP-23 §1.")
+
+(defun key-notice-blocks (ruleset)
+  "DEP-23 §1 key_notice_blocks under RULESET."
+  (declare (ignore ruleset))
+  +key-notice-blocks+)
+(defun succession-blocks (ruleset)
+  "DEP-23 §1 succession_blocks under RULESET."
+  (declare (ignore ruleset))
+  144)
+(defun inactivity-blocks (ruleset)
+  "DEP-11 inactivity_blocks under RULESET."
+  (declare (ignore ruleset))
+  +inactivity-blocks+)
+(defun dispute-response-blocks (ruleset)
+  "DEP-11's dispute_response_blocks under RULESET, for a member that declared none."
+  (declare (ignore ruleset))
+  144)
 
 (defun keys-left (members standbys removed)
   "DEP-23 §5: removed keys leave, and each member seat they empty is filled by the first standby
@@ -819,6 +837,7 @@
                             (format nil "~a: deposit ~a declared (~a, ~a), holds (~a, ~a)"
                                     (op:operation-type o) (bytes->hex id) b l bal lock))))))))
 
+
 (defun %one-vault-gate (ledger o)
   "DEP-23: which operations a ledger takes.  The removal and the seat exist only under a one-vault
    ruleset.  A vacant ledger takes only those two;
@@ -937,9 +956,10 @@
                  (let ((cutoff (or (f :exit-cutoff-height) (- *block-height* +exit-cutoff-margin+))))
                    (dolist (k (new-vault-keys ledger o))
                      (let ((m (find k staged :key #'member-pubkey :test #'equalp)))
-                       (unless (and (member-added-height m) (<= (+ (member-added-height m) +key-notice-blocks+) cutoff))
+                       (unless (and (member-added-height m)
+                                    (<= (+ (member-added-height m) (key-notice-blocks (f :protocol-version))) cutoff))
                          (fail :key-notice (format nil "a new key was staged at ~a, less than ~a blocks before the exit cutoff ~a"
-                                                   (member-added-height m) +key-notice-blocks+ cutoff))))))))))
+                                                   (member-added-height m) (key-notice-blocks (f :protocol-version)) cutoff))))))))))
          ;; DEP-03 pre-release size policy, enforced by every validator.
          (unless (member (length declared) +valid-quorum-sizes+)
            (fail :quorum-size-invalid (format nil "Q=~a not in ~a" (length declared) +valid-quorum-sizes+)))
@@ -1191,7 +1211,7 @@
                ((or (ledger-vacant ledger) (null (ledger-operator-key ledger))) (fail :ledger-vacant "there is no operator to remove")))
          (case reason
            (2 (unless (and (eql (f :vacate-height) (ledger-last-height ledger))
-                           (>= *block-height* (+ (ledger-last-height ledger) +inactivity-blocks+)))
+                           (>= *block-height* (+ (ledger-last-height ledger) (inactivity-blocks (ledger-active-ruleset ledger)))))
                 (fail :not-inactive (format nil "last update at ~a, removal at ~a" (ledger-last-height ledger) *block-height*))))
            (3 (unless (and (ledger-quorum-expiry ledger) (eql (f :vacate-height) (ledger-quorum-expiry ledger))
                            (>= *block-height* (ledger-quorum-expiry ledger)))

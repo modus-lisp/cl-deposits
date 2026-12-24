@@ -26,12 +26,12 @@
                     (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:ev #:cl-nostr.event) (#:flt #:cl-nostr.filter)
                     (#:k #:cl-nostr.keys) (#:tlv #:cl-deposits.tlv) (#:ln #:cl-deposits.lightning)
-                    (#:fr #:cl-deposits.fraud) (#:rot #:cl-deposits.rotation)
+                    (#:fr #:cl-deposits.fraud) (#:rot #:cl-deposits.rotation) (#:chain #:cl-deposits.chain)
                     (#:d16 #:cl-deposits.dep16)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire)
                     (#:schnorr #:secp256k1-fast.schnorr))
   (:export
-           #:awaited #:chain-fault #:payments-in #:read-missed #:request #:verified-ledger #:wallet-ledger #:wallet-prove-payment #:wallet-verified-lock #:node #:make-node #:node-pubkey #:node-pubkey-hex #:node-ledgers #:node-log
+           #:awaited #:chain-fault #:payments-in #:read-missed #:request #:verified-ledger #:wallet-ledger #:wallet-prove-payment #:wallet-verified-lock #:node #:make-node #:node-pubkey #:node-pubkey-hex #:node-ledgers #:node-log #:node-chain
            #:record #:record-ledger #:record-history #:record-owned-p #:record-id-hex #:record-reserves
            #:find-record #:own-ledger
            #:open-ledger #:append-operation #:add-member #:trim-staged #:prepare-quorum #:begin-quorum #:credit-onchain
@@ -185,6 +185,7 @@
   ;; Payment ids a pay_invoice handler is polling right now; SETTLE-PENDING-PAYMENTS
   ;; leaves those to the handler so a lock is never settled twice.
   (ln-polling (make-hash-table :test #'equalp :synchronized t))
+  (chain nil)                                  ; the chain our ledgers' vaults live on (chain.lisp)
   (chain-fn nil)                               ; (lambda (txid vout)) -> plist :value-sats :confirmations, or NIL
   (utxos-fn nil)                               ; (lambda (address)) -> list of plists :txid :vout :sats :confirmations
   (dispute-notes (make-hash-table :test #'equal :synchronized t))   ; ledger id -> the last dispute-driver state we logged
@@ -276,11 +277,12 @@
   (let ((o (op:decode-operation (up:update-message update))))
     (dolist (h (node-hooks node)) (handler-case (funcall h rec update o) (error (e) (log! node "hook: ~a" e))))))
 
-(defun make-node (&key chain-state-fn mempool-spend-fn priv bus (network "signet") height-fn data-dir chain-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn block-outputs-fn)
+(defun make-node (&key chain-state-fn mempool-spend-fn priv bus (network "signet") chain height-fn data-dir chain-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn block-outputs-fn)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this node owns
          (pub (up:compressed-pubkey priv))
          (node (gossamer:own (%make-node :priv priv :pubkey pub :pubkey-hex (bytes->hex pub)
                            :keypair (w:nostr-keypair priv) :bus bus :network network
+                           :chain (or chain (make-instance 'chain:bitcoin :network (intern (string-upcase network) :keyword)))
                            :height-fn (or height-fn (lambda () 0)) :data-dir data-dir
                            :chain-fn chain-fn :spender-fn spender-fn :utxos-fn utxos-fn :min-confs min-confs :ln ln :relays relays
                            :feerate-fn feerate-fn :tx-confs-fn tx-confs-fn :tx-fn tx-fn :tx-height-fn tx-height-fn
@@ -525,6 +527,11 @@
 (defun own-fork (node id-hex)
   "Our own fork of ID-HEX, whichever parity of our key it is held under (FORK-KEY is by x)."
   (find-fork node id-hex (node-pubkey node)))
+(defun chain-secret (node) "What signs a move with our key." (node-priv node))
+(defun our-chain-key (node ledger) (chain:chain-key (node-chain node) ledger (node-pubkey node)))
+(defun vault-of (node ledger &rest quorum)
+  "The vault of QUORUM (CHAIN:MAKE-VAULT's keys) on our chain, its keys seated by LEDGER."
+  (apply #'chain:make-vault (node-chain node) :ledger ledger quorum))
 (defun own-ledger (node)
   "Our own ledger, what we vouch with: the one named at start, else (its custody moved, and we follow
    its new operator now) another we operate."
@@ -1241,6 +1248,11 @@
         (error (e) (ladder-event rec "ladder: filling ~a stopped: ~a" (subseq (record-id-hex rec) 0 8) e))))
     n))
 
+
+(defun spent-vault (node rec governing-seq)
+  "FR:SPENT-VAULT of REC's own history, the vault as our chain makes it."
+  (fr:spent-vault (spent-vault-updates rec) governing-seq
+                  :make-vault (lambda (&rest quorum) (apply #'vault-of node (record-ledger rec) quorum))))
 
 (defun spent-vault-updates (rec)
   "What FR:SPENT-VAULT reads of REC, not the whole chain: its LedgerOpen and every record that made
@@ -2216,10 +2228,9 @@
          (ruleset (or ruleset (lg:planned-ruleset (lg:ledger-active-ruleset (record-ledger rec)) (mapcar #'lg:member-supported-rulesets staged))))
          ;; DEP-05: quorum_expiry is the shortest member commitment.
          (expiry (lg:planned-quorum-expiry staged h expiry-blocks))
-         (reserves (rs:build-reserves :operator (node-pubkey node) :members (staged-seats staged)
-                                      :standbys (nth-value 1 (staged-seats staged))
-                                      :ledger-hash (up:chain-hash (tip rec)) :quorum-expiry expiry
-                                      :ruleset ruleset :network (intern (string-upcase (node-network node)) :keyword))))
+         (reserves (vault-of node (record-ledger rec) :operator (node-pubkey node) :members (staged-seats staged)
+                             :standbys (nth-value 1 (staged-seats staged))
+                             :ledger-hash (up:chain-hash (tip rec)) :quorum-expiry expiry :ruleset ruleset)))
     (when (null staged) (fail "no staged members"))
     ;; A member whose commitment has already lapsed would make the quorum born
     ;; expired (every value-moving op refused): say which, rather than pin it.
@@ -2345,7 +2356,7 @@
 
 (defun rotate-vault (node rec &key ruleset (expiry-blocks 4320) (timeout 90) splice)
   "DEP-03 rotation, first step: plan the spend of the current vault into the reserves of the
-   staged quorum with the shared builder (rot:build-ladder).  Nothing is signed yet: BEGIN-QUORUM
+   staged quorum with the chain's builder (CHAIN:ROTATION-RUNGS).  Nothing is signed yet: BEGIN-QUORUM
    records the QuorumBegin naming every rung, then gathers the members' signatures on the rungs
    (rotation_sign), assembles and broadcasts (DEP-03 Rotation ordering).  Returns (values txid
    new-vault-sats): rung 0 as it would be built on our current tip (BEGIN-QUORUM's answer is the
@@ -2390,13 +2401,13 @@
                                                          (bytes->hex (fourth splice-in))))
                          :splice-vault-p vault-splice
                          ;; DEP-03 §Fee ladder: a migration output's outpoint is named by txid, so one rung
-                         :max-rungs (if (nth-value 5 (settlement (record-ledger rec) (height node) cutoff)) 1 rot:+rungs+)
+                         :max-rungs (if (nth-value 5 (settlement (record-ledger rec) (height node) cutoff)) 1 (chain:max-rungs (node-chain node)))
                          :governing-seq (governing-quorum-begin-seq rec (lg:ledger-sequence (record-ledger rec)))))
-             (tx (or (first (plan-ladder plan (up:chain-hash (tip rec)) 0))
+             (tx (or (first (plan-ladder node plan (up:chain-hash (tip rec)) 0))
                      (fail "the rotation leaves the new vault below dust")))
-             (new-sats (btx:txout-value (first (btx:tx-outputs tx)))))
+             (new-sats (chain:vault-value (node-chain node) tx new)))
         (save-rotation node rec (list :plan plan :sats new-sats :vault-sats sats :cutoff cutoff
-                                      :tx (unsigned-tx-hex tx)    ; rung 0 as planned on this tip (inspection only)
+                                      :tx (unsigned-tx-hex node tx)    ; rung 0 as planned on this tip (inspection only)
                                       :fee (- (+ sats (if splice-in (third splice-in) 0)) (reduce #'+ extras :key #'cdr) new-sats exits-cost dorm-cost)
                                       :dormancy-cost dorm-cost
                                       :premium (nth-value 6 (settlement (record-ledger rec) (height node) cutoff))
@@ -2407,24 +2418,24 @@
                                       :standbys (mapcar #'bytes->hex (rs:reserves-standbys new))))
         (log! node "rotation of ~a planned: ~a sats into the next vault, spending ~a:~a; recording its QuorumBegin next"
               (subseq (record-id-hex rec) 0 8) new-sats (subseq (bytes->hex txid) 0 16) vout)
-        (values (btx:tx-txid tx) new-sats)))))
+        (values (chain:tx-id (node-chain node) tx) new-sats)))))
 
-(defun plan-ladder (plan anchor collateral-msats)
+(defun plan-ladder (node plan anchor collateral-msats)
   "DEP-03 §Fee ladder: the unsigned rungs ROTATE-VAULT's PLAN gives under ANCHOR (the chain hash
    the QuorumBegin extends) and COLLATERAL-MSATS (its collateral_amount)."
-  (rot:build-ladder :vault-txid (hex->bytes (getf plan :vault-txid)) :vault-vout (getf plan :vault-vout)
-                    :vault-sats (getf plan :vault-sats) :voters (getf plan :voters) :feerate (getf plan :feerate)
-                    :locktime 0 :new-vault-spk (hex->bytes (getf plan :new-vault-spk))
-                    :extras (mapcar (lambda (e) (cons (hex->bytes (car e)) (cdr e))) (getf plan :extras))
-                    :splice (let ((sp (getf plan :splice-in))) (and sp (list (hex->bytes (first sp)) (second sp) (third sp))))
-                    :splice-vault-p (getf plan :splice-vault-p) :anchor anchor :collateral-msats collateral-msats
-                    :max-rungs (or (getf plan :max-rungs) rot:+rungs+)))
+  (chain:rotation-rungs (node-chain node)
+                        :vault-txid (hex->bytes (getf plan :vault-txid)) :vault-vout (getf plan :vault-vout)
+                        :vault-sats (getf plan :vault-sats) :voters (getf plan :voters) :feerate (getf plan :feerate)
+                        :new-vault-spk (hex->bytes (getf plan :new-vault-spk))
+                        :extras (mapcar (lambda (e) (cons (hex->bytes (car e)) (cdr e))) (getf plan :extras))
+                        :splice (let ((sp (getf plan :splice-in))) (and sp (list (hex->bytes (first sp)) (second sp) (third sp))))
+                        :splice-vault-p (getf plan :splice-vault-p) :anchor anchor :collateral-msats collateral-msats
+                        :max-rungs (or (getf plan :max-rungs) (chain:max-rungs (node-chain node)))))
 
-(defun plan-prevouts (plan cur)
+(defun plan-prevouts (node plan cur)
   (let ((sp (getf plan :splice-in)))
-    (if sp
-        (vector (cons (getf plan :vault-sats) (rs:reserves-spk cur)) (cons (third sp) (hex->bytes (fourth sp))))
-        (vector (cons (getf plan :vault-sats) (rs:reserves-spk cur))))))
+    (chain:spent-outputs (node-chain node) cur (hex->bytes (getf plan :vault-txid)) (getf plan :vault-sats)
+                         (and sp (list (hex->bytes (first sp)) (second sp) (third sp) (hex->bytes (fourth sp)))))))
 
 ;;; A round waits 30 s, and members answered 60-90 s after one (signet: deposits-rust's operators, for
 ;;; days).  Each round used to begin again from our own signature alone, so a member slower than the
@@ -2454,32 +2465,30 @@
    rotation stays pending: DRIVE-ROTATION-REBROADCAST retries)."
   (let* ((r (or (pending-rotation node rec) (fail "no pending rotation")))
          (plan (getf r :plan))
-         (rungs (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h)))) (getf r :rungs)))
-         (cur (or (fr:spent-vault (spent-vault-updates rec) (getf plan :governing-seq)) (fail "the spent vault's QuorumBegin is gone")))
-         (leaf (rs:reserves-leaf cur))
-         (prevouts (plan-prevouts plan cur))
+         (c (node-chain node)) (ledger (record-ledger rec))
+         (rungs (mapcar (lambda (h) (chain:parse-tx c (hex->bytes h))) (getf r :rungs)))
+         (cur (or (spent-vault node rec (getf plan :governing-seq)) (fail "the spent vault's QuorumBegin is gone")))
+         (prevouts (plan-prevouts node plan cur))
          (vault-splice (getf plan :splice-vault-p))
-         (hashes (mapcar (lambda (tx) (rot:leaf-sighash tx 0 prevouts leaf)) rungs))
-         (hashes1 (and vault-splice (mapcar (lambda (tx) (rot:leaf-sighash tx 1 prevouts leaf)) rungs)))
          (keys (rs:reserves-keys cur))
-         (me (up:x-only (node-pubkey node)))
-         ;; (xonly sigs-per-rung splice-sigs-per-rung)
-         (sigs (list (list me (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes)
-                           (mapcar (lambda (h) (schnorr:schnorr-sign (node-priv node) h (random-aux))) hashes1))))
+         (me (our-chain-key node ledger))
+         ;; (chain-key sigs-per-rung splice-sigs-per-rung)
+         (sigs (list (list me (mapcar (lambda (tx) (chain:sign-rung c tx 0 prevouts cur (chain-secret node))) rungs)
+                           (and vault-splice (mapcar (lambda (tx) (chain:sign-rung c tx 1 prevouts cur (chain-secret node))) rungs)))))
          (need (rs:reserves-threshold cur))
-         (rung0 (bytes->hex (btx:tx-txid (first rungs)))))
+         (rung0 (bytes->hex (chain:tx-id c (first rungs)))))
     (flet ((short () (max 0 (- need (count-if (lambda (s) (member (first s) keys :test #'equalp)) sigs))))
            (count-answers ()
              (dolist (res (reverse (gethash rung0 (node-rung-answers node))))
                (ignore-errors
                 (let* ((res (if (stringp res) (w:parse-json res) res))
-                       (pk (up:x-only (hex->bytes (w:jget res "signer"))))
+                       (pk (chain:chain-key c ledger (hex->bytes (w:jget res "signer"))))
                        (ss (mapcar #'hex->bytes (coerce (or (w:jget res "signatures") #()) 'list)))
                        (ss1 (mapcar #'hex->bytes (coerce (or (w:jget res "splice_signatures") #()) 'list))))
                   (when (and (member pk keys :test #'equalp) (not (assoc pk sigs :test #'equalp))
-                             (= (length ss) (length hashes)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes ss)
+                             (= (length ss) (length rungs)) (every (lambda (tx sg) (chain:verify-rung c tx 0 prevouts cur pk sg)) rungs ss)
                              (or (not vault-splice)
-                                 (and (= (length ss1) (length hashes1)) (every (lambda (h sg) (schnorr:schnorr-verify pk h sg)) hashes1 ss1))))
+                                 (and (= (length ss1) (length rungs)) (every (lambda (tx sg) (chain:verify-rung c tx 1 prevouts cur pk sg)) rungs ss1))))
                     (push (list pk ss ss1) sigs)))))))
       (count-answers)
       (when (plusp (short))
@@ -2499,21 +2508,20 @@
         (fail "rotation: only ~a of ~a signatures on its rungs" (length have) need))
       (let ((signed
               (loop for tx in rungs for i from 0
-                    collect (let* ((ordered (mapcar (lambda (k) (let ((e (assoc k have :test #'equalp))) (and e (nth i (second e))))) keys))
-                                   (s (rot:attach-witness tx 0 cur ordered)))
+                    collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) have))))
                               (cond (vault-splice
-                                     (rot:attach-witness s 1 cur
-                                                         (mapcar (lambda (k) (let ((e (assoc k have :test #'equalp))) (and e (nth i (third e))))) keys)))
+                                     (chain:assemble c s 1 cur (mapcar (lambda (e) (cons (first e) (nth i (third e)))) have)))
+                                    ;; a splice-in at our own key (the key path)
                                     ((getf plan :splice-in) (attach-key-path-witness s 1 (key-path-signature node s 1 prevouts)))
                                     (t s))))))
         (dolist (s signed)
-          (dotimes (i (length (btx:tx-inputs s)))
-            (unless (rot:verify-spend s i prevouts) (fail "assembled rotation input ~a does not verify" i))))
-        (let ((bytes (mapcar #'btx:serialize-tx signed)))
-          (note-rotation-rungs node (btx:tx-txid (first signed)) bytes (up:update-block-height qb-update))
+          (unless (chain:verify-move c s prevouts) (fail "the assembled rotation does not verify")))
+        (let ((bytes (chain:rung-bytes c signed))
+              (txid0 (chain:tx-id c (first signed))))
+          (note-rotation-rungs node txid0 bytes (up:update-block-height qb-update))
           (when (node-broadcast-fn node)
             (handler-case (funcall (node-broadcast-fn node) (first bytes))
-              (error (c) (log! node "rotation ~a broadcast failed: ~a" (subseq (bytes->hex (btx:tx-txid (first signed))) 0 16) c))))
+              (error (e) (log! node "rotation ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e))))
           (loop for b in bytes for i from 0
                 do (bus:bus-publish (node-bus node) (w:rotation-tx-event (node-keypair node) (record-id-hex rec)
                                                                          (up:update-seq qb-update) (bytes->hex b) i)))
@@ -2521,7 +2529,7 @@
                 (subseq (record-id-hex rec) 0 8) (up:update-seq qb-update) (length signed) (length have))
           (clear-rotation node rec)
           (forget-rung-answers node rung0)
-          (btx:tx-txid (first signed)))))))
+          txid0)))))
 
 (defun begin-quorum (node rec &key funding-txid funding-vout amount-msats collateral-msats splice-collateral-msats
                                    ruleset (expiry-blocks 4320) (spending-txid funding-txid))
@@ -2559,11 +2567,10 @@
         (setf funding-vout 0 amount-msats (- new-msats coll) collateral-msats coll)
         (unless (record-pinned rec)
           (setf (record-pinned rec)
-                (cons (rs:build-reserves :operator (node-pubkey node) :members (mapcar #'hex->bytes (getf rotation :members))
-                                         :standbys (mapcar #'hex->bytes (getf rotation :standbys))
-                                         :ledger-hash (hex->bytes (getf rotation :ledger-hash)) :quorum-expiry (getf rotation :expiry)
-                                         :ruleset (getf rotation :ruleset)
-                                         :network (intern (string-upcase (node-network node)) :keyword))
+                (cons (vault-of node ledger :operator (node-pubkey node) :members (mapcar #'hex->bytes (getf rotation :members))
+                                :standbys (mapcar #'hex->bytes (getf rotation :standbys))
+                                :ledger-hash (hex->bytes (getf rotation :ledger-hash)) :quorum-expiry (getf rotation :expiry)
+                                :ruleset (getf rotation :ruleset))
                       (getf rotation :expiry)))))))
   (let* ((rotation (and (has-quorum-begin-p rec) (pending-rotation node rec)))
          (ledger (record-ledger rec))
@@ -2579,9 +2586,9 @@
              ;; DEP-03: a rotation's rungs carry the chain hash the QuorumBegin extends, so they are
              ;; built here, on the tip, under the append lock.
              (let* ((rungs (and rotation
-                                (or (plan-ladder (getf rotation :plan) anchor collateral-msats)
+                                (or (plan-ladder node (getf rotation :plan) anchor collateral-msats)
                                     (fail "the rotation leaves the new vault below dust"))))
-                    (txid (if rungs (btx:tx-txid (first rungs)) funding-txid))
+                    (txid (if rungs (chain:tx-id (node-chain node) (first rungs)) funding-txid))
                     (op (list :type :quorum-begin :reserves-id (rs:reserves-address reserves)
                               :spending-txid (if rungs txid spending-txid) :new-outpoint-txid txid :new-outpoint-vout funding-vout
                               :amount amount-msats :quorum-expiry expiry :ledger-hash (rs:reserves-ledger-hash reserves)
@@ -2593,9 +2600,9 @@
                               :max-op-expiry-blocks *max-op-expiry-blocks*)))
                (when standbys (setf op (append op (list :quorum-standbys standbys))))
                (when rungs
-                 (unless (= (btx:txout-value (first (btx:tx-outputs (first rungs)))) (getf rotation :sats))
+                 (unless (= (chain:vault-value (node-chain node) (first rungs) reserves) (getf rotation :sats))
                    (fail "the rotation's new vault moved since it was planned; rotate-vault again"))
-                 (setf (getf (record-rotation rec) :rungs) (mapcar #'unsigned-tx-hex rungs)))
+                 (setf (getf (record-rotation rec) :rungs) (mapcar (lambda (tx) (unsigned-tx-hex node tx)) rungs)))
                (if (and rotation (getf rotation :cutoff))
                    (let ((entries (nth-value 1 (settlement ledger (height node) (getf rotation :cutoff))))
                          (dentries (nth-value 2 (settlement ledger (height node) (getf rotation :cutoff))))
@@ -2612,7 +2619,7 @@
                                              :migration-vout (getf mig :vout)))
                              (when sp (list :splice-in-outpoint (splice-outpoint-bytes (hex->bytes (first sp)) (second sp))
                                             :splice-in-amount (* 1000 (third sp))))
-                             (when rungs (list :rotation-rungs (apply #'cat (mapcar #'btx:tx-txid rungs))))))
+                             (when rungs (list :rotation-rungs (apply #'cat (mapcar (lambda (tx) (chain:tx-id (node-chain node) tx)) rungs))))))
                    op))))
       (let ((update (append-operation node rec nil :op-fn #'build-op)))
         (setf (record-reserves rec) reserves (record-pinned rec) nil)
@@ -4016,26 +4023,18 @@
                                             "member_response" (base64-encode blob) "member_signature" (bytes->hex blob-sig)))))))
       (error (e) (log! node "refused consent: ~a" e) (respond node event nil :error (princ-to-string e))))))
 
-(defun address-spk (node address)
-  (multiple-value-bind (witver program)
-      (cl-consensus.encoding:segwit-decode address (rs:hrp-for (intern (string-upcase (node-network node)) :keyword)))
-    (cat (octets (if (zerop witver) 0 (+ #x50 witver)) (length program)) program)))
+(defun address-spk (node address) (chain:destination (node-chain node) address))
 
-(defun check-relayable (tx)
+(defun check-relayable (node tx)
   "DEP-20 §3: every output of a rotation must relay — a standard type at or above its dust
    floor — or one bad exit makes the whole rotation unbroadcastable."
-  (loop for out in (btx:tx-outputs tx) for i from 0
-        unless (or (lg:standard-output-p (btx:txout-script out) (btx:txout-value out))
-                   ;; DEP-03: the anchor, a zero-value OP_RETURN, last (standard: one 32-byte push)
-                   (and (= i (1- (length (btx:tx-outputs tx)))) (rot:anchor-of tx)))
-          do (fail "rotation output ~a (~a sats, ~a) would not relay" i (btx:txout-value out)
-                   (or (lg:spk-type (btx:txout-script out)) "non-standard script"))))
+  (let ((why (chain:unrelayable (node-chain node) tx))) (when why (fail "~a" why))))
 
 (defun expected-ladder (node rec o height anchor)
   "DEP-03: the rungs of the rotation the QuorumBegin O (signed at HEIGHT, extending the update
    whose chain hash is ANCHOR) records, built from REC as it stood before O.  The
    new vault is the reserves O's own fields give (members, ledger hash, expiry, ruleset), which
-   must be O's reserves_id.  (values rungs prevouts reserves splice)."
+   must be O's reserves_id.  (values rungs prevouts reserves splice new-vault)."
   (multiple-value-bind (cur txid vout sats operator) (named-reserves node rec)
     (let* ((sp (op:field o :splice-in-outpoint))
            (splice (when sp
@@ -4044,26 +4043,31 @@
                          (unless (eql (op:field o :splice-in-amount) (* 1000 ssats))
                            (fail "splice_in_amount_msats is not the outpoint's value"))
                          (list stxid svout ssats sspk)))))
-           (prevouts (if splice
-                         (vector (cons sats (rs:reserves-spk cur)) (cons (third splice) (fourth splice)))
-                         (vector (cons sats (rs:reserves-spk cur)))))
-           (next (rs:build-reserves :operator operator :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
-                                    :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
-                                    :ruleset (or (op:field o :protocol-version) lg:+current-ruleset+)
-                                    :network (intern (string-upcase (node-network node)) :keyword)))
+           (c (node-chain node))
+           (prevouts (chain:spent-outputs c cur txid sats splice))
            (ledger (record-ledger rec))
+           (next (vault-of node ledger :operator operator :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
+                           :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
+                           :ruleset (or (op:field o :protocol-version) lg:+current-ruleset+)))
            (cutoff (or (op:field o :exit-cutoff-height) (- height lg:+exit-cutoff-margin+))))
-      (unless (equalp (address-spk node (op:field o :reserves-id)) (rs:reserves-spk next))
+      (unless (chain:vault-named-p c next (op:field o :reserves-id))
         (fail "reserves_id is not the reserves the QuorumBegin's quorum gives"))
-      (values (rot:build-ladder :vault-txid txid :vault-vout vout :vault-sats sats
-                                :feerate (lg:rotation-feerate ledger)
-                                :voters (length (rs:reserves-voters cur)) :locktime 0
-                                :new-vault-spk (rs:reserves-spk next) :extras (settlement ledger height cutoff)
-                                :splice (and splice (subseq splice 0 3))
-                                :splice-vault-p (and splice (equalp (fourth splice) (rs:reserves-spk cur)))
-                                :anchor anchor :collateral-msats (op:field o :collateral-amount)
-                                :max-rungs (if (op:field o :migration-manifest) 1 rot:+rungs+))
-              prevouts cur splice))))
+      (values (chain:rotation-rungs c :vault-txid txid :vault-vout vout :vault-sats sats
+                                      :feerate (lg:rotation-feerate ledger)
+                                      :voters (length (rs:reserves-voters cur))
+                                      :new-vault-spk (rs:reserves-spk next) :extras (settlement ledger height cutoff)
+                                      :splice (and splice (subseq splice 0 3))
+                                      :splice-vault-p (and splice (equalp (fourth splice) (rs:reserves-spk cur)))
+                                      :anchor anchor :collateral-msats (op:field o :collateral-amount)
+                                      :max-rungs (if (op:field o :migration-manifest) 1 (chain:max-rungs c)))
+              prevouts cur splice next))))
+
+(defun rung-ids (node rungs) (mapcar (lambda (tx) (chain:tx-id (node-chain node) tx)) rungs))
+
+(defun same-rungs-p (node ours theirs)
+  "Rung for rung, OURS and THEIRS are the same unsigned transactions."
+  (let ((c (node-chain node)))
+    (every (lambda (a b) (equalp (chain:tx-unsigned-bytes c a) (chain:tx-unsigned-bytes c b))) ours theirs)))
 
 (defun check-rotation-rungs (node rec o proposed &optional (height (height node)))
   "DEP-03 Rotation ordering, step 2: PROPOSED (unsigned rungs, rung order) is, byte for byte, the
@@ -4071,26 +4075,27 @@
    (rung 0's its new outpoint), every output relays, and rung 0's amounts are O's.  Signals
    otherwise.  Nothing is signed on chain yet, so there is no witness to check."
   (unless proposed (fail "a rotating QuorumBegin must carry rotation_rungs_tx"))
-  (unless (and (equalp (btx:tx-txid (first proposed)) (op:field o :new-outpoint-txid)) (eql (op:field o :new-outpoint-vout) 0)
+  (unless (and (equalp (chain:tx-id (node-chain node) (first proposed)) (op:field o :new-outpoint-txid))
                (equalp (op:field o :spending-txid) (op:field o :new-outpoint-txid)))
     (fail "rung 0 is not the QuorumBegin's new outpoint"))
-  (progn
-      (multiple-value-bind (ours prevouts cur2 splice)
+  (let ((c (node-chain node)))
+      (multiple-value-bind (ours prevouts cur2 splice next)
           (expected-ladder node rec o height (lg:ledger-chain-tip (record-ledger rec)))
         (declare (ignore prevouts cur2))
-        (unless (and ours (= (length ours) (length proposed))
-                     (every (lambda (a b) (equalp (btx:serialize-tx a :witness nil) (btx:serialize-tx b :witness nil))) ours proposed))
+        (unless (and ours (= (length ours) (length proposed)) (same-rungs-p node ours proposed))
           (fail "rotation_rungs_tx differ from the DEP-03 ladder we build"))
-        (unless (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid ours)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
+        (unless (eql (op:field o :new-outpoint-vout) (chain:vault-vout c (first ours) next))
+          (fail "rung 0 is not the QuorumBegin's new outpoint"))
+        (unless (equal (mapcar #'bytes->hex (rung-ids node ours)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
           (fail "rotation_rungs is not the ladder's txids"))
-        (dolist (tx proposed) (check-relayable tx))
+        (dolist (tx proposed) (check-relayable node tx))
         (let* ((ledger (record-ledger rec)) (tx (first proposed))
                (vault-sats (nth-value 3 (named-reserves node rec)))
                (cutoff (or (op:field o :exit-cutoff-height) (- height lg:+exit-cutoff-margin+)))
                (extras (settlement ledger height cutoff))
                (exits-cost (nth-value 3 (settlement ledger height cutoff)))
                (dorm-cost (nth-value 4 (settlement ledger height cutoff)))
-               (new (btx:txout-value (first (btx:tx-outputs tx)))))
+               (new (chain:vault-value c tx next)))
           (unless (= new (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000))
             (fail "QuorumBegin amounts do not sum to the rotation's new vault"))
           (let* ((added (if splice (third splice) 0))
@@ -4125,7 +4130,7 @@
             (fail "the vault the ledger names is not on chain (the rotation recorded to create it never executed): no rotation of it can be spent")
             (fail "the vault was spent on chain: no rotation of it can be spent")))))
   (if (and (has-quorum-begin-p rec) (not (record-fork-p rec)))
-      (let ((rungs (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
+      (let ((rungs (mapcar (lambda (h) (chain:parse-tx (node-chain node) (hex->bytes h)))
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
         (check-rotation-rungs node rec o rungs height)
         (check-reference-feerate node o height))
@@ -4146,13 +4151,15 @@
     (setf (gethash rung0-txid (node-inflight-rotations node))
           (list :rungs merged :qb-height (or qb-height (and e (getf e :qb-height)) 0)))))
 
+(defun rung-txid (node bytes) (chain:tx-id (node-chain node) (chain:parse-tx (node-chain node) bytes)))
+
 (defun handle-rotation-tx (node event)
   "Kind 9107: keep a rung of a recorded rotation to (re)broadcast and bump, as any watcher may."
   (ignore-errors
    (let* ((c (w:parse-json (ev:event-content event)))
           (rec (find-record node (w:jget c "ledger_id")))
           (bytes (hex->bytes (w:jget c "tx")))
-          (txid (btx:tx-txid (btx:parse-tx (bw:make-reader bytes))))
+          (txid (rung-txid node bytes))
           (qu (and rec (record-update-at rec (w:jget c "sequence"))))
           (o (and qu (op:decode-operation (up:update-message qu))))
           (rungs (and o (member (op:operation-type o) '(:quorum-begin :quorum-removal)) (fr:rotation-rungs o)))
@@ -4211,7 +4218,7 @@
                     ;; by its new vault while that is unspent, and by the transaction itself: a rung
                     ;; whose vault was spent on (the next rotation, a confiscation) is settled too
                     (confs (loop for b in rungs
-                                 for txid = (and b (btx:tx-txid (btx:parse-tx (bw:make-reader b))))
+                                 for txid = (and b (rung-txid node b))
                                  maximize (max (or (and b (getf (ignore-errors (funcall (node-chain-fn node) txid 0)) :confirmations)) 0)
                                                (or (and b (node-tx-confs-fn node) (ignore-errors (funcall (node-tx-confs-fn node) txid))) 0)))))
                ;; The rungs are let go of only once one is settled: one that a reorganisation
@@ -4229,12 +4236,13 @@
    declares, under REC's operator, and its outpoint, in our own chain view, is that script's,
    confirmed, unspent and worth reserves + collateral.  What our chain view cannot say refuses for
    now."
-  (let* ((spk (rs:reserves-spk (rs:build-reserves :operator (lg:ledger-operator-key (record-ledger rec)) :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
-                                                  :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
-                                                  :ruleset (or (op:field o :protocol-version) lg:+current-ruleset+)
-                                                  :network (intern (string-upcase (node-network node)) :keyword))))
+  (let* ((vault (vault-of node (record-ledger rec) :operator (lg:ledger-operator-key (record-ledger rec))
+                          :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
+                          :ledger-hash (op:field o :ledger-hash) :quorum-expiry (op:field o :quorum-expiry)
+                          :ruleset (or (op:field o :protocol-version) lg:+current-ruleset+)))
+         (spk (rs:reserves-spk vault))
          (want (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000)))
-    (unless (equalp (ignore-errors (address-spk node (op:field o :reserves-id))) spk)
+    (unless (ignore-errors (chain:vault-named-p (node-chain node) vault (op:field o :reserves-id)))
       (fail "reserves_id ~a is not the vault of the quorum the QuorumBegin declares" (op:field o :reserves-id)))
     (if (null (node-chain-fn node))
         (when *require-chain-view* (fail "not yet: no chain view to see the reserves outpoint in"))
@@ -4247,12 +4255,6 @@
           ;; DEP-03 §QuorumBegin: 6 on mainnet, 3 on signet, 1 on regtest, as deposits-rust; more if asked
           (let ((need (max (or (node-min-confs node) 1) (deposit-depth node))))
             (unless (>= (getf info :confirmations) need) (fail "not yet: the reserves outpoint has ~a of ~a confirmations" (getf info :confirmations) need)))))))
-
-(defun random-aux ()
-  "32 bytes from the OS.  CL's RANDOM is deterministic in a fresh image — three
-   daemons once started with the same key because of it."
-  (with-open-file (in "/dev/urandom" :element-type '(unsigned-byte 8))
-    (let ((a (make-array 32 :element-type '(unsigned-byte 8)))) (read-sequence a in) a)))
 
 (defun member-response-blob (node operator their-id ruleset until params own-id)
   "QuorumMemberResponse TLV (deposits-protocol/src/types/quorum_member_response.rs)."
@@ -7589,9 +7591,9 @@
      (let ((qb (op:update-op qbu)) (operator (chain-operator-at rec (up:update-seq qbu))))
       (multiple-value-bind (txid sats) (vault-rung node qb)
       (values (multiple-value-bind (ruleset expiry) (vault-record-terms rec qbu)
-                (rs:build-reserves :operator operator :members (op:field qb :quorum-members) :standbys (op:field qb :quorum-standbys)
-                                   :ledger-hash (op:field qb :ledger-hash) :quorum-expiry expiry :ruleset ruleset
-                                   :network (intern (string-upcase (node-network node)) :keyword)))
+                (vault-of node (record-ledger rec) :operator operator :members (op:field qb :quorum-members)
+                          :standbys (op:field qb :quorum-standbys)
+                          :ledger-hash (op:field qb :ledger-hash) :quorum-expiry expiry :ruleset ruleset))
               txid (op:field qb :new-outpoint-vout) sats operator (op:field qb :collateral-amount)
               (let ((f (op:field qb :reference-feerate))) (if (and f (plusp f)) f 2))
               status skipped))))))
@@ -7651,12 +7653,12 @@
                                    finally (return (values (first rungs) recorded)))))))))
 
 
-(defun unsigned-tx-hex (tx)
+(defun unsigned-tx-hex (node tx)
   "An unsigned transaction as we send it to other signers: the legacy form.
    BIP-144 serializes a transaction without witness data without the segwit
    marker and flag; rust-bitcoin refuses the marker with empty witnesses.
    Neither the txid nor any sighash depends on the form."
-  (bytes->hex (btx:serialize-tx tx :witness nil)))
+  (bytes->hex (chain:tx-unsigned-bytes (node-chain node) tx)))
 
 
 (defun broadcast (node tx)
@@ -7710,7 +7712,7 @@
            (responses (send-request node id-hex "theft_sign"
                                     (w:json-object "sighash" (bytes->hex sighash)
                                                    "anchor" (and anchor (bytes->hex anchor))
-                                                   "unsigned_tx" (unsigned-tx-hex tx))
+                                                   "unsigned_tx" (unsigned-tx-hex node tx))
                                     :want (1- threshold) :timeout 90 :successes-only t)))
       (log! node "vault-spend: ~a of ~a theft_sign responses in time"
             (count-if (lambda (r) (w:jget r "success")) responses) threshold)
@@ -7785,7 +7787,8 @@
     (handler-case
         (let* ((qu (restored-in node id (up:decode-update (base64-decode (or (w:jget params "quorum_begin") (fail "no quorum_begin"))))))
                (o (op:decode-operation (up:update-message qu)))
-               (proposed (mapcar (lambda (h) (btx:parse-tx (bw:make-reader (hex->bytes h))))
+               (c (node-chain node))
+               (proposed (mapcar (lambda (h) (chain:parse-tx c (hex->bytes h)))
                                  (coerce (or (w:jget params "unsigned_rungs") (fail "no unsigned_rungs")) 'list))))
           (when (record-fork-p rec) (fail "not a base ledger"))
           (unless (eq (op:operation-type o) :quorum-begin) (fail "not a QuorumBegin"))
@@ -7813,25 +7816,25 @@
             (multiple-value-bind (ours prevouts cur splice)
                 ;; recorded: how deep its splice-in had to be was asked before it was cosigned
                 (let ((*deposit-depth* 1)) (expected-ladder node view o (up:update-block-height qu) (up:update-prev-hash qu)))
-              (unless (and ours (= (length ours) (length proposed))
-                           (every (lambda (a b) (equalp (btx:serialize-tx a :witness nil) (btx:serialize-tx b :witness nil))) ours proposed)
-                           (equal (mapcar #'bytes->hex (mapcar #'btx:tx-txid ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
+              (unless (and ours (= (length ours) (length proposed)) (same-rungs-p node ours proposed)
+                           (equal (mapcar #'bytes->hex (rung-ids node ours)) (mapcar #'bytes->hex (fr:rotation-rungs o))))
                 (fail "the rungs are not the ladder the QuorumBegin names"))
-              (when (and (node-chain-fn node) (null (funcall (node-chain-fn node) (btx:txin-prev-hash (first (btx:tx-inputs (first ours))))
-                                                             (btx:txin-prev-index (first (btx:tx-inputs (first ours)))))))
-                (fail "vault outpoint is spent or unknown"))
-              (dolist (tx ours) (check-relayable tx))
-              (let ((leaf (rs:reserves-leaf cur))
-                    (vault-splice (and splice (equalp (fourth splice) (rs:reserves-spk cur)))))
+              ;; the vault the ladder spends: the one the replica names
+              (multiple-value-bind (v txid vout) (named-reserves node view)
+                (declare (ignore v))
+                (when (and (node-chain-fn node) (null (funcall (node-chain-fn node) txid vout)))
+                  (fail "vault outpoint is spent or unknown")))
+              (dolist (tx ours) (check-relayable node tx))
+              (let ((vault-splice (and splice (equalp (fourth splice) (rs:reserves-spk cur)))))
                 (log! node "signing the ~a rungs of ~a's rotation (QuorumBegin seq ~a)"
                       (length ours) (subseq id 0 8) (up:update-seq qu))
                 (respond node event t
                          :result (w:json-object
                                   "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
-                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:leaf-sighash tx 0 prevouts leaf) (random-aux)))) ours) 'vector)
+                                  "signatures" (coerce (mapcar (lambda (tx) (bytes->hex (chain:sign-rung c tx 0 prevouts cur (chain-secret node)))) ours) 'vector)
                                   ;; DEP-03: a vault-script splice-in is signed through the same leaf
                                   "splice_signatures" (and vault-splice
-                                                           (coerce (mapcar (lambda (tx) (bytes->hex (schnorr:schnorr-sign (node-priv node) (rot:leaf-sighash tx 1 prevouts leaf) (random-aux)))) ours) 'vector))))))))
+                                                           (coerce (mapcar (lambda (tx) (bytes->hex (chain:sign-rung c tx 1 prevouts cur (chain-secret node)))) ours) 'vector))))))))
       (error (e) (log! node "refused rotation_sign for ~a: ~a" (subseq id 0 8) e)
         (respond node event nil :error (princ-to-string e))))))
 
@@ -8159,7 +8162,7 @@
    anchor, final by the vault's keys (FR:ROTATION-ANSWER), and from which we rebuild TX
    (ANSWER-REBUILDS-P).  NIL for an unanchored spend.  Signals when we cannot read the relay or
    do not hold the ledger the move is rebuilt from."
-  (let ((anchor (rot:anchor-of tx))
+  (let ((anchor (chain:spend-anchor (node-chain node) tx))
         (*judged-spend* (if prevouts (cons tx (coerce prevouts 'list)) *judged-spend*)))
     (when anchor
       (let* ((updates (spend-answer-updates node id-hex gseq anchor))
@@ -8170,7 +8173,7 @@
              (seats (append (and rec (record-updates-of rec :operator-seat))
                             (unless (and rec (record-seq-of-hash rec anchor))
                               (remove :operator-seat updates :key (lambda (u) (ignore-errors (op:update-type u))) :test-not #'eq))))
-             (ans (fr:rotation-answer updates anchor (btx:tx-txid tx) reserves :seats seats)))
+             (ans (fr:rotation-answer updates anchor (chain:tx-id (node-chain node) tx) reserves :seats seats)))
         (and ans (answer-rebuilds-p node id-hex ans tx) ans)))))
 
 
@@ -8303,13 +8306,13 @@
    we hold no ledger of our own to record it on.  One whose quorum has begun first: only there is it cosigned."
   (let ((own (or (own-challenge-ledger node) (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))))
     (when (and own (record-owned-p own))
-      (let* ((tx (btx:parse-tx (bw:make-reader (hex->bytes (getf e :tx)))))
+      (let* ((tx (chain:parse-tx (node-chain node) (hex->bytes (getf e :tx))))
              (u (append-operation node own (list :type :quorum-challenge
                                                  :challenged-ledger-id (hex->bytes (getf e :id))
-                                                 :challenged-txid (btx:tx-txid tx)
-                                                 :challenged-anchor (rot:anchor-of tx)))))
-        (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf e :id) (bytes->hex (btx:tx-txid tx))
-                                                                  (bytes->hex (rot:anchor-of tx)) (base64-encode (up:encode-update u))))
+                                                 :challenged-txid (chain:tx-id (node-chain node) tx)
+                                                 :challenged-anchor (chain:spend-anchor (node-chain node) tx)))))
+        (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf e :id) (bytes->hex (chain:tx-id (node-chain node) tx))
+                                                                  (bytes->hex (chain:spend-anchor (node-chain node) tx)) (base64-encode (up:encode-update u))))
         u))))
 
 (defun publish-cosigned-challenge (node data o)
@@ -9021,8 +9024,8 @@
    once.  Anchored and unanswered: an owed challenge, never a proof until it lapses.  T when newly
    recorded; signals (the scan retries) when we cannot read the relay."
   (let* ((id (record-id-hex rec))
-         (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf spend :tx)))))
-         (key (vault-spend-key id (btx:tx-txid tx))))
+         (tx (chain:parse-tx (node-chain node) (hex->bytes (getf spend :tx))))
+         (key (vault-spend-key id (chain:tx-id (node-chain node) tx))))
     (unless (gethash key (node-reported-vault-spend node))
       (let* ((qb (or qb-seq (governing-quorum-begin-seq rec (lg:ledger-sequence (record-ledger rec)))))
              (probe (fr:make-unauthorized-vault-spend-proof (node-pubkey node) (hex->bytes id) (hex->bytes id) qb tx
@@ -9036,17 +9039,17 @@
             ;; proven against and opens no challenge (dormant: it can only excuse).
             (unless (lg:ruleset-rule-p ruleset :vault-spend-proofs) (setf signers nil))
             (when signers
-              (let ((anchor (rot:anchor-of tx)))
+              (let ((anchor (chain:spend-anchor (node-chain node) tx)))
                 (cond ((spend-answered-p node id tx qb reserves :prevouts (getf spend :prevouts))
                        (log! node "vault watch: ~a's spend ~a is answered by its anchor (~a)" (subseq id 0 8)
-                             (subseq (txid-hex (btx:tx-txid tx)) 0 16) (if (rot:anchor-of tx) "a record that rebuilds it" "-"))
+                             (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) (if (chain:spend-anchor (node-chain node) tx) "a record that rebuilds it" "-"))
                        nil)
                       (t
                        (if anchor
                            (log! node "VAULT SPEND CHALLENGED: ~a's reserves were spent by ~a, anchored at ~a, and nothing we hold answers it; challenging (~a signers)"
-                                 (subseq id 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16) (subseq (bytes->hex anchor) 0 16) (length signers))
+                                 (subseq id 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) (subseq (bytes->hex anchor) 0 16) (length signers))
                            (log! node "VAULT SPEND: ~a's reserves were spent by ~a, which carries no anchor: theft on its face; ~a signers"
-                                 (subseq id 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16) (length signers)))
+                                 (subseq id 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) (length signers)))
                        (setf (gethash key (node-reported-vault-spend node))
                              (list :id id :qb qb :tx (getf spend :tx) :height (getf spend :height)
                                    :block-hash (bytes->hex (getf spend :block-hash))
@@ -9117,12 +9120,12 @@
                                 (setf (node-vault-scanned node) (min (or (node-vault-scanned node) 0) (1- (getf e :height)))))
                               (log! node "vault spend ~a: its block was reorganised out; re-checking" (subseq key 0 8))
                               (setf changed t))
-                   (let* ((tx (btx:parse-tx (bw:make-reader (hex->bytes (getf e :tx)))))
+                   (let* ((tx (chain:parse-tx (node-chain node) (hex->bytes (getf e :tx))))
                           (prevouts (coerce (fr::parse-prevouts (getf e :prevouts)) 'list))
                           (bh (hex->bytes (getf e :block-hash))) (complete t)
                           (lapse nil) (cu nil))
                      ;; an entry kept before forms existed is judged by its anchor
-                     (unless (getf e :form) (setf (getf e :form) (if (rot:anchor-of tx) :challenge :unanchored)))
+                     (unless (getf e :form) (setf (getf e :form) (if (chain:spend-anchor (node-chain node) tx) :challenge :unanchored)))
                      (when (eq (getf e :form) :challenge)
                        (multiple-value-bind (c l opened) (let ((n (length e))) (multiple-value-prog1 (lapsed-challenge node e) (when (> (length e) n) (setf changed t))))
                          (setf cu c lapse l)
@@ -9137,7 +9140,7 @@
                                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf e :prevouts))))))
                            (cond (answered
                                   (log! node "the challenge of ~a's spend ~a is answered; nothing to prove" (subseq (getf e :id) 0 8)
-                                        (subseq (txid-hex (btx:tx-txid tx)) 0 16))
+                                        (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16))
                                   (setf (getf e :done) t (getf e :answered) t lapse nil changed t))
                                  ;; we could not look for an answer, or could not rebuild the move one
                                  ;; names (we do not hold the ledger that far): no verdict, judged again
@@ -9146,7 +9149,7 @@
                                   (await-verdict node (format nil "vault spend ~a" key) unjudged)
                                   (unless (getf e :unjudged-logged)
                                     (log! node "the challenge of ~a's spend ~a has lapsed, but we cannot judge its answers yet (~a): no verdict"
-                                          (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16) unjudged)
+                                          (subseq (getf e :id) 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) unjudged)
                                     (setf (getf e :unjudged-logged) t changed t))
                                   (setf lapse nil)))))
                        ;; DEP-06: a lapse asserts that no answer exists, which only a judge that reads
@@ -9160,7 +9163,7 @@
                        (when (and lapse (or (not (answers-readable-p node (getf e :id) (getf e :qb))) *cut-read*))
                          (unless (getf e :unreadable-logged)
                            (log! node "the challenge of ~a's spend ~a has lapsed, but we cannot read where its answers go: no verdict"
-                                 (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
+                                 (subseq (getf e :id) 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16))
                            (setf (getf e :unreadable-logged) t changed t))
                          (setf lapse nil))))
                      (when (and (chain-fault node) (or lapse (eq (getf e :form) :unanchored)))
@@ -9177,7 +9180,7 @@
                           (if (equalp x (up:x-only (node-pubkey node)))
                               (unless (member "self" (getf e :published) :test #'string=)
                                 (log! node "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: ~a's spend ~a is one we signed; no proof against ourselves"
-                                      (subseq (getf e :id) 0 8) (subseq (txid-hex (btx:tx-txid tx)) 0 16))
+                                      (subseq (getf e :id) 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16))
                                 (push "self" (getf e :published)) (setf changed t))
                            ;; x-only key; the operated ledgers are found by x, and the signer is named on each in
                            ;; the form that ledger has its key in: one proof for one signer and ledger, never one
@@ -9323,7 +9326,7 @@
                        ;; another operator's vault (review 2026-12-16).
                        (relay (relay-chain node spent-id))
                        (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay))
-                       (tx (ignore-errors (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
+                       (tx (ignore-errors (chain:parse-tx (node-chain node) (hex->bytes (getf ev :spend-tx-hex)))))
                        (gseq (getf ev :governing-quorumbegin-seq)))
                   ;; Who sat on it is read from its chain, not only from a replica of ours: judged without
                   ;; one we knew nobody to ask for by name, and the thief's 32 answers, or anyone's, kept
