@@ -13,7 +13,7 @@
   (lambda (f n e)
     (unless (and *deaf* (equalp (nd:node-pubkey n) *deaf*) (<= 9100 (cl-nostr.event:event-kind e) 9112)
                  (not (and *hears* (= (cl-nostr.event:event-kind e) w:+kind-update+)
-                           (equalp (up:update-operator-id (w:event->update e)) *hears*))))
+                           (nd::same-party-p (up:update-operator-id (w:event->update e)) *hears*))))   ; by x: on a relay of copies too (CLD_TEST_TWIN_BUS)
       (funcall f n e))))
 (defmethod bus:bus-fetch :around ((bus bus:mock-bus) filter)
   (let ((fault (and *fetch-fault* (funcall *fetch-fault* filter))))
@@ -128,7 +128,7 @@
                                   (cl-nostr.event:build-event (nd::node-keypair stranger) w:+kind-update+ (format nil "junk ~a" i)
                                                               :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 100 i))))
         (let ((*page* 2)) (check "the dispute is read whole" (nd:read-dispute m (w-id w))))
-        (check-equal "every member's arm is in it" (armers m w) 3)))))
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every member's arm is in it" (armers m w) 3))))))
 
 (with-gate ("missed: a stranger's events too large for a full page to arrive in time cut no read")
   (deaf-world "large"
@@ -145,7 +145,7 @@
       (let* ((stranger (w-node w 424242424243))
              (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
                                             (let ((u (ignore-errors (w:event->update e))))
-                                              (and u (eq (op:update-type u) :dispute-armed) (equalp (up:update-operator-id u) (nd:node-pubkey o))))))
+                                              (and u (eq (op:update-type u) :dispute-armed) (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey o))))))
                            (bus:mock-bus-events (w-bus w)))))
         (loop for i below 600
               do (bus:bus-publish (w-bus w)
@@ -155,7 +155,7 @@
           (check-equal "read of everyone, it says what it did not see"
                        (nd::read-pages (w-bus w) #'identity (list w:+kind-update+) (list (cons "d" (list (subseq (w-id w) 0 16))))) :crowded)
           (check "the dispute is read whole, its parties by name" (nd:read-dispute m (w-id w))))
-        (check-equal "every member's arm is in it" (armers m w) 3)))))
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every member's arm is in it" (armers m w) 3))))))
 
 (with-gate ("missed: a member that floods the dispute loses its arm there and stops nobody")
   (deaf-world "member-flood"
@@ -188,7 +188,7 @@
          (prev (up:update-prev-hash enter)) (at (+ *height* ahead)))
     (setf (bus:mock-bus-events (w-bus w))
           (remove-if (lambda (e) (let ((u (ignore-errors (w:event->update e))))
-                                   (and u (equalp (up:update-operator-id u) (nd:node-pubkey c)) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed)))))
+                                   (and u (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey c)) (member (ignore-errors (op:update-type u)) '(:dispute-enter :dispute-armed)))))
                      (bus:mock-bus-events (w-bus w))))
     (dolist (u (list enter arm))
       (let ((op (copy-list (op:update-op u))))
@@ -289,14 +289,14 @@
       (let* ((now (nd::unix-now)) (stranger (cl-nostr.keys:generate-keypair)) (nd::*most-of-one* 1200) (*page* 500)
              (arm (find-if (lambda (e) (and (= (cl-nostr.event:event-kind e) w:+kind-update+)
                                             (let ((u (ignore-errors (w:event->update e))))
-                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (equalp (up:update-operator-id u) (nd:node-pubkey m)))))))
+                                              (and u (eq (ignore-errors (op:update-type u)) :dispute-armed) (not (nd::same-party-p (up:update-operator-id u) (nd:node-pubkey m)))))))
                            (bus:mock-bus-events (w-bus w)))))
         (check "there is another's arm to copy" arm)
         (dotimes (i 12000)
           (bus:bus-publish (w-bus w) (cl-nostr.event:build-event stranger w:+kind-update+ (cl-nostr.event:event-content arm)
                                                                  :tags (append (cl-nostr.event:event-tags arm) (list (list "x" (princ-to-string i)))) :created-at (+ now 10 (floor i 600)))))
         (check "the read is whole" (nd:read-dispute m (w-id w)))
-        (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3)
+        (reads-by-name (:row "BY-NAME" :unjudged 1) (check-equal "every arm counts" (length (nd::proposed-cut m m (w-id w))) 3))
         (check-equal "nobody is past the limit" (getf (nd::dispute-read-state m (w-id w)) :flooders) nil)))))
 
 ;;; cl's judge asks a relay for a ledger's updates once, unpaged, so on one that gives only its newest 500 a
@@ -390,9 +390,75 @@
 (defmethod bus:bus-fetch ((b two-relays) filter) (values (loop for p in (parts b) append (bus:bus-fetch p filter)) nil))
 (with-gate ("missed: each relay is walked by itself")
   ;; paged by the oldest event of any relay's answer, what lay between was never asked of the other
-  (let* ((deep (bus:make-mock-bus)) (old (bus:make-mock-bus)) (kp (cl-nostr.keys:generate-keypair)) (n 0) (*page* 5))
+  (let* ((deep (bus:make-mock-bus)) (old (bus:make-mock-bus)) (kp (cl-nostr.keys:generate-keypair)) (n 0) (*page* nd::*least-cap*))   ; as few as a relay may give
     (flet ((put (bus i at) (bus:bus-publish bus (cl-nostr.event:build-event kp 9101 (princ-to-string i) :created-at at))))
-      (dotimes (i 30) (put deep i (+ 10000 i)))
+      (dotimes (i 70) (put deep i (+ 10000 i)))
       (put old 99 5))
     (check-equal "the read finishes" (nd::read-pages (make-instance 'two-relays :parts (list deep old)) (lambda (es) (incf n (length es))) '(9101) '()) t)
-    (check-equal "and holds every event of both" n 31)))
+    (check-equal "and holds every event of both" n 71)))
+
+;;; vectors/relay_gives_at_least.json (deposits-rust relay_gives_at_least_vector): what a reader may call
+;;; whole from a relay that gives CAP at once, at most the filter's limit (CAP-ALONE: to an ask with SINCE, which
+;;; READ-PAGES never makes; CAP-AFTER-TWO: to every answer after its first two).
+(defclass capped-bus (bus:mock-bus)
+  ((cap :initarg :cap :reader cap) (alone :initarg :alone :reader alone) (after :initarg :after :reader after) (answers :initform 0 :accessor answers)))
+(defmethod bus:bus-fetch ((bus capped-bus) filter)
+  (let ((es (sort (copy-list (call-next-method)) (lambda (a b) (or (> (cl-nostr.event:event-created-at a) (cl-nostr.event:event-created-at b))
+                                                                    (and (= (cl-nostr.event:event-created-at a) (cl-nostr.event:event-created-at b))
+                                                                         (string< (cl-nostr.event:event-id a) (cl-nostr.event:event-id b)))))))
+        (cap (min (cap bus) (if (cl-nostr.filter::filter-since filter) (or (alone bus) most-positive-fixnum) most-positive-fixnum)
+                  (if (>= (shiftf (answers bus) (1+ (answers bus))) 2) (or (after bus) most-positive-fixnum) most-positive-fixnum))))
+    (subseq es 0 (min (length es) cap (or (cl-nostr.filter::filter-limit filter) most-positive-fixnum)))))
+(with-gate ("missed: a relay gives at least *least-cap* at once (relay_gives_at_least.json)")
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "relay_gives_at_least.json")))) (kp (cl-nostr.keys:generate-keypair)))
+    (check-equal "the same number" nd::*least-cap* (gethash "least_cap" v))
+    (check-equal "and in what finds a relay's gaps" nd::*gap-relay-cap* (gethash "least_cap" v))
+    (loop for c across (coerce (gethash "cases" v) 'vector)
+          do (let ((bus (make-instance 'capped-bus :cap (gethash "cap" c) :alone (gethash "cap_alone" c) :after (gethash "cap_after_two" c)))
+                   (n 0) (all (+ (gethash "newer" c 0) (gethash "in_one_second" c) (gethash "older" c))))
+               (dotimes (i (gethash "newer" c 0)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "n~a" i) :created-at (- 100090 i))))
+               (dotimes (i (gethash "in_one_second" c)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "s~a" i) :created-at 100000)))
+               (dotimes (i (gethash "older" c)) (bus:bus-publish bus (cl-nostr.event:build-event kp 9100 (format nil "o~a" i) :created-at (- 99000 i))))
+               (setf (answers bus) 0)
+               (let ((end (nd::read-pages bus (lambda (es) (incf n (length es))) '(9100) '())))
+                 (check-equal (gethash "name" c) (eq end t) (and (gethash "whole" c) t))
+                 (when (gethash "whole" c)
+                   (check-equal (format nil "~a: every event" (gethash "name" c)) n all)))))))
+
+;;; What a flood may not stop either, whoever sends it: the vote, the winner's claim, and the round after a
+;;; lottery nobody claimed.  deposits-rust's `flood_stall_tests.rs`, where it did (found 2026-12-17); a node here
+;;; confiscates, claims and arms from the ledger and the forks it holds.
+(defun flood-dispute (w by n)
+  "N events under the dispute's tags, all newer than its own: nothing has to be in them."
+  (loop with now = (nd::unix-now) for i below n
+        do (bus:bus-publish (w-bus w)
+                            (cl-nostr.event:build-event (nd::node-keypair by) w:+kind-update+ (format nil "junk ~a" i)
+                                                        :tags (list (list "d" (subseq (w-id w) 0 16)) (list "t" "57")) :created-at (+ now 10 (floor i 25))))))
+
+(dolist (whose '(:stranger :member))
+  (dolist (claimed '(t nil))
+    (with-gate ((format nil "missed: a ~(~a~)'s flood stops neither the vote nor ~:[a later round~;the winner's claim~]" whose claimed))
+      (deaf-world (format nil "stall-~(~a~)-~a" whose claimed)
+        (lambda (w m o)
+          (let* ((id (w-id w)) (c (find-if-not (lambda (n) (or (eq n m) (eq n o))) (rest (w-nodes w))))
+                 (by (if (eq whose :member) c (w-node w 424242424244)))
+                 (nd::*most-of-one* 300) (*page* 50) (nd::*rearm-sign-timeout* 5))
+            (nd:read-dispute m id) (mine w 8)
+            (flood-dispute w by 1500)
+            (check "confiscated, all three members signing"
+                   (loop repeat 4 thereis (handler-case (nd::confiscate o id) (error (e) (format t "~&    not yet: ~a~%" e) nil))))
+            (mine w 1)
+            (if claimed
+                (check "the winner claims"
+                       (loop repeat 12
+                             do (dolist (n (list m o c)) (nd:drive-disputes n)) (mine w 1)
+                             thereis (some (lambda (n) (nd::record-latest (nd:find-fork n id (nd:node-pubkey n)) :dispute-acquire)) (list m o c))))
+                (progn
+                  (dolist (n (list m o)) (nd:drive-disputes n))   ; two reveal, and nobody claims
+                  (let ((lottery (nd::current-lottery m id)))
+                    (check "nobody has claimed it" lottery)
+                    (mine w 60)
+                    (check "the next round is drawn"
+                           (and lottery
+                                (loop repeat 160 thereis (gethash (okey (btx:tx-txid lottery) 0) (w-spent w))
+                                      do (dolist (n (list m o)) (ignore-errors (nd::drive-rearm n id))) (mine w 2)))))))))))))

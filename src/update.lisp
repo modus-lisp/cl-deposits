@@ -213,14 +213,16 @@ when checking a disclosed PTLC secret against its point)."
        t))
 
 (defun verify-cosignatures (u &key (quorum nil quorum-p) (threshold 0))
-  "Every cosignature must verify, come from a distinct pubkey, and (when QUORUM
-   is given) belong to it.  Returns (values ok-p reason)."
+  "Every cosignature must verify, come from a distinct party (by x: both forms of one key are one party twice,
+   DEP-02), and (when QUORUM
+   is given) belong to it by x (DEP-02: which form a header is restored to is what some member named
+   first, and decides nothing); THRESHOLD counts each party once.  Returns (values ok-p reason)."
   (let ((seen '()))
     (dolist (c (update-cosignatures u))
-      (when (member (cosig-pubkey c) seen :test #'equalp)
+      (when (member (x-only (cosig-pubkey c)) seen :test #'equalp)
         (return-from verify-cosignatures (values nil "duplicate cosigner")))
-      (push (cosig-pubkey c) seen)
-      (when (and quorum-p (not (member (cosig-pubkey c) quorum :test #'equalp)))
+      (push (x-only (cosig-pubkey c)) seen)
+      (when (and quorum-p (not (member (x-only (cosig-pubkey c)) quorum :key #'x-only :test #'equalp)))
         (return-from verify-cosignatures (values nil "cosigner not in quorum")))
       (unless (verify-cosignature u c)
         (return-from verify-cosignatures (values nil "bad cosignature"))))

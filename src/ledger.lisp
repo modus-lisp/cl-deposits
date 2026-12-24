@@ -746,7 +746,10 @@
   (d16:authorizes-p script
                     (d16:make-operation :deposit-id transfer-id :op-type "transfer_release"
                                         :args `(("transfer_id" . (:bytes ,transfer-id))) :nonce 0 :expiry #xffffffff)
-                    (d16:make-snapshot :height height) witness))
+                    ;; DEP-09: of the ledger's state a completion script may read only the height
+                    (d16:make-snapshot :height height :balance :release :blocks-since-activity :release :blocks-since-open :release
+                                       :blocks-since-received :release :rolling :release :cumulative :release)
+                    witness))
 
 (defun fees-due (d height)
   "DEP-07: the custody fee deposit D owes at HEIGHT — one frequency_blocks period at most, none
@@ -1169,7 +1172,8 @@
          (:armed)
          (:tombstoned
           (unless (and (ledger-arm-round ledger) (ledger-disputant ledger)
-                       (equalp (f :new-custodian) (ledger-disputant ledger)))
+                       (= (length (f :new-custodian)) (length (ledger-disputant ledger)) 33)
+                       (equalp (up:x-only (f :new-custodian)) (up:x-only (ledger-disputant ledger))))   ; by party, as CUSTODY-OF
             (fail :dispute-acquire (if (ledger-arm-round ledger)
                                        "on a yielded fork only its own disputant's acquire is taken"
                                        "a yielded fork that never armed takes no acquire"))))

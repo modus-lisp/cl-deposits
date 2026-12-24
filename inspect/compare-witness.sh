@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# inspect/compare-witness.sh RUST-TREE [SEED] — cl judges 4,500 random descriptors with random witnesses, then
+# inspect/compare-witness.sh RUST-TREE [SEED] — cl judges 5,500 random descriptors with random witnesses and states, then
 # deposits-rust judges the same ones, and every answer must be equal.  The same seed gives the same cases
 # (SBCL's generator), so a difference can be run again.  As a check on itself it flips one answer first,
 # which deposits-rust has to notice.  Fails (exit 1) on a difference.

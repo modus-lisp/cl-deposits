@@ -10,8 +10,11 @@
                     (#:bus #:cl-deposits.bus) (#:box #:cl-deposits.outbox) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
                     (#:secp #:secp256k1-fast.schnorr))
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
-           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id))
+           #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id #:scratch))
 (in-package #:cl-deposits.test)
+;; The gates' nodes run with no chain backend, as only test rigs may (src/node.lisp VAULT-WATCH-WAIVED-P); the gate
+;; that refuses a seat without one unsets it.
+(sb-posix:setenv "CLD_ALLOW_NO_VAULT_WATCH" "1" 1)
 
 ;; Most gates' nodes have no chain at all; those about what a member sees on chain bind this T.
 (setf nd::*require-chain-view* nil)
@@ -25,6 +28,37 @@
 (defun scratch-id ()
   "A name for a scratch directory that no other run, at the same time or before, has."
   (format nil "~d-~d" (sb-posix:getpid) (random 1000000000 *scratch-state*)))
+
+;; Scratch directories are made off the root disk, which every run on the machine shares and which the gates'
+;; leavings filled (2026-12-23: 1,350 directories of gates that had passed): under CLD_GATE_TMP, else
+;; /mnt/lisp/tmp-suites where there is one, else TMPDIR, else /tmp; all of one gate's in one directory, which
+;; REPORT removes when nothing failed.  A gate that fails, or ends without its report, keeps it and says where.
+(defvar *scratch-root* nil)
+(defun scratch-base ()
+  (flet ((dir (s) (and s (plusp (length s)) (uiop:directory-exists-p (uiop:ensure-directory-pathname s)))))
+    (namestring (or (let ((s (uiop:getenv "CLD_GATE_TMP")))
+                      (and s (plusp (length s)) (ensure-directories-exist (uiop:ensure-directory-pathname s))))
+                    (let ((d (dir "/mnt/lisp/tmp-suites"))) (and d (zerop (sb-posix:access (namestring d) sb-posix:w-ok)) d))
+                    (dir (uiop:getenv "TMPDIR"))
+                    #p"/tmp/"))))
+(defun scratch-root ()
+  (or *scratch-root*
+      (let ((d (format nil "~acl-deposits-scratch-~a/" (scratch-base) (scratch-id))))
+        (ensure-directories-exist d)
+        (setf *scratch-root* d))))
+(defun scratch (control &rest args)
+  "The name (a string) of a scratch file or directory of this gate: CONTROL and ARGS as FORMAT takes them, under
+   the gate's own scratch directory.  Every gate file names its scratch through this; none writes \"/tmp/\"."
+  (concatenate 'string (scratch-root) (apply #'format nil control args)))
+(defun scratch-done (clean)
+  (when *scratch-root*
+    (if clean
+        (handler-case (progn (uiop:delete-directory-tree (pathname *scratch-root*) :validate t :if-does-not-exist :ignore)
+                             (setf *scratch-root* nil))
+          (error (e) (format t "~&;; scratch not removed (~a): ~a~%" e *scratch-root*)))
+        (progn (format t "~&;; scratch kept: ~a~%" *scratch-root*) (setf *scratch-root* nil)))
+    (finish-output)))
+(push (lambda () (scratch-done nil)) sb-ext:*exit-hooks*)   ; an end that is not REPORT's with no failure
 
 (defvar *checks* 0)
 (defvar *failures* '())
@@ -53,11 +87,47 @@ test integer (or already such a buffer, returned as is).  Tests only."
                (setf pos (1+ end))))
     (nreverse out)))
 
+(defvar *twin-bus-mode* (uiop:getenv "CLD_TEST_TWIN_BUS"))
+(defvar *by-name* nil "Inside READS-BY-NAME on a relay of copies: a box of the labels of the checks that failed there.")
+(defvar *by-name-unjudged* 0)
+(defmacro reads-by-name ((&key row unjudged) &body body)
+  "BODY's checks are of a read by name: of a member's acts or a node's own updates asked for under their own
+   name, so that no stranger's flood hides them.  A relay of copies (CLD_TEST_TWIN_BUS) holds none of them under
+   that name: it has withheld the party's own event, and what a node does then is ROW of docs/ADVERSARIAL.md
+   (the paragraph that begins with that id), not what these checks are of.  Judged again when member-fill is
+   merged: the markers then come off, and the checks must pass after a filler's turn.
+   Until then, on such a relay, the checks of BODY that fail are printed and fail nothing, and their number is
+   pinned: UNJUDGED is how many fail where every update is a copy (all), and one more or one fewer fails the
+   gate.  Where half are copies (odd, even) which half depends on hashes that differ from run to run, so there
+   it is the most that may: one more fails the gate.  With the switch off this is PROGN."
+  (check-type row string) (check-type unjudged (integer 1))
+  `(if (not *twin-bus-mode*)
+       (progn ,@body)
+       (let ((box (list nil)))
+         (multiple-value-prog1 (let ((*by-name* box)) ,@body)
+           (let ((got (reverse (car box)))
+                 (pinned ,unjudged) (exact (string= *twin-bus-mode* "all")))
+             (incf *by-name-unjudged* (length got))
+             (format t "~&    BY-NAME ~a: ~a not judged (pinned ~:[at most ~;~]~a); judged again when member-fill is merged~{~%      ~a~}~%"
+                     ,row (length got) exact pinned got)
+             (incf *checks*)
+             (unless (if exact (= (length got) pinned) (<= (length got) pinned))
+               (%fail (format nil "reads by name (~a): as many unjudged as are pinned for ~a" ,row *twin-bus-mode*)
+                      (format nil "expected ~a, got ~a: ~s" pinned (length got) got))))))))
 (defun %fail (label detail)
-  (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
-  (format t "~&    FAIL  ~a — ~a~%" label detail))
+  (cond (*by-name* (push (format nil "~a — ~a" label detail) (car *by-name*))
+                   (format t "~&    unjudged  ~a — ~a~%" label detail))
+        (t (push (format nil "~a / ~a: ~a" *gate* label detail) *failures*)
+           (format t "~&    FAIL  ~a — ~a~%" label detail))))
 
 (defvar *height* 1000)
+
+(defun as-signed-by (update key)
+  "UPDATE (or its encoding) encoded with its header key in KEY's form, when the two are one party's: what a test
+   that read the relay's raw events compares with the bytes a node saved (a relay may hold the parity copy)."
+  (let ((u (up:decode-update (if (typep update 'up::signed-update) (up:encode-update update) update))))
+    (when (nd::same-party-p (up:update-operator-id u) key) (setf (aref (up:update-operator-id u) 0) (aref key 0)))
+    (up:encode-update u)))
 
 (defun past-arm-window (node id)
   "Move *HEIGHT* to the block NODE's view of ID's arm window closes at, if it is below it: a voter signs no
@@ -183,6 +253,9 @@ test integer (or already such a buffer, returned as is).  Tests only."
             (funcall atomically ledger update)))))
 
 (defun report ()
+  (when (fboundp 'twin-report) (funcall 'twin-report))   ; CLD_TEST_TWINS (inspect/twin-verifiers.lisp)
+  (when *twin-bus-mode*
+    (format t "~&TWINBUS ~a: ~a checks of reads by name not judged~%" *twin-bus-mode* *by-name-unjudged*))
   (let ((*gate* "a refused update leaves no trace")
         (types (sort (loop for k being the hash-keys of *refusal-probed* collect k) #'string<))
         (restored (sort (loop for k being the hash-keys of *restore-probed* collect k) #'string<)))
@@ -197,6 +270,7 @@ test integer (or already such a buffer, returned as is).  Tests only."
              (null *refusal-traces*) (format nil "~s" *refusal-traces*))))
   (format t "~&~%~a checks, ~a failures~%" *checks* (length *failures*))
   (dolist (f (reverse *failures*)) (format t "  ~a~%" f))
+  (scratch-done (null *failures*))
   (finish-output)
   (uiop:quit (if *failures* 1 0)))
 
@@ -210,3 +284,33 @@ test integer (or already such a buffer, returned as is).  Tests only."
               ((and (equalp tx (hx txid)) (= v (parse-integer vout)) (or (null b) (equalp b (hx blk)))) (values :paid h (hx spk) (parse-integer sats)))
               (beside (funcall beside tx v b))
               (t :absent))))))
+
+;; CLD_TEST_TWINS=1: every verifier call of every gate is made again with parity copies (inspect/twin-verifiers.lisp).
+(when (uiop:getenv "CLD_TEST_TWINS")
+  (load (merge-pathnames "inspect/twin-verifiers.lisp" (asdf:system-source-directory "cl-deposits"))))
+
+;; CLD_TEST_TWIN_BUS=all|odd|even: every mock relay of every gate holds, in place of each update event published to
+;; it (all; or those whose sha256(chain-hash) is odd, or even), the update's operator-flipped parity copy under a
+;; stranger's name (review 2026-12-23).  The node paths no verifier wrapper sees (which update a node takes in, what
+;; it keeps one of, what it does once a proof fails) are then exercised by every world any gate builds.  A gate that
+;; reads the relay's events byte for byte fails under it by construction; the rest must pass as on the plain relay.
+(let ((mode (uiop:getenv "CLD_TEST_TWIN_BUS")))
+  (when mode
+    (let ((pick (cond ((string= mode "all") (constantly t))
+                      ((string= mode "odd") (lambda (u) (oddp (aref (u:sha256 (up:chain-hash u)) 0))))
+                      ((string= mode "even") (lambda (u) (evenp (aref (u:sha256 (up:chain-hash u)) 0))))
+                      (t (error "CLD_TEST_TWIN_BUS is all, odd or even, not ~s" mode))))
+          (stranger nil))
+      (defmethod bus:bus-publish :around ((bus bus:mock-bus) event)
+        (let* ((u (and (eql (cl-nostr.event:event-kind event) w:+kind-update+) (ignore-errors (w:event->update event))))
+               ;; whatever a gate publishes that will not make a copy (junk that decodes and does not encode) goes as it is
+               (c (ignore-errors
+                   (and u (funcall pick u)
+                        (let ((c (up:decode-update (up:encode-update u))))
+                          (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                          (up:decode-update (up:encode-update c)))))))
+          ;; nor does the hook signal on an authentic update whose operation no event can be made of
+          (let ((e (and c (ignore-errors (up:authentic-p c))
+                        (ignore-errors (w:update-event (or stranger (setf stranger (w:nostr-keypair (tk 424242424242424241)))) c
+                                                       :created-at (cl-nostr.event:event-created-at event))))))
+            (if e (call-next-method bus e) (call-next-method))))))))

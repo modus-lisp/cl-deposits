@@ -1,0 +1,25 @@
+;;;; inspect/signed-marks-bench.lisp -- what the signed-marks file costs an operator (not a gate): N on-chain
+;;;; credits through one operator with no quorum, each a whole COMMIT-UPDATE, with and without the file.
+;;;; Run like a gate file after harness.lisp; MARKS_BENCH_DIR on the filesystem the node uses.
+(in-package #:cl-deposits.test)
+(defun marks-bench (marks n dir)
+  (uiop:delete-directory-tree (uiop:ensure-directory-pathname dir) :validate t :if-does-not-exist :ignore)
+  (let* ((bus (bus:make-mock-bus)) (dir (uiop:ensure-directory-pathname dir))
+         (node (nd:make-node :priv (tk 31415926535897932384) :bus bus :height-fn (lambda () 1000) :data-dir (merge-pathnames "data/" dir)))
+         (rec (nd:open-ledger node :reserves-id "genesis:bench" :reserves 100000000000 :collateral 0))
+         (wallet (nd:make-wallet :priv (tk 27182818284590452353) :bus bus))
+         (dep (nd:wallet-open-deposit wallet (nd:record-id-hex rec))))
+    (when marks (nd::use-signed-marks node (merge-pathnames "marks/node.key.signed" dir)))
+    (let ((start (get-internal-real-time)))
+      (loop for i from 1 to n do (nd:credit-onchain node rec dep 1000 :txid (u:sha256 (u:int->be i 8))))
+      (let ((s (/ (- (get-internal-real-time) start) (float internal-time-units-per-second))))
+        (nd:stop-node node)
+        (unless (= (lg:ledger-sequence (nd:record-ledger rec)) (+ n 1)) (format t "~&CLBENCH: only seq ~a~%" (lg:ledger-sequence (nd:record-ledger rec))))
+        (/ s n)))))
+(let* ((n (parse-integer (or (uiop:getenv "MARKS_BENCH_N") "500")))
+       (dir (or (uiop:getenv "MARKS_BENCH_DIR") "/tmp/cl-deposits-marks-bench/"))
+       (r (loop for m in '(nil t nil t) collect (cons m (marks-bench m n dir)))))
+  (flet ((avg (m) (let ((v (mapcar #'cdr (remove m r :key #'car :test-not #'eq)))) (/ (reduce #'+ v) (length v)))))
+    (format t "~&CLBENCH ~a credits, per update: ~{~,2f~^ / ~} ms without the marks file, ~{~,2f~^ / ~} ms with it; ~,1f and ~,1f updates a second~%"
+            n (mapcar (lambda (x) (* 1000 (cdr x))) (remove t r :key #'car)) (mapcar (lambda (x) (* 1000 (cdr x))) (remove nil r :key #'car))
+            (/ 1 (avg nil)) (/ 1 (avg t)))))

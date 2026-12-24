@@ -124,7 +124,8 @@
   (let* ((id (w-id w)) (k (up:compressed-pubkey priv)) (spk (lot:key-path-spk (up:x-only k))) (coin (w-fund w (u:cat k (hx "05")) 60000 spk)))
     (unjudgeable-entry w m priv) (mine w 3)
     (let* ((ups (nd::ledger-updates-from-relays m id))
-           (enter (find-if (lambda (u) (and (equalp (up:update-operator-id u) k) (eq (op:update-type u) :dispute-enter))) ups))
+           ;; by party: a whole read gives a key the ledger names nowhere its even form (CUSTODY:RESTORED-UPDATE), whatever K's is
+           (enter (find-if (lambda (u) (and (nd::same-party-p (up:update-operator-id u) k) (eq (op:update-type u) :dispute-enter))) ups))
            (arm (find-if (lambda (u) (and (equalp (up:update-operator-id u) (nd:node-pubkey m)) (eq (op:update-type u) :dispute-armed))) ups))
            (o (lg::op-with (lg::op-with (lg::op-with (op:update-op arm) :commitment-hash (lot:commitment-of (subseq (u:cat k k) 0 17)))
                                         :replacement-collateral-txid coin)
@@ -227,7 +228,7 @@
 ;; once the snapshot was six deep: the arm did not count, and the honest confiscation was none.
 (defun a-bitcoind (answers)
   "A bitcoin-cli whose answers are ANSWERS, shell case arms by method; anything else fails."
-  (let ((f (format nil "/tmp/cl-deposits-fake-cli-~a-~a" (sb-posix:getpid) (random 1000000))))
+  (let ((f (scratch "cl-deposits-fake-cli-~a-~a" (sb-posix:getpid) (random 1000000))))
     (with-open-file (o f :direction :output :if-exists :supersede)
       (format o "#!/bin/sh~%case $1 in~%~{~a~%~}*) echo 'no answer' >&2; exit 1;; esac~%" answers))
     (sb-posix:chmod f #o755) f))

@@ -28,6 +28,13 @@
 (defun publish-as-stranger (w u &optional (at 1000))
   (bus:bus-publish (w-bus w) (w:update-event (w:nostr-keypair (tk 424242424242424242)) u :created-at at)))
 
+(defun rp-shuffled (list seed)
+  "LIST in another order: the xorshift Fisher-Yates of the recorded harnesses (SHUFFLE=)."
+  (let ((v (coerce list 'vector)) (x (logior (ldb (byte 64 0) (* seed #x9E3779B97F4A7C15)) 1)))
+    (loop for i from (1- (length v)) downto 1
+          do (setf x (logxor x (ldb (byte 64 0) (ash x 13))) x (logxor x (ash x -7)) x (logxor x (ldb (byte 64 0) (ash x 17))))
+             (rotatef (aref v i) (aref v (mod x (1+ i)))))
+    (coerce v 'list)))
 (defun flip33 (k) (let ((c (copy-seq k))) (setf (aref c 0) (logxor 1 (aref c 0))) c))
 (defun copy-up (u) (up:decode-update (up:encode-update u)))
 (defun parity-copies-of (u)
@@ -205,7 +212,8 @@
               (dolist (x (butlast chain)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
               (dolist (f (parity-copies-of last)) (bus:bus-publish bus (w:update-event pub f :created-at 1000)))
               (let ((l5 (nd:wallet-ledger wal id)))
-                (check (format nil "~a: a wallet that has only copies of the tip is one short" name) (and l5 (= (lg:ledger-sequence l5) (1- tip)))))
+                ;; the copy is the update (until 2026-12-23 the wallet was one short here: VERIFIED-LEDGER did not restore)
+                (check (format nil "~a: a wallet that has only copies of the tip reads the tip" name) (and l5 (= (lg:ledger-sequence l5) tip))))
               (bus:bus-publish bus (w:update-event pub last :created-at (+ 10 (get-universal-time))))
               (let ((l6 (nd:wallet-ledger wal id :refresh t)))
                 (check (format nil "~a: and takes the tip when it comes" name) (and l6 (= (lg:ledger-sequence l6) tip)))))))))
@@ -389,7 +397,10 @@
           ;; the fields of these.  One made every judge fail, which left the challenge unanswered.
           (let ((relay (nd::ledger-updates-from-relays judge id)))
             (dolist (type '(:dispute-enter :quorum-begin :dispute-armed :dispute-acquire :dispute-yield :deposit-open))
-              (let* ((like (find type relay :key #'op:update-type)) (m (up:update-message like)))
+              ;; beside each update of the type (the first alone hid a member's arm chained to another's
+              ;; entry, which depended on the relay's order: review 2026-12-23)
+              (dolist (like (remove type relay :key #'op:update-type :test-not #'eq))
+               (let ((m (up:update-message like)))
                 (loop for (name by priv) in (list (list "a stranger" me k) (list "a member" (nd:node-pubkey honest) (nd::node-priv honest))
                                                   (list "the accused" (nd:node-pubkey op) (nd::node-priv op)))
                       do (let ((u (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq (up:update-seq like) :prev-hash (up:update-prev-hash like)
@@ -397,11 +408,26 @@
                            (up:sign-operator u priv)
                            (check "it does not decode" (and (eq (op:update-type u) type) (not (ignore-errors (op:update-op u)))))
                            (try (format nil "a ~(~a~) that does not decode, signed by ~a, changes nothing" type name) u)
+                           ;; and the rebuild itself, which the verdict above may not reach (review 2026-12-22: in a
+                           ;; world with per-ledger keys it did, and failed on a TLV error)
+                           (check-equal (format nil "the rebuild, with a ~(~a~) by ~a that does not decode, beside seq ~a by ~a" type name (up:update-seq like) (subseq (u:bytes->hex (up:update-operator-id like)) 0 8))
+                                        (handler-case (nd::rebuilds-p judge id conf (nd::updates-of-spent-vault (append relay (list u)) conf h) h)
+                                          (error (e) (list :error (princ-to-string e))))
+                                        t)
+                           ;; in any order (DEP-02): the same set reversed and shuffled
+                           (check-equal (format nil "the rebuild in other orders, with a ~(~a~) by ~a that does not decode" type name)
+                                        (loop for order in (list* (reverse (append relay (list u)))
+                                                                  ;; in sequence order, those at one sequence the other way round
+                                                                  (stable-sort (reverse (append relay (list u))) #'< :key #'up:update-seq)
+                                                                  (loop for seed from 1 to 3 collect (rp-shuffled (append relay (list u)) seed)))
+                                              collect (handler-case (nd::rebuilds-p judge id conf (nd::updates-of-spent-vault order conf h) h)
+                                                        (error (e) (list :error (princ-to-string e)))))
+                                        (list t t t t t))
                            ;; below its author's own: whoever looks for its first of that type finds this one
                            (let ((low (up:make-signed-update :operator-id by :ledger-id (u:hex->bytes id) :seq 1 :prev-hash (u:sha256 (hx "77"))
                                                              :block-height 1 :block-hash (u:sha256 (hx "01")) :message (up:update-message u))))
                              (up:sign-operator low priv)
-                             (try (format nil "nor one below all of its own, a ~(~a~) by ~a" type name) low)))))))
+                             (try (format nil "nor one below all of its own, a ~(~a~) by ~a" type name) low))))))))
           ;; these are the accused operator's own, signed after the confiscation: the judge's chain is
           ;; the one the dispute forked from, not "the LedgerOpen's until it forks"
           (try "the accused signing a second update at sequence 2 afterwards does not void the confiscation"
@@ -435,6 +461,20 @@
                         do (loop for (what o) in (list (list "an update" close) (list "a QuorumBegin" (lg::op-with other :quorum-members socks)))
                                  for fake = (sib seq prev o h)
                                  do (try (format nil "nor does a member's entry on ~a it signed ~a (at ~a)" what where h) fake (enters (nd:node-pubkey member) (nd::node-priv member) fake h))))))))
+          ;; a copy of any update with a parity byte flipped (review 2026-12-22, found by a peer agent): it
+          ;; verifies, since the signature is over the x-only key, and anyone makes one from public data.
+          ;; One copy of the operator's, or a member's, made the judge convict the honest signer.
+          (setf (bus:mock-bus-events bus) (copy-list saved))
+          (let* ((forks (loop for n in (rest (w-nodes w)) for f = (nd:find-fork n id (nd:node-pubkey n)) when f collect f))
+                 (all (remove-duplicates (append (reverse (nd:record-history rec)) (loop for f in forks append (nd::fork-own-segment f))
+                                                 (nd::ledger-updates-from-relays judge id))
+                                         :key #'up:encode-update :test #'equalp)))
+            (dolist (u all)
+              (dolist (c (parity-copies-of u))
+                (try (format nil "one parity copy (~:[cosigners'~;the operator's~] key) of seq ~a, a ~(~a~) by ~a, changes nothing"
+                             (not (equalp (up:update-operator-id c) (up:update-operator-id u)))
+                             (up:update-seq u) (ignore-errors (op:update-type u)) (subseq (u:bytes->hex (up:update-operator-id u)) 0 8))
+                     c))))
           ;; a node that holds no replica reads another ledger's chain, never the set under its tag
           (setf (bus:mock-bus-events bus) (copy-list saved))
           (let ((fresh (nd:make-node :priv (tk 424242424242424251) :bus bus))
@@ -505,3 +545,176 @@
         (format o "# the one the dispute's DisputeEnter chains to, back by hash links, never \"until it forks\".~%")
         (dolist (l lines) (unless (or (zerop (length l)) (char= (char l 0) #\#)) (format o "~a~%" l)))
         (dolist (s out) (format o "sibling ~a ~a~%" (car s) (u:bytes->hex (up:encode-update (cdr s)))))))))
+
+;;; A window reads as the whole does (review 2026-12-23): a relay read of sequences FROM..TO need not hold the
+;;; LedgerOpen, so its key forms come from what the reader's own record seats (HELD-SEATS).  With a parity copy of
+;;; every update on the relay, each window of every node holding the ledger restores exactly the whole read's
+;;; updates in that range.  Meaningful with CLD_TEST_ODD_Y=1 too: with 02 keys only, the even fallback is the
+;;; genuine form and hides a window that was never seeded.
+(with-gate ("a window of the relay reads as the whole: every node holding the ledger, every copy on the relay")
+  ;; (the whole read is compared as a set: the copy a relay hands over first stands at its place among the
+  ;; updates at its sequence, restored to the update it copies)
+  (let* ((w (acquired-world "rp-window")) (id (w-id w))
+         (holders (remove-if-not (lambda (n) (nd:find-record n id)) (w-nodes w)))
+         (all (nd::ledger-updates-from-relays (first holders) id))
+         (top (reduce #'max all :key #'up:update-seq)))
+    (loop for u in all for i from 0 do (dolist (c (parity-copies-of u)) (publish-as-stranger w c (+ 2000 i))))
+    (check "the ledger has updates past its LedgerOpen" (> top 3))
+    (dolist (n holders)
+      (let ((whole (nd::ledger-updates-from-relays n id)))
+        (let* ((e-all (mapcar #'up:encode-update all)) (e-whole (mapcar #'up:encode-update whole))
+               (extra (remove-if (lambda (e) (member e e-all :test #'equalp)) e-whole))
+               (lost (remove-if (lambda (e) (member e e-whole :test #'equalp)) e-all)))
+          (check-equal (format nil "~a: the whole read, with every copy on the relay, is the read without them" (subseq (nd:node-pubkey-hex n) 0 8))
+                       (list (length extra) (length lost)
+                             (mapcar (lambda (e) (let ((u (up:decode-update e))) (list (up:update-seq u) (op:update-type u) (subseq (u:bytes->hex (up:update-operator-id u)) 0 10)
+                                                                                       (mapcar (lambda (c) (subseq (u:bytes->hex (up:cosig-pubkey c)) 0 4)) (up:update-cosignatures u)))))
+                                     (append extra lost)))
+                       (list 0 0 nil)))
+        (loop for (from to) in (list (list 1 top) (list 2 (min top 4)) (list (max 1 (- top 2)) top) (list top top))
+              do (check-equal (format nil "~a: sequences ~a..~a read alone are the whole read's" (subseq (nd:node-pubkey-hex n) 0 8) from to)
+                              ;; as sets: updates at one sequence come in the order they arrived
+                              (sort (mapcar #'up:encode-update (nd::ledger-updates-from-relays n id :from from :to to)) #'u:bytes<)
+                              (sort (mapcar #'up:encode-update (remove-if-not (lambda (u) (<= from (up:update-seq u) to)) whole)) #'u:bytes<)))))))
+
+;;; A relay that holds only the copy: each update's operator-flipped copy in its place, the LedgerOpen's among them
+;;; (review 2026-12-23, the twin bus: a wallet's deposit_open said "no LedgerOpen that derives this ledger's id").
+;;; VERIFIED-LEDGER restores what it is given (ONE-PER-UPDATE) and so reads the chain the updates make.
+(with-gate ("a reader given only parity copies, the LedgerOpen's among them, reads the ledger")
+  (dolist (name '("the lock a majority cosigned, among the forged ones" "a ledger a member disputed and acquired"))
+    (multiple-value-bind (id us) (chain-case name)
+      (multiple-value-bind (l chain) (nd:verified-ledger us id)
+        (flet ((twin (u) (let ((c (copy-up u))) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c)))
+                           (let ((c (copy-up c))) (if (up:authentic-p c) c u)))))
+          (let* ((open (find 0 chain :key #'up:update-seq))
+                 (only-open (mapcar (lambda (u) (if (equalp (up:encode-update u) (up:encode-update open)) (twin u) u)) us))
+                 (all (mapcar #'twin us)))
+            (check (format nil "~a: the LedgerOpen has a copy that is not it" name)
+                   (not (equalp (up:encode-update (twin open)) (up:encode-update open))))
+            (dolist (set (list (list "the LedgerOpen's copy alone" only-open) (list "every update's copy" all)))
+              (multiple-value-bind (l2 c2 why) (nd:verified-ledger (second set) id)
+                (check (format nil "~a, ~a: the ledger is read~@[ (~a)~]" name (first set) (and (not l2) why)) l2)
+                (check (format nil "~a, ~a: the same chain, each update as it was signed" name (first set)) (and l2 (chain= c2 chain)))
+                (check (format nil "~a, ~a: the same operator" name (first set))
+                       (and l2 (equalp (lg:ledger-operator-key l2) (lg:ledger-operator-key l)))))
+              ;; off a relay, as a wallet reads
+              (let ((bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242))))
+                (dolist (x (second set)) (bus:bus-publish bus (w:update-event pub x :created-at 1000)))
+                (multiple-value-bind (l3 c3) (nd:wallet-ledger (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id)
+                  (check (format nil "~a, ~a: a wallet reads it off the relay, to the tip" name (first set))
+                         (and l3 (= (lg:ledger-sequence l3) (lg:ledger-sequence l)) (chain= c3 chain))))))))))))
+
+;;; A live world where the relay holds a parity copy in place of some updates (review 2026-12-23): the cl twin of
+;;; the recorded driver's COPIES=twin.  Every update event published is replaced, when sha256(chain-hash) is odd,
+;;; by one with the operator's key flipped, so a fork's DisputeEnter and its later updates reach the other nodes
+;;; in mixed forms.  The dispute must run as on the plain world: a winner, its claim, the confiscation.
+(defclass twin-bus (bus:mock-bus) ())
+(defmethod bus:bus-publish :around ((bus twin-bus) event)
+  (if (/= (cl-nostr.event:event-kind event) w:+kind-update+)
+      (call-next-method)
+      (let* ((u (ignore-errors (w:event->update event)))
+             (c (and u (oddp (aref (u:sha256 (up:chain-hash u)) 0))
+                     (let ((c (copy-up u))) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c))) (copy-up c)))))
+        (if (and c (up:authentic-p c))
+            (call-next-method bus (w:update-event (w:nostr-keypair (tk 424242424242424241)) c :created-at (cl-nostr.event:event-created-at event)))
+            (call-next-method)))))
+
+(with-gate ("a live dispute whose relay holds a parity copy in place of half the updates runs as on the plain relay")
+  (let ((plain (fdefinition 'bus:make-mock-bus)) w)
+    (unwind-protect
+         (progn (setf (fdefinition 'bus:make-mock-bus) (lambda () (make-instance 'twin-bus)))
+                (setf w (acquired-world "rp-twin-live")))
+      (setf (fdefinition 'bus:make-mock-bus) plain))
+    (check "the copies took the place of updates" (find-if (lambda (e) (equalp (cl-nostr.event:event-pubkey e) (cl-nostr.event:event-pubkey (w:update-event (w:nostr-keypair (tk 424242424242424241)) (first (nd::ledger-updates-from-relays (first (w-nodes w)) (w-id w)))))))
+                                                           (bus:mock-bus-events (w-bus w))))
+    (check "the vault is confiscated and a member wins it" (winner w))
+    (let ((win (winner w)))
+      (dolist (n (w-nodes w))
+        (check (format nil "~a holds the winner's DisputeAcquire" (subseq (nd:node-pubkey-hex n) 0 8))
+               (and win (find-if (lambda (f) (nd::fork-op f :dispute-acquire)) (nd::forks-of n (w-id w)))))))))
+
+;;; Every reader of the relay, on a relay of copies (review 2026-12-23, "windowed vs whole").  The relay's update
+;;; events are swapped, in place, for their operator-flipped copies (those whose sha256(chain-hash) is odd, the
+;;; others, all of them), and then every update signed again by its own signer stands beside it.  Each read a node
+;;; or a judge makes of the relay must give what it gave of the plain relay: the whole read and its windows, the
+;;; dispute acts read by name and by page (DISPUTE-ACTS-ON-RELAYS), the reads by type, a node's own updates at a
+;;; sequence; and the judge of a lapsed challenge of the honest confiscation gives the same verdict.
+(defun twin-of (u)
+  "U's operator-flipped copy, as off the wire, when it verifies; else U."
+  (let ((c (copy-up u))) (setf (up:update-operator-id c) (flip33 (up:update-operator-id c)))
+    (let ((c (ignore-errors (copy-up c)))) (if (and c (up:authentic-p c)) c u))))
+
+(with-gate ("every reader of a relay of copies reads the plain relay's updates, and the judge gives the same verdict")
+  (let* ((w (acquired-world "rp-twin-readers")) (id (w-id w)) (win (winner w)) (bus (w-bus w))
+         (claim (op:field (op:update-op (nd::record-latest (winner-fork w win) :dispute-acquire)) :claim-txid))
+         (conf (first (gethash (btx:txin-prev-hash (elt (btx:tx-inputs (first (gethash claim (w-txs w)))) 0)) (w-txs w))))
+         (h (second (gethash (btx:tx-txid conf) (w-txs w)))) (real (w-block h)) (late (u:sha256 (hx "1a7e")))
+         (prevouts (map 'vector (lambda (in) (let ((u (gethash (okey (btx:txin-prev-hash in) (btx:txin-prev-index in)) (w-utxos w)))) (cons (second u) (third u))))
+                        (btx:tx-inputs conf)))
+         (judge (nd:make-node :priv (tk 88888888888888888886) :bus bus :height-fn (lambda () *height*)
+                              :height-of-block (lambda (b) (cond ((equalp b real) h) ((equalp b late) (+ h 500)) (t nil)))
+                              :tx-fn (lambda (txid) (let ((e (gethash txid (w-txs w)))) (and e (values (first e) (confs w txid)))))
+                              :chain-fn (lambda (txid vout &optional m) (declare (ignore m)) (w-utxo w txid vout))
+                              :output-in-block (w-output w)))
+         (signer (find-if (lambda (m) (member (up:x-only (nd:node-pubkey m)) (fr::witness-signer-keys conf prevouts) :test #'equalp)) (w-nodes w)))
+         (accuser (w:even-y-privkey (tk 77777777777777777771)))
+         (challenge (let ((u (up:make-signed-update :operator-id (up:compressed-pubkey accuser) :ledger-id (u:sha256 (hx "acc5")) :seq 7 :prev-hash (u:sha256 (hx "7e"))
+                                                    :block-height 1 :block-hash (u:sha256 (hx "02"))
+                                                    :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id (u:hex->bytes id)
+                                                                                        :challenged-txid (btx:tx-txid conf) :challenged-anchor (rot:anchor-of conf))))))
+                      (up:sign-operator u accuser) u))
+         (proof (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey signer) (u:sha256 (hx "a11ce")) (u:hex->bytes id) 4 conf prevouts real
+                                                        :challenge-update challenge :lapse-block-hash late))
+         (plain (copy-list (bus:mock-bus-events bus)))
+         (stranger (w:nostr-keypair (tk 424242424242424241)))
+         (members (mapcar (lambda (n) (u:bytes->hex (up:x-only (nd:node-pubkey n)))) (w-nodes w)))
+         (holders (remove-if-not (lambda (n) (nd:find-record n id)) (w-nodes w)))
+         (top (reduce #'max (nd::ledger-updates-from-relays (first holders) id) :key #'up:update-seq)))
+    (labels ((enc (us) (sort (remove-duplicates (mapcar #'up:encode-update us) :test #'equalp) #'u:bytes<))
+             (verdict () (clrhash nd::*rebuilt-confiscations*) (clrhash nd::*rebuilt-misses*) (clrhash (nd::node-vault-spend-verdicts judge))
+               (multiple-value-list (nd::vault-spend-proof-verdict judge proof)))
+             (reads ()
+               (append
+                (loop for n in holders for name = (subseq (nd:node-pubkey-hex n) 0 8)
+                      append (list (cons (format nil "~a whole" name) (enc (nd::ledger-updates-from-relays n id)))
+                                   (cons (format nil "~a acts" name) (enc (nd::dispute-acts-on-relays n id members))))
+                      append (loop for (from to) in (list (list 1 top) (list 2 (min top 4)) (list (max 1 (- top 2)) top) (list top top))
+                                   collect (cons (format nil "~a ~a..~a" name from to) (enc (nd::ledger-updates-from-relays n id :from from :to to))))
+                      append (loop for type in '(:dispute-enter :dispute-acquire :quorum-begin)
+                                   collect (cons (format nil "~a ~a" name type) (enc (nd::relay-updates-of-type n id type))))
+                      append (loop for seq from 1 to top
+                                   collect (cons (format nil "~a own ~a" name seq) (enc (ignore-errors (nd::our-updates-at n (nd:find-record n id) seq))))))
+                ;; the judge holds no record of the ledger: its whole read names the forms from the LedgerOpen
+                (list (cons "judge whole" (enc (nd::ledger-updates-from-relays judge id))))))
+             (swap (pick &optional (base plain))
+               (setf (bus:mock-bus-events bus)
+                     (mapcar (lambda (e)
+                               (let* ((u (and (= (cl-nostr.event:event-kind e) w:+kind-update+) (ignore-errors (w:event->update e))))
+                                      (c (and u (funcall pick u) (twin-of u))))
+                                 (if (and c (not (eq c u))) (w:update-event stranger c :created-at (cl-nostr.event:event-created-at e)) e)))
+                             base)))
+             (differing (a b) (loop for (name . x) in a for (nil . y) in b unless (equalp x y) collect name)))
+      (let ((reads0 (reads)) (v0 (verdict)) (odd (lambda (u) (oddp (aref (u:sha256 (up:chain-hash u)) 0)))))
+        (check "the plain relay: the proof against the honest signer fails" (equal v0 '(nil "the spend is answered")))
+        (check "the readers read something" (and (> (length reads0) 20) (every #'cdr (remove-if (lambda (r) (search " own " (car r))) reads0))))
+        (loop for (name pick) in (list (list "the odd half" odd) (list "the other half" (lambda (u) (not (funcall odd u)))) (list "every update" (constantly t)))
+              do (swap pick)
+                 (check (format nil "~a swapped for its copy: the relay changed" name) (not (equal (bus:mock-bus-events bus) plain)))
+                 (check-equal (format nil "~a swapped for its copy: every read is the plain relay's" name) (differing reads0 (reads)) '())
+                 (check-equal (format nil "~a swapped for its copy: the same verdict" name) (verdict) v0))
+        ;; every update signed again by its own signer (another nonce): a second encoding of the same update, which
+        ;; only its signer can make.  Beside the first on the relay, older and newer; then with half the relay as copies.
+        (setf (bus:mock-bus-events bus) plain)
+        (let ((again (loop for u in (nd::ledger-updates-from-relays judge id)
+                           for n = (find-if (lambda (n) (nd::same-party-p (nd:node-pubkey n) (up:update-operator-id u))) (w-nodes w))
+                           for r = (and n (let ((c (copy-up u)))
+                                            (up:sign-operator c (nd::node-priv n) :aux (u:sha256 (up:encode-update u)))
+                                            (and (up:authentic-p c) (not (equalp (up:encode-update c) (up:encode-update u))) c)))
+                           when r collect r)))
+          (check "updates were signed again" (> (length again) 3))
+          (dolist (at '(500 5000000000))
+            (setf (bus:mock-bus-events bus) plain)
+            (dolist (r again) (bus:bus-publish bus (w:update-event stranger r :created-at at)))
+            (check-equal (format nil "every update signed again beside it (~a): the same verdict" (if (< at 1000) "older" "newer")) (verdict) v0)
+            (swap odd (copy-list (bus:mock-bus-events bus)))
+            (check-equal (format nil "and the odd half of that relay swapped for copies (~a): the same verdict" (if (< at 1000) "older" "newer")) (verdict) v0)))))))

@@ -161,7 +161,7 @@
       (index-record base)
       (setf (record-persisted base) (if offs (length offs) 0) (record-line-offsets base) offs (record-file-base base) 0))
     (clear-rotation node base)
-    (setf (record-owned-p base) (equalp winner (node-pubkey node))
+    (setf (record-owned-p base) (same-party-p winner (node-pubkey node))
           (record-reserves base) (record-reserves fork) (record-pinned base) nil
           (record-offers base) (record-offers fork) (record-last-event-id base) (record-last-event-id fork)
           ;; a thread that still holds the fork may sign nothing on it (APPEND-OPERATION asks again)
@@ -228,7 +228,7 @@
   (remove-if-not
    (lambda (u) (and u (string= (bytes->hex (up:update-ledger-id u)) id-hex) (eq (%op-type u) type)
                     (ignore-errors (up:verify-operator-signature u))))
-   (mapcar (lambda (e) (ignore-errors (w:event->update e)))
+   (mapcar (lambda (e) (let ((u (ignore-errors (w:event->update e)))) (and u (restored-in node id-hex u))))   ; as HANDLE-UPDATE
            (bus:bus-fetch (node-bus node)
                           (flt:make-filter :kinds (list w:+kind-update+)
                                            :tags (list (cons "d" (list (subseq id-hex 0 16)))
@@ -244,13 +244,15 @@
   (or (find-fork node (record-id-hex base) operator)
       (unless (relay-blind-p node (record-id-hex base))
         (let* ((id (record-id-hex base))
-               (enters (remove-if-not (lambda (u) (and (equalp (up:update-operator-id u) operator) (or (null before) (< (up:update-seq u) before))))
+               (enters (remove-if-not (lambda (u) (and (same-party-p (up:update-operator-id u) operator) (or (null before) (< (up:update-seq u) before))))
                                        (relay-updates-of-type node id :dispute-enter))))
           (when (and enters (some (lambda (u) (> (op:field (op:update-op u) :last-valid-sequence) (lg:ledger-sequence (record-ledger base)))) enters))
             (catch-up node base))
           (let ((enter (first (sort enters #'> :key #'up:update-seq))))
             (when (and enter (chains-to-base-p base enter))
-              (let ((fork (make-fork node base (op:field (op:update-op enter) :last-valid-sequence) operator)))
+              ;; held under the key its updates name (the relay read restores each to the ledger's form), which
+              ;; need not be the parity OPERATOR was asked for in: our own fork, asked for by the key we were started with
+              (let ((fork (make-fork node base (op:field (op:update-op enter) :last-valid-sequence) (up:update-operator-id enter))))
                 (loop while (plusp (catch-up-fork node fork)))
                 (cond ((plusp (length (fork-own-segment fork)))
                        (save-record node fork)
@@ -398,7 +400,7 @@
           do (let ((k (lg:ledger-operator-key (record-ledger r)))) (when k (pushnew k held :test #'equalp))))
     (dolist (a (advertised-ledgers node))
       (unless (member (car a) held :test #'equalp) (pushnew (car a) leads :test #'equalp)))
-    (flet ((ok (k) (not (member k barred :test #'equalp))))
+    (flet ((ok (k) (not (member k barred :test #'same-party-p))))   ; ourselves and the deposed, in either parity
       (flet ((outside (keys) (shuffled (remove-if-not (lambda (k) (and (ok k) (not (member k former :test #'equalp)))) keys))))
         (values (remove-if-not #'ok former) (append (outside held) (outside leads)))))))
 
@@ -410,7 +412,7 @@
                                                                                   :tags (list (cons "n" (list (node-network node)))))))
          for o = (ev:first-tag-value e "o") for d = (ev:first-tag-value e "d")
          for k = (and (stringp o) (= (length o) 66) (ignore-errors (hex->bytes o)))
-         when (and k (stringp d) (= (length d) 64)) collect (cons k d))
+         when (and k (canonical-hex-p d 32)) collect (cons k d))   ; one spelling of a ledger, or it is no lead
    :test #'equalp))
 
 (defun vault-collateral (node operator qb)
@@ -813,7 +815,7 @@
   "What the residue REC owes us to credit follows from, or NIL when it owes none: its custody is ours by an
    acquire that names a confiscation, and it has a quorum since."
   (let ((acq (and (record-owned-p rec) (record-latest rec :dispute-acquire))))
-    (and acq (equalp (op:field (op:update-op acq) :new-custodian) (node-pubkey node)) (op:field (op:update-op acq) :confiscation-txid)
+    (and acq (same-party-p (op:field (op:update-op acq) :new-custodian) (node-pubkey node)) (op:field (op:update-op acq) :confiscation-txid)
          (not (custody-acquired-p rec))
          ;; ADVERSARY :withhold-residue — a winner that never credits it (proof 11's target).
          (not (getf (node-adversary node) :withhold-residue))
@@ -1313,7 +1315,7 @@
   (let ((witness (first (btx:tx-witnesses claim-tx))) (author (up:update-operator-id acquire)))
     (unless witness (fail "not yet: our chain view gives the claim without its witness"))
     (unless (and (equalp (lot:claim-claimant witness) (up:x-only author))
-                 (equalp author (op:field (op:update-op acquire) :new-custodian)))
+                 (same-party-p author (op:field (op:update-op acquire) :new-custodian)))   ; by party, as CUSTODY-OF
       (fail "the claim ~a is not the custodian's own" (txid-hex (btx:tx-txid claim-tx))))))
 
 (defun check-claim-vault (node rec acquire funding vault-sats reserves)
@@ -1367,7 +1369,7 @@
                                 (btx:tx-inputs tx)))
                  (in0 (elt (btx:tx-inputs tx) 0)) (out0 (elt (btx:tx-outputs tx) 0)))
             (check-acquisition-chain node rec acq)
-            (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'equalp) (fail "not a member of the vault"))
+            (unless (member (node-pubkey node) (rs:reserves-members cur) :test #'same-party-p) (fail "not a member of the vault"))
             (unless (and (eql (btx:txin-prev-index in0) 0) (equalp (cdr (aref prevouts 0)) (rs:reserves-spk cur))) (fail "input 0 is not the vault named"))
             (unless (<= (rs:reserves-quorum-expiry cur) h) (fail "the vault's quorum has not lapsed: its QuorumBegin can be recorded"))
             (unless (and (= (btx:tx-locktime tx) (rs:tier-locktime tier)) (<= (rs:tier-locktime tier) h)) (fail "nLockTime ~a is not that of an open tier" (btx:tx-locktime tx)))
@@ -1388,7 +1390,7 @@
                 (fail "the next vault would hold less than the claim should have paid, whole but for the fees")))
             (log! node "signing ~a's move of its lapsed vault to its next quorum's" (subseq id 0 8))
             (respond node event t
-                     :result (w:json-object "signer" (node-pubkey-hex node)
+                     :result (w:json-object "signer" (bytes->hex (self-key node (w:event-ledger-id event)))
                                             "signature" (bytes->hex (schnorr:schnorr-sign (node-priv node)
                                                                                           (rot:tier-sighash tx 0 prevouts (nth tier-index (rs:reserves-leaves cur))) (random-aux)))))))
       (error (e) (log! node "refused acquisition_sign for ~a: ~a" (subseq id 0 8) e)

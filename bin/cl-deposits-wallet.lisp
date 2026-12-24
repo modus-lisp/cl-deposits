@@ -20,12 +20,15 @@
 (defun ask-explorer (url txid)
   "An Esplora API's (https://mempool.space/api) account of TXID.  It learns which payment you ask about."
   (cl-deposits.wire:parse-json
-   (uiop:run-program (list "curl" "-fsS" "--max-time" "20" (format nil "~a/tx/~a" (string-right-trim "/" url) txid)) :output :string :error-output :output)))
+   (cl-deposits.util:run-program-guarded (list "curl" "-fsS" "--max-time" "20" (format nil "~a/tx/~a" (string-right-trim "/" url) txid)) :output :string :error-output :output :deadline 40)))
 (defun env (name &optional default) (or (uiop:getenv name) default))
 ;; sbcl --script THIS KEYFILE ..., with or without a "--" before KEYFILE
 (let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))
        (keyfile (or (first args) (error "usage: KEYFILE LEDGER ACTION ...")))
-       (ledger (second args)) (action (third args)) (rest (cdddr args)))
+       ;; a ledger id typed in upper case is that ledger: what is kept and asked by is its one spelling
+       (ledger (let ((l (second args)))
+                 (if (and (stringp l) (= (length l) 64) (every (lambda (c) (digit-char-p c 16)) l)) (string-downcase l) l)))
+       (action (third args)) (rest (cdddr args)))
   (unless (probe-file keyfile) (cl-deposits.wire:write-new-key-file keyfile))
   (let* ((priv (cl-deposits.wire:read-key-file keyfile))
          (bus (and (not (string= action "pubkey"))

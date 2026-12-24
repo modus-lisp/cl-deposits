@@ -22,8 +22,9 @@
 
 (defparameter *gap-window* 100 "Sequences asked for at once.")
 (defparameter *gap-closer* 20 "And when some seem missing.")
-(defparameter *gap-relay-cap* 100
-  "No relay gives fewer events than this of what it has: an answer of as many may not be all.")
+(defparameter *gap-relay-cap* 20
+  "A relay a node reads gives at least this many events at once (DEP-04; decision 72; *LEAST-CAP*, deposits-rust
+   RELAY_GIVES_AT_LEAST): an answer of as many may not be all.")
 (defparameter *gap-reads-for* 60 "Seconds a pass goes on reading from one relay about one ledger.")
 (defparameter *gap-send-most* 100 "The most sent to one relay for one ledger in a pass.")
 (defparameter *gap-owed-most* 500 "With this many known missing and not yet there, no more are looked for.")
@@ -180,7 +181,7 @@
            (progn
              (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
              (dolist (rec (loop for r being the hash-values of (node-ledgers node)
-                                when (and (not (record-fork-p r)) (equalp (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
+                                when (and (not (record-fork-p r)) (same-party-p (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
                                   collect r))
                (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec)))
                       ;; what came since the last pass may still be on its way

@@ -47,7 +47,7 @@
       (nd:credit-onchain a la d1 50000000 :txid (u:sha256 (hx "c2")))
       (nd:credit-onchain a la d3 50000000 :txid (u:sha256 (hx "c3")))
       (courier-up (make-cw :bus bus :a a :e e :la la :le le :ida ida :ide ide :w1 w1 :w2 w2 :w3 w3 :d1 d1 :d2 d2 :d3 d3
-                           :dir (uiop:ensure-directory-pathname (format nil "/tmp/cld-courier-test-~a" (scratch-id))))))))
+                           :dir (uiop:ensure-directory-pathname (scratch "cld-courier-test-~a" (scratch-id))))))))
 
 (defmacro with-courier-world ((w) &body body)
   `(let* ((*courier-height* 100) (nd::*cosign-timeout* 1) (,w (courier-world)))

@@ -134,6 +134,43 @@
 ;;; The refusal probe (inspect/harness.lisp) reaches an operation type when some gate folds it.
 ;;; Three types no gate's node folds are folded here, on a copy of a ledger with deposits and a
 ;;; quorum, so that every operation type of the fold is covered across the suite.
+;;; The fault delivered only as its parity copy (review 2026-12-23).  The relay puts the operator-flipped copy in
+;;; the place of every update (or of those whose sha256(chain-hash) is odd, or even).  The honest member must still
+;;; see the rule break, prove it with a proof that verifies, and dispute; the vault is confiscated as on the plain
+;;; relay.  (Before the ingest restored a copy to its update, the copy of the operator's update was nobody's chain:
+;;; the member never judged it, and the fault went undisputed.)
+(defvar *copy-pick* (constantly t))
+(defclass copies-bus (bus:mock-bus) ())
+(defmethod bus:bus-publish :around ((bus copies-bus) event)
+  (let* ((u (and (= (cl-nostr.event:event-kind event) w:+kind-update+) (ignore-errors (w:event->update event))))
+         (c (and u (funcall *copy-pick* u)
+                 (let ((c (up:decode-update (up:encode-update u))))
+                   (setf (aref (up:update-operator-id c) 0) (logxor 1 (aref (up:update-operator-id c) 0)))
+                   (ignore-errors (up:decode-update (up:encode-update c)))))))
+    (if (and c (up:authentic-p c))
+        (call-next-method bus (w:update-event (w:nostr-keypair (tk 424242424242424241)) c :created-at (cl-nostr.event:event-created-at event)))
+        (call-next-method))))
+
+(loop for (name pick) in (list (list "every update" (constantly t))
+                               (list "the odd half" (lambda (u) (oddp (aref (u:sha256 (up:chain-hash u)) 0))))
+                               (list "the other half" (lambda (u) (evenp (aref (u:sha256 (up:chain-hash u)) 0)))))
+      do (with-gate ((format nil "a cosigned rule break on a relay that holds the parity copy in place of ~a: the honest member reports and disputes it" name))
+           (let ((plain (fdefinition 'bus:make-mock-bus)) (*copy-pick* pick) w honest seq vault)
+             (unwind-protect
+                  (progn (setf (fdefinition 'bus:make-mock-bus) (lambda () (make-instance 'copies-bus)))
+                         (multiple-value-setq (w honest seq vault) (rule-break-world (format nil "rb-copies-~a" (subseq name 4 7))))
+                         (check "the honest member saw the rule break" (last-log honest "NON-CONFORMING"))
+                         (check "and reported it: its own proof verified" (not (last-log honest "NOT REPORTED")))
+                         (check "a NonConformingUpdate proof is on the relay"
+                                (find :non-conforming-update
+                                      (mapcar (lambda (e) (getf (ignore-errors (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))) :type))
+                                              (bus:bus-fetch (w-bus w) (cl-nostr.filter:make-filter :kinds (list w:+kind-fraud-proof+))))))
+                         (check "it disputes from the sequence before the fault"
+                                (let ((f (nd:find-fork honest (w-id w) (nd:node-pubkey honest))))
+                                  (and f (= (nd::record-fork-seq f) (1- seq)))))
+                         (check "the vault is confiscated" (ignore-errors (confiscate-world w vault))))
+               (setf (fdefinition 'bus:make-mock-bus) plain)))))
+
 (with-gate ("a refused update leaves no trace: the operation types no node folds in these gates")
   (let* ((w (rule-break-world "rb-types")) (l (lg:copy-ledger (nd:record-ledger (w-la w)))) (dep (w-dep w))
          (lg:*block-height* *height*))

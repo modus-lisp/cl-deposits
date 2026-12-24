@@ -6,6 +6,9 @@
 
 (in-package #:cl-deposits.test)
 
+;; how a case is judged, as the vector's writer judges it
+(load (merge-pathnames "witness-cases.lisp" (or *load-truename* *compile-file-truename*)))
+
 (with-gate ("witness binding (shared vector)")
   (let* ((text (with-open-file (in (vector-path "witness_binding.json") :external-format :utf-8)
                  (let ((s (make-string (file-length in)))) (subseq s 0 (read-sequence s in)))))
@@ -19,11 +22,10 @@
                                (write-string (gethash "suffix" c) s))
                              (gethash "descriptor" c)))
                       (o (op:decode-operation (u:hex->bytes (gethash "operation" c)))) (want (gethash "authorized" c))
-                      (got (handler-case (if (string= (gethash "kind" c) "deposit")
-                                             (cl-deposits.conformance:authorized-p o (lg::make-deposit :id (op:field o :deposit-id) :descriptor d) 100)
-                                             (lg::completion-satisfied-p d (op:field o :script-witness) :transfer-id (op:field o :transfer-id) :height 100))
+                      (got (handler-case (judge-case (gethash "kind" c) d o (state-of c))
                              (error (e) (princ-to-string e)))))
-                 (check (gethash "name" c) (if (and want (not (eq want :false))) (eq got t) (null got)) (format nil "want ~a, got ~s" want got))))
+                 (check (gethash "name" c) (cond ((equal want "unjudged") (eq got :unjudged)) ((and want (not (eq want :false))) (eq got t)) (t (null got)))
+                        (format nil "want ~a, got ~s" want got))))
          cases)))
 
 ;;; What it costs when the two programs bind a witness differently: an honest operator's collateral.
@@ -61,3 +63,39 @@
                   (nd::broadcast-fraud (second ns) proof)))))
           (check-equal "nobody disputes the ledger" (count-if (lambda (n) (nd:find-fork n id (nd:node-pubkey n))) (rest ns)) 0)
           (check-equal "and Bob has the money" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (nd:find-record d id)) to)) 50000))))))
+
+;;; A reading no ledger records (DEP-16 §Value functions) is no verdict: a member refuses it, and nobody is
+;;; convicted on it.  cl read a rolling window as 0, so `not(rolling_amount_below(5,144))` refused every
+;;; spend, and an honest member disputed one that deposits-rust's members had cosigned: no verdict there.
+(with-gate ("a reading no ledger records convicts nobody")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () 1000))
+         (ns (loop for i from 1 to 4 collect (nd:make-node :priv (tk (+ 772000 i)) :bus bus :height-fn hf)))
+         (a (first ns)) (b (second ns)) (c (third ns)) (d (fourth ns)) (k (tk 772011))
+         (la (nd:open-ledger a :reserves-id "genesis:unread" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
+         (desc (format nil "and(pk(~a),not(rolling_amount_below(5,144)))" (u:bytes->hex (up:compressed-pubkey k))))
+         (dep (op:deposit-id desc)))
+    (dolist (m (rest ns)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m)))
+      (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))
+    (nd:begin-quorum a la :funding-txid (u:sha256 (hx "772f")) :funding-vout 0 :amount-msats 15600000 :collateral-msats 23400000)
+    (flet ((blind (on) (setf (getf (nd::node-adversary a) :sign-invalid) on)
+             (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) on)))
+           (seq (n) (lg:ledger-sequence (nd:record-ledger (nd:find-record n id)))))
+      (check "the descriptor is not valid" (d16:descriptor-violation desc))
+      ;; an operator and two members that cosign it all the same, as those of deposits-rust might
+      (blind t)
+      (nd:append-operation a la (list :type :deposit-open :deposit-id dep :descriptor desc))
+      (nd:credit-onchain a la dep 100000 :txid (u:sha256 (hx "772c")))
+      (check-equal "d took the opening and the credit" (seq d) (seq a))
+      (let* ((o (list :type :invoice-lock :deposit-id dep :amount 1000 :payment-id (u:sha256 (hx "7721")) :sequence-number 0
+                      :nonce 1 :expiry 1144 :witness '()))
+             (signed (lg::op-with o :witness (d17:sign-operation o k)))
+             (v (cl-deposits.conformance:violation (nd:record-ledger la) signed 1000)))
+        (check "the spend is no verdict" (cl-deposits.conformance:unjudged-p v) v)
+        (let ((u (nd:append-operation a la signed)))
+          (blind nil)
+          (check "the operator and two members committed it" (and u (= (up:update-seq u) (seq a))))
+          (check "d did not apply it" (< (seq d) (seq a)))
+          (check "and enters no dispute" (null (nd:find-fork d id (nd:node-pubkey d))) (find-if (lambda (l) (search "dispute" l)) (nd::node-log d)))
+          (check "a NonConformingUpdate proof of it proves nothing"
+                 (not (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) u)
+                                                       (remove u (reverse (nd:record-history la)))))))))))
