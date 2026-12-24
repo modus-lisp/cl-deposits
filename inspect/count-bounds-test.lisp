@@ -30,7 +30,7 @@
          (o (list :type :transfer-lock :transfer-nonce nonce :source-deposit-id d1 :destination-deposit-id d2
                   :amount 100000 :fee 202 :completion-script script :timeout-height (+ *height* 50) :transfer-id tid
                   :nonce (incf (nd::wallet-nonce w)) :expiry (+ *height* 144) :witness '())))
-    (setf (getf o :witness) (d17:sign-operation o (nd::wallet-priv w)))
+    (setf (getf o :witness) (d17:sign-operation o (nd::wallet-signer w id d1)))
     (handler-case (progn (nd::wallet-send-lock w id o) (values t tid))
       (error (e) (values nil (princ-to-string e))))))
 

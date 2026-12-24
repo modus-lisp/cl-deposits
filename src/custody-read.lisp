@@ -76,7 +76,9 @@
 (defun custody-of-ledger (authentic id-hex &key asked)
   "The custody reading of ledger ID-HEX that AUTHENTIC gives: its custody updates (+CUSTODY-OPS+), its
    newest, and those asked for, in any order, among whatever else was published; the caller has checked
-   each (UP:AUTHENTIC-P).  Returns a CUSTODY-READ; or (values NIL why); or (values NIL why wants), WANTS
+   each (UP:AUTHENTIC-P).  Every key is read in its party's one form first (ONE-PER-UPDATE): a copy with a key's
+   parity byte flipped is the update it copies, here as to every reader, also where a relay holds only the copy.
+   Returns a CUSTODY-READ; or (values NIL why); or (values NIL why wants), WANTS
    the sequences that changes of custody stand on and that must be read too (tag n).  ASKED: those it has
    asked for already; what they did not show is absent."
   (let* ((id (hex->bytes id-hex)) (rows '()) (seen (make-hash-table :test #'equalp))
@@ -85,8 +87,8 @@
          (known (make-hash-table :test #'equalp))       ; chain hash -> update, custody or not
          (stood-on (make-hash-table :test #'equalp))    ; chain hash -> an update stands on it
          (of-author (make-hash-table :test #'equalp)) (to-acquire (make-hash-table :test #'eq)) (forks '()))
-    (dolist (u authentic)
-      (when (equalp (up:update-ledger-id u) id)
+    (dolist (u (one-per-update (remove-if-not (lambda (u) (equalp (up:update-ledger-id u) id)) authentic)))
+      (progn
         ;; by the whole encoding: a copy with a key's parity byte flipped shares every hash
         (let ((k (sha256 (up:encode-update u))) (h (up:chain-hash u)))
           (unless (gethash k seen)
@@ -342,24 +344,30 @@
       (when flooded (error 'relays-flooded :why "the relays hold more of its updates of one second than they hand out" :got out))
       out)))
 
-(defun %sent-opens-p (s id) (and (zerop (up:update-seq (sent-u s))) (fr:update-opens-ledger-p (sent-u s) id)))
+(defun %sent-opens-p (s id)
+  "S is the LedgerOpen that derives ID, or a copy of it with its signer's parity byte flipped."
+  (let* ((u (sent-u s)) (k (and (zerop (up:update-seq u)) (eql (%update-kind u) 1) (ignore-errors (%opener u)))))
+    (when (and k (same-party-p k (up:update-operator-id u)))
+      (let ((c (up::copy-signed-update u)))
+        (setf (up:update-operator-id c) k)
+        (fr:update-opens-ledger-p c id)))))
 
 (defun %seated-by (read id)
-  "The keys that may have written custody updates of the ledger, as READ names them: its opener and everyone any
-   of them seated."
+  "The x-only keys that may have written custody updates of the ledger, as READ names them: its opener and everyone
+   any of them seated."
   (let ((keys (make-hash-table :test #'equalp)))
     (dolist (s read keys)
-      (when (%sent-opens-p s id) (setf (gethash (up:update-operator-id (sent-u s)) keys) t))
+      (when (%sent-opens-p s id) (setf (gethash (up:x-only (up:update-operator-id (sent-u s))) keys) t))
       (when (member (%update-kind (sent-u s)) '(12 43))
         (let ((o (ignore-errors (op:decode-operation (up:update-message (sent-u s))))))
           (case (and o (op:operation-type o))
-            (:quorum-add-member (setf (gethash (op:field o :quorum-member) keys) t))
-            (:quorum-begin (dolist (k (op:field o :quorum-members)) (setf (gethash k keys) t)))))))))
+            (:quorum-add-member (setf (gethash (up:x-only (op:field o :quorum-member)) keys) t))
+            (:quorum-begin (dolist (k (op:field o :quorum-members)) (setf (gethash (up:x-only k) keys) t)))))))))
 
 (defun %senders-of (read author)
   "The x-only keys (hex) that send AUTHOR's updates: its own, then those that sent the most of READ."
   (let ((n (make-hash-table :test #'equal)) (own (bytes->hex (up:x-only author))))
-    (dolist (s read) (when (equalp (up:update-operator-id (sent-u s)) author) (incf (gethash (sent-by s) n 0))))
+    (dolist (s read) (when (same-party-p (up:update-operator-id (sent-u s)) author) (incf (gethash (sent-by s) n 0))))
     (remhash own n)
     (let ((others (sort (loop for k being the hash-keys of n using (hash-value c) collect (cons c k))
                         (lambda (a b) (or (> (car a) (car b)) (and (= (car a) (car b)) (string< (cdr a) (cdr b))))))))
@@ -382,7 +390,7 @@
          (%walk-pages bus id-hex
                        (lambda (s)
                          (let* ((u (sent-u s)) (one (+ (length (up:update-message u)) (* 128 (+ 2 (length (up:update-cosignatures u)))))))
-                           (cond ((or (gethash (up:update-operator-id u) keys) (%sent-opens-p s id)) (push s kept))
+                           (cond ((or (gethash (up:x-only (up:update-operator-id u)) keys) (%sent-opens-p s id)) (push s kept))
                                  ((<= (+ size one) *custody-aside*) (incf size one) (push s aside))
                                  (t (setf spilled t)))
                            nil))
@@ -393,21 +401,21 @@
             (unless (gethash (%sent-key-by s) (cv-known view))
               (when (ignore-errors (up:authentic-p (sent-u s))) (%view-push view s))))
           (setf keys (%seated-by (cv-read view) id) kept '())
-          (setf aside (remove-if (lambda (s) (when (gethash (up:update-operator-id (sent-u s)) keys) (push s kept) t)) aside))
+          (setf aside (remove-if (lambda (s) (when (gethash (up:x-only (up:update-operator-id (sent-u s))) keys) (push s kept) t)) aside))
           (when (null kept) (return)))
         (when (or (not spilled) (= before (length (cv-read view)))) (return))
         (setf aside '() since nil)))       ; more than is kept: read it again, knowing more of the seated
     ;; what the keys that send this ledger's updates sent is asked for apart, until they are known
     (loop while flooded
           do (let ((before (length (cv-read view))) (keys (%seated-by (cv-read view) id)))
-               (%view-keep view (%walk-pages bus id-hex (lambda (s) (or (gethash (up:update-operator-id (sent-u s)) keys) (%sent-opens-p s id)))
+               (%view-keep view (%walk-pages bus id-hex (lambda (s) (or (gethash (up:x-only (up:update-operator-id (sent-u s))) keys) (%sent-opens-p s id)))
                                              :ops +custody-read-ops+ :authors (%known-senders view id)))
                (when (= before (length (cv-read view))) (return))))))
 
 (defun %known-senders (view id)
   "The keys known to send the ledger's updates: those that sent one of VIEW's, and the own keys of everyone it names."
   (remove-duplicates (append (mapcar #'sent-by (cv-read view))
-                             (loop for k being the hash-keys of (%seated-by (cv-read view) id) collect (bytes->hex (up:x-only k))))
+                             (loop for k being the hash-keys of (%seated-by (cv-read view) id) collect (bytes->hex k)))
                      :test #'string=))
 
 (defun %read-custody (bus view id-hex)
@@ -417,11 +425,11 @@
     (%read-custody-updates bus view id-hex)
     (dolist (author (remove-duplicates (loop for s in (cv-read view)
                                              when (or (%sent-opens-p s id) (eql (%update-kind (sent-u s)) 55)) collect (up:update-operator-id (sent-u s)))
-                                       :test #'equalp))
+                                       :test #'same-party-p))
       ;; each sender apart: one who sends another's update again cannot crowd out its own later ones
       (dolist (by (%senders-of (cv-read view) author))
         (%view-keep view (loop for e in (%fetch-page bus id-hex :authors (list by) :limit +custody-newest+)
-                               for s = (%event-sent e id (lambda (s) (equalp (up:update-operator-id (sent-u s)) author)))
+                               for s = (%event-sent e id (lambda (s) (same-party-p (up:update-operator-id (sent-u s)) author)))
                                when s collect s))))
     (loop
       (multiple-value-bind (read why wants) (custody-of-ledger (mapcar #'sent-u (cv-read view)) id-hex :asked (cv-asked view))
@@ -429,7 +437,7 @@
           (setf (cv-at view) started (cv-now view) read)
           (return (values read why)))
         (let ((keys (%seated-by (cv-read view) id)))
-          (%view-keep view (%walk-updates bus id-hex (lambda (s) (gethash (up:update-operator-id (sent-u s)) keys))
+          (%view-keep view (%walk-updates bus id-hex (lambda (s) (gethash (up:x-only (up:update-operator-id (sent-u s))) keys))
                                           :tags (list (cons "n" (mapcar #'princ-to-string wants))))))
         (setf (cv-asked view) (append wants (cv-asked view)))))))
 
@@ -515,11 +523,11 @@
     (when kept
       (let* ((last (up:decode-update (hex->bytes (getf kept :tip)))) (base (lg:decode-state (getf kept :state))) (now (unix-now))
              (seats (make-hash-table :test #'equalp)) (passed (make-hash-table :test #'equal)))
-        (dolist (k (getf kept :seats)) (setf (gethash (hex->bytes k) seats) t))
+        (dolist (k (getf kept :seats)) (setf (gethash (up:x-only (hex->bytes k)) seats) t))
         (dolist (h (getf kept :passed)) (setf (gethash h passed) t))
         (let* ((fresh (handler-case
                           (mapcar #'sent-u (%walk-updates (wallet-bus wal) id-hex
-                                                          (lambda (s) (and (gethash (up:update-operator-id (sent-u s)) seats)
+                                                          (lambda (s) (and (gethash (up:x-only (up:update-operator-id (sent-u s))) seats)
                                                                            (not (gethash (bytes->hex (up:chain-hash (sent-u s))) passed))))
                                                           :since (max 0 (- (getf kept :at) 60))))
                         (relays-unread () (return-from %extend-kept-chain nil))))

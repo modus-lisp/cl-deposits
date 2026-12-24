@@ -2963,3 +2963,9 @@ does not seat its own key. That filter compares 33 bytes, so the winner's own ke
 still passes it. a1a263 has recorded this as an open item on seat-consent (8df3cb8). Its scan agrees:
 86 regtest and 8 signet winner first QuorumBegins seat the winner's own key, all from before
 2026-12-15.
+
+### The custody reading against parity copies (2026-12-24, landing the wallet work)
+
+| Finding | State |
+|---|---|
+| A relay that held only copies of a ledger's updates with a key's parity byte flipped (all of them, or the LedgerOpen alone) blinded a wallet that reads custody: "UNVERIFIED (no LedgerOpen that derives this ledger's id was read)" (cl), "its LedgerOpen does not apply" (deposits-rust, and its browser module). The custody reading held a copy for absent, and every other reader holds it for the update | **fixed in both**, RUN: the reading restores the keys (`one-per-update` / `one_per_update`) and chooses what to fetch by x. `custody_read.json`, two new cases; gates `reader-poison` (6 failures before) and `rule-break` (2); `a_relay_that_holds_only_parity_copies_shows_the_ledger` fails without it |

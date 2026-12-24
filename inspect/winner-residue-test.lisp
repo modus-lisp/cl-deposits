@@ -36,7 +36,7 @@
       ;; FLAGGED: the payee opens its deposit with receive_requires_sig after paying, before the residue is credited
       (when flagged
         (multiple-value-bind (ok res err)
-            (nd::wallet-request to (w-id w) "deposit_open" (w:json-object "descriptor" (nd::wallet-descriptor to) "receive_requires_sig" t))
+            (nd::wallet-request to (w-id w) "deposit_open" (w:json-object "descriptor" (nd::wallet-descriptor to (w-id w)) "receive_requires_sig" t))
           (declare (ignore res))
           (unless ok (error "deposit_open: ~a" err))))
       (mine w 80)
