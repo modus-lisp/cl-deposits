@@ -6,13 +6,6 @@
 
 (defun disputes-it (w m) "M acts on grounds against W's ledger (DEP-23 §5: no fork)." (disputing-p m (w-id w)))
 (defun send-proof (ms p) (nd::broadcast-fraud (first ms) p) (dolist (m ms) (nd::dispatch-fraud m p)))
-(defun made-up-offer (w a signer address)
-  "An offer of A's that A never made, with SIGNER's (a private key's) cosignature and ADDRESS."
-  (let* ((desc (nd::wallet-descriptor (w-wallet w))) (oid (u:sha256 (hx "01"))) (mlh (u:sha256 (hx "02"))) (key (w:even-y-privkey signer))
-         (sig (secp:schnorr-sign key (lg:offer-cosign-digest (w-id w) oid (op:deposit-id desc) (nd:node-pubkey a) address 1500 mlh) (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))))
-    (w:json-object "offer_id" (u:bytes->hex oid) "deposit_id" (u:bytes->hex (op:deposit-id desc)) "operator_id" (nd:node-pubkey-hex a)
-                   "funding_address" address "deadline_block" 1500 "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey key))
-                   "cosigner_ledger_hash" (u:bytes->hex mlh) "cosign_signature" (u:bytes->hex sig))))
 
 (with-gate ("nobody outside the quorum, and nothing the chain does not hold, frames an honest operator")
   (multiple-value-bind (w a ms la) (offer-world "framed")

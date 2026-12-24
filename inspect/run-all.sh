@@ -57,6 +57,14 @@ lisp_gate last-words inspect/last-words-test.lisp
 lisp_gate run-program-guard inspect/run-program-guard-test.lisp
 lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
+lisp_gate lapse inspect/lapse-test.lisp
+lisp_gate missed inspect/missed-test.lisp
+lisp_gate stranger-events inspect/offer-world.lisp inspect/stranger-events-test.lisp
+lisp_gate deposit-depth inspect/deposit-depth-test.lisp
+lisp_gate credit-window inspect/credit-window-test.lisp
+lisp_gate signed-offer inspect/signed-offer-test.lisp
+lisp_gate pending-ids inspect/pending-ids-test.lisp
+lisp_gate forge inspect/forge-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 lisp_gate wallet-proof inspect/wallet-proof-vector-test.lisp
 lisp_gate batch inspect/batch-test.lisp

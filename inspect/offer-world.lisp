@@ -158,6 +158,21 @@
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
     (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
 
+(defun made-up-offer (w a signer address &key operator-key (id "01") (wallet (w-wallet w)) (min 1) (max 100000) (deadline 1500) (signed-address address))
+  "An offer in A's name that A never made, with the cosignature of SIGNER (a private key).  It carries no
+   operator's signature, or OPERATOR-KEY's, over SIGNED-ADDRESS."
+  (let* ((zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+         (oid (u:sha256 (hx id))) (mlh (u:sha256 (hx "02"))) (key (w:even-y-privkey signer)) (op33 (nd:node-pubkey a))
+         (terms (lambda (address) (lg:offer-digest (w-id w) oid dep address deadline min max)))
+         (signed (and operator-key (secp:schnorr-sign operator-key (funcall terms signed-address) zero)))
+         (cosigned (secp:schnorr-sign key (if signed (lg:signed-offer-cosign-digest (funcall terms address) op33 signed mlh)
+                                                                (lg:offer-cosign-digest (w-id w) oid dep op33 address deadline mlh))
+                                                        zero)))
+    (apply #'w:json-object "offer_id" (u:bytes->hex oid) "deposit_id" (u:bytes->hex dep) "operator_id" (u:bytes->hex op33)
+           "funding_address" address "deadline_block" deadline "min_sats" min "max_sats" max "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey key))
+           "cosigner_ledger_hash" (u:bytes->hex mlh) "cosign_signature" (u:bytes->hex cosigned)
+           (and signed (list "operator_signature" (u:bytes->hex signed))))))
+
 (defun spoiled (proof)
   "Copies of PROOF that anybody can make: each with its hash, and one thing the hash leaves out spoiled."
   (remove-if-not (lambda (c) (equalp (fr:proof-hash c) (fr:proof-hash proof)))
