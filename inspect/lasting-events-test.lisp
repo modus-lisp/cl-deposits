@@ -88,56 +88,24 @@
     (lambda (bus a b)
       (relay-down b)
       (relay-faults a "[{\"drop\":true,\"once\":true,\"every\":6,\"at\":0},{\"drop\":true,\"silent\":true,\"once\":true,\"every\":6,\"at\":3}]")
-      (let ((kinds '(9101 9106 9107 9111 9112)) (dir (scratch-dir)) (cl-deposits.bus:*fetch-timeout* 10))
+      (let ((kinds '(9101 9107 9111 9112)) (dir (scratch-dir)) (cl-deposits.bus:*fetch-timeout* 10))
         (bus:bus-keep bus dir (w:nostr-keypair (tk 9)))
         (until 10 (lambda () (= 1 (length (bus:bus-each bus)))))
         (dotimes (i 120) (dolist (k kinds) (bus:bus-publish bus (le-event k i :tags '(("l" "ab")) :at (- (get-universal-time) 2208988800)))))
         (flet ((held () (let ((one (first (bus:bus-each bus)))) (loop for k in kinds collect (length (first (fetched one (cl-nostr.filter:make-filter :kinds (list k) :limit 500))))))))
           (check "not at first" (every (lambda (n) (< n 120)) (held)))
-          (check "all there" (until 60 (lambda () (equal (held) '(120 120 120 120 120)))))
+          (check "all there" (until 60 (lambda () (equal (held) '(120 120 120 120)))))
           (check-equal "nothing waits for it" (box:waiting-count (cl-deposits.nostr-bus:nostr-bus-outbox bus) (relay-url a)) 0))
         ;; the other has been down all the while; whoever starts again goes on
-        (check-equal "kept for the other" (length (directory (merge-pathnames "outbox/*.sexp" dir))) 600)
+        (check-equal "kept for the other" (length (directory (merge-pathnames "outbox/*.sexp" dir))) 480)
         (cl-deposits.nostr-bus:close-nostr-bus bus)
         (relay-up b)
         (let ((again (cl-deposits.nostr-bus:make-nostr-bus (list (relay-url b)))))
           (unwind-protect
-               (progn (check-equal "what the earlier run had waiting" (bus:bus-keep again dir (w:nostr-keypair (tk 9))) 600)
+               (progn (check-equal "what the earlier run had waiting" (bus:bus-keep again dir (w:nostr-keypair (tk 9))) 480)
                       (check "it has them too" (until 60 (lambda () (zerop (box:waiting-count (cl-deposits.nostr-bus:nostr-bus-outbox again) (relay-url b)))))))
             (cl-deposits.nostr-bus:close-nostr-bus again)))
         (uiop:delete-directory-tree dir :validate t)))))
-
-;;; A member saw a fraud and entered the dispute in time; the relay refuses its DisputeEnter once.  Nobody else
-;;; has it, and who entered no dispute is proven derelict: its own vault is confiscated.
-(defun judged-derelict (send &key gone (tip 5000))
-  "(values convicted why unknown): a node that reads the relay judges the accused of the vector's rebutted case,
-   whose updates SEND (a bus event) published there.  GONE: the judge's other relay is not there."
-  (let* ((v (w:parse-json (uiop:read-file-string (vector-path "dereliction.json"))))
-         (case (find "rebutted: the accused disputed within its window" (coerce (gethash "cases" v) 'list) :key (lambda (c) (gethash "name" c)) :test #'string=))
-         (proof (fr:json->proof (gethash "proof" case)))
-         (dec (lambda (h) (up:decode-update (u:hex->bytes h)))) (relay (make-relay (scratch-id) 1)) (held nil) (dead (multiple-value-bind (port s) (dead-port) (setf held s) port)) (buses '()))
-    (unwind-protect
-         (flet ((bus (&rest urls) (first (push (cl-deposits.nostr-bus:make-nostr-bus urls :timeout 2) buses))))
-           (relay-faults relay (format nil "[~{{\"drop\":true,\"once\":true,\"op\":\"~a\",\"names\":\"~a\"}~^,~}]" (list 54 (getf proof :accused) 57 (getf proof :accused))))
-           (let ((from (bus (relay-url relay))) (key (w:nostr-keypair (tk 8))))
-             (cl-deposits.nostr-bus:wait-for-bus from)
-             (map nil (lambda (h) (funcall send from (w:update-event key (funcall dec h)))) (gethash "defrauded_updates" v))
-             (sleep 8)
-             (relay-faults relay "[]")
-             (let* ((to (if gone (bus (relay-url relay) (format nil "ws://127.0.0.1:~a" dead)) (bus (relay-url relay)))) (height (if (consp tip) (first tip) tip))
-                    (blocks (gethash "blocks" v)) (at (make-hash-table :test #'equal)) (hob nil) (judge nil) (rec nil))
-               (map nil (lambda (h) (bus:bus-publish from (w:update-event key (funcall dec h)))) (gethash "member_ledger" case))
-               (maphash (lambda (k x) (if (stringp x) (setf (gethash x at) (parse-integer k)) (setf (gethash k at) x))) blocks)
-               (setf hob (lambda (hash) (gethash (u:bytes->hex hash) at))
-                     judge (nd:make-node :priv (tk 7) :bus to :network "regtest" :height-fn (lambda () height) :height-of-block hob))
-               (cl-deposits.nostr-bus:wait-for-bus to)
-               (check "the member's ledger is there" (until 10 (lambda () (ignore-errors (setf rec (nd::follow-ledger judge (getf proof :ledger-id)))))))
-               (prog1 (loop for tip in (if (consp tip) tip (list tip))
-                            do (setf height tip) collect (multiple-value-list (nd::dereliction-verdict judge proof rec hob)))
-                 (nd:stop-node judge)))))
-      (dolist (b buses) (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus b)))
-      (ignore-errors (sb-bsd-sockets:socket-close held))
-      (ignore-errors (relay-down relay)) (uiop:delete-directory-tree (pathname (dir relay)) :validate t))))
 
 (with-gate ("a dead port is refused, and nobody else can take it while it is held")
   (multiple-value-bind (port s) (dead-port)
@@ -145,25 +113,6 @@
          (progn (check "refused" (not (listening-p port)))
                 (check "nobody else can listen on it" (handler-case (progn (usocket:socket-close (usocket:socket-listen "127.0.0.1" port)) nil) (error () t))))
       (sb-bsd-sockets:socket-close s))))
-
-(with-gate ("an entry the relay refused once convicts nobody")
-  ;; the judge gives the accused its window to answer first (decision 47): judged again past it
-  (destructuring-bind (first once)
-      (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e)) :tip '(5000 5006))
-    (check-equal "sent once: no verdict while the accused may answer" (list (first first) (third first) (fourth first)) '(nil :unknown 5005))
-    (check (format nil "and past it, unanswered, an honest member is convicted, as until 2026-12-17 (~a)" (second once)) (first once)))
-  (dolist (kept (judged-derelict #'bus:bus-publish :tip '(5000 5006)))
-    (check-equal "sent until it is confirmed: it is not" (list (first kept) (third kept)) '(nil nil))))
-
-(with-gate ("nobody is convicted of silence while a relay is gone, and a member that sat idle is later")
-  (destructuring-bind (first soon asked late)
-      (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e)) :gone t :tip '(5000 5071 5072 5078))
-    (check-equal "no verdict" (list (first first) (third first)) '(nil :unknown))
-    (check (format nil "and why: ~a" (second first)) (search "72 blocks at most" (second first)))
-    (check-equal "nor a block before its time is up" (list (first soon) (third soon)) '(nil :unknown))
-    (check-equal "then what the others give counts, and the accused has its window to answer (decision 47)"
-                 (list (first asked) (third asked) (fourth asked)) '(nil :unknown 5077))
-    (check "past it, unanswered, it is convicted" (first late))))
 
 ;;; Our own challenge: until a relay has it, nobody could answer.
 (defclass deaf-bus (bus:mock-bus) ((lasting :initform '() :accessor deaf-lasting)))

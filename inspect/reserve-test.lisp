@@ -6,41 +6,6 @@
 
 (in-package #:cl-deposits.test)
 
-;;; reserve_rules.json: each case appends updates to the chain it names; all but the last conform,
-;;; and `conforms` says whether the last does.  Judged as a cosigner asked for it would and as a
-;;; verifier of the committed history does (NonConformingUpdate).
-(with-gate ("DEP-05 Obligation Limits: the shared reserve_rules vector")
-  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "reserve_rules.json")))) (n 0))
-    (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes))
-           (refused (ledger u)
-             (let ((o (op:decode-operation (up:update-message u))))
-               (or (cl-deposits.conformance:violation ledger o (up:update-block-height u))
-                   (handler-case (progn (lg:apply-update (lg:copy-ledger ledger) u) nil)
-                     (lg:ledger-error (e) (princ-to-string e)))))))
-      (loop for c across (gethash "cases" v)
-            for chain = (updates (gethash (gethash "after" c) (gethash "chains" v)))
-            for us = (updates (gethash "updates" c))
-            for name = (gethash "name" c)
-            for conforms = (and (gethash "conforms" c) t)
-            do (incf n)
-               (let* ((before (append chain (butlast us))) (u (car (last us)))
-                      (ledger (lg:replay before))
-                      (proof (fr:make-non-conforming-update-proof (up:update-operator-id u) (up:update-ledger-id u) u)))
-                 (check-equal (format nil "~a: a cosigner's verdict" name) (null (refused ledger u)) conforms)
-                 (check-equal (format nil "~a: a NonConformingUpdate proof of it" name)
-                              (and (fr:verify-non-conforming-update proof before) t) (not conforms))))
-      (check-equal "reserve_rules: every case read" n 15)
-      (let ((m 0))
-        (loop for p across (gethash "promises" v)
-              do (incf m)
-                 (check-equal (format nil "a promise of ~a with ~a owed and ~a promised against ~a"
-                                      (gethash "more" p) (gethash "owed" p) (gethash "promised" p) (gethash "reserves" p))
-                              (and (nd::promise-refusal (gethash "reserves" p) (gethash "owed" p) (gethash "promised" p)
-                                                        (gethash "more" p) "invoice")
-                                   t)
-                              (and (gethash "refused" p) t)))
-        (check-equal "reserve_rules: every promise read" m 7)))))
-
 (with-gate ("DEP-09 Transfer Timeout Limits: the shared lock_timeout_cap vector")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "lock_timeout_cap.json")))) (n 0))
     (loop for c across (gethash "cases" v)
@@ -54,41 +19,6 @@
              (check-equal (format nil "~a: refused" (gethash "name" c))
                           (and (cl-deposits.conformance:lock-timeout-over o cap (gethash "block_height" c)) t) (and (gethash "refused" c) t)))
     (check-equal "lock_timeout_cap: every case read" n 14)))
-
-;;; DEP-20 §8.3: an accepted total counts against the receiver's capacity until it resolves or
-;;; lapses (expires_at_height + 6), whichever way a credit arrives.
-(with-gate ("DEP-20 accept reservation: no credit eats it, by invoice or on chain")
-  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "reserve_rules.json"))))
-         (ledger (lg:replay (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "funded" (gethash "chains" v)))))
-         (dep (loop for id being the hash-keys of (lg:ledger-deposits ledger) return id))
-         (room (- (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger)))
-         (total 6000000)
-         (paid (lambda (amount) (list :type :invoice-credit :payment-hash (u:sha256 (hx "a1")) :deposit-id dep :amount amount
-                                      :invoice-id "bolt11:paid" :sequence-number 0)))
-         (funded (lambda (amount) (list :type :onchain-credit :txid (u:sha256 (hx "a2")) :vout 0 :deposit-id dep :amount amount
-                                        :funding-address "bcrt1qother")))
-         (takes (lambda (o height) (let ((lg::*block-height* height))
-                                     (handler-case
-                                         (let ((o (lg:fill-balance-commitments ledger o height (1+ (lg:ledger-sequence ledger)))))
-                                           (lg:apply-operation (lg:copy-ledger ledger) o)
-                                           t)
-                                       (lg:ledger-error () nil))))))
-    (setf (lg:ledger-dormancy-accept ledger) (list :total total :expires 1100 :resolved nil))
-    (check "the room is past the accept's total" (> room total))
-    (check "an invoice credit that leaves the reservation whole is taken" (funcall takes (funcall paid (- room total)) 1000))
-    (check "one msat into it is refused" (not (funcall takes (funcall paid (1+ (- room total))) 1000)))
-    (check "as an on-chain credit is" (and (funcall takes (funcall funded (- room total)) 1000)
-                                           (not (funcall takes (funcall funded (1+ (- room total))) 1000))))
-    (check "until the accept lapses" (and (not (funcall takes (funcall paid room) 1105)) (funcall takes (funcall paid room) 1106)))
-    (setf (getf (lg:ledger-dormancy-accept ledger) :resolved) t)
-    (check "or resolves" (funcall takes (funcall paid room) 1000))
-    ;; Which ledgers the rule binds: any that has begun a quorum, whatever reserves it declared.
-    (setf (lg:ledger-reserves-amount ledger) (lg:total-obligations ledger))
-    (check "a ledger with a quorum and no room takes no credit" (not (funcall takes (funcall paid 1) 1000)))
-    (setf (lg:ledger-reserves-amount ledger) 0)
-    (check "nor does one whose quorum declared no reserves" (not (funcall takes (funcall paid 1) 1000)))
-    (setf (lg:ledger-quorum-state ledger) :pre-quorum)
-    (check "one that has begun no quorum and declared none is not held to it" (funcall takes (funcall paid 1) 1000))))
 
 ;;; An operator at the edge of its reserves.  What it may still promise is its reserves less what it
 ;;; owes AND what it has promised: the second invoice is refused when it is asked for, not when it

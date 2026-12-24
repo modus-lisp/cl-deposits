@@ -79,7 +79,7 @@
         (check "control: the member cosigns the next draft, asked by the ledger's id" (and plain (first plain)) (format nil "~s" plain))
         (check "asked under the id in upper case, it answers nothing" (null upper) (format nil "~s" upper))))))
 
-(with-gate ("a ledger named in upper case has no table of its own: waiting proofs, challenge answers, arm manifests")
+(with-gate ("a ledger named in upper case has no table of its own: waiting proofs, challenge answers")
   (multiple-value-bind (a b rec id d) (hc-world "tables")
     (declare (ignore d))
     (let* ((upper (string-upcase id)) (stranger (w:nostr-keypair (tk 918273645546372819)))
@@ -101,17 +101,13 @@
       ;; a challenge answer: the ledger's own updates, valid, filed under whatever the event called the ledger
       (let* ((b64 (mapcar (lambda (u) (nd::base64-encode (up:encode-update u))) (nd::oldest-updates rec 3)))
              (tx (u:bytes->hex (u:sha256 (hx "d1"))))
-             (arms (list (list (nd:node-pubkey b) 1)))
-             (answer (lambda (spelled txid) (nd::handle-challenge-answer b (w:challenge-answer-event stranger spelled txid tx b64 :arms arms))))
+             (answer (lambda (spelled txid) (nd::handle-challenge-answer b (w:challenge-answer-event stranger spelled txid tx b64))))
              (filed (lambda (table) (sort (loop for k being the hash-keys of table when (string-equal k id) collect k) #'string<))))
         (funcall answer upper tx)
         (funcall answer (hc-mixed id) tx)
         (check-equal "an answer naming the ledger in upper or mixed case is filed nowhere" (funcall filed (nd::node-spend-answers b)) '())
-        (check-equal "nor its arm manifest" (funcall filed (nd::node-arm-manifests b)) '())
         (funcall answer id (string-upcase tx))
         (check-equal "an answer naming the spend in upper case: its updates are kept under the ledger" (funcall filed (nd::node-spend-answers b)) (list id))
-        (check-equal "and its manifest, which no judge of that spend would find, is not" (funcall filed (nd::node-arm-manifests b)) '())
         (funcall answer id tx)
-        (check-equal "the answer as a node writes it is kept: updates" (length (gethash id (nd::node-spend-answers b))) 3)
-        (check-equal "and manifest" (length (gethash id (nd::node-arm-manifests b))) 1)))))
+        (check-equal "the answer as a node writes it is kept: updates" (length (gethash id (nd::node-spend-answers b))) 3)))))
 

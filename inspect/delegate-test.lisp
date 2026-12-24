@@ -24,9 +24,14 @@
                                    (gethash "operator" v) (gethash "ledger_id" v) (gethash "delegate" v) (gethash "response_at" v)))))
 
 (with-gate ("a cl wallet and a deposits-rust node's answer, with no advertisement on the relay")
-  (let* ((v (delegated-vector)) (id (gethash "ledger_id" v))
-         (chain (json-simple:parse (uiop:read-file-string (vector-path "verified_chain.json"))))
-         (us (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" (aref (gethash "cases" chain) 0))))
+  (let* ((v (delegated-vector))
+         ;; a ledger of the vector's operator, opened here: the vector's own ledger (verified_chain.json) is of a
+         ;; ruleset this tree no longer folds, and the delegation below is made for whatever id it is given
+         (opened (nd:open-ledger (nd:make-node :priv (gossamer:pooled-copy (u:hex->bytes (gethash "operator_secret" v))) :bus (bus:make-mock-bus)
+                                               :height-fn (lambda () 1000))
+                                 :reserves-id "genesis:delegate"))
+         (id (nd:record-id-hex opened))
+         (us (reverse (nd:record-history opened)))
          (bus (bus:make-mock-bus)) (pub (w:nostr-keypair (tk 4242424242424242)))
          (delegate (w:nostr-keypair (u:hex->bytes (gethash "delegate_secret" v))))
          (stranger (w:nostr-keypair (tk 6666666666666666)))

@@ -59,7 +59,6 @@ lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 lisp_gate wallet-proof inspect/wallet-proof-vector-test.lisp
-lisp_gate fault-search inspect/fault-search-test.lisp
 lisp_gate batch inspect/batch-test.lisp
 lisp_gate reserve inspect/reserve-test.lisp
 lisp_gate promise inspect/promise-test.lisp

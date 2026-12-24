@@ -58,4 +58,4 @@ chain lapsed unread u
 chain lapsed_but_answered absent 0
 chain lapsed_but_answered unread u
 chain not_a_signer unread 0
-chain unanchored_under_cltv_offset_v2 unread 0
+chain standby_did_not_sign unread 0

@@ -16,11 +16,10 @@
 (in-package #:cl-deposits.test)
 
 (defvar *twin-verifiers*
-  '(fr:verify-proof fr:verify-equivocation fr:verify-quorum-expired fr:verify-non-conforming-update
+  '(fr:verify-proof fr:verify-equivocation fr:verify-non-conforming-update
     fr:verify-non-conforming-cosignature fr:verify-dispute-dereliction fr:verify-unauthorized-vault-spend
     fr::verify-uncredited-migration fr::verify-uncredited-onchain fr:verify-uncredited-lightning
-    fr:verify-unhonoured-obligation fr:verify-censorship fr:rotation-answer fr:equivocation-pair-p
-    fr::acted-on-p fr::acquired-ledger-p fr::operator-chain fr::members-updates
+    fr:verify-censorship fr:rotation-answer fr:equivocation-pair-p fr:verify-vault-signature-refusal
     nd:verified-ledger)
   "Functions of updates whose answer must not turn on a parity byte.")
 (defvar *twin-modes* '(:op :cos :mix1 :mix2 :all))

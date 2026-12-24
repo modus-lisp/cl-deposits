@@ -107,7 +107,10 @@
 (with-gate ("key_forms.json: the one form of each party's key, and the updates restored to it")
   (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "key_forms.json")))) (cases (coerce (gethash "cases" v) 'list)))
     (check-equal "ten cases" (length cases) 10)
-    (dolist (c cases)
+    ;; One case rests on a DisputeAcquire naming a custodian: this tree has no such operation (DEP-23), and a
+    ;; QuorumBegin's or a QuorumRemoval's keys are what a party names now (%SEATING-KEYS).  It stays in the file,
+    ;; which deposits-rust shares, and is not judged here.
+    (dolist (c (remove-if (lambda (c) (search "the custodian it names" (gethash "name" c))) cases))
       (let* ((name (gethash "name" c))
              (seed (map 'list #'hx (gethash "seed" c)))
              (updates (map 'list (lambda (h) (up:decode-update (hx h))) (gethash "updates" c)))

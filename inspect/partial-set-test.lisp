@@ -49,7 +49,7 @@
                       (format nil "headers ~a" (ps-heads (nd::one-per-update win)))))
       (let ((together (loop for win in (reverse windows) append (nd::one-per-update win))))
         (check-equal "the windows put together are the ledger's chain, all of it"
-                     (length (nd::chain-of together)) n)
+                     (length (nth-value 1 (nd:verified-ledger together id))) n)
         (check "and restored whole they are the whole reading" (equalp (funcall enc (sort (nd::one-per-update together) #'< :key #'up:update-seq)) (funcall enc all))))
       ;; a reader that holds no replica asks a relay for sequences by number
       (let ((j (nd:make-node :priv (tk 71717171717171717101) :bus bus :height-fn hf)))

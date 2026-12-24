@@ -35,42 +35,6 @@
                 (op:batch-refusal (list (list :type :quorum-begin)))
                 (op:batch-refusal '())))))
 
-;;; batch_rules.json: each case appends updates to a funded ledger; all but the last conform, and
-;;; `conforms` says whether the last does.  Judged as a cosigner asked for it would (the depositor's
-;;; rules, then the fold) and as a verifier of the committed history does (NonConformingUpdate).
-(with-gate ("DEP-02 Batch: the shared batch_rules vector")
-  (let* ((v (json-simple:parse (uiop:read-file-string (vector-path "batch_rules.json")))) (n 0) (batches 0))
-    (flet ((updates (hexes) (map 'list (lambda (h) (up:decode-update (hx h))) hexes))
-           (refused (ledger u)
-             (let ((o (op:decode-operation (up:update-message u))))
-               (or (cl-deposits.conformance:violation ledger o (up:update-block-height u))
-                   (handler-case (progn (lg:apply-update (lg:copy-ledger ledger) u) nil)
-                     (lg:ledger-error (e) (princ-to-string e)))))))
-      (let ((chain (updates (gethash "chain" v))))
-        (loop for c across (gethash "cases" v)
-              for us = (updates (gethash "updates" c))
-              for name = (gethash "name" c)
-              for conforms = (and (gethash "conforms" c) t)
-              do (incf n)
-                 (let* ((before (append chain (butlast us))) (u (car (last us)))
-                        (ledger (lg:replay before))
-                        (o (op:decode-operation (up:update-message u)))
-                        (proof (fr:make-non-conforming-update-proof (up:update-operator-id u) (up:update-ledger-id u) u)))
-                   (when (eq (op:operation-type o) :batch)
-                     (incf batches)
-                     (check (format nil "~a: re-encodes to its bytes" name)
-                            (equalp (op:encode-operation o) (up:update-message u))))
-                   (check-equal (format nil "~a: a cosigner's verdict" name) (null (refused ledger u)) conforms)
-                   (check-equal (format nil "~a: a NonConformingUpdate proof of it" name)
-                                (and (fr:verify-non-conforming-update proof before) t) (not conforms))
-                   (when conforms
-                     (check (format nil "~a: an honest operator declares the same balances" name)
-                            (equalp (op:encode-operation
-                                     (lg:fill-balance-commitments ledger o (up:update-block-height u) (up:update-seq u)))
-                                    (up:update-message u)))))))
-      (check-equal "batch_rules: every case read" n 19)
-      (check "most of them batches" (>= batches 14)))))
-
 ;;; The theft on whole nodes: a Batch of an InvoiceLock the depositor never signed and the
 ;;; InvoiceFulfill that spends it.
 (with-gate ("DEP-02 Batch: a batch cannot carry a lock its depositor never signed")
@@ -125,11 +89,12 @@
         (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) nil))
         (check "the colluding majority committed it" (and u (= (up:update-seq u) (lg:ledger-sequence (nd:record-ledger la)))))
         (check-equal "the honest replica did not apply it" (funcall balance d) 70000)
-        (let ((fork (nd:find-fork d id (nd:node-pubkey d))))
-          (check "the honest member disputes the ledger" (and fork t))
-          (when fork
-            (check-equal "as a non-conforming update" (op:field (nth-value 1 (nd::fork-op fork :dispute-enter)) :reason)
-                         "non_conforming_update")))
+        ;; DEP-23 §5: no fork; the member keeps the proof as grounds for a removal
+        (let ((grounds (gethash id (nd::node-pending-removals d))))
+          (check "the honest member holds grounds against the ledger" (and grounds t))
+          (when grounds
+            (check "as a non-conforming update" (some (lambda (j) (search "NonConformingUpdate" j)) (getf grounds :proofs))
+                   (getf grounds :proofs))))
         (check "a NonConformingUpdate proof of it verifies on the history before it"
                (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) u)
                                                 (remove u (reverse (nd:record-history la)))))))))

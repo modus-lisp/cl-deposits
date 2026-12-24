@@ -61,7 +61,7 @@
                   (check (format nil "~a: a proof against it proves nothing" what)
                          (not (fr:verify-non-conforming-update proof (remove u (reverse (nd:record-history la))))))
                   (nd::broadcast-fraud (second ns) proof)))))
-          (check-equal "nobody disputes the ledger" (count-if (lambda (n) (nd:find-fork n id (nd:node-pubkey n))) (rest ns)) 0)
+          (check-equal "nobody disputes the ledger" (count-if (lambda (n) (gethash id (nd::node-pending-removals n))) (rest ns)) 0)
           (check-equal "and Bob has the money" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (nd:find-record d id)) to)) 50000))))))
 
 ;;; A reading no ledger records (DEP-16 §Value functions) is no verdict: a member refuses it, and nobody is
@@ -95,7 +95,7 @@
           (blind nil)
           (check "the operator and two members committed it" (and u (= (up:update-seq u) (seq a))))
           (check "d did not apply it" (< (seq d) (seq a)))
-          (check "and enters no dispute" (null (nd:find-fork d id (nd:node-pubkey d))) (find-if (lambda (l) (search "dispute" l)) (nd::node-log d)))
+          (check "and enters no dispute" (null (gethash id (nd::node-pending-removals d))) (find-if (lambda (l) (search "dispute" l)) (nd::node-log d)))
           (check "a NonConformingUpdate proof of it proves nothing"
                  (not (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) u)
                                                        (remove u (reverse (nd:record-history la)))))))))))
