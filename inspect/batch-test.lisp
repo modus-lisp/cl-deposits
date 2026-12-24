@@ -93,7 +93,7 @@
            (fulfill (lambda (pre amount)
                       (list :type :invoice-fulfill :deposit-id dep :amount amount :payment-id (u:sha256 pre) :sequence-number 0
                             :witness '() :preimage pre)))
-           (signed (lambda (o) (lg::op-with o :witness (d17:sign-operation o (nd::wallet-priv w))))))
+           (signed (lambda (o) (lg::op-with o :witness (d17:sign-operation o (nd::wallet-signer w id dep))))))
       (nd:credit-onchain a la dep 100000 :txid (u:sha256 (hx "ba7c01")))
       ;; A, the operator, plays the adversary: it proposes whatever it is handed, skipping its own
       ;; checks, so that the refusals below are its members'.

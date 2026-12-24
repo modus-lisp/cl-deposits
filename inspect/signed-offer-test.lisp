@@ -5,7 +5,7 @@
 (in-package #:cl-deposits.test)
 (load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
-(defun spk-of (wallet) (lot:key-path-spk (up:x-only (nd:wallet-pubkey wallet))))
+(defun spk-of (wallet id) "Where a confiscation pays WALLET's deposit on ledger ID: its key there." (lot:key-path-spk (up:x-only (cdr (nd::wallet-ledger-key wallet id)))))
 (defun liar-of (w) (nd:make-wallet :priv (tk (gen-priv w 97)) :bus (w-bus w)))
 (defun address-paid (w seed key sats)
   "KEY's address, paid SATS in the next block: (values address txid block)."
@@ -17,7 +17,7 @@
 ;; own and for one between strangers.
 (with-gate ("no member convicts its operator with an offer the operator did not make")
   (multiple-value-bind (w a ms la) (offer-world "unsigned")
-    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar)) (m (second ms)) (key (nd::node-priv m)) (proofs '()))
+    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar (w-id w))) (m (second ms)) (key (nd::node-priv m)) (proofs '()))
 
       ;; an offer the operator did make, whose signature the member then puts on another
       (let ((real (nd:wallet-make-offer liar (w-id w) 7000)))
@@ -48,7 +48,7 @@
           (check-equal "a DisputeEnter that carries one has no grounds" (nd::arm-grounds view (w-id w) (nd:find-fork view (w-id w) (nd:node-pubkey m))) :ungrounded))
         (dolist (x ms) (ignore-errors (nd:drive-disputes x))) (mine w 30)
         (loop repeat 4 do (dolist (x ms) (ignore-errors (nd:drive-disputes x))) (mine w 1))
-        (check "the vault is not spent" (notany (lambda (e) (some (lambda (o) (equalp (btx:txout-script o) (spk-of liar))) (btx:tx-outputs (first e))))
+        (check "the vault is not spent" (notany (lambda (e) (some (lambda (o) (equalp (btx:txout-script o) (spk-of liar (w-id w)))) (btx:tx-outputs (first e))))
                                                 (loop for e being the hash-values of (w-txs w) collect e)))
         (check "and the operator operates its ledger" (equalp (nd:node-pubkey a) (lg:ledger-operator-key (nd:record-ledger (base (first ms) w)))))))))
 
@@ -56,7 +56,7 @@
 ;; reads the record (forks recorded before 2026-12-16 hold unsigned ones); nothing pays it.
 (with-gate ("a record of an offer the operator did not sign adds nothing to a confiscation, nor to its residue")
   (multiple-value-bind (w a ms la) (offer-world "beside")
-    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar)) (m (second ms)) (owed (owe w 3000 "a1")) (small (owe w 300 "a2")) (lies '()))
+    (let* ((liar (liar-of w)) (desc (nd::wallet-descriptor liar (w-id w))) (m (second ms)) (owed (owe w 3000 "a1")) (small (owe w 300 "a2")) (lies '()))
       (loop for (seed sats) in '(("ee02" 9000) ("ee03" 310))
             do (multiple-value-bind (address txid block) (address-paid w seed 777777 sats)
                  (push (list (made-up-offer w a (nd::node-priv m) address :id seed :wallet liar) desc txid block sats) lies)))
@@ -73,7 +73,7 @@
         (let* ((win (second-winner w ms)) (fork (and win (or (winner-fork w win) (fork-of-ours w win))))
                (conf (and fork (first (gethash (lg:ledger-confiscation-txid (nd:record-ledger fork)) (w-txs w))))))
           (check "the ledger is confiscated" conf)
-          (flet ((paid (wallet) (loop for o in (btx:tx-outputs conf) when (equalp (btx:txout-script o) (spk-of wallet)) sum (btx:txout-value o))))
+          (flet ((paid (wallet) (loop for o in (btx:tx-outputs conf) when (equalp (btx:txout-script o) (spk-of wallet (w-id w))) sum (btx:txout-value o))))
             (check-equal "the depositor is paid, the liar nothing" (list (paid (w-wallet w)) (paid liar)) '(2914 0)))
           (check-equal "and of the residue the winner owes the real payment alone"
                        (mapcar (lambda (i) (getf i :msats)) (nd::residue-owed win fork (nd::record-latest fork :dispute-acquire) conf)) '(300000)))))))
@@ -96,7 +96,7 @@
                                       (hx (or (w:jget offer "operator_signature") (make-string 128 :initial-element #\0))))))
         (let (bad)
           (unwind-protect (flet ((raw (how) (setf (getf (nd::node-adversary a) :offer-signature) how)
-                                      (nth-value 1 (nd::wallet-request wallet (w-id w) "make_offer" (w:json-object "descriptor" (nd::wallet-descriptor wallet) "max_sats" 1000 "min_sats" 1 "blocks_valid" 144)
+                                      (nth-value 1 (nd::wallet-request wallet (w-id w) "make_offer" (w:json-object "descriptor" (nd::wallet-descriptor wallet (w-id w)) "max_sats" 1000 "min_sats" 1 "blocks_valid" 144)
                                                                        :timeout 8))))
                             (setf bad (raw :bad)))
             (sb-int:unencapsulate 'nd::offer-terms-digest 'blind))
@@ -108,12 +108,29 @@
       (setf (getf (nd::node-adversary a) :offer-signature) nil)
       (check "an honest operator's it takes" (w:jget (nd:wallet-make-offer wallet (w-id w) 1000) "operator_signature")))))
 
+;; Whoever has a copy of the ledger may answer a request to cosign, a member it had before among them.
+(with-gate ("an operator takes an offer's cosignature from a member alone")
+  (multiple-value-bind (w a ms la) (offer-world "former")
+    (declare (ignore ms la))
+    (let ((former (tk 606060606060606060)) (nd:*cosign-timeout* 2) (first-of-all 0))
+      (sb-int:encapsulate 'nd::handle-cosign-offer 'former
+                          (lambda (f node event params)
+                            (multiple-value-bind (terms signature) (nd::offer-terms-digest (w-id w) params (nd:node-pubkey a))
+                              (incf first-of-all)
+                              (nd::respond node event t :result (w:json-object "cosigner_pubkey" (u:bytes->hex (up:compressed-pubkey former)) "member_ledger_hash_hex" (u:bytes->hex (u:sha256 (hx "02")))
+                                                                               "signature_hex" (u:bytes->hex (secp:schnorr-sign former (lg:signed-offer-cosign-digest terms (nd:node-pubkey a) signature (u:sha256 (hx "02")))
+                                                                                                                                (nd::random-aux))))))
+                            (funcall f node event params)))
+      (unwind-protect (check "the wallet gets one it takes" (handler-case (nd:wallet-make-offer (w-wallet w) (w-id w) 1000) (nd:node-error (e) (format t "~a~%" e) nil)))
+        (sb-int:unencapsulate 'nd::handle-cosign-offer 'former))
+      (check "though another answered first" (plusp first-of-all)))))
+
 ;; The operator's signature leaves it with the request to cosign.  Whoever it seats can cosign that offer
 ;; later, answered or not, so the operator keeps the offer from the moment it signs.
 (with-gate ("an offer no member answered for is still the operator's, and credited")
   (multiple-value-bind (w a ms la) (offer-world "unanswered" :dirs t)
     (declare (ignore la))
-    (let* ((wallet (w-wallet w)) (asked '()) (dep (op:deposit-id (nd::wallet-descriptor wallet))) (nd:*cosign-timeout* 2))
+    (let* ((wallet (w-wallet w)) (asked '()) (dep (op:deposit-id (nd::wallet-descriptor wallet (w-id w)))) (nd:*cosign-timeout* 2))
       (sb-int:encapsulate 'nd::handle-cosign-offer 'mute (lambda (f node event params) (declare (ignore f node event)) (push params asked) nil))
       (unwind-protect (check "nobody cosigns" (handler-case (progn (nd:wallet-make-offer wallet (w-id w) 4000) nil) (nd:node-error (e) (search "no member cosigned" (princ-to-string e)))))
         (sb-int:unencapsulate 'nd::handle-cosign-offer 'mute))
@@ -130,14 +147,14 @@
           (loop repeat 85 do (nd::drive-offer-watch a) (mine w 1))
           (check-equal "and credits what it was paid" (lg:deposit-balance (lg:find-deposit (nd:record-ledger (base a w)) dep)) 3000000)
           (setf (w-la w) (base a w))
-          (check "so the payment convicts nobody" (search "credited" (judged m w (offer-proof w offer (nd::wallet-descriptor wallet) txid block 3000)))))))))
+          (check "so the payment convicts nobody" (search "credited" (judged m w (offer-proof w offer (nd::wallet-descriptor wallet (w-id w)) txid block 3000)))))))))
 
 ;; Offers made before 2026-12-16 and open at the upgrade: stored with no signature, cosigned by a member
 ;; under the old digest.  The operator still credits what they are paid; if it does not, they prove nothing.
 (with-gate ("an unsigned offer open at the upgrade is credited, and convicts nobody")
   (multiple-value-bind (w a ms la) (offer-world "upgrade" :dirs t)
     (declare (ignore la))
-    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet)) (dep (op:deposit-id desc)) (m (first ms))
+    (let* ((wallet (w-wallet w)) (desc (nd::wallet-descriptor wallet (w-id w))) (dep (op:deposit-id desc)) (m (first ms))
            (real (nd:wallet-make-offer wallet (w-id w) 4000)) (rec (base a w)) (file (nd::offers-file a rec))
            (old (made-up-offer w a (nd::node-priv m) (w:jget real "funding_address") :deadline (w:jget real "deadline_block"))))
       ;; the store as the old build wrote it

@@ -15,7 +15,7 @@
     (declare (ignore la))
     (let* ((payer (nd:make-wallet :priv (tk (gen-priv w 98)) :bus (w-bus w))) (n 59)
            (offer (nd:wallet-make-offer payer (w-id w) 4000)) (oid (u:hex->bytes (w:jget offer "offer_id"))) (txid (pay-offer w offer 3000 :seed "d1"))
-           (dep (op:deposit-id (nd::wallet-descriptor payer))) (address (w:jget offer "funding_address"))
+           (dep (op:deposit-id (nd::wallet-descriptor payer (w-id w)))) (address (w:jget offer "funding_address"))
            (more (lambda (k) (loop repeat k do (nd:wallet-open-deposit (nd:make-wallet :priv (tk (gen-priv w (incf n))) :bus (w-bus w)) (w-id w))
                                                (mine w 1) (nd::drive-offer-watch a))))
            (hot-p (lambda (n) (fr::onchain-credited-p (nd::record-hot (base n w)) most-positive-fixnum txid 0))))

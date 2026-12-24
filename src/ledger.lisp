@@ -1376,8 +1376,9 @@
              (setf (slot-value ledger name) (slot-value scratch name)))))))
     ledger))
 
-(defun apply-update (ledger update &key (check-chain t))
-  "Apply a signed update: it must be the next sequence and chain to our tip."
+(defun apply-update (ledger update &key (check-chain t) op)
+  "Apply a signed update: it must be the next sequence and chain to our tip.  OP: part of its operation, for a
+   reader that folds no balances (CUSTODY-OF-LEDGER)."
   (when check-chain
     (unless (= (up:update-seq update) (1+ (ledger-sequence ledger)))
       (fail :sequence (format nil "expected ~a, got ~a" (1+ (ledger-sequence ledger)) (up:update-seq update))))
@@ -1386,7 +1387,7 @@
   (let ((*block-height* (up:update-block-height update))
         (*update-seq* (up:update-seq update))
         (*update-operator* (up:update-operator-id update)))
-    (let ((o (op:decode-operation (up:update-message update))))
+    (let ((o (or op (op:decode-operation (up:update-message update)))))
       (unless (eq (op:operation-type o) :quorum-begin) (%release-expired-exits ledger *block-height*))
       (apply-operation ledger o)))
   (setf (ledger-sequence ledger) (up:update-seq update)

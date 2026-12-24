@@ -36,6 +36,7 @@
      (:file "relays-gone") ; a verdict on silence waits for a relay that is gone; what is sent once, until when
      (:file "manifests")   ; our own arm manifests, kept and sent again
      (:file "custody")  ; DEP-06 Phase 4: the ledger's operator and chain in a mixed list of updates
+     (:file "custody-read") ; DEP-04: whose a long ledger is, off the updates that decide it alone
      (:file "acquire")  ; DEP-06 Phase 4: the acquisition rotation, and the winner's fork as its ledger's base
      (:file "relay-gaps") ; what a relay lacks of our ledgers: found by sequence, and published again
      (:file "courier")  ; DEP-13: couriers — two-leg HTLC transfers across ledgers

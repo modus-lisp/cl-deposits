@@ -34,6 +34,7 @@ lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/h
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
 lisp_gate chaos    inspect/chaos-test.lisp
+lisp_gate wallet-kill inspect/wallet-kill-test.lisp
 lisp_gate restart  inspect/index-test.lisp inspect/restart-test.lisp
 lisp_gate history  inspect/index-test.lisp inspect/history-test.lisp
 lisp_gate acquire  inspect/acquire-test.lisp
@@ -50,6 +51,9 @@ lisp_gate proof-hex-case inspect/proof-hex-case-test.lisp
 lisp_gate recorded-texts inspect/key-forms-test.lisp inspect/acquirer-form-test.lisp inspect/recorded-texts-test.lisp
 lisp_gate hex-case inspect/hex-case-test.lisp
 lisp_gate partial-set inspect/partial-set-test.lisp
+lisp_gate custody-read inspect/custody-read-test.lisp
+lisp_gate seat-warnings inspect/seat-warnings-test.lisp
+lisp_gate offer-term inspect/offer-term-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp
 lisp_gate receive-witness inspect/receive-witness-test.lisp
 lisp_gate count-bounds inspect/count-bounds-test.lisp

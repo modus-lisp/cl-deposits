@@ -18,7 +18,7 @@
                     (#:lg #:cl-deposits.ledger) (#:ev #:cl-nostr.event) (#:bus #:cl-deposits.bus) (#:k #:cl-nostr.keys)
                     (#:up #:cl-deposits.update) (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast))
   (:export #:courier #:make-courier #:courier-node #:courier-serve #:advertise-courier #:courier-routes #:courier-tick #:start-courier #:stop-courier
-           #:route-fee #:courier-advertisement #:wallet-route #:+kind-courier-ad+ #:+leg-delta+ #:point-add #:scalar-add))
+           #:route-fee #:courier-advertisement #:wallet-route #:*ptlc-routes* #:check-cost #:+kind-courier-ad+ #:+leg-delta+ #:point-add #:scalar-add))
 (in-package #:cl-deposits.courier)
 
 (defconstant +kind-courier-ad+ 39102)
@@ -263,7 +263,7 @@
         (multiple-value-bind (leg1 timeout) (find-leg1 c route)
           (when leg1
             (let* ((l (gethash dest (courier-ledgers c))) (height (nd::known-height node))
-                   (o (nd::sign-lock (getf l :wallet) (getf l :deposit-id) (getf route :dest-deposit) (getf route :forward)
+                   (o (nd::sign-lock (getf l :wallet) dest (getf l :deposit-id) (getf route :dest-deposit) (getf route :forward)
                                      (getf route :hash) :point (getf route :point-p)            ; leg 2 locks to P itself
                                      :fee (leg2-fee c dest (getf route :forward)) :timeout-height timeout
                                      :nonce (be->int (subseq (nd::random-aux) 0 7))              ; the wallet's counter restarts with us
@@ -350,12 +350,35 @@
 
 ;;; The sender's side
 
-(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc max-fee)
-  "Request a route, lock leg 1 to the courier.  HTLC: returns (values leg1-id preimage forward).
-   PTLC: the secret is a scalar s; leg 1 locks to P_b = P + T, leg 2 to P = s*G.
-   Returns (values leg1-id s forward point-p).
-   Nothing is locked if the courier keeps more than MAX-FEE msats (3 % and 100 sats unless given).  What
-   is locked comes back at HEIGHT + 288 if the route fails, not sooner (DEP-09 TransferFail)."
+(defun check-cost (payment leaves arrives asked &optional max-sats)
+  "Refuse a PAYMENT that takes LEAVES from our deposit for ARRIVES (all msats), when the difference is past MAX-SATS,
+   by default 5% of PAYMENT or 10 sats, whichever is more.  A courier names its own fee, and anyone can advertise one.
+   ASKED: ((who . msats)...), for the refusal.  The reference wallet is held to the same table, fee_limit.json."
+  (let ((most (if max-sats (* 1000 max-sats) (max (floor payment 20) 10000))) (cost (max 0 (- leaves arrives))))
+    (when (> cost most)
+      ;; a price nobody would want is not one to be told how to pay
+      (error "nothing sent: to pay ~d sats would cost ~d sats (~{~d for ~a~^, ~}), and the most allowed is ~d. ~@?"
+             (floor payment 1000) (ceiling cost 1000) (loop for (who . msats) in asked collect (ceiling msats 1000) collect who)
+             (floor most 1000)
+             (if (<= cost (floor payment 4))
+                 ":max-fee ~d allows it."
+                 "That is far too much: ~*~a asks for more than anybody should pay. Try another.")
+             (ceiling cost 1000) (or (car (first (sort (copy-list asked) #'> :key #'cdr))) "what is asked")))))
+
+(defparameter *ptlc-routes* nil
+  "Whether WALLET-ROUTE offers :PTLC.  An operator that does not take the scalar refuses the receiver, who has shown
+   it by then, and the courier takes the sender's lock with it: the reference operator does that (run 2026-12-17), and its
+   advertisement says otherwise.  Not before a whole route has been run that way with operators of both kinds.")
+
+(defun wallet-route (wal courier-pubkey-hex source dest from-deposit dest-deposit amount &key (height 0) preimage ptlc fee max-fee)
+  "Request a route, lock leg 1 to the courier, if it costs no more than CHECK-COST allows (MAX-FEE, sats); FEE is
+   the source ledger's, by its schedule unless given.  What is locked comes back at HEIGHT + 288 if the route fails,
+   not sooner (DEP-09 TransferFail).  HTLC: returns (values leg1-id preimage forward).
+   With the same PREIMAGE again it is the same route, and leg 1 the same lock.
+   PTLC (*PTLC-ROUTES*): the secret is a scalar s; leg 1 locks to P_b = P + T, leg 2 to P = s*G.
+   Returns (values leg1-id s forward point-p)."
+  (when (and ptlc (not *ptlc-routes*))
+    (error "nothing sent: routes locked to a point (:ptlc) are switched off. An operator that does not take the scalar would let the courier keep the money. Without :ptlc the route is locked to a hash."))
   (let* ((secret (or preimage (nd::random-aux)))
          (hash (and (not ptlc) (sha256 secret)))
          (point-p (and ptlc (up:scalar-point secret))))
@@ -367,11 +390,13 @@
                            :extra-tags (list (list "p" (subseq courier-pubkey-hex 2))))
       (unless ok (error "request_route: ~a" err))
       (when ptlc (unless (equalp (hex->bytes (w:jget res "point_p")) point-p) (error "courier substituted our point")))
-      (let ((fee (- amount (or (w:jget res "forward_amount_msats") 0))))
-        (when (> fee (or max-fee (+ (floor (* amount 3) 100) 100000)))
-          (error "the courier keeps ~d of ~d msats: nothing was locked" fee amount)))
+      ;; Held against the lock about to be signed.  The courier's word for FORWARD is checked on the destination ledger
+      ;; before the secret is given (WALLET-VERIFIED-LOCK).
+      (let ((forward (w:jget res "forward_amount_msats")))
+        (setf fee (or fee (transfer-fee (nd::wallet-ledger wal source) from-deposit amount)))
+        (unless (typep forward '(integer 0)) (error "the courier does not say what it forwards"))
+        (check-cost amount (+ amount fee) forward (list (cons "the courier" (- amount forward)) (cons "the ledger" fee)) max-fee))
       (let* ((point-b (and ptlc (point-add point-p (hex->bytes (w:jget res "blinding_point")))))
              (tid (nd:wallet-lock-to wal source from-deposit (hex->bytes (w:jget res "courier_deposit_id")) amount hash
-                                     :point point-b :height height :timeout-blocks 288
-                                     :fee (transfer-fee (nd::wallet-ledger wal source) from-deposit amount))))
+                                     :point point-b :height height :timeout-blocks 288 :fee fee)))
         (values tid secret (w:jget res "forward_amount_msats") point-p)))))

@@ -270,7 +270,7 @@
   ;; an honest operator credits what is owed before it signs anything that would prove it was left out
   (setf (getf (nd::node-adversary (first (w-nodes w))) :withhold-credit) t)
   (let ((offer (nd:wallet-make-offer wallet (w-id w) sats)))
-    (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet) txid block sats))))
+    (multiple-value-bind (txid block) (pay-offer w offer sats :seed seed) (list offer (nd::wallet-descriptor wallet (w-id w)) txid block sats))))
 
 (defun owed-world (name &key lie)
   "An operator that left three payments uncredited, two of them to one deposit, and the member that
@@ -288,7 +288,7 @@
       (let ((proofs (mapcar (lambda (o) (apply #'offer-proof w o)) owed)))
         (when lie
           (destructuring-bind (offer txid block) strangers
-            (setf lie (offer-proof w offer (nd::wallet-descriptor other) txid block 9000))
+            (setf lie (offer-proof w offer (nd::wallet-descriptor other (w-id w)) txid block 9000))
             (push (w:json (fr:proof->json lie)) (gethash (w-id w) (nd::node-obligation-proofs (second ms))))))
         ;; all of them out before any member can judge one: entering arms, and records what the relays hold
         (let ((*chain-read* nil)) (dolist (p proofs) (nd::broadcast-fraud (first ms) p)))
@@ -303,7 +303,7 @@
 (defun made-up-offer (w a signer address &key operator-key (id "01") (wallet (w-wallet w)) (min 1) (max 100000) (deadline 1500) (signed-address address))
   "An offer in A's name that A never made, with the cosignature of SIGNER (a private key).  It carries no
    operator's signature, or OPERATOR-KEY's, over SIGNED-ADDRESS."
-  (let* ((zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (dep (op:deposit-id (nd::wallet-descriptor wallet)))
+  (let* ((zero (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0)) (dep (op:deposit-id (nd::wallet-descriptor wallet (w-id w))))
          (oid (u:sha256 (hx id))) (mlh (u:sha256 (hx "02"))) (key (w:even-y-privkey signer)) (op33 (nd:node-pubkey a))
          (terms (lambda (address) (lg:offer-digest (w-id w) oid dep address deadline min max)))
          (signed (and operator-key (secp256k1-fast.schnorr:schnorr-sign operator-key (funcall terms signed-address) zero)))

@@ -17,7 +17,17 @@
     (flet ((bal () (multiple-value-list (nd:wallet-balance w id dep)))
            (locks () (hash-table-count (lg:ledger-open-invoice-locks (nd:record-ledger la))))
            (last-type () (op:operation-type (op:decode-operation (up:update-message (first (nd:record-history la))))))
-           (pay (bolt11 amount) (multiple-value-list (nd:wallet-pay-invoice w id dep bolt11 amount :height tip))))
+           (pay (bolt11 amount) (multiple-value-list (nd:wallet-pay-invoice w id dep bolt11 amount :height tip)))
+           ;; Our wallet signs for an invoice once.  Another client may not: a lock signed anew, as the operator gets it.
+           (pay-anew (bolt11 hash amount)
+             (let ((o (list :type :invoice-lock :deposit-id dep :amount amount :payment-id hash :sequence-number 0
+                            :nonce (incf (nd::wallet-nonce w)) :expiry (+ tip 144) :fee 0 :witness '())))
+               (setf (getf o :witness) (cl-deposits.dep17:sign-operation o (nd::wallet-signer w id dep)))   ; the deposit's own key
+               (multiple-value-bind (ok res err)
+                   (nd:wallet-request w id "pay_invoice"
+                                      (cl-deposits.wire:json-object "deposit_id" (u:bytes->hex dep) "invoice" bolt11 "payment_hash" (u:bytes->hex hash) "amount_msats" amount
+                                                                    "operation" (u:base64-encode (op:encode-operation o))))
+                 (list ok res err)))))
       (let ((start (first (bal))))
         ;; 1. The pay call gets no answer (the payee holds the HTLC and the call times out, or
         ;;    the socket drops) while the payment is out.
@@ -40,15 +50,18 @@
             (setf (nd::node-ln a) nd-ln))
           ;; A second request to pay the same invoice while the first is out.
           (ln:mock-ln-pay-error hash nil)
-          (let ((r (pay bolt11 4000000)))
+          (let ((r (pay-anew bolt11 hash 4000000)))
             (check "a second lock for a payment in flight is refused" (and (not (first r)) (search "already being paid" (third r))) r))
+          (check "and our wallet does not sign one" (not (first (pay bolt11 4000000))))
           (check-equal "one lock, one amount locked" (list (bal) (locks)) (list (list start 4000000) 1))
           (ln:mock-ln-resolve hash :succeeded)
           (check-equal "once the payee settles, the poller fulfils it" (nd:settle-pending-payments a) (list hash))
           (check-equal "paid for once" (list (bal) (locks) (last-type)) (list (list (- start 4000000) 0) 0 :invoice-fulfill))
           ;; And after it: the same invoice again.
-          (let ((r (pay bolt11 4000000)))
+          (let ((r (pay-anew bolt11 hash 4000000)))
             (check "an invoice already paid is not locked for again" (and (not (first r)) (search "already paid" (third r))) r))
+          (let ((r (pay bolt11 4000000)))
+            (check "nor does our wallet ask for it" (and (not (first r)) (search "nothing sent: this is paid already" (third r))) r))
           (nd:settle-pending-payments a)
           (check-equal "no second debit for the one payment" (list (bal) (locks)) (list (list (- start 4000000) 0) 0))
           ;; Nothing is locked while the Lightning node cannot be asked.
