@@ -9662,9 +9662,7 @@
                  (values nil "the accused ledger is not held" :unknown)
                  (case (getf proof :type)
                    (:unhonoured-obligation
-                    (let ((history (reverse (record-history (ledger-chain-record node id)))))
-                      (multiple-value-bind (ok why unknown) (verify-proof-here node proof :history history)
-                        (if ok (winner-time-verdict node proof history) (values ok why unknown)))))
+                    (verify-proof-here node proof :history (reverse (record-history (ledger-chain-record node id)))))
                    (:dispute-dereliction
                     (let ((original (getf (getf proof :evidence) :original-proof)))
                       (if original
@@ -9673,53 +9671,6 @@
                    (t (verify-proof-here node proof :history (reverse (record-history rec))
                                              :prefix-ledger-fn (prefix-ledger-fn rec))))))))
       (error (e) (values nil (format nil "not judged yet: ~a" e) :unknown)))))
-
-(defun kept-record-chain (updates json)
-  "The updates among UPDATES from each ObligationRecord carrying JSON on to the arm after it, by its author:
-   what a judge publishes when it first sees a record beneath a counted arm (decision 51)."
-  (let ((children (make-hash-table :test #'equalp)) (out '()))
-    (dolist (u updates) (push u (gethash (cons (up:update-prev-hash u) (up:x-only (up:update-operator-id u))) children)))
-    (dolist (r updates (remove-duplicates out :key #'up:chain-hash :test #'equalp))
-      (let ((o (and (eq (ignore-errors (op:update-type r)) :obligation-record) (op:update-op r))))
-        (when (and o (op:field o :uncredited-proof) (string= (bytes->ascii (op:field o :uncredited-proof)) json))
-          (loop with by = (up:x-only (up:update-operator-id r))
-                for u = r then (first (gethash (cons (up:chain-hash u) by) children))
-                for n from 0 below 64
-                while u do (push u out)
-                until (eq (ignore-errors (op:update-type u)) :dispute-armed)))))))
-
-(defun winner-time-verdict (node proof history)
-  "Decision 51 (ruled 2026-12-22) on an UnhonouredObligation PROOF that verifies against HISTORY: a payment on
-   record only beneath an arm the claim counted, not on the winner's own chain, gives the winner its
-   service_response_blocks from our first sight of it (FR:WINNER-TIME), one T for a winner and a payment, kept;
-   we publish the record and the updates from it to the arm when we first see it, and have no verdict before
-   T, nor on an update the winner signed before T.  The judge's T, publishing and bus, whichever view asks
-   (ROOT-NODE, as MAY-STILL-ANSWER)."
-  (let* ((node (root-node node)) (json (fr::e proof :uncredited-proof)))
-    (if (or (null json) (zerop (length json)))
-        (values t nil)
-        (let* ((au (up:decode-update (hex->bytes (fr::e proof :acquire-update)))) (aseq (up:update-seq au))
-               (pu (up:decode-update (hex->bytes (fr::e proof :proof-update)))))
-          (if (member json (fr::recorded-payments history aseq) :test #'string=)
-              (values t nil)          ; on its own chain: it had it all along
-              (let* ((srb (fr:governing-service-response-blocks history aseq))
-                     (qb (fr::acquirer-quorum-begin history aseq))
-                     (due (if qb (fr::residue-due (up:update-block-height au) srb (up:update-block-height qb)) 0))
-                     (key (format nil "owed:~(~a~):~(~a~):~a" (getf proof :ledger-id) (getf proof :accused) (bytes->hex (sha256 (ascii->bytes json)))))
-                     (first (not (gethash key (answer-by node))))
-                     (until (note-answer-by node key (fr:winner-time (height node) srb due))))
-                (when first
-                  (let ((chain (kept-record-chain (distinct-updates (append (loop for f in (forks-of node (getf proof :ledger-id)) append (fork-own-segment f))
-                                                                            (ignore-errors (ledger-updates-from-relays node (getf proof :ledger-id)))))
-                                                  json)))
-                    (dolist (u chain) (ignore-errors (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u))))
-                    (log! node "a record beneath a counted arm of ~a, first seen: published (~a updates); the winner may credit it until block ~a (decision 51)"
-                          (subseq (getf proof :ledger-id) 0 8) (length chain) until)))
-                (ecase (fr:winner-time-stands (height node) until (up:update-block-height pu))
-                  (:none (values nil (format nil "no verdict yet: the winner may credit it until block ~a, from when we first saw it on record (decision 51)" until) :unknown))
-                  (:too-early (values nil (format nil "its proof update is dated ~a, before block ~a: the winner had until then to credit it (decision 51)"
-                                                  (up:update-block-height pu) until)))
-                  (:stands (values t nil)))))))))
 
 (defun dereliction-verdict (node proof rec height-of-block)
   "FR:VERIFY-DISPUTE-DERELICTION of PROOF against REC, the accused's ledger, by what we hold of the
@@ -14015,9 +13966,7 @@
                              (unless proof (setf (gethash key (node-watch-memo node)) (tip rec)))
                              (when proof
                                (multiple-value-bind (ok why)
-                                   (multiple-value-bind (ok why) (verify-proof-here node proof :history history)
-                                     ;; decision 51: from our first sight of a record beneath a counted arm
-                                     (if ok (winner-time-verdict node proof history) (values ok why)))
+                                   (verify-proof-here node proof :history history)
                                  (if ok
                                      (progn (setf (gethash key (node-migrations-watched node)) :done)
                                             (log! node "UNHONOURED OBLIGATION: ~a's new operator left an obligation's residue uncredited; proof broadcast"

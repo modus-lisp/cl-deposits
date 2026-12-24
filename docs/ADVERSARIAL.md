@@ -1166,10 +1166,9 @@ for its round's set. Anything that finds the fork point by reading the anchor ha
 **When the set is not available.** The judge has no verdict, for or against the winner, and keeps the
 accusation. The proof would carry the set and the updates from the named arm back to its entry, so one honest
 holder is enough; a hash on the chain makes them checkable whoever sends them. If every signer keeps the set
-back, nobody is convicted and the depositor is no better off than today. An honest participant claims
-regardless and keeps room for what an arm it cannot follow may hold: its time to credit a record it has not
-seen counts from a judge's first sight of it, which the judge publishes (decision 51, ruled 2026-12-22,
-replacing "it should not claim a lottery until it holds the set and each arm's updates back to the entry").
+back, nobody is convicted and the depositor is no better off than today. An honest participant must not be
+surprised later by a set it never had: it should not claim a lottery until it holds the set and each arm's
+updates back to the entry. It loses its place by waiting, which a threshold of signers could use against it.
 
 **Recommended:** both parts together in v10, or neither. Until then the SHOULD in DEP-06 §Residue, and a
 depositor's proof that reaches every member.
@@ -1254,7 +1253,7 @@ names. Each case was run on whole nodes in both implementations unless it says "
 | **A dispute nobody was shown.** An operator signs a second update beside an old one and shows it to one colluding member. That member signs a `DisputeEnter` on it, dated long ago. Both are shown to nobody until the dereliction proof. "Seen" was "cosigned an update dated after that height", so the other members' ordinary cosigning counted as having ignored the fraud. In cl the honest member disputed the moment it heard, and all three judges of its own ledger still entered against it. In Rust they entered too. The operator gives up one ledger, and every other member's ledger is lost | **fixed on `dereliction-heard`, proposed decision 47.** As above: a judge publishes the original proof and the entry, and leaves the accused its own window from then. An entry by the accused clears it at any time before the confiscation, so judges that started apart reach the same verdict. Price: a truly idle member that disputes late is cleared too. An accused member whose entry got lost sends it again | cl gate `hidden-challenge` (three dereliction gates); Rust `hidden_challenge_tests` |
 | **Waiting is dereliction?** A member that waits a window for a lapsed vault-spend proof could be accused of sitting out the dispute | **not possible** (read in both; tested in Rust): a dereliction on a vault-spend original is never proven. Its spent ledger is no part of what that proof is judged by | Rust `a_member_that_waits_is_not_derelict` |
 | **The frozen ledger.** A member that entered on a false proof never cosigns the operator again (DEP-05 "Deposed operator", ruled 2026-11-10: "there is no retraction"). With the answer after the window, an honest operator is frozen out by members that were honest too. Read: no way out by rule in either implementation before post-expiry tiers | **open, decision 49.** Proposal: an entry whose lapsed challenge has since been answered stops freezing. With the wait above, only answers after the window are left | read |
-| **An unhonoured obligation.** A member whose arm the lottery counts records a payment on its fork between its entry and its arm, publishes the arm and keeps the record back. The winner walks the arm back, finds a gap, and owes nothing ("an arm that leads to none has nothing beneath it"). Once the residue is due the member publishes the record, and every judge convicts the winner of a debt it could not have seen. A true payment costs the operator nothing, since it pays its own address | **fixed (both, decision 51, 2026-12-23)** | cl `inspect/winner-residue-test.lisp` "decision 51: a record kept back beneath a counted arm convicts nobody that credits it once shown" (the record hidden from every node but its member's; shown to one judge after the residue was due: no verdict at first sight, `T` = tip + srb kept, the record published by the judge, credited by the winner, no conviction after) and "a gap beneath a counted arm is no verdict"; Rust `a_record_kept_back_beneath_a_counted_arm_gives_the_winner_its_time`, `a_winner_owes_what_is_beneath_the_arms_its_lottery_counted` (gap cases), vector `winner_time.json`. Each fails with the fix taken out (judge convicts at first sight; the gap reads as nothing owed) |
+| **An unhonoured obligation.** A member whose arm the lottery counts records a payment on its fork between its entry and its arm, publishes the arm and keeps the record back. The winner walks the arm back, finds a gap, and owes nothing ("an arm that leads to none has nothing beneath it"). Once the residue is due the member publishes the record, and every judge convicts the winner of a debt it could not have seen. A true payment costs the operator nothing, since it pays its own address | **open; run in cl** (2026-12-22, with the record hidden from every other node's reads of the fork): before, no proof; after, `(T NIL)` against the winner. Rust reads the same way (`recorded_payments` counts what the judge holds), not run. The likely cure is the same as above: a judge that first sees a record beneath a counted arm publishes it and gives the winner its `service_response_blocks` from then. A gap the winner can see could also mean no verdict rather than nothing owed | probe only (scratch), no gate |
 | **Censorship** (DEP-12, DEP-19 §8) | **read.** No node judges it: there is no wire proof type, only an unused check in cl. The evidence shows the operator a hash, not the request, so it needs the same care before anyone builds it | |
 | Uncredited on-chain payment; expired quorum | **read, not open.** The payment is on the chain; the operator knows its own expiry | |
 | Uncredited migration | **held** by decision 16: judges wait one response window from when they first saw the accusation | |
@@ -1377,7 +1376,7 @@ Dating a confiscation's answer would need a record by its disputants (who arms, 
 - An honest signer that answered only on the relay, without a record, is not protected. Neither is one whose seated ledger's quorum had expired, since nothing cosigns its record there.
 - A record counts only on the seated ledger.
 
-### A record kept back beneath a counted arm (2026-12-22; decision 51, ruled and built 2026-12-23)
+### A record kept back beneath a counted arm (2026-12-22; proposal for decision 51, nothing built)
 
 The attack is in the table above, run in cl. Two parts are proposed together.
 
@@ -1410,19 +1409,6 @@ followed. How large that room may grow is open: a record is a member's word unti
 
 **Recommended:** both parts, in this release. Part 1 only narrows what convicts. Part 2 narrows it too, and is
 otherwise the winner's own accounting.
-
-**Ruled and built (2026-12-23).** The owner: "51: no point waiting if it doesn't help." Both parts, in both
-programs and DEP-06 §Residue:
-- Part 1: cl `winner-time-verdict`, Rust `Node::winner_time_verdict`, run after a proof 11 verifies, in a judge's
-  reading of a received proof and in our own obligation watch. The key is `owed:<ledger>:<accused>:<sha256 of the
-  record>` in the persisted answer-by map; `T` = `max(tip + srb, residue_due)` (`fr:winner-time`,
-  `fraud::winner_time`); a proof update dated before `T` is rejected once `T` is past (`winner-time-stands`). A
-  record on the winner's own chain gets no extra time. What is published is the record and its author's updates
-  from it to the next arm (`kept-record-chain`), 64 at most.
-- Part 2: `fr:fork-unfollowed-arms` / `fraud::unfollowed_counted_arms`, a counted key with an arm of its commitment
-  whose chain back reaches no `DisputeEnter`; each is an undecided item in `residue-owed` / `residue_owed`. The
-  claim is not held for it. Its room has no number (open, as above).
-- Ruling 33's sentence is changed in its section above.
 
 **How much room a gap needs: no number until the record is shown.** A record beneath an arm counts only if it
 verifies: a payment on the chain to an offer the operator signed, before the custody change. The operator can make
