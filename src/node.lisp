@@ -3738,7 +3738,7 @@
       ((let ((r (w:jget params "recorder")))
          (if (stringp r)
              (let ((k (vault-key-asking rec event)))
-               (not (and k (equalp k (ignore-errors (hex->bytes r)))
+               (not (and k (same-party-p k (ignore-errors (hex->bytes r)))
                          (member (ignore-errors (op:operation-type (op:decode-operation (subseq data 112))))
                                  '(:quorum-removal :operator-seat)))))
              (not-the-operators rec event "cosign_update")))
@@ -3759,7 +3759,9 @@
               (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))
               ;; DEP-23 §4: a QuorumRemoval and an OperatorSeat are recorded by a key of the vault
-              (recorder (let ((r (w:jget params "recorder"))) (and (stringp r) (hex->bytes r))))
+              ;; named in either form of its key, the recorder is the vault's key as the vault's record writes it
+              (recorder (let* ((r (w:jget params "recorder")) (b (and (stringp r) (hex->bytes r))))
+                          (and b (or (find b (lg:vault-keys ledger) :test #'same-party-p) b))))
               (candidate (up:make-signed-update :operator-id (or recorder (lg:ledger-operator-key ledger)) :ledger-id ledger-id
                                                 :seq seq :prev-hash prev :message message
                                                 :block-height block-height :block-hash block-hash)))
