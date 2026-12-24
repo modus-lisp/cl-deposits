@@ -113,6 +113,32 @@
             (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs (proofs against-m1)))
           (check "a proof that convicts by its shape passes the recorder's own fold"
                  (nd::removal-proofs-convict (nd:record-ledger r0) (proofs unbound) (list (nd:node-pubkey m2)) nil nil))
+          ;; DEP-23 §5, DEP-06: a proof with an upper-case hex digit is no proof; the accused is found by x;
+          ;; two forms of one proof are one proof and show a payment once
+          (let* ((l0 (nd:record-ledger r0)) (hexkey (nd:node-pubkey-hex m2))
+                 (upper (let* ((text (proofs against-m2)) (at (search hexkey text)))
+                          (concatenate 'string (subseq text 0 at) (string-upcase hexkey) (subseq text (+ at (length hexkey))))))
+                 (payment (let ((v (w:parse-json (uiop:read-file-string (vector-path "offer_evidence.json")))))
+                            (w:jget (find "the operator never credited it" (coerce (w:jget v "cases") 'list)
+                                          :key (lambda (c) (w:jget c "name")) :test #'string=)
+                                    "proof")))
+                 (accused (w:jget payment "accused"))
+                 (form (lambda (parity) (let ((text (w:json payment)) (at (search accused (w:json payment))))
+                                          (concatenate 'string (subseq text 0 at) parity (subseq accused 2) (subseq text (+ at (length accused)))))))
+                 (one (list (cons (subseq (u:sha256 (hx "0d")) 0 16) 1000)))
+                 (two (append one (list (cons (subseq (u:sha256 (hx "0e")) 0 16) 1000)))))
+            (check "the proof as written convicts the removed key"
+                   (nd::removal-proofs-convict l0 (proofs against-m2) (list (nd:node-pubkey m2)) nil nil))
+            (check-signals "the same proof with its accused in upper case is no proof" error
+              (nd::removal-proofs-convict l0 upper (list (nd:node-pubkey m2)) nil nil))
+            (check "a proof of an uncredited payment shows one payment"
+                   (nd::removal-proofs-convict l0 (format nil "[~a]" (funcall form "02")) nil nil one))
+            (check-signals "and not two" error
+              (nd::removal-proofs-convict l0 (format nil "[~a]" (funcall form "02")) nil nil two))
+            (check "the proof in both its forms is one proof still: one payment"
+                   (nd::removal-proofs-convict l0 (format nil "[~a,~a]" (funcall form "02") (funcall form "03")) nil nil one))
+            (check-signals "and not two (counted by same_fault)" error
+              (nd::removal-proofs-convict l0 (format nil "[~a,~a]" (funcall form "02") (funcall form "03")) nil nil two)))
           (check-signals "but its evidence does not verify, and the vault's keys do not sign" error
             (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs (proofs unbound)))
           (check-equal "no replica moved" (seqs) (make-list 6 :initial-element (lg:ledger-sequence (nd:record-ledger la))))

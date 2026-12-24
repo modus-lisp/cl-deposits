@@ -503,9 +503,10 @@
   "PROOF accuses LEDGER's operator, on LEDGER.  A VaultSignatureRefusal names the ledger whose vault
    the key froze, and convicts it as operator of every ledger of its own (§5)."
   (let ((op (lg:ledger-operator-key ledger)))
-    (and op (stringp (getf proof :accused)) (string-equal (getf proof :accused) (bytes->hex op))
+    ;; the accused by x (DEP-06, as merge9 9ad3f8a reads a proof's accused); the ledger by its one spelling
+    (and op (stringp (getf proof :accused)) (same-party-p (ignore-errors (hex->bytes (getf proof :accused))) op)
          (or (eq (getf proof :type) :vault-signature-refusal)
-             (and (stringp (getf proof :ledger-id)) (string-equal (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))))))))
+             (and (stringp (getf proof :ledger-id)) (string= (getf proof :ledger-id) (bytes->hex (lg:ledger-id ledger))))))))
 
 (defun removal-proofs-convict (ledger text removed operator-accused-p uncredited)
   "LG:*REMOVAL-PROOF-CHECKER*, DEP-23 §5 check 1 as far as the proofs alone say it: TEXT holds a
@@ -514,14 +515,22 @@
    evidence holds is judged against a history, which the fold has not: the node's part
    (CHECK-REMOVAL-PROOFS)."
   (let* ((proofs (removal-proofs-of text))
-         (convicted (loop for p in proofs append (fr:proof-accused-keys p))))
+         (convicted (loop for p in proofs append (fr:proof-accused-keys p)))
+         ;; DEP-06: two forms of one proof (one same_fault) are one proof, and show a payment once
+         (payments (remove-duplicates
+                    (loop for p in proofs
+                          when (member (getf p :type) '(:uncredited-onchain-payment :uncredited-lightning-payment))
+                            collect (fr:same-fault-key p))
+                    :test #'equalp)))
     (dolist (k removed)
       (unless (member (up:x-only k) convicted :test #'equalp)
         (lg::fail :removal-proofs (format nil "no proof convicts the removed key ~a" (subseq (bytes->hex k) 0 16)))))
     (when (and operator-accused-p (notany (lambda (p) (proof-accuses-operator-p p ledger)) proofs))
       (lg::fail :removal-proofs "no proof accuses the operator"))
-    (when (and uncredited (notany (lambda (p) (member (getf p :type) '(:uncredited-onchain-payment :uncredited-lightning-payment))) proofs))
+    (when (and uncredited (null payments))
       (lg::fail :removal-proofs "uncredited payments, and no proof of one"))
+    (when (> (length uncredited) (length payments))
+      (lg::fail :removal-proofs (format nil "~a uncredited payments, and proofs of ~a" (length uncredited) (length payments))))
     t))
 
 (setf lg:*removal-proof-checker* 'removal-proofs-convict)
@@ -646,7 +655,11 @@
            (sb-ext:with-locked-hash-table ((node-pending-removals node))
              (let ((e (or (gethash id (node-pending-removals node)) (list :since (height node) :proofs '() :expired nil))))
                (cond ((and proof (not (eq (getf proof :type) :quorum-expired)))
-                      (pushnew (w:json (fr:proof->json proof)) (getf e :proofs) :test #'string=))
+                      ;; one proof for a fault: a second form of it (the accused's other parity) adds none
+                      (let ((fault (fr:same-fault-key proof)))
+                        (unless (find fault (getf e :proofs) :test #'equalp
+                                      :key (lambda (s) (ignore-errors (fr:same-fault-key (fr:json->proof (w:parse-json s))))))
+                          (push (w:json (fr:proof->json proof)) (getf e :proofs)))))
                      ((inactivity-reason-p reason) (setf (getf e :inactive) t))
                      (t (setf (getf e :expired) t)))
                (setf (gethash id (node-pending-removals node)) e)))
