@@ -292,9 +292,12 @@
            ;; Broadcast here, not through the node's fire-and-forget broadcast-fn: a rejected
            ;; theft (non-final, bad witness) must fail the command, not report a txid.
            (multiple-value-bind (out err code)
-               (uiop:run-program (append (uiop:split-string (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") :separator " ")
-                                         (list "sendrawtransaction" (bytes->hex (cl-consensus.tx:serialize-tx tx))))
-                                 :output :string :error-output :string :ignore-error-status t)
+               ;; (a bitcoin-cli that does not answer: the command fails saying the transaction is not confirmed
+               ;;  sent, which is not "not sent"; sending it again is safe, a repeat is refused "already")
+               (handler-case (run-program-guarded (append (uiop:split-string (or (uiop:getenv "CLD_BITCOIN_CLI") "bitcoin-cli") :separator " ")
+                                                            (list "sendrawtransaction" (bytes->hex (cl-consensus.tx:serialize-tx tx))))
+                                                    :output :string :error-output :string :ignore-error-status t)
+                 (program-unanswered (c) (error "sendrawtransaction not confirmed sent (~a): it may have gone out; look before sending again" c)))
              (declare (ignore out))
              (unless (zerop code) (error "sendrawtransaction rejected the theft: ~a" (substitute #\Space #\Newline (string-trim '(#\Newline #\Space) err)))))
            (ok :txid (txid-hex (cl-consensus.tx:tx-txid tx)) :sigs n :warning "unauthorised vault spend broadcast")))
@@ -530,26 +533,45 @@
                      (let ((start (+ (search "\"result\":" text) 9)) (end (search ",\"error\":" text :from-end t)))
                        (string-trim '(#\Newline #\Space) (subseq text start end)))))))))))
 
+(defun cli-answer (cli args)
+  "bitcoin-cli's answer to ARGS through the guard => its output, its error text or NIL, both trimmed.  An
+   answer needs exit code 0.  A non-zero code with bitcoin-cli's own error text is that error (the callers
+   know which texts say \"there is no such thing\").  A program ended by a signal (128 and up: killed, out of
+   memory, crashed) or one that failed and said nothing has not answered: its error text here says so, and
+   is never NIL.  Until 2026-12-23 its empty output read as \"no such transaction\" and \"output spent\"."
+  (multiple-value-bind (out err code) (run-program-guarded (append (uiop:split-string cli :separator " ") args)
+                                                            :output :string :error-output :string :ignore-error-status t
+                                                            :deadline (deadline-of args))
+    (let ((out (string-trim '(#\Newline #\Space) (or out ""))) (err (string-trim '(#\Newline #\Space) (or err ""))))
+      (cond ((zerop code) (values out (and (plusp (length err)) err)))
+            ((>= code 128) (values "" (format nil "bitcoin-cli was ended by signal ~a: it did not answer~@[ (~a)~]" (- code 128) (and (plusp (length err)) err))))
+            ((zerop (length err)) (values "" (format nil "bitcoin-cli failed (exit ~a) and said nothing: it did not answer" code)))
+            (t (values "" err))))))
+
 (defun run-cli (cli &rest args)
+  "Bitcoind's answer to ARGS as text.  A bitcoin-cli that does not answer in time (*PROGRAM-DEADLINE*), is
+   ended by a signal, or fails for any reason is no empty answer: ND::CHAIN-UNREAD is signalled.  (Where an
+   error of bitcoind's is itself an answer, use ANSWER or RUN-CLI-DETAILED.)"
   (let ((e (rpc-endpoint-of cli)))
     (or (and e (handler-case (rpc-call-text e (first args) (rest args))
                  (error () nil)))
-        (string-trim '(#\Newline #\Space)
-                     (uiop:run-program (append (uiop:split-string cli :separator " ") args) :output :string :ignore-error-status t)))))
+        (multiple-value-bind (out err) (handler-case (cli-answer cli args)
+                                         (program-unanswered (c) (nd::chain-unread "~a: ~a" (first args) c)))
+          (when (and err (zerop (length out))) (nd::chain-unread "~a: ~a" (first args) err))
+          out))))
 
 (defun run-cli-detailed (cli &rest args)
   "RUN-CLI, and as a second value bitcoind's error text when the call failed (an RPC error's
-   message, or bitcoin-cli's stderr), else NIL.  RUN-CLI answers \"\" for every failure, so a caller
-   that reads \"\" as an empty result cannot tell a busy or down bitcoind from a real nothing."
+   message, or bitcoin-cli's stderr), else NIL: never NIL for a bitcoin-cli that did not answer, was ended by
+   a signal, or failed in silence.  A caller that reads \"\" with no error as an empty result is then right."
   (let ((e (rpc-endpoint-of cli)))
     (multiple-value-bind (out err) (and e (handler-case (rpc-call-text e (first args) (rest args))
                                             (error () nil)))
       (if out
           (values out err)
-          (multiple-value-bind (o er) (uiop:run-program (append (uiop:split-string cli :separator " ") args)
-                                                        :output :string :error-output :string :ignore-error-status t)
-            (let ((er (string-trim '(#\Newline #\Space) (or er ""))))
-              (values (string-trim '(#\Newline #\Space) o) (and (plusp (length er)) er))))))))
+          (handler-case (cli-answer cli args)
+            ;; as an error of bitcoind's that is no "no such thing": its callers do not read it as one
+            (program-unanswered (c) (values "" (princ-to-string c))))))))
 
 (defun answer (cli absent &rest args)
   "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
@@ -637,7 +659,12 @@
   "(txid vout) -> the unconfirmed transaction that spends it (gettxspendingprevout), or NIL."
   (let ((tx-fn (bitcoin-cli-tx-fn cli)))
     (lambda (txid vout)
-      (let* ((out (run-cli cli "gettxspendingprevout" (format nil "[{\"txid\":\"~a\",\"vout\":~a}]" (txid-hex txid) vout)))
+      (let* ((out (multiple-value-bind (out err)
+                      (run-cli-detailed cli "gettxspendingprevout" (format nil "[{\"txid\":\"~a\",\"vout\":~a}]" (txid-hex txid) vout))
+                    ;; a bitcoind without the call has no answer to give, and that is NIL as before; any other
+                    ;; failure is not "nothing spends it"
+                    (when (and err (not (search "Method not found" err))) (nd::chain-unread "gettxspendingprevout: ~a" err))
+                    out))
              (j (and (plusp (length out)) (char= (char out 0) #\[) (js:parse out)))
              (by (and (plusp (length j)) (gethash "spendingtxid" (elt j 0)))))
         (and (stringp by) (values (funcall tx-fn (txid-bytes by))))))))
@@ -660,8 +687,20 @@
   "sendrawtransaction; signals with bitcoind's reason when it refuses (callers log it)."
   (lambda (bytes)
     (multiple-value-bind (out err code)
-        (uiop:run-program (append (uiop:split-string cli :separator " ") (list "sendrawtransaction" (bytes->hex bytes)))
-                          :output :string :error-output :string :ignore-error-status t)
+        ;; A bitcoin-cli that does not answer: the transaction is NOT CONFIRMED SENT, which is not "not sent".
+        ;; Bitcoind is asked whether it has it before anybody is told to send again; if it has, that is the
+        ;; answer.  (A repeat of one that did go out is refused "already", which is success below.)
+        (handler-case (run-program-guarded (append (uiop:split-string cli :separator " ") (list "sendrawtransaction" (bytes->hex bytes)))
+                                             :output :string :error-output :string :ignore-error-status t)
+          (program-unanswered (c)
+            (let* ((txid (ignore-errors (cl-deposits.util:txid-hex (cl-consensus.tx:tx-txid (cl-consensus.tx:parse-tx (cl-consensus.wire:make-reader bytes))))))
+                   (known (and txid (ignore-errors (run-cli cli "getrawtransaction" txid))))
+                   ;; "it has it" only when what it gave back IS the transaction asked for
+                   (known (and known
+                               (equal txid (ignore-errors (cl-deposits.util:txid-hex (cl-consensus.tx:tx-txid (cl-consensus.tx:parse-tx (cl-consensus.wire:make-reader (hex->bytes known))))))))))
+              (if known
+                  (values txid "" 0)
+                  (error "sendrawtransaction not confirmed sent (~a); bitcoind does not show ~a now, and it may still have gone out" c (or txid "it"))))))
       (unless (or (zerop code) (search "already" err))   ; known/in the chain: nothing to do
         (error "sendrawtransaction refused: ~a" (string-trim '(#\Newline #\Space) err)))
       (string-trim '(#\Newline #\Space) out))))

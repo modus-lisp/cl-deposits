@@ -20,7 +20,7 @@
 (defun ask-explorer (url txid)
   "An Esplora API's (https://mempool.space/api) account of TXID.  It learns which payment you ask about."
   (cl-deposits.wire:parse-json
-   (uiop:run-program (list "curl" "-fsS" "--max-time" "20" (format nil "~a/tx/~a" (string-right-trim "/" url) txid)) :output :string :error-output :output)))
+   (cl-deposits.util:run-program-guarded (list "curl" "-fsS" "--max-time" "20" (format nil "~a/tx/~a" (string-right-trim "/" url) txid)) :output :string :error-output :output :deadline 40)))
 (defun env (name &optional default) (or (uiop:getenv name) default))
 ;; sbcl --script THIS KEYFILE ..., with or without a "--" before KEYFILE
 (let* ((args (cdr (or (member "--" sb-ext:*posix-argv* :test #'string=) sb-ext:*posix-argv*)))

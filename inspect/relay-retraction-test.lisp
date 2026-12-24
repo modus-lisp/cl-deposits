@@ -18,7 +18,7 @@
   (let ((s (usocket:socket-listen "127.0.0.1" 0))) (unwind-protect (usocket:get-local-port s) (usocket:socket-close s))))
 
 (defun retraction-relay (dir port)
-  (let ((p (uiop:launch-program
+  (let ((p (u:launch-program-guarded
             (list "env" "-u" "CL_SOURCE_REGISTRY" (format nil "RELAY_PORT=~a" port) (format nil "BEACON_DIR=~adata/" dir)
                   (format nil "RELAY_FAULTS=~afaults.json" dir) "RELAY_REFUSALS_PER_MINUTE=100000" "RELAY_STATS_EVERY=1"
                   "sbcl" "--dynamic-space-size" "4GB" "--noinform" "--non-interactive"
