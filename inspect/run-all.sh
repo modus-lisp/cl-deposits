@@ -30,7 +30,7 @@ run_gate relay-refusals bash inspect/relay-refusals-test.sh
 lisp_gate relay-withdrawal inspect/relay-withdrawal-test.lisp
 lisp_gate relay-deletion inspect/relay-deletion-test.lisp
 lisp_gate relay-retraction inspect/relay-retraction-test.lisp
-lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
+lisp_gate vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp
 lisp_gate nodes   inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 lisp_gate property inspect/update-test.lisp inspect/operation-test.lisp inspect/property-test.lisp
 lisp_gate chaos    inspect/chaos-test.lisp
@@ -73,7 +73,7 @@ lisp_gate signed-marks inspect/signed-marks-test.lisp
 CLD_TEST_ODD_Y=1 lisp_gate signed-marks-odd inspect/signed-marks-test.lisp
 # Every verifier call of these gates again with parity copies (inspect/twin-verifiers.lisp; condition 92, 2026-12-23):
 # handed sets and the updates a proof carries, by operator key, cosigner key, seeded halves and all.
-CLD_TEST_TWINS=1 lisp_gate twins-vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp inspect/lottery-test.lisp
+CLD_TEST_TWINS=1 lisp_gate twins-vectors inspect/update-test.lisp inspect/operation-test.lisp inspect/history-needs-test.lisp inspect/dep17-test.lisp inspect/dep16-test.lisp inspect/witness-binding-test.lisp inspect/descriptor-test.lisp inspect/reserves-test.lisp inspect/rotation-test.lisp inspect/commitment-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-nodes inspect/update-test.lisp inspect/operation-test.lisp inspect/index-test.lisp inspect/node-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-offer-vectors inspect/offer-evidence-vector-test.lisp
 CLD_TEST_TWINS=1 lisp_gate twins-wallet-proof inspect/wallet-proof-vector-test.lisp

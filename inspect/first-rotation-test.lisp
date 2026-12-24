@@ -486,7 +486,7 @@
     (nd::set-removal-splice rk rrec splice 0)
     ;; DEP-20 §4: the outpoint is confirmed, unspent and of the stated value on each signer's own chain
     (loop for (label needle lie) in (list (list "spent" "is spent or unknown" nil)
-                                          (list "unconfirmed" "splice-in outpoint is unconfirmed"
+                                          (list "unconfirmed" "the splice-in outpoint has 0 of"
                                                 (list :value-sats 2000 :confirmations 0 :spk splice-spk))
                                           (list "of another value" "splice_in_amount_msats is not the outpoint's value"
                                                 (list :value-sats 1999 :confirmations 6 :spk splice-spk)))

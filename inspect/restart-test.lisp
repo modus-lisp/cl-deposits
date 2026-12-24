@@ -9,7 +9,7 @@
 
 (defun dir-for (priv)
   (or (gethash priv *dirs*)
-      (setf (gethash priv *dirs*) (format nil "/tmp/cl-deposits-restart-~a/~a/" *run* priv))))
+      (setf (gethash priv *dirs*) (scratch "cl-deposits-restart-~a/~a/" *run* priv))))
 
 (defun boot (priv bus hf)
   "A fresh node (process) for PRIV, reloading whatever its data dir holds."
@@ -33,6 +33,35 @@
       (check "the one-update ledger reloads, owned" (let ((r (nd:find-record n2 id))) (and r (nd:record-owned-p r))))
       (nd:stop-node n2))))
 
+(with-gate ("restart: a file that loads only in part is kept whole when it is rewritten")
+  ;; One damaged entry ends the load there, and the next save wrote the file anew from what had
+  ;; loaded: the good updates behind it were gone, with only the relays to refill them from.
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (p 66666666666666666661) (q 66666666666666666662)
+         (n (boot p bus hf)) (m (boot q bus hf))
+         (la (nd:open-ledger n :reserves-id "genesis:kept")) (id (nd:record-id-hex la))
+         (path (merge-pathnames (nd::record-file-name la) (dir-for p)))
+         (kept (lambda () (directory (merge-pathnames "superseded/*.*" (dir-for p))))))
+    (nd:open-ledger m :reserves-id "genesis:kept-member")
+    (nd:add-member n la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m))
+    (nd:stop-node m)
+    (let ((top (lg:ledger-sequence (nd:record-ledger la))))
+      (check "several updates are on file" (>= top 1))
+      (nd:stop-node n)
+      (let ((n2 (boot p bus hf)))
+        (nd::save-record n2 (nd:find-record n2 id))
+        (setf (nd::record-persisted (nd:find-record n2 id)) 0)
+        (nd::save-record n2 (nd:find-record n2 id))
+        (check "a rewrite that loses nothing keeps nothing" (null (funcall kept)))
+        ;; the record as a load that stopped at seq 0 has it
+        (let* ((rec (nd:find-record n2 id)) (before (uiop:read-file-string path)) (first (nd::record-update-at rec 0)))
+          (setf (nd:record-ledger rec) (lg:replay (list first)) (nd::record-history rec) (list first) (nd::record-persisted rec) 0)
+          (nd::index-record rec)
+          (nd::save-record n2 rec)
+          (check-equal "the file now ends at seq 0" (up:update-seq (nd::newest-update-on-file path)) 0)
+          (check-equal "the old one is kept, whole" (mapcar #'uiop:read-file-string (funcall kept)) (list before))
+          (check "and the log says so" (some (lambda (l) (search "the old file is kept as" l)) (nd::node-log n2))))
+        (nd:stop-node n2)))))
+
 (with-gate ("restart: write-ahead -- killed between the save and the publish, the boot publishes the saved bytes")
   ;; An update of ours is on our disk before any relay sees it (COMMIT-UPDATE), so a node killed in
   ;; between comes back holding it and publishes THOSE bytes; it never signs another at that seq.
@@ -45,7 +74,7 @@
                  (remove-duplicates
                   (loop for e in (bus:mock-bus-events bus)
                         for u = (and (= (cl-nostr.event:event-kind e) w:+kind-update+) (ignore-errors (w:event->update e)))
-                        when (and u (equalp (up:update-operator-id u) pk) (equalp (up:update-ledger-id u) (u:hex->bytes id))
+                        when (and u (nd::same-party-p (up:update-operator-id u) pk) (equalp (up:update-ledger-id u) (u:hex->bytes id))
                                   (= (up:update-seq u) seq))
                           collect (up:encode-update u))
                   :test #'equalp)))
@@ -64,7 +93,7 @@
         (check "the saved update is the tip after the restart"
                (and r2 (equalp (up:encode-update (nd:tip r2)) (up:encode-update saved)) (= (up:update-seq saved) seq)))
         (check-equal "the boot published it, once" (length (funcall ours seq)) 1)
-        (check "and published the saved bytes, not a re-signing" (equalp (first (funcall ours seq)) (up:encode-update saved)))
+        (check "and published the saved bytes, not a re-signing" (equalp (as-signed-by (first (funcall ours seq)) pk) (up:encode-update saved)))
         (check "nothing left pending" (null (directory (merge-pathnames "pending_*.b64" (dir-for p)))))
         (let ((n3 (progn (nd:stop-node n2) (boot p bus hf))))
           (check-equal "a second boot publishes nothing more" (length (funcall ours seq)) 1)
@@ -179,7 +208,7 @@
                  (remove-duplicates
                   (loop for e in (bus:mock-bus-events bus)
                         for u = (and (= (cl-nostr.event:event-kind e) w:+kind-update+) (ignore-errors (w:event->update e)))
-                        when (and u (equalp (up:update-operator-id u) pk) (equalp (up:update-ledger-id u) (u:hex->bytes id))
+                        when (and u (nd::same-party-p (up:update-operator-id u) pk) (equalp (up:update-ledger-id u) (u:hex->bytes id))
                                   (= (up:update-seq u) seq))
                           collect u)
                   :test #'equalp :key #'up:encode-update)))
@@ -251,7 +280,7 @@
         (incf *height* 7)
         (let* ((a2 (boot pa bus ohf)) (pub (funcall ours seq)))
           (check-equal "the boot published it, once" (length pub) 1)
-          (check "as the saved bytes, not a re-dating" (and pub (equalp (up:encode-update (first pub)) (up:encode-update saved))))
+          (check "as the saved bytes, not a re-dating" (and pub (equalp (as-signed-by (first pub) pk) (up:encode-update saved))))
           (nd:stop-node a2))))
     (dolist (n (list b c d)) (nd:stop-node n))))
 
