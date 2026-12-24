@@ -40,7 +40,12 @@ pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payme
   o=$("$W" "$1" "$L" offer $(( $3 * 2 ))); a=$(sx "$o" ":FUNDING-ADDRESS"); id=$(printf '%s' "$o" | grep -oE 'offer_id\\":\\"[0-9a-f]{64}' | grep -oE '[0-9a-f]{64}')
   [ -n "$a" ] && [ -n "$id" ] || { echo "      no offer: $o" >&2; return 1; }
   tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine 1 && v=$(vout_of "$tx" "$a") || return 1
-  okp "$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v")"
+  # the operator credits at the depth its offer signed (credit_confirmations) and reads its chain's height
+  # every few seconds: just after the block it may still answer "not yet", and a wallet asks again
+  local r i; for i in $(seq 1 20); do
+    r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet: the payment has"*) sleep 1;; *) break;; esac
+  done
+  okp "$r"
 }
 
 step "0  the devnet"
