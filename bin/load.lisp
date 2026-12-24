@@ -8,7 +8,8 @@
 ;;;;   - a build with such a warning in our own files is not loaded: the process ends with 1;
 ;;;;   - its compiled files are deleted, and compiled files that were never checked (from a build that
 ;;;;     was silenced, or cut short) are not used: the next start would find them and ask nothing;
-;;;;   - a library that deps/ has is loaded from there, not from another checkout ASDF happens to find.
+;;;;   - a library that deps/ has is loaded from there, not from another checkout ASDF happens to find
+;;;;     (from $DEPS, where this checkout's deps/ directory of it is empty: a worktree).
 ;;;;
 ;;;; CLD_STRICT=1 (the compile gate): any warning in our own files ends it, a style warning too.
 
@@ -45,7 +46,13 @@
   (flet ((at (system) (let ((d (ignore-errors (asdf:system-source-directory system)))) (and d (truename d)))))
     (unless (equal (at "cl-deposits") (truename *root*)) (refuse "ASDF has it from ~a, not from ~a" (at "cl-deposits") *root*))
     (dolist (d (uiop:subdirectories (merge-pathnames "deps/" *root*)))
-      (let ((name (car (last (pathname-directory d)))))
+      (let* ((name (car (last (pathname-directory d))))
+             ;; a worktree's deps/ are empty directories: DEPS names the populated deps/ that stand for them
+             ;; (inspect/run-onevault.sh, devnet/_common.sh), and the library is loaded from there and nowhere else
+             (deps (uiop:getenvp "DEPS"))
+             (d (if (and deps (null (uiop:directory-files d)) (null (uiop:subdirectories d)))
+                    (or (probe-file (uiop:ensure-directory-pathname (format nil "~a/~a" (string-right-trim "/" deps) name))) d)
+                    d)))
         (unless (equal (at name) (truename d))
           (refuse "~a is loaded from ~a, not from ~a (git submodule update --init --recursive)" name (or (at name) "nowhere") d))))))
 
