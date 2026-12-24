@@ -1667,7 +1667,7 @@
    takes C says we have seen it, so we take none that cites an update of its signer's declared
    ledger we cannot find; what that ledger records up to there we have then been shown
    (HEAR-DISCLOSURES).  A signer with no ledger cites zeros."
-  (let* ((hash (up:cosig-member-ledger-hash c)) (m (find (up:cosig-pubkey c) signers :key #'lg:member-pubkey :test #'equalp))
+  (let* ((hash (up:cosig-member-ledger-hash c)) (m (find (up:cosig-pubkey c) signers :key #'lg:member-pubkey :test #'same-party-p))
          (id (and m (lg:member-ledger-id m))))
     (or (every #'zerop hash)
         (and (stringp id) (= (length id) 64)
@@ -2056,10 +2056,10 @@
         (when (plusp required)
           ;; DEP-23 §4: the recorder's own signature counts when its key is a vault key (a drawn
           ;; operator's first rotation, §8.5, and the update that completes its staging, §8.4)
-          (when (and (lg:vault-signed-p (record-ledger rec) op) (member (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp))
+          (when (and (lg:vault-signed-p (record-ledger rec) op) (member (node-pubkey node) signers :key #'lg:member-pubkey :test #'same-party-p))
             (push (up:sign-cosignature update (node-priv node) (node-pubkey node) (member-ledger-hash node rec))
                   (up:update-cosignatures update))
-            (setf signers (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp)))
+            (setf signers (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'same-party-p)))
           (when (eq (solicit-cosignatures node rec update signers required :stale-p (and may-restamp #'stale-p)) :stale)
             (restamp update))))
       (commit-update node rec update)
@@ -2945,20 +2945,20 @@
   (let ((l (record-ledger rec)))
     (and (not (record-fork-p rec)) (lg:one-vault-p l)
          (member (ignore-errors (%op-type update)) '(:quorum-removal :operator-seat))
-         (member (up:update-operator-id update) (lg:vault-keys l) :test #'equalp)
+         (member (up:update-operator-id update) (lg:vault-keys l) :test #'same-party-p)
          t)))
 
 (defun settle-ownership (node rec)
   "After a record of REC's one-vault ledger: we operate it exactly when its operator's key is ours
    (a removal vacates the seat, an OperatorSeat fills it)."
   (unless (record-fork-p rec)
-    (setf (record-owned-p rec) (and (equalp (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node)) t))))
+    (setf (record-owned-p rec) (and (same-party-p (lg:ledger-operator-key (record-ledger rec)) (node-pubkey node)) t))))
 
 (defun accused-operator-update-p (node rec update)
   "UPDATE is signed by the operator of REC, a one-vault ledger we follow and hold a proof against
    (DEP-23 §4): it is not applied.  It is kept beside the ledger, as evidence."
   (when (and (not (record-owned-p rec)) (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec))
-             (equalp (up:update-operator-id update) (lg:ledger-operator-key (record-ledger rec)))
+             (same-party-p (up:update-operator-id update) (lg:ledger-operator-key (record-ledger rec)))
              (holds-proof-against-operator-p node rec))
     (keep-beside node rec (list update))
     t))
@@ -2981,7 +2981,7 @@
                 (handler-case
                     (let ((prefix (ledger-at rec (1- seq))) (o (op:update-op update)))
                       (and (up:authentic-p update)
-                           (member (up:update-operator-id update) (lg:vault-keys prefix) :test #'equalp)
+                           (member (up:update-operator-id update) (lg:vault-keys prefix) :test #'same-party-p)
                            (multiple-value-bind (required signers allowed)
                                (lg:cosign-requirement prefix o (up:update-block-height update))
                              (and allowed
@@ -3050,7 +3050,7 @@
       (cond
         ;; DEP-23: a record by a key of the vault (ours we applied when we recorded it).
         ((vault-record-p rec update)
-         (unless (equalp signer (node-pubkey node))
+         (unless (same-party-p signer (node-pubkey node))
            (take-vault-record node rec update)
            ;; not ours afterwards: it follows something we do not hold
            (unless (let ((ours (ignore-errors (record-update-at rec (up:update-seq update)))))
@@ -3061,9 +3061,9 @@
         ;; A key of the vault signs as the operator and our copy seats another: a removal and a
         ;; seat we never saw.  Find them, then judge this one again.
         ((and (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec))
-              (not (equalp signer (lg:ledger-operator-key (record-ledger rec))))
-              (not (equalp signer (node-pubkey node)))
-              (member signer (lg:vault-keys (record-ledger rec)) :test #'equalp)
+              (not (same-party-p signer (lg:ledger-operator-key (record-ledger rec))))
+              (not (same-party-p signer (node-pubkey node)))
+              (member signer (lg:vault-keys (record-ledger rec)) :test #'same-party-p)
               (seek-standing-removal node rec))
          (unless (record-owned-p rec) (catch-up node rec))
          nil)
@@ -3472,7 +3472,7 @@
                   ;; the rules already refused the operator's update at this sequence
                   ((eql (gethash (record-id-hex rec) (node-refused node)) next) (return))
                   ((not (and (equalp (up:update-ledger-id u) id)
-                             (or (and (equalp (up:update-operator-id u) (if (record-fork-p rec) operator (lg:ledger-operator-key ledger)))
+                             (or (and (same-party-p (up:update-operator-id u) (if (record-fork-p rec) operator (lg:ledger-operator-key ledger)))
                                       (not (accused-operator-update-p node rec u)))
                                  (vault-record-p rec u))
                              (chains-on-p rec u))))
@@ -3699,7 +3699,7 @@
   "The ledger of ours that REC's quorum holds us to: the one our seat there names, while we operate
    it (DEP-05); our own ledger when REC seats us nowhere."
   (let* ((l (and rec (record-ledger rec)))
-         (seat (and l (flet ((in (ms) (find (node-pubkey node) ms :key #'lg:member-pubkey :test #'equalp)))
+         (seat (and l (flet ((in (ms) (find (node-pubkey node) ms :key #'lg:member-pubkey :test #'same-party-p)))
                         (or (in (lg:ledger-quorum-members l)) (in (lg:ledger-quorum-standbys l)) (in (lg:ledger-next-quorum-members l))))))
          (id (and seat (lg:member-ledger-id seat))) (r (and (stringp id) (find-record node id))))
     (if (and r (record-owned-p r) (not (record-fork-p r))) r (own-ledger node))))
@@ -4129,7 +4129,7 @@
           (unless (= new (floor (+ (op:field o :amount) (op:field o :collateral-amount)) 1000))
             (fail "QuorumBegin amounts do not sum to the rotation's new vault"))
           (let* ((added (if splice (third splice) 0))
-                 (seated (remove-if-not (lambda (m) (member (lg:member-pubkey m) (op:field o :quorum-members) :test #'equalp))
+                 (seated (remove-if-not (lambda (m) (member (lg:member-pubkey m) (op:field o :quorum-members) :test #'same-party-p))
                                         (lg:ledger-next-quorum-members ledger)))
                  (c0 (- (rotation-collateral ledger vault-sats (- (+ vault-sats added) (reduce #'+ extras :key #'cdr) new exits-cost dorm-cost))
                         (* 1000 (+ dorm-cost (nth-value 6 (settlement ledger height cutoff)))))))

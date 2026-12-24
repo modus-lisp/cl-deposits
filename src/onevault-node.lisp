@@ -62,7 +62,7 @@
     (let* ((ledger (record-ledger rec)) (c (node-chain node))
            (case (removal-case ledger o))
            (removed (op:field o :removed-keys))
-           (left (remove-if (lambda (k) (member k removed :test #'equalp)) (lg:vault-keys ledger)))
+           (left (remove-if (lambda (k) (member k removed :test #'same-party-p)) (lg:vault-keys ledger)))
            (books (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000))
            (splice (removal-splice node rec o recorder :check check-splice)))
       ;; A vault made by a higher rung holds less than its record says; §6's amounts start from the
@@ -132,7 +132,7 @@
                                       (w:json-object "quorum_begin" (base64-encode (up:encode-update update)))
                                       :want (- need (length sigs)) :timeout timeout :successes-only t
                                       ;; every other key has said yes or no: nothing more is coming
-                                      :settled (let ((others (mapcar #'bytes->hex (mapcar #'up:x-only (remove (node-pubkey node) (rs:reserves-voters cur) :test #'equalp)))))
+                                      :settled (let ((others (mapcar #'bytes->hex (mapcar #'up:x-only (remove (node-pubkey node) (rs:reserves-voters cur) :test #'same-party-p)))))
                                                  (lambda (rs) (subsetp others (mapcar (lambda (r) (gethash "responder" r)) rs) :test #'equal)))))
             (let ((res (w:jget resp "result")))
               (when (and (w:jget resp "success") res)
@@ -180,7 +180,7 @@
       (let ((*extra-cosign-params* (list "recorder" (node-pubkey-hex node))))
         ;; our own signature is in: we are not among those still to answer (a round that falls
         ;; short is then settled when the others have answered, not when the response time is out)
-        (solicit-cosignatures node rec update (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'equalp) required)))
+        (solicit-cosignatures node rec update (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'same-party-p) required)))
     (commit-update node rec update)
     (settle-ownership node rec)
     update))
@@ -220,7 +220,7 @@
    removal for fraud credits.  The vault's keys sign the record, then its move.  Returns (values
    update rung-0-txid), the txid NIL while the move awaits signatures (SIGN-REMOVAL-MOVE)."
   (when (record-fork-p rec) (fail "not a base ledger"))
-  (unless (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'equalp) (fail "we hold no key of this vault"))
+  (unless (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'same-party-p) (fail "we hold no key of this vault"))
   (let ((update
           (bt:with-lock-held ((record-append-lock rec))
             (let* ((ledger (record-ledger rec))
@@ -234,7 +234,7 @@
                                      ;; §5: the ledgers of the keys left, members then standbys
                                      :quorum-member-ledger-ids
                                      (let ((seated (append (lg:ledger-quorum-members ledger) (lg:ledger-quorum-standbys ledger))))
-                                       (mapcar (lambda (k) (lg:member-ledger-id (find k seated :key #'lg:member-pubkey :test #'equalp)))
+                                       (mapcar (lambda (k) (lg:member-ledger-id (find k seated :key #'lg:member-pubkey :test #'same-party-p)))
                                                (append members standbys)))
                                      :removed-keys removed :removal-proofs proofs :vacate-reason reason
                                      :vacate-height (case reason (2 (lg:ledger-last-height ledger)) (3 (lg:ledger-quorum-expiry ledger)))
@@ -295,7 +295,7 @@
             (unless (and vtip (equalp (up:chain-hash vtip) (up:update-prev-hash u)) (= (up:update-seq u) (1+ (up:update-seq vtip))))
               (fail "the QuorumRemoval does not extend our replica"))
             (unless (vault-record-p view u) (fail "the QuorumRemoval is not recorded by a key of the vault"))
-            (unless (member (node-pubkey node) (lg:vault-keys (record-ledger view)) :test #'equalp)
+            (unless (member (node-pubkey node) (lg:vault-keys (record-ledger view)) :test #'same-party-p)
               (fail "we hold no key of the spent vault"))
             (multiple-value-bind (required signers) (lg:cosign-requirement (record-ledger view) o (up:update-block-height u))
               (multiple-value-bind (ok why) (up:verify-cosignatures u :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
@@ -375,7 +375,7 @@
    updates were signed at (§8.1).  With NODE, a staging we cosigned complete counts as held."
   (let* ((s (if node (chain:succession-blocks (node-chain node)) cl-deposits.onevault:+succession-blocks+))
          (seat (record-latest rec :operator-seat
-                              :test (lambda (u) (and (equalp (up:update-operator-id u) winner)
+                              :test (lambda (u) (and (same-party-p (up:update-operator-id u) winner)
                                                      (eql (op:field (op:update-op u) :deciding-block-height) deciding-height)
                                                      (< (up:update-block-height u) (+ deciding-height s))))))
          (at (and seat (seq-below-height rec (+ deciding-height s))))
@@ -384,7 +384,7 @@
                           (and node (equalp (gethash (seat-key node rec) *cosigned-staging*) (list winner deciding-height))))))
          (rotated (and seat (record-latest rec :quorum-begin
                                            :test (lambda (u) (and (> (up:update-seq u) (up:update-seq seat))
-                                                                  (equalp (up:update-operator-id u) winner)))))))
+                                                                  (same-party-p (up:update-operator-id u) winner)))))))
     (values (and staged t) (and rotated t))))
 
 (defun succession-round (node rec &optional (height (height node)))
@@ -458,7 +458,7 @@
       (unless winner (fail "round ~a's deciding block is not final yet, or draws no key" round))
       (unless (equalp (op:field o :deciding-block-hash) (funcall (node-block-hash-fn node) deciding))
         (fail "deciding_block_hash is not our block at height ~a" deciding))
-      (unless (equalp recorder winner)
+      (unless (same-party-p recorder winner)
         (fail "round ~a draws ~a, not ~a" round (subseq (bytes->hex winner) 0 16) (subseq (bytes->hex recorder) 0 16)))
       t)))
 
@@ -470,7 +470,7 @@
     (multiple-value-bind (round deciding winner) (succession-round node rec)
       (unless round (fail "no succession to take a seat in (or the removal's move is not confirmed)"))
       (unless winner (fail "round ~a's deciding block (height ~a) is not final yet, or draws no key" round deciding))
-      (unless (equalp winner (node-pubkey node)) (fail "round ~a draws ~a, not us" round (subseq (bytes->hex winner) 0 16)))
+      (unless (same-party-p winner (node-pubkey node)) (fail "round ~a draws ~a, not us" round (subseq (bytes->hex winner) 0 16)))
       (let ((update (commit-vault-record
                      node rec
                      (list :type :operator-seat :removal-hash (up:content-hash (vacating-removal rec))
@@ -587,7 +587,7 @@
   "UPDATES (oldest first), signed by REC's operator and not part of REC: kept as evidence."
   (let ((id (record-id-hex rec)) (key (lg:ledger-operator-key (record-ledger rec))))
     (dolist (u updates)
-      (when (and (equalp (up:update-operator-id u) key) (up:verify-operator-signature u)
+      (when (and (same-party-p (up:update-operator-id u) key) (up:verify-operator-signature u)
                  (not (find (up:chain-hash u) (gethash id (node-beside node)) :key #'up:chain-hash :test #'equalp)))
         (push u (gethash id (node-beside node)))))
     (let ((held (gethash id (node-beside node))))
@@ -639,7 +639,7 @@
   "We hold verified grounds against REC's operator or a key of its vault (every caller of
    ENTER-DISPUTE has judged them): keep them and, when it is our turn, record the removal."
   (let ((id (record-id-hex rec)))
-    (cond ((not (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'equalp)) nil)
+    (cond ((not (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'same-party-p)) nil)
           ((and (null proof) (not (expiry-reason-p reason)) (not (inactivity-reason-p reason)))
            (note-dispute node id "grounds (~a) with no proof to carry: no removal" reason))
           (t
@@ -689,9 +689,9 @@
    each later place waits *REMOVAL-TURN-BLOCKS* more.  Every node orders the keys alike from the
    tip they share."
   (let* ((ledger (record-ledger rec)) (tip (lg:ledger-chain-tip ledger))
-         (keys (remove-if (lambda (k) (member k removed :test #'equalp)) (lg:vault-keys ledger)))
+         (keys (remove-if (lambda (k) (member k removed :test #'same-party-p)) (lg:vault-keys ledger)))
          (order (sort (copy-list keys) #'bytes< :key (lambda (k) (sha256 (cat tip k))))))
-    (position (node-pubkey node) order :test #'equalp)))
+    (position (node-pubkey node) order :test #'same-party-p)))
 
 (defun holds-proof-against-operator-p (node rec)
   "We hold verified grounds that convict REC's sitting operator of fraud."
@@ -748,7 +748,7 @@
   (handler-case
       (let* ((ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger)) (mine (tip rec))
              (signers (cons (lg:ledger-operator-key ledger) (lg:vault-keys ledger)))
-             (near (remove-if-not (lambda (u) (and (member (up:update-operator-id u) signers :test #'equalp)
+             (near (remove-if-not (lambda (u) (and (member (up:update-operator-id u) signers :test #'same-party-p)
                                                    (up:verify-operator-signature u)))
                                   (ledger-updates-from-relays node (record-id-hex rec) :from ours :to (+ ours *currency-probe-window*)))))
         (cond ((some (lambda (u) (> (up:update-seq u) ours)) near) :behind)
@@ -796,7 +796,7 @@
         do (ignore-errors
             (when (and (not (record-fork-p rec)) (lg:one-vault-p (record-ledger rec)))
               (let ((u (latest-vault-record rec)))
-                (when (and u (eq (%op-type u) :quorum-removal) (equalp (up:update-operator-id u) (node-pubkey node))
+                (when (and u (eq (%op-type u) :quorum-removal) (same-party-p (up:update-operator-id u) (node-pubkey node))
                            (let ((e (gethash (op:field (op:update-op u) :new-outpoint-txid) (node-inflight-rotations node))))
                              (not (and e (first (getf e :rungs)))))
                            ;; a confirmed move leaves the in-flight table, and its vault is spent
@@ -809,15 +809,15 @@
   (loop for rec being the hash-values of (node-ledgers node)
         do (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
              (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (or (lg:ledger-vacant l) seated)
-                        (member (node-pubkey node) (lg:vault-keys l) :test #'equalp))
+                        (member (node-pubkey node) (lg:vault-keys l) :test #'same-party-p))
                (handler-case
                    (progn
                      (lost-seat-p node rec)
                      (multiple-value-bind (round deciding winner) (succession-round node rec)
                        (declare (ignore round))
-                       (when (and winner (equalp winner (node-pubkey node))
+                       (when (and winner (same-party-p winner (node-pubkey node))
                                   ;; not the seat we hold already
-                                  (not (and seated (equalp (getf seated :key) winner) (eql (getf seated :height) deciding))))
+                                  (not (and seated (same-party-p (getf seated :key) winner) (eql (getf seated :height) deciding))))
                          (take-seat node rec))))
                  (error (c) (log! node "seat of ~a not taken: ~a" (subseq (record-id-hex rec) 0 8) c)))))))
 
@@ -833,9 +833,9 @@
   "§8.5: we hold REC's seat, have staged a full quorum without our key, and every key of it new to
    the vault has had its notice (§4) by the cutoff a rotation recorded now would name."
   (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)) (vault (lg:vault-keys l)))
-    (and (record-owned-p rec) seated (equalp (getf seated :key) (node-pubkey node))
+    (and (record-owned-p rec) seated (same-party-p (getf seated :key) (node-pubkey node))
          (full-staging-p l (node-pubkey node))
-         (every (lambda (m) (or (member (lg:member-pubkey m) vault :test #'equalp)
+         (every (lambda (m) (or (member (lg:member-pubkey m) vault :test #'same-party-p)
                                 (and (lg:member-added-height m)
                                      (<= (+ (lg:member-added-height m) (chain:key-notice-blocks (node-chain node))) (height node)))))
                 (lg:ledger-next-quorum-members l)))))
@@ -874,7 +874,7 @@
 
 (defun own-disclosure (node own hash)
   "Our DisputeEnter on OWN that carries the proof of HASH, or NIL."
-  (find-if (lambda (u) (and (equalp (up:update-operator-id u) (node-pubkey node))
+  (find-if (lambda (u) (and (same-party-p (up:update-operator-id u) (node-pubkey node))
                             (equalp (op:field (op:update-op u) :fraud-proof-hash) hash)))
            (record-updates-of own :dispute-enter)))
 
@@ -930,7 +930,7 @@
    append lock, so nothing is judged here."
   (unless (or (getf (node-adversary node) :ignore-fraud) (record-owned-p r))
     (dolist (u (record-updates-of r :dispute-enter))
-      (when (and (<= (up:update-seq u) (up:update-seq cited)) (not (equalp (up:update-operator-id u) (node-pubkey node))))
+      (when (and (<= (up:update-seq u) (up:update-seq cited)) (not (same-party-p (up:update-operator-id u) (node-pubkey node))))
         (let ((key (up:content-hash u)) (heard (node-heard-disclosures node)))
           (unless (sb-ext:with-locked-hash-table (heard) (prog1 (gethash key heard) (setf (gethash key heard) t)))
             (multiple-value-bind (proof text) (fr:disclosed-proof u)
@@ -982,14 +982,14 @@
    our copies, it is grounds on every ledger we serve that the key operates (the one the proof
    names: its seat is vacated for fraud) or whose vault it sits in (the key is removed)."
   (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
-    (when (and accused (stringp id) (not (equalp accused (node-pubkey node))))
+    (when (and accused (stringp id) (not (same-party-p accused (node-pubkey node))))
       (let ((targets (loop for rec being the hash-values of (node-ledgers node)
                            when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
                                      (serves-p node rec)
                                      (let ((l (record-ledger rec)))
-                                       (or (and (string-equal (record-id-hex rec) id) (equalp (lg:ledger-operator-key l) accused)
+                                       (or (and (string-equal (record-id-hex rec) id) (same-party-p (lg:ledger-operator-key l) accused)
                                                 (not (lg:ledger-vacant l)))
-                                           (member accused (lg:vault-keys l) :test #'equalp))))
+                                           (member accused (lg:vault-keys l) :test #'same-party-p))))
                              collect rec)))
         (when targets
           (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
@@ -1024,7 +1024,7 @@
   (let* ((o (op:update-op record-update))
          (keys (append (op:field o :quorum-members) (op:field o :quorum-standbys)))
          (ids (op:field o :quorum-member-ledger-ids))
-         (at (position key33 keys :test #'equalp)))
+         (at (position key33 keys :test #'same-party-p)))
     (and at (< at (length ids)) (let ((id (elt ids at))) (and (stringp id) (= (length id) 64) id)))))
 
 (defun report-derelicts-of (node own disc proof)
@@ -1039,7 +1039,7 @@
       (let* ((floor (- (up:update-block-height disc) *disclosure-height-slack*))
              (ours (updates-from own (up:update-seq disc)))
              (cited (fr:content-hashes ours))
-             (d-updates (remove-if-not (lambda (u) (equalp (up:update-operator-id u) operator))
+             (d-updates (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) operator))
                                        (append (updates-since d floor)
                                                (sort (remove-if (lambda (u) (< (up:update-block-height u) floor))
                                                                 (copy-list (gethash (record-id-hex d) (node-beside node))))
@@ -1054,19 +1054,19 @@
                            append (let ((o (op:update-op r)))
                                     (loop for k in (append (op:field o :quorum-members) (op:field o :quorum-standbys))
                                           for lb = (vault-seat-ledger r k)
-                                          when (and lb (not (equalp k us))) collect (cons k lb))))
+                                          when (and lb (not (same-party-p k us))) collect (cons k lb))))
                      :test #'equalp)))
         (loop for (mk . lb) in seats
               for key = (format nil "~a:~a" (bytes->hex mk) h-hex)
               for mrec = (find-record node lb)
               when (and mrec (not (record-fork-p mrec)) (not (eq (gethash key (node-reported-derelict node)) t))
-                        (equalp (lg:ledger-operator-key (record-ledger mrec)) mk) (not (lg:ledger-vacant (record-ledger mrec))))
+                        (same-party-p (lg:ledger-operator-key (record-ledger mrec)) mk) (not (lg:ledger-vacant (record-ledger mrec))))
                 do (let* ((state (list (lg:ledger-sequence (record-ledger mrec)) (lg:ledger-sequence (record-ledger d))
                                        (length (gethash (record-id-hex d) (node-beside node))))))
                      ;; nothing moved since we last looked: nothing new to find
                      (unless (equal state (gethash key (node-reported-derelict node)))
                        (setf (gethash key (node-reported-derelict node)) state)
-                       (let* ((theirs (remove-if-not (lambda (u) (equalp (up:update-operator-id u) mk)) (updates-since mrec floor)))
+                       (let* ((theirs (remove-if-not (lambda (u) (same-party-p (up:update-operator-id u) mk)) (updates-since mrec floor)))
                               (link (find-if (lambda (u) (fr:member-link-in u us cited)) theirs))
                               (after (and link (fr:content-hashes (member link theirs))))
                               (vis (and link (find-if (lambda (u) (fr:member-link-in u mk after)) d-updates)))
@@ -1089,7 +1089,7 @@
                                 (let ((upto (fr:member-link-in link us cited)) (reported t) (any nil))
                                   (dolist (target (ledgers-operated-by node mk))
                                     (let ((trec (find-record node target)))
-                                      (when (and trec (not (record-fork-p trec)) (equalp (lg:ledger-operator-key (record-ledger trec)) mk)
+                                      (when (and trec (not (record-fork-p trec)) (same-party-p (lg:ledger-operator-key (record-ledger trec)) mk)
                                                  (not (lg:ledger-vacant (record-ledger trec))))
                                         (let ((dp (fr:make-dispute-dereliction-proof
                                                    mk (hex->bytes target) (hex->bytes lb) proof disc
@@ -1113,7 +1113,7 @@
   (let ((own (own-ledger node)))
     (when (and own (record-owned-p own) (not (record-fork-p own)) (not (getf (node-adversary node) :ignore-fraud)))
       (dolist (disc (record-updates-of own :dispute-enter))
-        (when (equalp (up:update-operator-id disc) (node-pubkey node))
+        (when (same-party-p (up:update-operator-id disc) (node-pubkey node))
           (let ((proof (fr:disclosed-proof disc)))
             (when (and proof (not (eq (getf proof :type) :dispute-dereliction)))
               (handler-case (report-derelicts-of node own disc proof)
@@ -1199,14 +1199,14 @@
    sits\").  Not on the ledger whose vault the record spends: nothing extends a record whose move
    is not on chain, and once it is the proof has lapsed."
   (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
-    (when (and accused (stringp id) (not (equalp accused (node-pubkey node))))
+    (when (and accused (stringp id) (not (same-party-p accused (node-pubkey node))))
       (let ((targets (loop for rec being the hash-values of (node-ledgers node)
                            when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
                                      (not (string-equal (record-id-hex rec) id))
                                      (lg:one-vault-p (record-ledger rec)) (serves-p node rec)
                                      (let ((l (record-ledger rec)))
-                                       (or (member accused (lg:vault-keys l) :test #'equalp)
-                                           (and (equalp (lg:ledger-operator-key l) accused) (not (lg:ledger-vacant l))))))
+                                       (or (member accused (lg:vault-keys l) :test #'same-party-p)
+                                           (and (same-party-p (lg:ledger-operator-key l) accused) (not (lg:ledger-vacant l))))))
                              collect rec))
             (frozen (let ((rec (find-record node id))) (and rec (record-p rec) (not (record-fork-p rec)) (serves-p node rec)))))
         (when (or targets frozen)
@@ -1292,9 +1292,9 @@
                     ((move-confirmed-height node update) (remhash key (node-rung-asks node)))
                     (t
                      (dolist (k (lg:vault-keys (record-ledger (pre-update-view rec (up:update-seq update)))))
-                       (unless (or (equalp k (node-pubkey node))
+                       (unless (or (same-party-p k (node-pubkey node))
                                    (member (chain:chain-key (node-chain node) (record-ledger rec) k) (getf e :signed) :test #'equalp)
-                                   (member k (getf e :reported) :test #'equalp))
+                                   (member k (getf e :reported) :test #'same-party-p))
                          (let ((proof (build-refusal-proof node rec update k)))
                            (when proof
                              ;; as any verifier would judge it, before anyone else is asked to

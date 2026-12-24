@@ -89,12 +89,14 @@
         (dolist (m (list b c)) (setf (getf (nd::node-adversary m) :cosign-blind) nil))
         (check "the colluding majority committed it" (and u (= (up:update-seq u) (lg:ledger-sequence (nd:record-ledger la)))))
         (check-equal "the honest replica did not apply it" (funcall balance d) 70000)
-        ;; DEP-23 §5: no fork; the member keeps the proof as grounds for a removal
-        (let ((grounds (gethash id (nd::node-pending-removals d))))
-          (check "the honest member holds grounds against the ledger" (and grounds t))
-          (when grounds
-            (check "as a non-conforming update" (some (lambda (j) (search "NonConformingUpdate" j)) (getf grounds :proofs))
-                   (getf grounds :proofs))))
+        ;; DEP-23 §5: no fork; the member keeps the proof as grounds for a removal, and records it when its turn comes
+        (let* ((grounds (gethash id (nd::node-pending-removals d)))
+               (removal (find :quorum-removal (nd:record-history (nd:find-record d id)) :key (lambda (x) (ignore-errors (op:update-type x))))))
+          (check "the honest member holds grounds against the ledger, or has recorded the removal they ask" (or grounds removal))
+          (check "as a non-conforming update"
+                 (if removal
+                     (search "NonConformingUpdate" (op:field (op:update-op removal) :removal-proofs))
+                     (some (lambda (j) (search "NonConformingUpdate" j)) (getf grounds :proofs)))))
         (check "a NonConformingUpdate proof of it verifies on the history before it"
                (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (nd:node-pubkey a) (u:hex->bytes id) u)
                                                 (remove u (reverse (nd:record-history la)))))))))

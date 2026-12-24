@@ -416,7 +416,7 @@
    is among FROM (content hash -> sequence)."
   (loop for c in (up:update-cosignatures u)
         for s = (gethash (up:cosig-member-ledger-hash c) from)
-        when (and s (or (null member33) (equalp (up:cosig-pubkey c) member33)) (ignore-errors (up:verify-cosignature u c)))
+        when (and s (or (null member33) (same-x-p (up:cosig-pubkey c) member33)) (ignore-errors (up:verify-cosignature u c)))
           return s))
 
 (defun chain-back-from (u updates)
@@ -443,7 +443,7 @@
     (dolist (u chain)
       (when (and (<= at (up:update-seq u) record-seq) (eq (ignore-errors (op:update-type u)) :quorum-add-member))
         (let ((o (ignore-errors (op:update-op u))))
-          (when (and o (equalp (op:field o :quorum-member) member33))
+          (when (and o (same-x-p (op:field o :quorum-member) member33))
             (setf found (op:field o :dispute-response-blocks) at (up:update-seq u))))))
     (or found (lg:dispute-response-blocks ruleset))))
 
@@ -518,15 +518,15 @@
             (unless (and (equalp (op:field disc-op :fraud-proof-hash) h)
                          (let ((p (disclosed-proof disc))) (and p (equalp (proof-hash p) h))))
               (no "the disclosure does not carry the proof and its hash"))
-            (when (equalp (up:update-operator-id disc) mk) (no "the accused recorded the disclosure: it acted"))
+            (when (same-x-p (up:update-operator-id disc) mk) (no "the accused recorded the disclosure: it acted"))
             ;; 3. the record whose vault governs at the visibility update
             (let ((governing (find-if (lambda (u) (member (ignore-errors (op:update-type u)) '(:quorum-begin :quorum-removal))) (rest d-chain))))
               (unless (and governing (same governing rec)) (no "quorum_begin_update is not the record of D whose vault governs at visibility_update")))
             (let* ((keys (append (op:field rec-op :quorum-members) (op:field rec-op :quorum-standbys)))
                    (ids (op:field rec-op :quorum-member-ledger-ids))
-                   (seat (position mk keys :test #'equalp)))
+                   (seat (position mk keys :test #'same-x-p)))
               (unless seat (no "the accused holds no seat in that record's vault"))
-              (unless (member (up:update-operator-id disc) keys :test #'equalp) (no "the discloser holds no seat in that record's vault"))
+              (unless (member (up:update-operator-id disc) keys :test #'same-x-p) (no "the discloser holds no seat in that record's vault"))
               (unless (and (< seat (length ids)) (stringp (elt ids seat)) (string-equal (elt ids seat) l-hex))
                 (no "member_ledger_id is not the ledger that record lists for the accused")))
             ;; the ledger it is convicted on is one it operates: our copy holds an update it signed
@@ -543,13 +543,13 @@
                   unless (and (equalp (up:update-prev-hash b) (up:chain-hash a)) (= (up:update-seq b) (1+ (up:update-seq a)))
                               (equalp (up:update-ledger-id b) (up:update-ledger-id a)))
                     do (no "the record path does not chain from the disclosure"))
-            (let* ((signed (remove-if-not (lambda (u) (equalp (up:update-operator-id u) mk)) l-updates))
+            (let* ((signed (remove-if-not (lambda (u) (same-x-p (up:update-operator-id u) mk)) l-updates))
                    (active (or (find-if (lambda (u) (and (eql (up:update-seq u) active-seq) (up:verify-operator-signature u))) signed)
                                (later "no update at member_active_sequence signed by the accused in our copy of member_ledger_id")))
                    ;; only what its activity extends: a rival signed beside its chain answers nothing
                    (l-chain (chain-back-from active l-updates))
                    (link (or (find link-seq l-chain :key #'up:update-seq) (later "no update at link_sequence in our copy of member_ledger_id"))))
-              (unless (and (equalp (up:update-operator-id link) mk) (up:verify-operator-signature link))
+              (unless (and (same-x-p (up:update-operator-id link) mk) (up:verify-operator-signature link))
                 (no "the update at link_sequence is not signed by the accused"))
               (unless (member-link-in link nil (content-hashes (last (cons disc path))))
                 (no "no valid cosignature on the update at link_sequence cites the record path's last update"))
@@ -558,7 +558,7 @@
               ;; removal, the seat after it) and what a later operator signs are not "that
               ;; operator's" (DEP-23 §4), and a key that entered its DisputeEnter and then signed the
               ;; removal has done all that is asked of it.
-              (unless (equalp (up:update-operator-id vis) (hex->bytes (getf original :accused)))
+              (unless (same-x-p (up:update-operator-id vis) (hex->bytes (getf original :accused)))
                 (no "visibility_update is not an update of the operator the proof accuses"))
               (let ((seen (or (member-link-in vis mk (content-hashes (remove-if (lambda (u) (< (up:update-seq u) link-seq)) l-chain)))
                               (no "no cosignature by the accused on visibility_update cites its ledger at or past link_sequence")))
@@ -570,7 +570,7 @@
                       (- (up:update-block-height active) (up:update-block-height vis)) window))
                 ;; 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time
                 (when (some (lambda (u) (and (< seen (up:update-seq u)) (<= (up:update-seq u) (up:update-seq active))
-                                             (equalp (up:update-operator-id u) mk)
+                                             (same-x-p (up:update-operator-id u) mk)
                                              (let ((p (disclosed-proof u))) (and p (equalp (proof-hash p) h)))))
                             l-chain)
                   (no "the accused recorded a DisputeEnter carrying the proof before member_active_sequence"))
@@ -659,7 +659,7 @@
                         (equalp (up:update-prev-hash u) anchor)
                         (member txid (rotation-rungs o) :test #'equalp)
                         (or (eq type :quorum-removal)
-                            (and (equalp (up:update-operator-id u) (operator-at u)) (up:verify-operator-signature u)))
+                            (and (same-x-p (up:update-operator-id u) (operator-at u)) (up:verify-operator-signature u)))
                         (>= (key-cosignatures u keys) needed))))
                updates))))
 
@@ -819,9 +819,9 @@
 (defun update-signed-by-p (u key33)
   "KEY33 signed U: as its operator, or with a cosignature that verifies.  Second value: the
    cosignature, when that is how."
-  (if (and (equalp (up:update-operator-id u) key33) (ignore-errors (up:verify-operator-signature u)))
+  (if (and (same-x-p (up:update-operator-id u) key33) (ignore-errors (up:verify-operator-signature u)))
       (values t nil)
-      (let ((c (find key33 (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'equalp)))
+      (let ((c (find key33 (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'same-x-p)))
         (and c (ignore-errors (up:verify-cosignature u c)) (values t c)))))
 
 (defun causal-step-p (a b &optional by)
@@ -898,8 +898,8 @@
                                 (no "the record moves no vault: the ledger has none before it")))
                  (vault (lg:vault-keys ledger)))
             (unless (if (eq type :quorum-begin)
-                        (equalp (up:update-operator-id r) (lg:ledger-operator-key ledger))
-                        (member (up:update-operator-id r) vault :test #'equalp))
+                        (same-x-p (up:update-operator-id r) (lg:ledger-operator-key ledger))
+                        (member (up:update-operator-id r) vault :test #'same-x-p))
               (no "the record is not recorded by the ledger's operator (a QuorumBegin) or a key of its vault (a QuorumRemoval)"))
             (multiple-value-bind (required signers) (lg:cosign-requirement ledger r-op (up:update-block-height r))
               (multiple-value-bind (ok why) (up:verify-cosignatures r :quorum (mapcar #'lg:member-pubkey signers) :threshold required)
@@ -911,7 +911,7 @@
               (let ((why (and signable-fn (funcall signable-fn r))))
                 (when why (no "the record's move is not one a key signs: ~a" why)))
               ;; 2. the accused holds a key of the vault the record's move spends
-              (unless (member mk vault :test #'equalp) (no "the accused holds no key of the vault the record's move spends"))
+              (unless (member mk vault :test #'same-x-p) (no "the accused holds no key of the vault the record's move spends"))
               ;; 3. visibility: an update the accused signed, whose causal chain reaches R
               (multiple-value-bind (signed cosig) (update-signed-by-p vis mk)
                 (unless signed (no "visibility_update is not signed by the accused"))

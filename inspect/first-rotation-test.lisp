@@ -393,6 +393,16 @@
         (check "so the key round 2 would draw does not take the seat" (every (lambda (n) (equalp (lg:ledger-operator-key (fr-ledger w n)) (nd:node-pubkey w1))) keys))
         (check-refused "and the other signs no OperatorSeat for round 2" "is not round 1"
           (nd::check-operator-seat m (nd:find-record m id) seat (nd:node-pubkey w2)))
+        ;; DEP-23 §8.3: an OperatorSeat's recorder is compared with the winner by x
+        (let ((seat1 (list :type :operator-seat :removal-hash (up:content-hash (getf w :removal))
+                           :deciding-block-hash (funcall (getf w :bh) d) :deciding-block-height d))
+              (other-form (lambda (k) (let ((c (copy-seq k))) (setf (aref c 0) (logxor 1 (aref c 0))) c))))
+          (check "round 1's winner is the recorder its seat wants"
+                 (ignore-errors (nd::check-operator-seat m (nd:find-record m id) seat1 (nd:node-pubkey w1))))
+          (check "and so is the same key in its other form: recorder and winner are compared by x"
+                 (ignore-errors (nd::check-operator-seat m (nd:find-record m id) seat1 (funcall other-form (nd:node-pubkey w1)))))
+          (check-refused "another key in either form is not" "draws"
+            (nd::check-operator-seat m (nd:find-record m id) seat1 (funcall other-form (nd:node-pubkey w2)))))
         (check "the winner still operates the ledger" (progn (nd::drive-seats w1) (nd:record-owned-p wrec)))
         ;; the update arrives after all
         (bus:bus-publish (getf w :bus) (w:update-event (nd::node-keypair w1) held))
