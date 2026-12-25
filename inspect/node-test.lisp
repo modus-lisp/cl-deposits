@@ -1459,8 +1459,8 @@
 (defun ev-kind (e) (cl-nostr.event:event-kind e))
 
 (with-gate ("a theft by a member nobody advertised is proven against the ledger the vault seated it with; one with no known ledger stays owed")
-  ;; regtest 2026-12-22: a member whose own ledger had no quorum, so was never advertised, stole at the
-  ;; one-signature tier; every member saw it and none proved it, and the owed record was done with nothing sent.
+  ;; regtest 2026-12-22: a member whose own ledger had no quorum, so was never advertised, signed a theft;
+  ;; every member saw it and none proved it, and the owed record was done with nothing sent.
   (let* ((bus (bus:make-mock-bus)) (h 1000)
          (privs (list 1000000007 2000000011 3000000019 4000000027))
          (pubs (mapcar #'up:compressed-pubkey (mapcar (lambda (p) (w:even-y-privkey (tk p))) privs)))
@@ -1471,7 +1471,7 @@
          (prevouts (vector (cons amount (rs:reserves-spk r))))
          (tx (let ((tx (rot:build-spend :prev-txid vtxid :prev-vout 0 :reserves-amount amount
                                         :destination-spk (u:octets 0 20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20) :fee-rate 1)))
-               (rot:attach-tier-witness tx 0 r 0 (rot:sign-tier tx 0 prevouts r 0 (subseq keyring 0 3)))))
+               (rot:attach-witness tx 0 r (rot:sign-vault tx 0 prevouts r (subseq keyring 0 3)))))
          (thief (nd:make-node :priv (tk (w:even-y-privkey (tk (second privs)))) :bus bus :height-fn (lambda () h)))
          (owner (nd:make-node :priv (tk 77777777771) :bus bus :height-fn (lambda () h)))
          (mine (nd:open-ledger thief :reserves-id "genesis:thief"))
@@ -1500,6 +1500,17 @@
         (let ((e (gethash key (nd::node-reported-vault-spend watcher))))
           (check "a theft with no known ledger is not done, 1,000 blocks on" (and e (not (getf e :done)) (null (getf e :published))))
           (check "and is said" (find-if (lambda (l) (search "VAULT SPEND UNPROVEN" l)) (nd::node-log watcher))))))))
+
+;; DEP-06 §Spend challenge: that a challenge went unanswered is its challenger's word, at a date of its choosing.
+(with-gate ("answer_by.json: a judge waits from when the challenge was published, shared with deposits-rust")
+  (loop for c across (w:jget (w:parse-json (uiop:read-file-string (vector-path "answer_by.json"))) "cases")
+        for kept = nil
+        do (loop for s across (w:jget c "steps")
+                 do (multiple-value-bind (until waits)
+                        (if (w:jget s "challenged") (w:jget s "challenged") (nd::answer-by-height kept (w:jget s "proof") (w:jget s "w")))
+                      (unless (or kept (eq t (w:jget s "unpublished"))) (setf kept until))
+                      (check-equal (w:jget c "name") (list kept waits)
+                                   (list (let ((u (w:jget s "until"))) (and (integerp u) u)) (eq t (w:jget s "waits"))))))))
 
 (with-gate ("D3: a theft is owed until its proofs are published; a relay error never silences it")
   (let* ((dir (uiop:ensure-directory-pathname (scratch "cld-d3-~a" (scratch-id))))

@@ -705,39 +705,6 @@
             (when (>= (length signers) (rs:reserves-threshold reserves))
               (values signers idx))))))))
 
-(defconstant +date-tolerance+ 6
-  "DEP-02: the blocks a cosigner's tip may lie from the block_height it signs (decision 48 (c′)'s t).")
-
-(defun lapse-excused (h w confirmed answer-dates)
-  "DEP-06 §Spend challenge, decision 48 (c′): whether a signer of a confiscation resting on a lapsed
-   challenge, its own challenge of the spend dated H, the spend's window W, is excused though the spend
-   is answered: the confiscation confirmed at CONFIRMED >= H + W + 2t + 1, and none of ANSWER-DATES (the
-   counted answer records') is at or before H + W + t.  (values ok why).  Vector answer_excuse.json."
-  (let ((deadline (+ h w +date-tolerance+)) (first (+ h w (* 2 +date-tolerance+) 1)))
-    (cond ((< confirmed first)
-           (values nil (format nil "the confiscation confirmed at ~a, before ~a (its challenge at ~a, window ~a)" confirmed first h w)))
-          (t (let ((d (let ((in (remove-if (lambda (d) (> d deadline)) answer-dates))) (and in (reduce #'min in)))))
-               (if d
-                   (values nil (format nil "an answer was recorded at ~a, by ~a" d deadline))
-                   (values t nil)))))))
-
-(defun may-sign-on-lapse (h w tip)
-  "Decision 48 (c′): whether a judge whose own challenge is dated H may sign at TIP a confiscation resting
-   on its lapse: from H + W + 2t + 1.  Vector answer_excuse.json."
-  (>= tip (+ h w (* 2 +date-tolerance+) 1)))
-
-(defun spend-signers-of (ev spent-history)
-  "The verified signers (x-only) of the vault spend an UnauthorizedVaultSpend's evidence EV names,
-   (values signers reserves tier-index), or NIL."
-  (ignore-errors
-   (let* ((tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
-          (prevouts (parse-prevouts (getf ev :prevouts))))
-     (multiple-value-bind (reserves rungs vout) (spent-vault spent-history (getf ev :governing-quorumbegin-seq))
-       (when reserves
-         (multiple-value-bind (signers idx tier) (vault-spend-signers tx prevouts reserves rungs vout)
-           (declare (ignore idx))
-           (and signers (values signers reserves tier))))))))
-
 (defun verify-unauthorized-vault-spend (proof spent-history height-of-block &key answered-fn (answers-readable t)
                                                                                (output-in-block #'no-chain-view))
   "DEP-06 UnauthorizedVaultSpend.  SPENT-HISTORY is what we hold of the spent ledger (any order).
@@ -1212,12 +1179,9 @@
 
 (defun rests-on-silence (proof)
   "What PROOF says its accused left unanswered, when only its accuser says that they were asked: the challenged
-   spend (\"SPENT-ID:TXID\"), or the fraud a member did not dispute (\"KEY:PROOF-HASH\").  Else NIL."
-  (cond ((lapsed-spend-p proof)
-         (format nil "~(~a~):~a" (e proof :spent-ledger-id) (bytes->hex (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))))))
-        ((and (eq (getf proof :type) :dispute-dereliction) (e proof :original-proof))
-         (let ((a (getf proof :accused)))          ; the party and the fault, whatever form their keys are named in
-           (format nil "~(~a~):~a" (subseq a (max 0 (- (length a) 64))) (bytes->hex (same-fault-key (e proof :original-proof))))))))
+   spend (\"SPENT-ID:TXID\").  Else NIL."
+  (when (lapsed-spend-p proof)
+    (format nil "~(~a~):~a" (e proof :spent-ledger-id) (bytes->hex (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex)))))))))
 
 (defun answer-window (proof history)
   "The blocks whoever judges PROOF leaves the accused, whose HISTORY this is, to answer it, from when it
