@@ -1,50 +1,37 @@
 ;;;; inspect/custody-read-test.lisp — whose a ledger is, read off the updates that decide it (src/custody-read.lisp,
 ;;;; DEP-04 §"Reading a long ledger"), on a one-vault ledger that changed hands (DEP-23): opened, its operator
 ;;;; removed, a key of the vault seated, the vault rotated to a quorum without it; and a wallet whose relays hide,
-;;;; are flooded, hand out pages, or do not finish.  That the reading agrees with the whole chain's wherever a
+;;;; are flooded, hand out pages, or do not finish; and custody_read.json, shared with deposits-rust, which
+;;;; inspect/gen-custody-read.lisp writes of such a ledger.  That the reading agrees with the whole chain's wherever a
 ;;;; ledger changes hands is checked in the gates that stage those changes (custody-agrees.lisp).  Run after
 ;;;; harness.lisp.
 
-(load (merge-pathnames "first-rotation-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "custody-read-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (in-package #:cl-deposits.test)
-(load (merge-pathnames "custody-agrees.lisp" (or *load-truename* *default-pathname-defaults*)))
 
-(defun cr-members (l) (sort (mapcar (lambda (m) (u:bytes->hex (lg:member-pubkey m))) (lg:ledger-quorum-members l)) #'string<))
+(defvar *cr-cases* (coerce (w:jget (w:parse-json (uiop:read-file-string (vector-path "custody_read.json"))) "cases") 'list))
+(defun cr-list (x) (coerce x 'list))
 
-(defun cr-world ()
-  "A ledger whose operator was removed, with the key that took its seat, the quorum it rotated the vault to, a
-   lock pending and payments since.  The first-rotation world's plist, and :WINNER, :HASH, :D2, :TRANSFER."
-  (let* ((w (fr-world 7900000 "custody-read")) (id (getf w :id)) (keys (getf w :keys)) (d (getf w :deciding)))
-    (setf *height* (+ d 3))
-    (dolist (n keys) (nd::drive-seats n))
-    (let* ((winner (find (lg:ledger-operator-key (nd:record-ledger (nd:find-record (first keys) id))) keys :key #'nd:node-pubkey :test #'equalp))
-           (wrec (nd:find-record winner id)) (l (nd:record-ledger wrec))
-           (by-key (lambda (m) (find (lg:member-pubkey m) keys :key #'nd:node-pubkey :test #'equalp)))
-           (splice (u:sha256 (hx "c5911ce0"))) (splice-spk (nd::p2tr-spk (up:x-only (nd:node-pubkey winner)) (u:octets))))
-      (loop for (n . role) in (append (mapcar (lambda (n) (cons n 0)) (append (remove winner (mapcar by-key (lg:ledger-quorum-members l))) (list (first (getf w :fresh)))))
-                                      (mapcar (lambda (n) (cons n 1)) (mapcar by-key (lg:ledger-quorum-standbys l))))
-            do (nd:add-member winner wrec (nd:node-pubkey n) :member-ledger-id (nd::node-member-ledger-hex n) :ruleset "one-vault-v10"
-                                                             :role role :succession-max 100000000000))
-      (funcall (getf w :fund) splice 0 20000 splice-spk)
-      (cl-deposits.daemon:handle-command winner (list :first-rotation :ledger id :collateral-sats 8000 :splice (format nil "~a:0" (u:bytes->hex (reverse splice)))))
-      (incf *height* (1+ ov:+key-notice-blocks+))
-      (nd::drive-first-rotations winner)
-      (let ((begun (nd::record-latest wrec :quorum-begin)))
-        (unless (equalp (up:update-operator-id begun) (nd:node-pubkey winner)) (error "the winner did not rotate"))
-        (funcall (getf w :confirm) (first (fr:rotation-rungs (op:update-op begun))) (1+ *height*))
-        (incf *height* 2))
-      (let* ((bus (getf w :bus)) (w1 (nd:make-wallet :priv (tk (+ 7900000 55555555555555559977)) :bus bus)) (w2 (nd:make-wallet :priv (tk 5151515151515152) :bus bus))
-             (d1 (getf w :d1)) (d2 (nd:wallet-open-deposit w2 id)) (hash (u:sha256 (hx "5ec7e7")))
-             (transfer (nd:wallet-lock-to w1 id d1 d2 1000 hash :height *height*)))
-        (dotimes (i 12) (nd:credit-onchain winner wrec d2 1000 :txid (u:sha256 (u:int->be (+ 500 i) 4))))
-        (list* :winner winner :hash hash :d2 d2 :transfer transfer w)))))
-
-(defvar *cr-w* (let ((*height* 5000)) (cr-world)))
-(defvar *cr-id* (getf *cr-w* :id))
-(defvar *cr-all* (sort (relay-updates (getf *cr-w* :bus) *cr-id*) #'< :key #'up:update-seq))
-(defvar *cr-whole* (multiple-value-list (nd:verified-ledger *cr-all* *cr-id*)))
-(defun cr-kind (u) (nd::%update-kind u))
-(defun cr-by-winner-p (u) (equalp (up:update-operator-id u) (nd:node-pubkey (getf *cr-w* :winner))))
+(with-gate ("custody_read.json: what is read of some of a one-vault ledger's updates")
+  (check-equal "every case" (length *cr-cases*) 11)
+  (dolist (c *cr-cases*)
+    (let* ((want (w:jget c "expect")) (us (remove-if-not #'up:authentic-p (map 'list (lambda (h) (up:decode-update (hx h))) (w:jget c "updates"))))
+           (name (w:jget c "name")) (id (w:jget c "ledger_id")) (transfer (hx (w:jget c "transfer"))))
+      (dolist (order (list us (reverse us)))
+        (multiple-value-bind (read why wants) (nd::custody-of-ledger order id :asked (cr-list (w:jget c "asked")))
+          (check (format nil "~a~:[, reversed~;~]~@[ (~a)~]" name (eq order us) why)
+                 (cond ((w:jget want "unread") (and (null read) (null wants)))
+                       ((w:jget want "wants") (equal wants (cr-list (w:jget want "wants"))))
+                       (t (let ((l (and read (nd::cr-ledger read))))
+                            (flet ((keys (ms) (sort (mapcar (lambda (m) (u:bytes->hex (lg:member-pubkey m))) ms) #'string<)))
+                              (and l (equal (and (lg:ledger-operator-key l) (u:bytes->hex (lg:ledger-operator-key l))) (w:jget want "operator"))
+                                   (equal (keys (lg:ledger-quorum-members l)) (cr-list (w:jget want "members")))
+                                   (equal (keys (lg:ledger-quorum-standbys l)) (cr-list (w:jget want "standbys")))
+                                   (eql (lg:ledger-quorum-expiry l) (w:jget want "expiry"))
+                                   (eql (lg:ledger-sequence l) (w:jget want "sequence"))
+                                   (eq (and (lg:ledger-vacant l) t) (and (w:jget want "vacant") t))
+                                   (eq (and (lg:ledger-seated l) t) (and (w:jget want "seated") t))
+                                   (string-equal (substitute #\Space #\- (symbol-name (nth-value 0 (nd::custody-lock read order transfer)))) (w:jget want "lock")))))))))))))
 
 (with-gate ("the ledger of these gates: opened, its operator removed, a key seated, the vault rotated away from it")
   (let ((l (first *cr-whole*)))
@@ -86,7 +73,7 @@
       (check "in several pages" (> (asked bus) 5)))))
 
 (with-gate ("a hidden custody update, and a relay that does not finish, leave a ledger unverified")
-  (let ((rotation (find-if (lambda (u) (and (eql (cr-kind u) 12) (cr-by-winner-p u))) *cr-all*)))
+  (let ((rotation (cr-rotation)))
     (loop for (name hidden) in (list (list "without the seated key's rotation" (lambda (u) (eq u rotation)))
                                      (list "without its OperatorSeat" (lambda (u) (eql (cr-kind u) 121)))
                                      (list "without its QuorumRemoval" (lambda (u) (eql (cr-kind u) 120)))
