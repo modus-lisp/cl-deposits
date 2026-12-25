@@ -80,5 +80,5 @@
                  (list (cons "operator" (and (lg:ledger-operator-key l) (u:bytes->hex (lg:ledger-operator-key l))))
                        (cons "members" (keys (lg:ledger-quorum-members l))) (cons "standbys" (keys (lg:ledger-quorum-standbys l)))
                        (cons "expiry" (lg:ledger-quorum-expiry l)) (cons "sequence" (lg:ledger-sequence l))
-                       (cons "vacant" (and (lg:ledger-vacant l) t)) (cons "seated" (and (lg:ledger-seated l) t))
+                       (cons "vacant" (if (lg:ledger-vacant l) t :false)) (cons "seated" (if (lg:ledger-seated l) t :false))
                        (cons "lock" (string-downcase (substitute #\Space #\- (symbol-name (nth-value 0 (nd::custody-lock read updates (getf *cr-w* :transfer))))))))))))))

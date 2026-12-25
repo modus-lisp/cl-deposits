@@ -6,7 +6,7 @@
 (in-package #:cl-deposits.test)
 
 (defun cr-json (x)
-  (cond ((eq x t) "true") ((null x) "null") ((integerp x) (princ-to-string x)) ((stringp x) (format nil "~s" x))
+  (cond ((eq x t) "true") ((eq x :false) "false") ((null x) "null") ((integerp x) (princ-to-string x)) ((stringp x) (format nil "~s" x))
         ((and (consp x) (consp (car x))) (format nil "{~{~a~^, ~}}" (mapcar (lambda (kv) (format nil "~s: ~a" (car kv) (cr-json (cdr kv)))) x)))
         (t (format nil "[~{~a~^, ~}]" (mapcar #'cr-json x)))))
 

@@ -29,8 +29,8 @@
                                    (equal (keys (lg:ledger-quorum-standbys l)) (cr-list (w:jget want "standbys")))
                                    (eql (lg:ledger-quorum-expiry l) (w:jget want "expiry"))
                                    (eql (lg:ledger-sequence l) (w:jget want "sequence"))
-                                   (eq (and (lg:ledger-vacant l) t) (and (w:jget want "vacant") t))
-                                   (eq (and (lg:ledger-seated l) t) (and (w:jget want "seated") t))
+                                   (eq (and (lg:ledger-vacant l) t) (eq (w:jget want "vacant") t))
+                                   (eq (and (lg:ledger-seated l) t) (eq (w:jget want "seated") t))
                                    (string-equal (substitute #\Space #\- (symbol-name (nth-value 0 (nd::custody-lock read order transfer)))) (w:jget want "lock")))))))))))))
 
 (with-gate ("the ledger of these gates: opened, its operator removed, a key seated, the vault rotated away from it")
