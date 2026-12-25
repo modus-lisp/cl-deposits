@@ -139,6 +139,8 @@
 ;;; see the rule break, prove it with a proof that verifies, and dispute; the vault is confiscated as on the plain
 ;;; relay.  (Before the ingest restored a copy to its update, the copy of the operator's update was nobody's chain:
 ;;; the member never judged it, and the fault went undisputed.)
+;;; The LedgerOpen is a copy in every world: a wallet asks for a ledger's newest updates by the keys known to send its
+;;; updates, and one that sent none but payments is not known (fails safe: nothing is sent).
 (defvar *copy-pick* (constantly t))
 (defclass copies-bus (bus:mock-bus) ())
 (defmethod bus:bus-publish :around ((bus copies-bus) event)
@@ -152,8 +154,8 @@
         (call-next-method))))
 
 (loop for (name pick) in (list (list "every update" (constantly t))
-                               (list "the odd half" (lambda (u) (oddp (aref (u:sha256 (up:chain-hash u)) 0))))
-                               (list "the other half" (lambda (u) (evenp (aref (u:sha256 (up:chain-hash u)) 0)))))
+                               (list "the odd half" (lambda (u) (or (zerop (up:update-seq u)) (oddp (aref (u:sha256 (up:chain-hash u)) 0)))))
+                               (list "the other half" (lambda (u) (or (zerop (up:update-seq u)) (evenp (aref (u:sha256 (up:chain-hash u)) 0))))))
       do (with-gate ((format nil "a cosigned rule break on a relay that holds the parity copy in place of ~a: the honest member reports and disputes it" name))
            (let ((plain (fdefinition 'bus:make-mock-bus)) (*copy-pick* pick) w honest seq vault)
              (unwind-protect
