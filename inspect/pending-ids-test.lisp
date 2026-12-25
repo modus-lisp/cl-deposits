@@ -40,7 +40,10 @@
         (incf n)))
     (check-equal "every case read" n 16)))
 
-(defun signed (wallet o) (append o (list :witness (d17:sign-operation o (nd::wallet-priv wallet)))))
+(defvar *payer-ledger* nil "The ledger of the last PAYER-WORLD: a deposit is signed for with its ledger's key.")
+(defun signed (wallet o)
+  (let ((d (or (getf o :source-deposit-id) (getf o :deposit-id))))
+    (append o (list :witness (d17:sign-operation o (nd::wallet-signer wallet *payer-ledger* d))))))
 ;; a completion script must be one (DEP-16 validity, DEP-09 §At the lock): a 32-byte digest, not "00"
 (defun a-lock (wallet from to amount id &key (nonce 5) (script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "00"))))))
   (signed wallet (list :type :transfer-lock :transfer-nonce id :source-deposit-id from :destination-deposit-id to :amount amount :fee 0 :completion-script script
@@ -57,7 +60,7 @@
     (setf (w-nodes w) nodes)
     (dolist (m (rest nodes)) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
     (let ((la (nd:open-ledger a :reserves-id (format nil "genesis:~a" name) :reserves *res* :collateral *col*)))
-      (setf (w-id w) (nd:record-id-hex la) (w-la w) la)
+      (setf (w-id w) (nd:record-id-hex la) (w-la w) la *payer-ledger* (w-id w))
       (dolist (m (rest nodes)) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m) :membership-blocks 5000))
       (let* ((r (nd:prepare-quorum a la :expiry-blocks 4320)) (txid (w-fund w (hx "aa") (floor (+ *res* *col*) 1000) (rs:reserves-spk r))))
         (nd:begin-quorum a la :funding-txid txid :funding-vout 0 :amount-msats *res* :collateral-msats *col*))

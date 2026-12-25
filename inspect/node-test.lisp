@@ -131,7 +131,7 @@
           ;; the operator never signs it.
           (let* ((o3 (copy-list o)) (tn3 (u:sha256 (hx "d0d1"))) (seq (lg:ledger-sequence (nd:record-ledger la))))
             (setf (getf o3 :transfer-nonce) tn3 (getf o3 :transfer-id) (u:sha256 (u:cat tn3 d1 d2)) (getf o3 :witness) '())
-            (setf (getf o3 :witness) (d17:sign-operation o3 (tk (cl-deposits.node::wallet-priv w1))))
+            (setf (getf o3 :witness) (d17:sign-operation o3 (nd::wallet-signer w1 id d1)))
             (check "an operation whose nonce was taken while it waited is not appended"
                    (handler-case (progn (nd::append-operation a la o3) nil) (error (e) (search "NonceReplay" (princ-to-string e)))))
             (check-equal "and nothing was signed for it" (lg:ledger-sequence (nd:record-ledger la)) seq))))

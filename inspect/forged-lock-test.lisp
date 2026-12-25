@@ -1,6 +1,6 @@
 ;;;; inspect/forged-lock-test.lisp -- a lock nobody but the ledger's operator signed, which is not on its chain: a wallet
 ;;;; that takes it for the other leg of its payment gives its secret for nothing (review 2026-12-24).
-(load (merge-pathnames "acquire-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "offer-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (in-package #:cl-deposits.test)
 (with-gate ("a lock the operator alone made up, at a sequence before its first quorum, is not shown as pending")
   (multiple-value-bind (w a ms la) (offer-world "forged-lock")

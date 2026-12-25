@@ -6608,7 +6608,9 @@
                                (if (and cut why) (format nil "~a; the relays did not finish answering" why) why)))))))
 
 (defun %responders (wal ledger-id-hex ledger)
-  "The x-only keys whose answer about LEDGER counts: its operator's, and the delegate's its own ad names."
+  "The x-only keys whose answer about LEDGER counts: its operator's, and the delegate's its own ad names.  None
+   while it is vacant (DEP-23 §7)."
+  (unless (lg:ledger-operator-key ledger) (return-from %responders '()))
   (let* ((x (bytes->hex (up:x-only (lg:ledger-operator-key ledger))))
          (ads (bus:bus-fetch (wallet-bus wal) (flt:make-filter :kinds (list w:+kind-advertisement+) :authors (list x)
                                                                :tags (list (cons "d" (list ledger-id-hex))))))
