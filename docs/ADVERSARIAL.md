@@ -2985,3 +2985,4 @@ The custody reading (DEP-04 "Reading a long ledger", proposed) is no longer what
 | Without its list, on a custody reading, an exit older than four days is not seen (both, READ) | **not in the default**; the reading itself: open |
 | Made-up ledger ids filled the table of answered derelictions, and a member re-sent nothing for ten minutes (deposits-rust, READ) | **fixed**: only ledgers held count (both). A junk proof naming a held ledger still delays that one re-sending by ten minutes: accepted, the judges publish the fraud too |
 | 32 held accusations against one key shield it from a 33rd until that is sent again (both, READ) | **open**; the count is now by the party, not by how its key is written |
+| The custody reading's walk took a page a relay cut short for the end of what there was (deposits-rust, `walk_events`; found by `pool_fetch_gate`, 2026-12-24) | **fixed**: an error, so the ledger is unread |
