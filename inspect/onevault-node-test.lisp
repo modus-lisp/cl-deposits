@@ -4,6 +4,7 @@
 (in-package #:cl-deposits.test)
 
 (defvar *height* 1000)
+(load (merge-pathnames "custody-agrees.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (with-gate ("onevault nodes: a quorum of 3 + 2 is seated, and its vault rotated")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
@@ -42,6 +43,7 @@
           (check "every key's node holds the ledger, standbys too"
                  (every (lambda (m) (let ((r (nd:find-record m id))) (and r (= (lg:ledger-sequence (nd:record-ledger r)) (lg:ledger-sequence l))))) keys))))
       ;; the same five again: a rotation, with no new key
+      (custody-agrees "a first quorum" bus id)
       (stage)
       (multiple-value-bind (txid sats) (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
         (check "rotate-vault plans rung 0" (and txid t))
@@ -76,6 +78,7 @@
                 (check "every key's node finds rung 0 answered by the record"
                        (every (lambda (m) (nd::authorised-spend-p m (nd:find-record m id) (first signed))) keys)))))))
       ;; ---- removal: a member is removed, the operator stays
+      (custody-agrees "a rotation" bus id)
       (let* ((w1 (nd:make-wallet :priv (tk 55555555555555557755) :bus bus)) (d1 (nd:wallet-open-deposit w1 id))
              (m0 (first members)) (m1 (second members)) (m2 (third members)) (s0 (first standbys)) (s1 (second standbys))
              (r0 (nd:find-record m0 id)))
@@ -183,6 +186,7 @@
                 (check "the operator goes on: a credit is cosigned by the new members"
                        (nd:credit-onchain a la d1 1000000 :txid (u:sha256 (hx "c0ffee78")))))))
           ;; ---- removal: the operator, for fraud
+          (custody-agrees "a member removed, and a payment since" bus id)
           (let* ((before (lg:ledger-sequence (nd:record-ledger la)))
                  (owed (lg:total-obligations (nd:record-ledger la)))
                  (old (vault-of (up:update-seq (nd::latest-vault-record (nd:find-record m1 id))) m1)))
@@ -235,6 +239,7 @@
                 (check-equal "the ledger's books hold only what is owed" (list (lg:ledger-reserves-amount l) (lg:ledger-collateral-amount l)) (list owed 0))
                 (check "the vault's keys are still seated" (= (length (lg:vault-keys l)) 4))
                 ;; ---- succession: the draw, and the seat
+                (custody-agrees "the operator removed" bus id)
                 (let* ((left (list m0 m1 s0 s1)) (h (+ *height* 2)) (d1 (+ h 3))       ; signet: final_depth 3
                        (expected (ov:draw-winner (u:hex->bytes id) (funcall bh d1) (mapcar #'nd:node-pubkey (list m0 m1 s0))))
                        (winner (find expected left :key #'nd:node-pubkey :test #'equalp))
@@ -266,11 +271,13 @@
                     (check "the winner operates the ledger now, and nobody else"
                            (equal (mapcar (lambda (n) (and (nd:record-owned-p (nd:find-record n id)) t)) (cons a left))
                                   (cons nil (mapcar (lambda (n) (eq n winner)) left))))
+                    (custody-agrees "a seated winner" bus id)
                     (check-signals "until its first rotation the ledger takes no credit" error
                       (nd:credit-onchain winner wrec d1 1000 :txid (u:sha256 (hx "c0ffee80"))))
                     (check "but it stages its quorum"
                            (nd:add-member winner wrec (nd:node-pubkey other) :member-ledger-id (nd::node-member-ledger-hex other)
                                                                              :ruleset "one-vault-v10" :succession-max 100000000000))
+                    (custody-agrees "a seated winner that stages" bus id)
                     (check-equal "the round is still its own" (nth-value 2 (nd:succession-round m0 (nd:find-record m0 id))) expected)
                     (setf *height* (+ d1 ov:+succession-blocks+))
                     (check "a winner that has not staged a full quorum by D + s is passed over: round 2 draws another key"
@@ -300,6 +307,7 @@
         (check "it removes no key and carries no proof" (and (null (op:field o :removed-keys)) (null (op:field o :removal-proofs))))
         (check "the ledger is vacant" (and (lg:ledger-vacant l) (null (lg:ledger-operator-key l))))
         (check-equal "the books hold only what is owed: the stake goes back to the operator" (lg:ledger-collateral-amount l) 0)
+        (custody-agrees "a lapsed quorum's removal" bus id)
         (dolist (n keys) (nd:dispute-expired-quorums n :grace 3) (nd::drive-removals n))
         (check-equal "and the watch records nothing more" (lg:ledger-sequence (nd:record-ledger la)) (1+ before))))))
 

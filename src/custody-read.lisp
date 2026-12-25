@@ -48,7 +48,8 @@
    QuorumRemoval credits."
   (case (op:operation-type op)
     (:quorum-begin
-     (alexandria:remove-from-plist op :exit-cutoff-height :exit-outputs :dormancy-outputs :migration-manifest
+     ;; the exit cutoff stays: the notice a new key has is counted to it (DEP-23 §4)
+     (alexandria:remove-from-plist op :exit-outputs :dormancy-outputs :migration-manifest
                                       :migration-receiver :migration-vout :splice-in-outpoint :consumed-notice))
     (:quorum-removal (alexandria:remove-from-plist op :uncredited))
     (t op)))

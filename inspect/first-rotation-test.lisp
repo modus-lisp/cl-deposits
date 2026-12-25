@@ -5,6 +5,7 @@
 (load (merge-pathnames "first-rotation-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (in-package #:cl-deposits.test)
+(load (merge-pathnames "custody-agrees.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (defmacro check-refused (label needle &body body)
   "BODY signals, and what it says holds NEEDLE."
@@ -164,6 +165,7 @@
         (check "the ledger takes ordinary operations again: a credit, cosigned by the new members"
                (and (nd:credit-onchain winner wrec (getf w :d1) 1000000 :txid (u:sha256 (hx "f1c0ffef"))) t))
         (check-equal "and it is owed" (lg:total-obligations l) (+ owed 1000000))
+        (custody-agrees "a winner's first rotation, and a payment since" (getf w :bus) id)
         (check "every node agrees: the removed operator, the old keys, the new one" (fr-agree-p w (append (list a new) keys)))
         (check "and only the winner operates the ledger"
                (equal (mapcar (lambda (n) (and (nd:record-owned-p (nd:find-record n id)) t)) (append (list a new) keys))

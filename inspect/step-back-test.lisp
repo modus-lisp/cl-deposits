@@ -7,6 +7,7 @@
 (in-package #:cl-deposits.test)
 
 (defvar *height* 1000)
+(load (merge-pathnames "custody-agrees.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (with-gate ("step back: a removal extends the last conforming update, below every replica's tip")
   (let* ((*height* 3000) (bus (bus:make-mock-bus)) (hf (lambda () *height*))
@@ -94,6 +95,7 @@
                          (every (lambda (r) (and (lg:ledger-vacant (nd:record-ledger r)) (null (lg:ledger-operator-key (nd:record-ledger r))))) recs))
                   (check "the removal's move is signed"
                          (some (lambda (n) (gethash (op:field (op:update-op rm) :new-outpoint-txid) (nd::node-inflight-rotations n))) keys))
+                  (custody-agrees "a removal that steps back over payments" bus id)
                   (check "each replica's indexes agree with its history"
                          (every (lambda (r) (and (equalp (nd::record-update-at r (up:update-seq rm)) (first (nd:record-history r)))
                                                  (null (nd::record-update-at r (1+ (up:update-seq rm))))
