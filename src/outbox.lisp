@@ -35,7 +35,7 @@
   (let ((kind (ev:event-kind event)))
     (cond ((member kind (list w:+kind-spend-challenge+ w:+kind-challenge-answer+)) 0)
           ((eql kind w:+kind-update+)
-           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) '("48" "49" "54") :test #'equal))) (ev:event-tags event)) 0 2))
+           (if (some (lambda (tag) (and (equal (first tag) "t") (member (second tag) '("120" "121" "54") :test #'equal))) (ev:event-tags event)) 0 2))
           (t 1))))
 
 (defstruct waiting event of (times 1) due number urgency)
