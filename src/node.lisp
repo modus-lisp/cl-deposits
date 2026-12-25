@@ -2364,8 +2364,7 @@
     ;; Planned but never recorded (its begin-quorum fell short): nothing is signed yet, and its
     ;; exit cutoff ages out of the window a QuorumBegin may name, so plan again on this tip.
     (when pending (clear-rotation node rec)))
-  (let* ((staged (mapcar #'lg:member-pubkey (lg:ledger-next-quorum-members (record-ledger rec))))
-         (new (if (and (record-pinned rec)
+  (let* ((new (if (and (record-pinned rec)
                        (equalp (append (rs:reserves-members (car (record-pinned rec))) (rs:reserves-standbys (car (record-pinned rec))))
                                (multiple-value-call #'append (staged-seats (lg:ledger-next-quorum-members (record-ledger rec))))))
                   (car (record-pinned rec))       ; prepared already (prepare-quorum)
@@ -9143,7 +9142,7 @@
                            ;; ... at the height our own chain holds the spend at, never one the
                            ;; proof names.
                            :answered-fn (lambda (txid anchor reserves spend-height)
-                                          (declare (ignore txid anchor))
+                                          (declare (ignore txid anchor spend-height))
                                           (spend-answered-p node spent-id tx gseq reserves
                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts)))))
                            :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq))

@@ -69,6 +69,7 @@
 
 (defun one-vault-p (ledger)
   "Is LEDGER's active ruleset one of DEP-23's?"
+  (declare (notinline ledger-active-ruleset))   ; its DEFSTRUCT is below
   (ruleset-rule-p (ledger-active-ruleset ledger) :one-vault))
 
 (defparameter +one-vault-shapes+ '((3 . 2) (5 . 4) (7 . 4)) "DEP-23 §2: (members . standbys) a QuorumBegin may seat.")
