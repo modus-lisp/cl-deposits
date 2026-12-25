@@ -217,7 +217,6 @@
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
   (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
   (answer-by nil)                              ; what is to be answered -> height (ANSWER-BY)
-  (dereliction-answered (make-hash-table :test #'equal :synchronized t))   ; ledger id -> when we were last accused of not disputing it
   ;; DEP-23: ledger id hex -> the grounds we hold for a QuorumRemoval not yet recorded
   ;; (NOTE-REMOVAL-GROUNDS): a plist (:since height :proofs (json ...) :expired bool).
   (pending-removals (make-hash-table :test (quote equal) :synchronized t))
@@ -4561,38 +4560,37 @@
         (fail "offer refused: a descriptor of ~a bytes, the most is ~a" long *max-promised-descriptor-bytes*))
       (when why (fail "offer refused: ~a" why)))))
 
-;;; DEP-10 §Offers: an offer cosigned by a member of a quorum whose term is over commits nobody, and one given
-;;; while the ledger is in dispute may be owed by whoever comes out of it.  So none is given, cosigned or taken
-;;; then (vector offer_term.json; wallet-seat-check RUN, 2026-12-23: an honest operator gave one after its
-;;; quorum ended, cosigned by a member of that quorum, and the wallet took it).
+;;; DEP-10 §Offers: an offer cosigned by a member of a quorum whose term is over commits nobody, and a payment
+;;; to one is credited by nobody while the ledger has no operator that may take it.  So none is given, cosigned
+;;; or taken then (vector offer_term.json; wallet-seat-check RUN, 2026-12-23: an honest operator gave one after
+;;; its quorum ended, cosigned by a member of that quorum, and the wallet took it).
 
-(defun offer-term-refusal (quorum-state members expiry height in-dispute)
-  "Why no offer is given on a ledger whose QUORUM-STATE is :PRE-QUORUM or :ACTIVE, with MEMBERS seated (a count),
-   its QuorumBegin's EXPIRY (NIL or 0 when none is recorded), at HEIGHT; IN-DISPUTE when a DisputeEnter on it is
-   not settled by a custody change.  :IN-DISPUTE, :NO-QUORUM (a custodian that has seated none since its
-   acquire), :TERM-OVER, or NIL (before any quorum an offer is given that nobody cosigns, as before)."
-  (cond (in-dispute :in-dispute)
-        ((eq quorum-state :pre-quorum) nil)
-        ((zerop members) :no-quorum)
+(defun offer-term-refusal (quorum-state expiry height vacant)
+  "Why no offer is given on a ledger whose QUORUM-STATE is :PRE-QUORUM or :ACTIVE, its QuorumBegin's EXPIRY (NIL
+   or 0 when none is recorded), at HEIGHT; VACANT when it has no operator, or its seated winner has not recorded
+   its first rotation (DEP-23 §7, §8.4: such a ledger takes no credit).  :VACANT, :TERM-OVER, or NIL (before any
+   quorum an offer is given that nobody cosigns, as before)."
+  (cond ((eq quorum-state :pre-quorum) nil)
+        (vacant :vacant)
         ((and expiry (plusp expiry) height (>= height expiry)) :term-over)))
 
 (defun offer-term-sentence (why expiry height)
   (ecase why
-    (:in-dispute "the ledger is in dispute")
-    (:no-quorum "its custodian has seated no quorum since it took custody")
+    (:vacant "the ledger has no operator that may take a payment")
     (:term-over (format nil "its quorum's term ended at block ~d, and it is block ~d" expiry height))))
 
-(defun ledger-in-dispute-p (node rec)
-  "Whether a fork of REC's ledger that NODE holds carries a DisputeEnter no custody change has settled."
-  (loop for f in (forks-of node (record-id-hex rec))
-        thereis (multiple-value-bind (u o) (fork-op f :dispute-enter) (and o (not (settled-by-custody-change-p rec u))))))
+(defun ledger-takes-no-credit-p (ledger)
+  "Whether LEDGER is vacant, or its seated winner has not recorded its first rotation."
+  (and (or (lg:ledger-vacant ledger) (lg:ledger-seated ledger)) t))
 
 (defun check-offer-term (node rec)
-  "Fail when no offer is given or cosigned on REC's ledger now (OFFER-TERM-REFUSAL)."
+  "Fail when no offer is given or cosigned on REC's ledger now (OFFER-TERM-REFUSAL); nor does a key that holds a
+   proof against its operator cosign one (DEP-23 §4)."
   (let* ((l (record-ledger rec)) (height (known-height node)) (expiry (lg:ledger-quorum-expiry l))
-         (why (offer-term-refusal (lg:ledger-quorum-state l) (length (lg:ledger-quorum-members l)) expiry height
-                                  (ledger-in-dispute-p node rec))))
-    (when why (fail "no offer: ~a" (offer-term-sentence why expiry height)))))
+         (why (offer-term-refusal (lg:ledger-quorum-state l) expiry height (ledger-takes-no-credit-p l))))
+    (when why (fail "no offer: ~a" (offer-term-sentence why expiry height)))
+    (when (getf (gethash (record-id-hex rec) (node-pending-removals node)) :proofs)
+      (fail "no offer: we hold a proof against this ledger's operator"))))
 
 (defun make-offer (node rec descriptor max-sats min-sats blocks-valid &key by-owner)
   "DEP-10: a funding offer for DESCRIPTOR's deposit, cosigned by a member once the quorum is
@@ -7181,15 +7179,14 @@
         (when (<= (w:jget offer "deadline_block") (reduce #'max chain :key #'up:update-block-height :initial-value 0))
           (refuse "its deadline has passed"))
         ;; The height: the chain's floor, or what the operator tells (its answer, a fresh advertisement), whichever
-        ;; is higher; HEIGHT when the caller gives one.  A dispute the wallet cannot see: the custody reading leaves
-        ;; out a dispute that has not ended in an acquire, so only the operator and its members refuse for one.
+        ;; is higher; HEIGHT when the caller gives one.
         (let* ((floor (reduce #'max chain :key #'up:update-block-height :initial-value 0))
                (tip (max floor (or height
                                    (ignore-errors (wallet-told-height wal ledger-id-hex (bytes->hex (up:x-only operator))
                                                                       (op:deposit-id (if deposit-id (nth-value 1 (wallet-signer wal ledger-id-hex deposit-id)) (wallet-descriptor wal ledger-id-hex)))))
                                    0)))
                (expiry (lg:ledger-quorum-expiry ledger))
-               (why (offer-term-refusal (lg:ledger-quorum-state ledger) (length (lg:ledger-quorum-members ledger)) expiry tip nil)))
+               (why (offer-term-refusal (lg:ledger-quorum-state ledger) expiry tip (ledger-takes-no-credit-p ledger))))
           (when why (refuse (offer-term-sentence why expiry tip))))
         (if (null (lg:ledger-quorum-members ledger))
             :unvouched
@@ -9386,21 +9383,6 @@
         (ignore-errors (dispatch-fraud node (getf p :proof)))))))
 
 
-(defun answer-dereliction (node proof)
-  "PROOF accuses us of a dispute we did not enter.  What we signed in it goes out again, if we did: it was lost.  If
-   we did not, we judge the fraud now: our judges leave us the time.  Anybody can send any number of these, so once
-   in ten minutes for one ledger."
-  (let* ((original (getf (getf proof :evidence) :original-proof)) (id (getf original :ledger-id)) (now (get-universal-time)) (asked (node-dereliction-answered node)))
-    (when (and (stringp id) (find-record node id)     ; an id anybody made up takes no place
-               (> (- now (gethash id asked 0)) 600))
-      (when (> (hash-table-count asked) 256) (clrhash asked))
-      (setf (gethash id asked) now)
-      (let* ((fork (find-fork node id (node-pubkey node)))
-             (acts (and fork (append (fork-own-updates fork :dispute-enter) (fork-own-updates fork :dispute-armed)))))
-        (log! node "accused of not disputing ~a: ~a of our updates in its dispute sent again" (subseq id 0 8) (length acts))
-        (dolist (u acts) (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))
-        (let ((*received-broadcast* (w:json (fr:broadcast->json original)))) (dispatch-fraud node original))))))
-
 (defun handle-operator-fraud (node proof)
   (let* ((proof proof)
          (id (getf proof :ledger-id))
@@ -9410,8 +9392,6 @@
                                          (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l)))))
       (when (and (record-owned-p rec) (not (record-fork-p rec)) (fr:migration-proof-p proof) (verify-proof-here node proof :history (reverse (record-history rec))))
         (answer-accusation node rec proof))
-      (when (and (eq (getf proof :type) :dispute-dereliction) (same-party-p (ignore-errors (hex->bytes (getf proof :accused))) (node-pubkey node)))
-        (answer-dereliction node proof))
       (return-from handle-operator-fraud nil))
     ;; DEP-06 Entering a dispute: a type that needs an embedding is entered only on a verified one.
     ;; We verify none (and have no lightning verifier), so we decline every such proof.
