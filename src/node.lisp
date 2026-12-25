@@ -2500,7 +2500,9 @@
       (note-rung-signers node rec qb-update (mapcar #'first have) (>= (length have) need))
       (when (< (length have) need)
         (fail "rotation: only ~a of ~a signatures on its rungs" (length have) need))
-      (let ((signed
+      (let* (;; the witness carries the threshold and no more: two answers can come in one read
+             (have (last have need))
+             (signed
               (loop for tx in rungs for i from 0
                     collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) have))))
                               (cond (vault-splice

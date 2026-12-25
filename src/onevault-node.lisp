@@ -146,7 +146,9 @@
         (note-rung-signers node rec update (mapcar #'first sigs) (>= (length sigs) need))
         (when (< (length sigs) need) (fail "removal: only ~a of ~a signatures on its move" (length sigs) need))
         (let* ((signed (loop for tx in rungs for i from 0
-                             collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e)))) sigs))))
+                             collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e))))
+                                                                                 ;; the threshold and no more
+                                                                                 (last sigs need)))))
                                        ;; a splice-in is the recorder's own (DEP-20 §4): we sign it
                                        (if (op:field o :splice-in-outpoint)
                                            (attach-key-path-witness s 1 (key-path-signature node s 1 prevouts))
