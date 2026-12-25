@@ -7881,7 +7881,10 @@
             (values (or (cs-ledger (if chain (first (last chain)) root)) (if base (dolist (u us kept) (lg:apply-update kept u)) (lg:replay us))) us)
             (values nil nil "its LedgerOpen does not apply"))))))
 
-(defvar *wallet-whole-chain* nil "Whether a new wallet reads a ledger's whole chain (WALLET-LEDGER).")
+(defvar *wallet-whole-chain* t
+  "Whether a new wallet reads a ledger's whole chain (WALLET-LEDGER).  NIL, the custody reading, is proposed (DEP-04
+   \"Reading a long ledger\"): it shows a lock its operator alone made up, and pays twice what it no longer finds
+   (review 2026-12-24).")
 
 (defstruct (wallet (:constructor %make-wallet)) priv pubkey keypair bus (pending (make-hash-table :test #'equal)) (nonce 0)
   ;; ledger id -> (:verified ledger chain responder-keys) or (:unverified why): WALLET-LEDGER
@@ -16262,7 +16265,8 @@
     (unless (or (gethash key h)
                 ;; an operator can make any number of frauds its member did not dispute: one is enough
                 (>= (loop for a being the hash-values of h
-                          count (string-equal (getf proof :accused) (or (getf (fr:json->proof (w:parse-json (getf a :proof))) :accused) "")))
+                          count (let ((other (or (getf (fr:json->proof (w:parse-json (getf a :proof))) :accused) "")))
+                                  (flet ((party (k) (subseq k (max 0 (- (length k) 64))))) (string-equal (party (getf proof :accused)) (party other)))))
                     *most-against-one*))
       (setf (gethash key h) (list :until until :mine nil :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
       (save-accusations node))))
@@ -16366,7 +16370,8 @@
    we did not, we judge the fraud now: our judges leave us the time.  Anybody can send any number of these, so once
    in ten minutes for one ledger."
   (let* ((original (getf (getf proof :evidence) :original-proof)) (id (getf original :ledger-id)) (now (get-universal-time)) (asked (node-dereliction-answered node)))
-    (when (and (stringp id) (> (- now (gethash id asked 0)) 600))
+    (when (and (stringp id) (find-record node id)     ; an id anybody made up takes no place
+               (> (- now (gethash id asked 0)) 600))
       (when (> (hash-table-count asked) 256) (clrhash asked))
       (setf (gethash id asked) now)
       (let* ((fork (find-fork node id (node-pubkey node)))

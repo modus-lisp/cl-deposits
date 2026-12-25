@@ -11,8 +11,10 @@
 ;;;;   the request signed the first time is sent again.
 ;;;;   HEIGHT 0 or not given: the verified chain's newest block, or the operator's word if that is past it.
 ;;;;   env: CLD_RELAYS, CLD_NETWORK (signet unless set)
-;;;;        CLD_WHOLE_CHAIN=1  check every update of a ledger from its start, not only those that decide whose it is
-;;;;                           (on a long one every command can take many minutes and --dynamic-space-size 32GB)
+;;;;        CLD_WHOLE_CHAIN=0  read only the updates that decide whose a ledger is, not every one from its start (on
+;;;;                           a long one every command can take many minutes and --dynamic-space-size 32GB).  NOT
+;;;;                           SAFE TO PAY WITH: an operator can show a payment that is not there, and an old
+;;;;                           payment of ours may not be found and be signed again.
 ;;;;
 ;;;;   Each payment is signed once, and kept in KEYFILE.sent before it is sent: the same command again sends the same
 ;;;;   request.  Keep that file with the key file, and KEYFILE.offers, which proves payments that were never credited.
@@ -70,7 +72,7 @@
          ;; second included: nanoseconds, as the reference's.
          (_ (progn (gossamer:free priv)       ; the wallet holds its own even-Y copy
                    (setf (cl-deposits.node::wallet-nonce wal) (multiple-value-bind (sec usec) (sb-ext:get-time-of-day) (+ (* 1000 (+ (* 1000000 sec) usec)) (random 1000 (make-random-state t))))
-                         (cl-deposits.node::wallet-whole-chain wal) (string= (env "CLD_WHOLE_CHAIN" "") "1"))))
+                         (cl-deposits.node::wallet-whole-chain wal) (string/= (env "CLD_WHOLE_CHAIN" "1") "0"))))
          (hx #'cl-deposits.util:hex->bytes) (hex #'cl-deposits.util:bytes->hex)
          (*print-pretty* nil))
     (handler-case

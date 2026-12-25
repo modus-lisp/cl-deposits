@@ -52,6 +52,7 @@ lisp_gate recorded-texts inspect/key-forms-test.lisp inspect/acquirer-form-test.
 lisp_gate hex-case inspect/hex-case-test.lisp
 lisp_gate partial-set inspect/partial-set-test.lisp
 lisp_gate custody-read inspect/custody-read-test.lisp
+lisp_gate forged-lock inspect/forged-lock-test.lisp
 lisp_gate seat-warnings inspect/seat-warnings-test.lisp
 lisp_gate offer-term inspect/offer-term-test.lisp
 lisp_gate sweep-3 inspect/sweep-3-test.lisp

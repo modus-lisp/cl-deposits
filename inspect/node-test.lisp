@@ -1177,7 +1177,8 @@
          (a (nd:make-node :priv (tk 11111111111111111711) :bus bus :height-fn hf))
          (la (nd:open-ledger a :reserves-id "genesis:once" :reserves 15600000 :collateral 23400000)) (id (nd:record-id-hex la))
          (key (tk 55555555555555555755)) (w2 (nd:make-wallet :priv (tk 66666666666666666766) :bus bus))
-         (restored (lambda (&optional upto) (nd:make-wallet :priv key :bus (make-instance 'cut-short-relay :real bus :upto upto))))
+         (restored (lambda (&optional upto)   ; the custody reading, unless it says the whole chain
+                     (let ((nd::*wallet-whole-chain* nil)) (nd:make-wallet :priv key :bus (make-instance 'cut-short-relay :real bus :upto upto)))))
          (w (funcall restored)) (d1 (nd:wallet-open-deposit w id)) (d2 (nd:wallet-open-deposit w2 id))
          (ops (lambda (type) (remove type (mapcar (lambda (u) (op:decode-operation (up:update-message u))) (reverse (nd:record-history la)))
                                      :key #'op:operation-type :test-not #'eq)))

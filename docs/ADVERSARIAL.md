@@ -2971,3 +2971,17 @@ still passes it. a1a263 has recorded this as an open item on seat-consent (8df3c
 | A relay that held only copies of a ledger's updates with a key's parity byte flipped (all of them, or the LedgerOpen alone) blinded a wallet that reads custody: "UNVERIFIED (no LedgerOpen that derives this ledger's id was read)" (cl), "its LedgerOpen does not apply" (deposits-rust, and its browser module). The custody reading held a copy for absent, and every other reader holds it for the update | **fixed in both**, RUN: the reading restores the keys (`one-per-update` / `one_per_update`) and chooses what to fetch by x. `custody_read.json`, two new cases; gates `reader-poison` (6 failures before) and `rule-break` (2); `a_relay_that_holds_only_parity_copies_shows_the_ledger` fails without it |
 
 A wallet asks for a ledger's newest updates by the keys known to send its updates (both; so that a flood under the tag hides nothing). Payments that only a stranger to that ledger still serves are therefore not read. **Accepted**, RUN (forced, 3 of 3): it fails safe, "nothing sent: the relays' chain ... ends at update 6, and its operator has another end".
+
+### The wallet work and decision 47, the review before landing (2026-12-24)
+
+The custody reading (DEP-04 "Reading a long ledger", proposed) is no longer what a wallet reads by unless it is asked: `CLD_WHOLE_CHAIN=0`, `--custody-only`. The whole chain is the default in both, as before this work.
+
+| Finding | State |
+|---|---|
+| The custody reading shows a TransferLock its operator alone made up at a sequence before the first QuorumBegin (or while an acquirer is alone; or a replaced quorum, of its own time) as pending: the wallet gives its secret for nothing (both) | **not in the default**, RUN: gate `forged-lock`. The reading itself: **open**, DEP-04 "What this does not prove" |
+| On a custody reading the cl wallet paid one hash from a second ledger two days and 120 updates after the first, its list intact; and signed an old exit again after four days without `--again` | **not in the default**, RUN. The reading itself: **open** |
+| A member rotated out of a quorum, accused of a dispute of the time it still sat, cannot enter it, and is convicted and its vault confiscated (cl RUN, Rust READ) | **open**; not new: before decision 47 every such accusation convicted. Needs a rule: how a former member answers |
+| After a restore, the first new payment makes the list look complete: a hash paid before from another ledger is not looked for there (deposits-rust, READ); without its list the cl wallet reads only the ledger it pays from (READ) | **open**; asking every ledger before each payment would let one dead operator stop them all |
+| Without its list, on a custody reading, an exit older than four days is not seen (both, READ) | **not in the default**; the reading itself: open |
+| Made-up ledger ids filled the table of answered derelictions, and a member re-sent nothing for ten minutes (deposits-rust, READ) | **fixed**: only ledgers held count (both). A junk proof naming a held ledger still delays that one re-sending by ten minutes: accepted, the judges publish the fraud too |
+| 32 held accusations against one key shield it from a 33rd until that is sent again (both, READ) | **open**; the count is now by the party, not by how its key is written |

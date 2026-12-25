@@ -43,7 +43,8 @@
                                                                    (mapcar (lambda (d) (list "i" (u:bytes->hex d))) (and o (w::affected-deposit-ids o))))
                                                      :created-at at))))
 
-(defun cr-wallet (bus) (nd:make-wallet :priv (tk 5151515151515151) :bus bus))
+(defun cr-wallet (bus)
+  (let ((nd::*wallet-whole-chain* nil)) (nd:make-wallet :priv (tk 5151515151515151) :bus bus)))   ; not the default
 (defun cr-relay (case &key (cap 100))
   (let ((bus (make-instance 'capped-bus :cap cap)) (at (- (nd::unix-now) 1000)))
     (dolist (u (cr-updates (cr-case case)) bus) (cr-publish bus u (+ at (up:update-seq u))))))
