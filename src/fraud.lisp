@@ -20,7 +20,7 @@
            #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
            #:make-dispute-dereliction-proof #:verify-dispute-dereliction #:disclosed-proof #:member-link-in #:content-hashes #:chain-back-from #:member-response-blocks #:+default-dispute-response-blocks+
-           #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys
+           #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys #:*cosignatures-decide*
            #:make-vault-signature-refusal-proof #:verify-vault-signature-refusal #:update-signed-by-p
            #:rotation-rungs #:rotation-answer #:answer-cosign-need #:key-cosignatures #:spend-window #:challenge-op #:spent-vault #:make-uncredited-offer-proof))
 (in-package #:cl-deposits.fraud)
@@ -254,17 +254,25 @@
        (up:verify-operator-signature update)
        t))
 
-(defun verify-equivocation (proof history &key (prefix-ledger-fn #'lg:replay))
+(defvar *cosignatures-decide* t
+  "DEP-06 §Acting on a proof, an equivocation: the cosignatures decide which version the ledger
+   continues from, and a cosigner is convicted with the operator only when it signed updates that
+   extend two different updates.  NIL: the rule before it (the update before the fault, always;
+   every key whose cosignature is on both updates convicted).")
+
+(defun verify-equivocation (proof history &key (prefix-ledger-fn #'lg:replay) beside)
   "Two updates, same ledger / sequence / operator, both validly signed, two statements
    (different operator digests: see EQUIVOCATION-PAIR-P), and both bound to the ledger through HISTORY (its chain): a pair of
    the operator's honest updates from two of its ledgers, one relabelled, is not
    an equivocation.  PREFIX-LEDGER-FN builds the ledger the operator is read from, as
    for VERIFY-NON-CONFORMING-UPDATE: a node passes its checkpointed one, so judging an
-   equivocation at seq 432510 is not a replay of 432510 updates from genesis."
+   equivocation at seq 432510 is not a replay of 432510 updates from genesis.  BESIDE: updates the
+   verifier holds that the operator signed on this ledger off HISTORY (the other side of a fork an
+   earlier Equivocation showed); an update that follows one of them is bound here too."
   (handler-case
       (let* ((a (up:decode-update (hex->bytes (e proof :update-a-hex))))
              (b (up:decode-update (hex->bytes (e proof :update-b-hex))))
-             (bound (bound-hashes history)))
+             (bound (bound-hashes (append history beside))))
         (cond ((not (= (up:update-seq a) (up:update-seq b) (e proof :sequence))) (values nil "sequences differ"))
               ((not (equalp (up:update-ledger-id a) (up:update-ledger-id b))) (values nil "ledgers differ"))
               ((not (same-x-p (up:update-operator-id a) (up:update-operator-id b))) (values nil "operators differ"))
@@ -1391,11 +1399,11 @@
                            :operator-signature (w:jget offer "operator_signature"))))))
 
 
-(defun verify-proof (proof &key history (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) (source-chains #'no-source-chain))
+(defun verify-proof (proof &key history (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) (source-chains #'no-source-chain) beside)
   "(values ok reason) from PROOF's own evidence and the accused's HISTORY; third value :UNKNOWN when it
    cannot be judged yet (NO-VERDICT), which is no reason to reject it."
   (case (getf proof :type)
-    (:equivocation (verify-equivocation proof history :prefix-ledger-fn prefix-ledger-fn))
+    (:equivocation (verify-equivocation proof history :prefix-ledger-fn prefix-ledger-fn :beside beside))
     (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn))
     (:dispute-dereliction (values nil "dereliction needs the ledgers it names: verify-dispute-dereliction"))
     (:vault-signature-refusal (values nil "a refusal needs the verifier's chain: verify-vault-signature-refusal"))
@@ -1654,7 +1662,7 @@
 (defun proof-accused-keys (proof)
   "The x-only keys PROOF convicts, from its own evidence: its accused, plus the
    signers of the faulty update (non-conforming update or cosignature), the keys that signed both
-   updates (equivocation), or the spend's witness signers (unauthorised vault spend).  An omission
+   updates when the two extend different updates (equivocation), or the spend's witness signers (unauthorised vault spend).  An omission
    (an uncredited payment) convicts only its accused."
   (let ((accused (ignore-errors (up:x-only (hex->bytes (getf proof :accused)))))
         (more (ignore-errors
@@ -1662,9 +1670,15 @@
                  ((:non-conforming-update :non-conforming-cosignature)
                   (update-signer-keys (up:decode-update (hex->bytes (e proof :fault-update-hex)))))
                  (:equivocation
-                  (let ((a (update-signer-keys (up:decode-update (hex->bytes (e proof :update-a-hex)))))
-                        (b (update-signer-keys (up:decode-update (hex->bytes (e proof :update-b-hex))))))
-                    (intersection a b :test #'equalp)))
+                  ;; A cosigner signs every draft that chains onto its tip, and an operator may ask
+                  ;; for several at one sequence (DEP-05 §Cosign Rounds): its cosignature on two
+                  ;; updates that extend ONE update says nothing against it.  Its replica holds one
+                  ;; update at a sequence, so cosignatures on updates that extend two do.
+                  (let* ((ua (up:decode-update (hex->bytes (e proof :update-a-hex))))
+                         (ub (up:decode-update (hex->bytes (e proof :update-b-hex)))))
+                    (when (or (not *cosignatures-decide*)
+                              (not (equalp (up:update-prev-hash ua) (up:update-prev-hash ub))))
+                      (intersection (update-signer-keys ua) (update-signer-keys ub) :test #'equalp))))
                  (:unauthorized-vault-spend
                   (witness-signer-keys (btx:parse-tx (bw:make-reader (hex->bytes (e proof :spend-tx-hex))))
                                        (parse-prevouts (e proof :prevouts))))))))

@@ -520,6 +520,9 @@
   (let ((k (if (record-fork-p rec) (record-fork-operator rec) (and (record-ledger rec) (lg:ledger-operator-key (record-ledger rec))))))
     (if (and k (self-p node k)) k (node-pubkey node))))
 
+(defvar *removal-anchor* nil
+  "While we hear a removal another key asks us to sign (HANDLE-COSIGN): (sequence . chain hash) of the update it extends.")
+
 (defvar *cut-read* nil "Set when a relay read was cut short or not made or failed: what was read is not all there is (WITH-WHOLE-READS).")
 (defun chain-secret (node) "What signs a move with our key." (node-priv node))
 (defun our-chain-key (node ledger) (chain:chain-key (node-chain node) ledger (node-pubkey node)))
@@ -3010,9 +3013,14 @@
            ;; §5: a removal that extends an update below our tip, signed by the vault as it stood
            ;; there, is the ledger's: what we hold past that update is not (ours too, if we are the
            ;; operator it removes)
-           (when (standing-removal-p node rec update)
-             (check-removal-proofs node rec (op:update-op update) :unknown-ok t)
-             (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
+           (cond ((standing-removal-p node rec update)
+                  (check-removal-proofs node rec (op:update-op update) :unknown-ok t)
+                  (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
+                 ;; ...or one that extends a branch of the operator's we did not take (an
+                 ;; equivocation's standing one), which the relays hold cosigned link by link
+                 ((and fr:*cosignatures-decide* (eq (%op-type update) :quorum-removal) (not (record-owned-p rec))
+                       (not (chains-on-p rec update)))
+                  (adopt-removal-anchor node rec update)))
            (let ((next (1+ (lg:ledger-sequence (record-ledger rec)))))
              (when (and (> (up:update-seq update) next) (not (record-owned-p rec))) (catch-up node rec))
              (cond ((> (up:update-seq update) (1+ (lg:ledger-sequence (record-ledger rec))))
@@ -3740,9 +3748,15 @@
        ;; We sign exactly these, so we check what they claim.
        ;; DEP-23 §5: a removal extends the last conforming update.  One that does not extend our tip
        ;; may be right about where that is: its proofs say.
-       (when (and (stringp (w:jget params "recorder")) (integerp seq) (<= seq (lg:ledger-sequence (record-ledger rec))))
+       (when (and (stringp (w:jget params "recorder")) (integerp seq)
+                  (if fr:*cosignatures-decide*
+                      ;; an equivocation's standing branch may run past our copy, or beside it
+                      (not (and (= seq (1+ (lg:ledger-sequence (record-ledger rec))))
+                                (equalp (subseq data 76 108) (lg:ledger-chain-tip (record-ledger rec)))))
+                      (<= seq (lg:ledger-sequence (record-ledger rec)))))
          (let ((o (ignore-errors (op:decode-operation (subseq data 112)))))
-           (when (and o (eq (op:operation-type o) :quorum-removal)) (hear-removal-proofs node rec o))))
+           (when (and o (eq (op:operation-type o) :quorum-removal))
+             (let ((*removal-anchor* (cons (1- seq) (subseq data 76 108)))) (hear-removal-proofs node rec o)))))
        (let* ((ledger (record-ledger rec))
               (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))
@@ -3760,6 +3774,13 @@
              ;; we would seem to extend a ledger with the proof in hand (DEP-06, visibility).
              (let ((mlh (progn (drain-disclosures node) (member-ledger-hash node rec))))
                (unless (equalp ledger-id (hex->bytes (record-id-hex rec))) (fail "ledger_id mismatch"))
+               ;; DEP-06 §Acting on a proof: a record on a ledger whose operator signed twice extends what
+               ;; stands, and which version was built on is read off the relays: whole, or no signature yet
+               (when (and recorder (unsettled-p node rec))
+                 (settle-equivocation node rec)
+                 (when (unsettled-p node rec)
+                   (fail "not yet: the relays could not be read whole, and they show what was built on the operator's two updates"))
+                 (setf ledger (record-ledger rec)))          ; settling may have moved our copy
                ;; DEP-18 "advertising is a promise": we never cosign under a ruleset whose rules we
                ;; do not enforce, even if seated.
                (let ((r (lg:ledger-active-ruleset ledger)))
@@ -7538,8 +7559,7 @@
              (if (null rec)
                  (values nil "the accused ledger is not held" :unknown)
                  (case (getf proof :type)
-                   (t (verify-proof-here node proof :history (reverse (record-history rec))
-                                             :prefix-ledger-fn (prefix-ledger-fn rec))))))))
+                   (t (apply #'verify-proof-here node proof (proof-history-args node rec proof))))))))
       (error (e) (values nil (format nil "not judged yet: ~a" e) :unknown)))))
 
 
@@ -9402,7 +9422,7 @@
                ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
                (not (eq (getf proof :type) :quorum-expired)))
       (multiple-value-bind (ok why unknown)
-          (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))
+          (apply #'verify-proof-here node proof (proof-history-args node rec proof))
         (unless unknown (settle-parked-proof node proof))
         (when (fr:migration-proof-p proof)
           (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
@@ -9423,6 +9443,7 @@
                              :reason (substitute #\_ #\- (string-downcase (symbol-name (getf proof :type))))
                              :fraud-proof proof))
             (unless (judge-later-p node proof why unknown)
+              (park-unbound-proof node rec proof)
               (log! node "fraud proof rejected: ~a" why)))))))
 
 ;;; ---------------------------------------------------------------------------

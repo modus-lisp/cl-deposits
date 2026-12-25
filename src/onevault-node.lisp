@@ -546,10 +546,323 @@
   (declare (ignorable rec))
   (let ((text (op:field o :removal-proofs)))
     (when text
-      (dolist (proof (removal-proofs-of text) t)
+      (dolist (proof (proofs-in-order (removal-proofs-of text)) t)
         (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
           (unless (or ok (and unknown unknown-ok))
-            (fail "a removal's ~(~a~) proof ~:[does not verify~;cannot be judged here yet~]: ~a" (getf proof :type) unknown why)))))))
+            (fail "a removal's ~(~a~) proof ~:[does not verify~;cannot be judged here yet~]: ~a" (getf proof :type) unknown why))
+          ;; the next proof may show what was signed on top of what this one shows
+          (when ok (keep-proof-evidence node rec proof)))))))
+
+;;; An equivocation: the cosignatures decide (DEP-06 §Acting on a proof).  The operator signed two
+;;; updates at one sequence.  A version counts when it was BUILT ON: it is cosigned to the ledger's
+;;; requirement and conforms, and so does an update that follows it.  A member cosigns an update
+;;; only onto the tip of its own copy, and its copy holds one update at a sequence, so a version
+;;; that was built on is one a majority of the members took.  (Cosignatures on the version itself
+;;; do not say that: a member signs every draft that chains onto its tip, and the operator may ask
+;;; for two.)  Exactly one version built on: its branch stands, as far as it is cosigned and
+;;; conforms.  None, or two: the ledger continues from the update before the fault, and with two,
+;;; whoever cosigned on top of both is convicted with the operator.
+
+(defun proof-order (proof)
+  "Where PROOF is read among a removal's: an equivocation after everything else, lowest sequence first."
+  (if (eq (getf proof :type) :equivocation) (1+ (or (ignore-errors (getf (getf proof :evidence) :sequence)) 0)) 0))
+
+(defun proofs-in-order (proofs) (stable-sort (copy-list proofs) #'< :key #'proof-order))
+
+(defun proof-updates (proof)
+  "The two updates of an Equivocation PROOF, or NIL."
+  (when (eq (getf proof :type) :equivocation)
+    (ignore-errors (list (up:decode-update (hex->bytes (getf (getf proof :evidence) :update-a-hex)))
+                         (up:decode-update (hex->bytes (getf (getf proof :evidence) :update-b-hex)))))))
+
+(defun proof-under-p (under over)
+  "UNDER and OVER are Equivocations, and an update of OVER extends an update of UNDER."
+  (let ((us (proof-updates under)) (os (proof-updates over)))
+    (and us os (not (eq under over))
+         (some (lambda (o) (some (lambda (u) (equalp (up:update-prev-hash o) (up:chain-hash u))) us)) os))))
+
+(defparameter *beside-limit* 512 "Updates kept beside one ledger (KEEP-EVIDENCE, KEEP-BESIDE): the newest.")
+
+(defun keep-evidence (node rec updates)
+  "UPDATES, signed for REC's ledger and no part of our copy of it: kept beside it, as evidence."
+  (let ((id (record-id-hex rec)))
+    ;; a parity copy is the update it copies: each in the forms our record seats its keys in
+    (dolist (u (mapcar (lambda (u) (restored-in node id u)) updates))
+      (unless (or (find (up:chain-hash u) (gethash id (node-beside node)) :key #'up:chain-hash :test #'equalp)
+                  (let ((ours (ignore-errors (record-update-at rec (up:update-seq u)))))
+                    (and ours (equalp (up:chain-hash ours) (up:chain-hash u))))
+                  (member (ignore-errors (op:update-type u)) '(:quorum-removal :operator-seat))
+                  (not (ignore-errors (up:authentic-p u))))
+        (push u (gethash id (node-beside node)))))
+    (let ((held (gethash id (node-beside node))))
+      (when (> (length held) *beside-limit*) (setf (gethash id (node-beside node)) (subseq held 0 *beside-limit*))))))
+
+(defvar *unbound-proofs* (make-hash-table :test #'equal :synchronized t)
+  "SEAT-TABLE-KEY -> the Equivocations that did not verify on our copy as it stood: an update of theirs
+   may follow one that another proof, not here yet, shows.  The newest few.")
+
+(defun park-unbound-proof (node rec proof)
+  "PROOF, an Equivocation, did not verify.  Keep it until another does (RETRY-UNBOUND-PROOFS)."
+  (when (and fr:*cosignatures-decide* (eq (getf proof :type) :equivocation) (not (record-fork-p rec)))
+    (sb-ext:with-locked-hash-table (*unbound-proofs*)
+      (let ((held (remove proof (gethash (seat-table-key node rec) *unbound-proofs*) :test #'equalp)))
+        (setf (gethash (seat-table-key node rec) *unbound-proofs*) (subseq (cons proof held) 0 (min 16 (1+ (length held)))))))))
+
+(defun retry-unbound-proofs (node rec)
+  (let ((held (sb-ext:with-locked-hash-table (*unbound-proofs*)
+                (prog1 (gethash (seat-table-key node rec) *unbound-proofs*) (remhash (seat-table-key node rec) *unbound-proofs*)))))
+    (dolist (proof (proofs-in-order held))
+      (handler-case (dispatch-fraud node proof)
+        (error (c) (log! node "a kept ~(~a~) proof not judged: ~a" (getf proof :type) c))))))
+
+(defun keep-proof-evidence (node rec proof)
+  "PROOF is verified: what an Equivocation shows the operator signed is evidence for the next,
+   and for one that came before it and could not be read."
+  (when (and fr:*cosignatures-decide* (eq (getf proof :type) :equivocation) (not (record-fork-p rec)))
+    (keep-evidence node rec (proof-updates proof))
+    (retry-unbound-proofs node rec)))
+
+(defun bound-beside (node rec)
+  "What we hold beside REC that follows, link by link, an update of REC's own chain."
+  (let ((own (record-by-hash (ensure-indexed rec))) (extra (make-hash-table :test #'equalp)) (out '()))
+    (dolist (u (sort (copy-list (gethash (record-id-hex rec) (node-beside node))) #'< :key #'up:update-seq) (nreverse out))
+      (let ((at (or (gethash (up:update-prev-hash u) own) (gethash (up:update-prev-hash u) extra))))
+        (when (eql at (1- (up:update-seq u)))
+          (setf (gethash (up:chain-hash u) extra) (up:update-seq u))
+          (push u out))))))
+
+(defun proof-history-args (node rec proof)
+  "The :HISTORY, :PREFIX-LEDGER-FN and :BESIDE that PROOF, against REC's ledger, is verified with.
+   An Equivocation above a fork is read along the branch its updates extend: our chain below the
+   fork, then what we hold beside it."
+  (let ((history (reverse (record-history rec))) (fn (prefix-ledger-fn rec)))
+    (if (and fr:*cosignatures-decide* (eq (getf proof :type) :equivocation) (not (record-fork-p rec))
+             (gethash (record-id-hex rec) (node-beside node)))
+        (let* ((beside (bound-beside node rec))
+               (path (some (lambda (u)                        ; the off-chain ancestors of one side, oldest first
+                             (let ((acc '()))
+                               (loop for p = (find (up:update-prev-hash u) beside :key #'up:chain-hash :test #'equalp)
+                                     while p do (push p acc) (setf u p))
+                               acc))
+                           (proof-updates proof))))
+          (if (null path)
+              (list :history history :prefix-ledger-fn fn :beside beside)
+              (let ((d (up:update-seq (first path))))         ; the first sequence off our chain
+                (list :history (append (remove-if (lambda (u) (>= (up:update-seq u) d)) history) path)
+                      ;; nothing beside the chain seats an operator: who operates is read at the fork
+                      :prefix-ledger-fn (lambda (prefix) (funcall fn (subseq prefix 0 (min d (length prefix)))))
+                      :beside (append beside (remove-if (lambda (u) (< (up:update-seq u) d)) history))))))
+        (list :history history :prefix-ledger-fn fn))))
+
+(defun update-stands-on (ledger before u)
+  "U is the next update of LEDGER (a scratch copy, as it stood after BEFORE) by its operator:
+   cosigned to its requirement, conforming.  LEDGER then holds it.  NIL otherwise."
+  (handler-case
+      (let ((o (op:update-op u)))
+        (and (same-party-p (up:update-operator-id u) (lg:ledger-operator-key ledger))
+             (= (up:update-seq u) (1+ (lg:ledger-sequence ledger)))
+             (equalp (up:update-prev-hash u) (up:chain-hash before))
+             (up:authentic-p u)
+             (multiple-value-bind (required signers allowed) (lg:cosign-requirement ledger o (up:update-block-height u))
+               (and allowed (plusp required)
+                    (values (up:verify-cosignatures u :quorum (mapcar #'lg:member-pubkey signers) :threshold required))))
+             (null (up:header-violation before u (lg:signed-header-applies-p ledger u)))
+             (null (cf:violation ledger o (up:update-block-height u)))
+             (progn (lg:apply-update ledger u) t)))
+    (error () nil)))
+
+(defun versions-at (node rec seq before)
+  "Every update we hold at SEQ that follows BEFORE: our copy's and what is beside it."
+  (let ((out '()) (ours (and (<= seq (lg:ledger-sequence (record-ledger rec))) (record-update-at rec seq))))
+    (dolist (u (append (and ours (list ours)) (gethash (record-id-hex rec) (node-beside node))) (nreverse out))
+      (when (and (= (up:update-seq u) seq) (equalp (up:update-prev-hash u) (up:chain-hash before))
+                 (not (find (up:chain-hash u) out :key #'up:chain-hash :test #'equalp)))
+        (push u out)))))
+
+(defun standing-chain (node rec from)
+  "What stands of REC's ledger from sequence FROM on, by all we hold (DEP-06 §Acting on a proof):
+   (values chain double).  CHAIN, oldest first: each update cosigned and conforming on the one
+   before; where the operator signed two, the one that was built on, if exactly one was.  DOUBLE,
+   when the chain ends at two that were: ((version . updates that follow it) ...)."
+  (let ((before (record-update-at rec (1- from))) (ledger (ledger-at rec (1- from))) (chain '()))
+    (loop
+      (let* ((seq (1+ (lg:ledger-sequence ledger)))
+             (versions (versions-at node rec seq before))
+             (standing (loop for v in versions for l = (lg:copy-ledger ledger)
+                             when (update-stands-on l before v) collect (cons v l)))
+             (two (cdr (remove-duplicates versions :key #'up:operator-digest :test #'equalp))))
+        (flet ((take (vl) (push (car vl) chain) (setf before (car vl) ledger (cdr vl))))
+          (cond ((null standing) (return (values (nreverse chain) nil)))
+                ((not two) (take (first standing)))
+                (t (let ((built (loop for (v . l) in standing
+                                      for kids = (loop for c in (versions-at node rec (1+ seq) v)
+                                                       when (update-stands-on (lg:copy-ledger l) v c) collect c)
+                                      when kids collect (list* v l kids))))
+                     (if (and built (null (cdr built)))
+                         (take (cons (first (first built)) (second (first built))))
+                         (return (values (nreverse chain)
+                                         (and (cdr built) (mapcar (lambda (b) (cons (first b) (cddr b))) built)))))))))))))
+
+(defun record-floor (rec)
+  "The sequence nothing steps REC back below: the record that made its vault, or seated its operator."
+  (let ((vault (latest-vault-record rec)) (seat (record-latest rec :operator-seat)))
+    (max (if vault (up:update-seq vault) 0) (if seat (up:update-seq seat) 0))))
+
+(defun operator-equivocations (node rec)
+  "The Equivocations we hold against REC's sitting operator, above REC's floor."
+  (let ((entry (gethash (record-id-hex rec) (node-pending-removals node))) (floor (record-floor rec)))
+    (loop for s in (getf entry :proofs)
+          for p = (ignore-errors (fr:json->proof (w:parse-json s)))
+          when (and p (eq (getf p :type) :equivocation) (proof-accuses-operator-p p (record-ledger rec))
+                    (integerp (getf (getf p :evidence) :sequence)) (> (getf (getf p :evidence) :sequence) floor))
+            collect p)))
+
+(defun fetch-evidence (node rec from to)
+  "What the relays hold of REC's ledger at FROM..TO that our copy does not: kept beside it.  True
+   when the read was whole (or none is ours to make): a read cut short or failed sets *CUT-READ*
+   (RELAY-READ), and what it did give is kept all the same, for it can only add."
+  (or (lagging-p node (record-id-hex rec)) (relay-blind-p node (record-id-hex rec)) (> from to)
+      (let* ((cut nil)
+             (updates (let ((*cut-read* nil))
+                        (prog1 (handler-case (ledger-updates-from-relays node (record-id-hex rec) :from from :to to)
+                                 (error () (setf *cut-read* t) '()))
+                          (setf cut *cut-read*)))))
+        (keep-evidence node rec updates)
+        (when cut (setf *cut-read* t))
+        (not cut))))
+
+(defvar *unsettled* (make-hash-table :test #'equal :synchronized t)
+  "SEAT-TABLE-KEY of the ledgers whose equivocation we could not settle: the relays were not read
+   whole, so which version was built on is not known.  No removal is recorded or signed on one
+   (DRIVE-REMOVAL settles it again each pass).")
+
+(defun unsettled-p (node rec) (values (gethash (seat-table-key node rec) *unsettled*)))
+
+(defparameter *standing-reach* 64 "Sequences past our tip the relays are asked for, to follow a branch that stands.")
+
+(defun pair-proof (rec operator a b)
+  "The Equivocation of A and B, in one order whoever builds it."
+  (let ((ha (bytes->hex (up:encode-update a))) (hb (bytes->hex (up:encode-update b))))
+    (when (string> ha hb) (rotatef a b))
+    (fr:make-equivocation-proof operator (hex->bytes (record-id-hex rec)) a b)))
+
+(defvar *doubles-published* (make-hash-table :test #'equal :synchronized t)
+  "SEAT-TABLE-KEY:fault (FR:SAME-FAULT-KEY) of the proofs NOTE-DOUBLE-SIGNERS has published.")
+
+(defun note-double-signers (node rec double)
+  "DOUBLE (STANDING-CHAIN): the operator signed two versions at one sequence and both were built
+   on.  The proof of the two that follow them convicts whoever cosigned both: kept with our
+   grounds, and published."
+  (let ((id (record-id-hex rec)) (operator (lg:ledger-operator-key (record-ledger rec))) (new '()) (all '()))
+    (loop for (x . more) on double
+          do (dolist (y more)
+               (dolist (proof (list (pair-proof rec operator (cadr x) (cadr y)) (pair-proof rec operator (car x) (car y))))
+                 (let ((text (w:json (fr:proof->json proof))) (fault (fr:same-fault-key proof)))
+                   (push proof all)
+                   (sb-ext:with-locked-hash-table ((node-pending-removals node))
+                     (let ((e (gethash id (node-pending-removals node))))
+                       (when (and e (notany (lambda (s) (equalp fault (ignore-errors (fr:same-fault-key (fr:json->proof (w:parse-json s))))))
+                                            (getf e :proofs)))
+                         (push text (getf e :proofs))
+                         (setf (gethash id (node-pending-removals node)) e)
+                         (push proof new))))))))
+    ;; What follows the two versions first: a key that cannot read it yet keeps it, and judges
+    ;; both when the proof of the versions arrives.  The other way round it could act on half.
+    (dolist (proof (reverse new))
+      (log! node "ledger ~a: two versions at seq ~a were both built on; its proof kept and published"
+            (subseq id 0 8) (getf (getf proof :evidence) :sequence))
+      (ignore-errors (note-disclosure node proof)))
+    ;; published once each, whether or not we held it already: every key must be able to read both
+    (dolist (proof (reverse all))
+      (let ((key (concatenate 'string (seat-table-key node rec) ":" (bytes->hex (fr:same-fault-key proof)))))
+        (unless (sb-ext:with-locked-hash-table (*doubles-published*)
+                  (prog1 (gethash key *doubles-published*) (setf (gethash key *doubles-published*) t)))
+          (ignore-errors (broadcast-fraud node proof)))))))
+
+(defun settle-equivocation (node rec)
+  "We hold an Equivocation against REC's operator.  Bring our copy to what stands by all we hold:
+   back to the last update that does, and onto the branch that was built on.  A copy already on
+   that branch takes nothing more the operator signed (§4), but for the updates up to the one a
+   removal we are asked to sign extends."
+  (unless (or (record-owned-p rec) (record-fork-p rec))
+    (let ((proofs (operator-equivocations node rec)))
+      (unless proofs (remhash (seat-table-key node rec) *unsettled*))    ; the operator is gone, or the proofs are
+      (when proofs
+        (handler-case
+            (let* ((tip (lg:ledger-sequence (record-ledger rec)))
+                   (n (reduce #'min proofs :key (lambda (p) (getf (getf p :evidence) :sequence))))
+                   (from (max (1+ (record-floor rec)) (min n (1+ tip)))))
+              (dolist (p proofs) (keep-evidence node rec (proof-updates p)))
+              ;; what was built on is read off the relays: of half a read, a version that stands
+              ;; looks like one nobody took, and stepping back would erase it.  No verdict yet.
+              (unless (fetch-evidence node rec from (+ (max tip n) *standing-reach*))
+                (setf (gethash (seat-table-key node rec) *unsettled*) t)
+                (log! node "ledger ~a: the operator signed twice at seq ~a, and the relays could not be read whole: what stands is not settled yet"
+                      (subseq (record-id-hex rec) 0 8) n)
+                (return-from settle-equivocation nil))
+              (remhash (seat-table-key node rec) *unsettled*)
+              (multiple-value-bind (chain double) (standing-chain node rec from)
+                (let* ((end (if chain (up:update-seq (car (last chain))) (1- from)))
+                       ;; the first sequence at which our copy is not what stands
+                       (d (or (loop for u in chain
+                                    for ours = (and (<= (up:update-seq u) tip) (record-update-at rec (up:update-seq u)))
+                                    unless (and ours (equalp (up:chain-hash ours) (up:chain-hash u))) return (up:update-seq u))
+                              (1+ end))))
+                  (when (< (1- d) tip) (keep-beside node rec (rewind-record node rec (1- d))))
+                  (let ((reach (cond ((or (<= d tip) (< tip n)) end)          ; we were off the branch, or short of the fault
+                                     ((and *removal-anchor*
+                                           (find (cdr *removal-anchor*) chain :key #'up:chain-hash :test #'equalp))
+                                      (car *removal-anchor*))
+                                     (t tip))))
+                    (dolist (u chain)
+                      (when (and (<= (up:update-seq u) reach) (= (up:update-seq u) (1+ (lg:ledger-sequence (record-ledger rec)))))
+                        (accept-update node rec u))))
+                  (unless (= (lg:ledger-sequence (record-ledger rec)) tip)
+                    (log! node "ledger ~a: the operator signed twice at seq ~a; what stands ends at seq ~a (we held ~a)"
+                          (subseq (record-id-hex rec) 0 8) n (lg:ledger-sequence (record-ledger rec)) tip))
+                  (when double (note-double-signers node rec double)))))
+          (error (c) (log! node "ledger ~a not settled on what stands: ~a" (subseq (record-id-hex rec) 0 8) c)))))))
+
+(defun step-back (node rec proof)
+  "PROOF is verified, and kept with our grounds.  End our replica at the last conforming update."
+  (unless (and fr:*cosignatures-decide* (eq (getf proof :type) :equivocation) (proof-accuses-operator-p proof (record-ledger rec)))
+    (step-back-to-conforming node rec proof))
+  (when fr:*cosignatures-decide* (settle-equivocation node rec)))
+
+(defun adopt-removal-anchor (node rec update)
+  "UPDATE: a QuorumRemoval that extends an update we do not hold where it would be.  When what we
+   hold beside our copy and what the relays hold lead, cosigned and conforming link by link, from
+   an update of ours (never below the floor) to the one it extends, and the removal is valid
+   there (recorded by a key of that vault, signed by its threshold): our copy takes that branch,
+   and the caller the removal.  Returns true when it did."
+  (handler-case
+      (let* ((z (1- (up:update-seq update))) (floor (record-floor rec)))
+        (when (> z floor)
+          (fetch-evidence node rec (1+ floor) z)
+          (let* ((beside (gethash (record-id-hex rec) (node-beside node))) (own (record-by-hash (ensure-indexed rec)))
+                 (path '()) (hash (up:update-prev-hash update)) (root nil))
+            (loop (let ((at (gethash hash own)))
+                    (when at (setf root at) (return))
+                    (let ((p (find hash beside :key #'up:chain-hash :test #'equalp)))
+                      (unless p (return))
+                      (push p path) (setf hash (up:update-prev-hash p)))))
+            (when (and root path (>= root floor) (= (up:update-seq (first path)) (1+ root)))
+              (let ((ledger (ledger-at rec root)) (before (record-update-at rec root)))
+                (when (and (every (lambda (u) (prog1 (update-stands-on ledger before u) (setf before u))) path)
+                           (let ((o (op:update-op update)))
+                             (and (up:authentic-p update)
+                                  (member (up:update-operator-id update) (lg:vault-keys ledger) :test #'same-party-p)
+                                  (multiple-value-bind (required signers allowed) (lg:cosign-requirement ledger o (up:update-block-height update))
+                                    (and allowed (plusp required)
+                                         (values (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required))))
+                                  (null (cf:violation ledger o (up:update-block-height update)))
+                                  (progn (lg:apply-update ledger update) t))))
+                  (log! node "ledger ~a: a removal stands at seq ~a on a branch we did not hold past seq ~a: taking it"
+                        (subseq (record-id-hex rec) 0 8) (up:update-seq update) root)
+                  (when (< root (lg:ledger-sequence (record-ledger rec))) (keep-beside node rec (rewind-record node rec root)))
+                  (dolist (u path) (accept-update node rec u))
+                  t))))))
+    (error (c) (log! node "ledger ~a: the branch a removal extends not taken: ~a" (subseq (record-id-hex rec) 0 8) c) nil)))
 
 ;;; A removal extends the ledger's last conforming update (§5).  A replica that holds a verified
 ;;; proof of a faulty update by the operator therefore ends at the update before the fault: what the
@@ -594,8 +907,6 @@
 ;;; What an accused operator signed past its last conforming update is not the ledger's (§5), but
 ;;; it is evidence: a co-key that cosigned it after it was shown the proof is derelict (DEP-06), and
 ;;; the proof of that cites one of these.  Kept beside the replica, in memory.
-(defparameter *beside-limit* 512)
-
 (defun keep-beside (node rec updates)
   "UPDATES (oldest first), signed by REC's operator and not part of REC: kept as evidence."
   (let ((id (record-id-hex rec)) (key (lg:ledger-operator-key (record-ledger rec))))
@@ -620,7 +931,15 @@
           (max (min tip (let ((ev (getf proof :evidence)))
                           (case (getf proof :type)
                             (:equivocation (1- (getf ev :sequence)))
-                            (:non-conforming-update (1- (getf ev :fault-sequence)))
+                            ;; a faulty update our copy never took (signed onto an old update, or
+                            ;; over a gap: provable with no cosignature) is no part of it to undo
+                            (:non-conforming-update
+                             (if (and fr:*cosignatures-decide*
+                                      (let ((ours (and (<= (getf ev :fault-sequence) tip) (record-update-at rec (getf ev :fault-sequence))))
+                                            (fault (ignore-errors (up:decode-update (hex->bytes (getf ev :fault-update-hex))))))
+                                        (not (and ours fault (equalp (up:operator-digest ours) (up:operator-digest fault))))))
+                                 tip
+                                 (1- (getf ev :fault-sequence))))
                             (t tip))))
                (if vault (up:update-seq vault) 0) (if seat (up:update-seq seat) 0)))
         tip)))
@@ -641,7 +960,7 @@
   ;; ADVERSARY :ignore-fraud — a key that drops every proof drops these too (see HANDLE-FRAUD)
   (let ((text (op:field o :removal-proofs)) (*hearing-removal* t))
     (when (and text (not (getf (node-adversary node) :ignore-fraud)))
-      (dolist (proof (ignore-errors (removal-proofs-of text)))
+      (dolist (proof (proofs-in-order (ignore-errors (removal-proofs-of text))))
         (handler-case (dispatch-fraud node proof)
           (error (c) (log! node "a removal's ~(~a~) proof not judged: ~a" (getf proof :type) c)))))))
 
@@ -652,6 +971,7 @@
   "We hold verified grounds against REC's operator or a key of its vault (every caller of
    ENTER-DISPUTE has judged them): keep them and, when it is our turn, record the removal."
   (let ((id (record-id-hex rec)))
+    (when proof (keep-proof-evidence node rec proof))
     (cond ((not (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'same-party-p)) nil)
           ((and (null proof) (not (expiry-reason-p reason)) (not (inactivity-reason-p reason)))
            (note-dispute node id "grounds (~a) with no proof to carry: no removal" reason))
@@ -668,7 +988,7 @@
                      (t (setf (getf e :expired) t)))
                (setf (gethash id (node-pending-removals node)) e)))
            ;; §5: a removal extends the last conforming update, so our replica ends there
-           (when proof (step-back-to-conforming node rec proof))
+           (when proof (step-back node rec proof))
            ;; §5 "Where a proof is entered": our DisputeEnter, on our own ledger
            (when (and proof (not (eq (getf proof :type) :quorum-expired))) (note-disclosure node proof))
            (unless *hearing-removal* (drive-removal node rec))))
@@ -698,7 +1018,11 @@
          (carried (remove-if-not (lambda (sp)
                                    (or (and (eql reason 1) (proof-accuses-operator-p (cdr sp) ledger))
                                        (intersection (mapcar #'up:x-only removed) (fr:proof-accused-keys (cdr sp)) :test #'equalp)))
-                                 proofs)))
+                                 proofs))
+         ;; ...and the fork under each: a proof of two updates that extend different updates is
+         ;; read against the proof of those two
+         (carried (sort (union carried (remove-if-not (lambda (sp) (some (lambda (c) (proof-under-p (cdr sp) (cdr c))) carried)) proofs))
+                        #'< :key (lambda (sp) (proof-order (cdr sp))))))
     (values removed reason (and carried (format nil "[~{~a~^,~}]" (mapcar #'car carried))))))
 
 (defun removal-turn (node rec removed)
@@ -719,6 +1043,11 @@
   "Record the removal REC's pending grounds ask for, if it is ours to record now.  Returns the
    update, or NIL."
   (let* ((id (record-id-hex rec)) (entry (gethash id (node-pending-removals node))))
+    (when (and entry (not (record-fork-p rec)) (unsettled-p node rec))
+      (settle-equivocation node rec)
+      (when (unsettled-p node rec)
+        (note-dispute node id "grounds for a removal, but the relays do not show what was built on the operator's two updates: not recording yet")
+        (return-from drive-removal nil)))
     (when (and entry (not (record-fork-p rec)))
       (handler-case
           (multiple-value-bind (removed reason proofs) (pending-removal-terms node rec entry)
