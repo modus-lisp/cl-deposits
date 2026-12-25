@@ -2400,8 +2400,12 @@
                  (eq (ignore-errors (op:update-type (nd::record-update-at rd (+ n 2)))) :quorum-removal)))
       (check-bytes "the cosigned update at that slot, which was built on, is the ledger's"
                    (let ((u (nd::record-update-at rd n))) (and u (up:chain-hash u))) (up:chain-hash good))
-      (check-bytes "and the update that follows it"
-                   (let ((u (nd::record-update-at rd (1+ n)))) (and u (up:chain-hash u))) (up:chain-hash (nd::record-update-at la (1+ n))))
+      ;; d meets the twin before N + 1 or after it, as the relay hands them over: a copy that holds the
+      ;; proof applies nothing more the operator signed, so it ends at N + 1 or at N, on the same branch
+      (check "and the update that follows it, or nothing of the operator's: d took the proof at N"
+             (let ((u (ignore-errors (nd::record-update-at rd (1+ n)))))
+               (or (null u) (eq (ignore-errors (op:update-type u)) :quorum-removal)
+                   (equalp (up:chain-hash u) (up:chain-hash (nd::record-update-at la (1+ n)))))))
       (check "nothing more of the operator's past them"
              (loop for s from (+ n 2) to (lg:ledger-sequence (nd:record-ledger rd))
                    never (equalp (up:update-operator-id (nd::record-update-at rd s)) (nd:node-pubkey a))))
