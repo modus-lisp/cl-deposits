@@ -93,7 +93,7 @@
 
 ;;; inspect/vectors/wallet_nonce.json: the nonce a wallet signs a payment with.  Shared with deposits-rust and the spec.
 (with-gate ("a payment's own nonce against the shared vector")
-  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "wallet_nonce.json")))))
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "wallet_nonce.json")))) (cl-deposits.wire::*odd-y-keys* nil))   ; a wallet's key is made even
     (check "the vector has cases" (>= (length (gethash "cases" v)) 10))
     (loop for c across (gethash "cases" v)
           for key = (gossamer:pooled-copy (hx (gethash "key" c)))
@@ -108,7 +108,7 @@
 
 ;;; inspect/vectors/wallet_secret.json: the secret of a payment a wallet makes up itself.  Shared with deposits-rust and the spec.
 (with-gate ("a payment's own secret against the shared vector")
-  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "wallet_secret.json")))))
+  (let ((v (json-simple:parse (uiop:read-file-string (vector-path "wallet_secret.json")))) (cl-deposits.wire::*odd-y-keys* nil))   ; a wallet's key is made even
     (check "the vector has cases" (>= (length (gethash "cases" v)) 8))
     (loop for c across (gethash "cases" v)
           for key = (gossamer:pooled-copy (hx (gethash "key" c)))
