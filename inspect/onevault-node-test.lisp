@@ -80,11 +80,18 @@
              (m0 (first members)) (m1 (second members)) (m2 (third members)) (s0 (first standbys)) (s1 (second standbys))
              (r0 (nd:find-record m0 id)))
         (nd:credit-onchain a la d1 10000000 :txid (u:sha256 (hx "c0ffee77")))
-        (flet ((equivocation (cosigners &optional prev)   ; the operator signs two updates onto its tip, COSIGNERS both
+        ;; the operator signs two updates at the sequence after its tip, COSIGNERS both: one onto the
+        ;; tip and one onto the update before it.  (Cosignatures on two updates that extend ONE
+        ;; update convict nobody: a member signs every draft that chains onto its tip.)
+        (flet ((equivocation (cosigners &optional prev)
                  (let* ((tip (first (nd:record-history la)))
                         (mk (lambda (tag)
                               (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
-                                                              :seq (1+ (up:update-seq tip)) :prev-hash (or prev (up:chain-hash tip)) :block-height *height*
+                                                              :seq (1+ (up:update-seq tip))
+                                                              :prev-hash (if (string= tag "01")
+                                                                             (or prev (up:chain-hash tip))
+                                                                             (if prev (u:sha256 prev) (up:update-prev-hash tip)))
+                                                              :block-height *height*
                                                               :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
                                 (dolist (c cosigners)
                                   (push (up:sign-cosignature u (nd::node-priv c) (nd:node-pubkey c) (nd::member-ledger-hash c)) (up:update-cosignatures u)))

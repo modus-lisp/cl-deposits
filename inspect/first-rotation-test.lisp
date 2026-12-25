@@ -485,7 +485,7 @@
                  (list t 0 owed))
     (dolist (n (remove rk rest)) (nd::handle-operator-fraud n proof))
     (nd::handle-operator-fraud rk proof)
-    (check-equal "the proof convicts the key that cosigned both updates, and asks for it to leave the vault"
+    (check-equal "the proof convicts the key that cosigned both updates, which extend different updates, and asks for it to leave the vault"
                  (multiple-value-bind (removed reason) (nd::pending-removal-terms rk rrec (gethash id (nd::node-pending-removals rk)))
                    (list (mapcar #'u:bytes->hex removed) reason))
                  (list (list (nd:node-pubkey-hex bad)) nil))

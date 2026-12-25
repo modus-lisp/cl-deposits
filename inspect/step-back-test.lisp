@@ -1,6 +1,8 @@
 ;;;; inspect/step-back-test.lisp — DEP-23 §5: a removal extends the ledger's last conforming update.
-;;;; The operator equivocates below the tip; every key's replica has gone on past the fault.  The
-;;;; replicas step back to the update before it and the removal is recorded there.
+;;;; The operator equivocates below the tip, and both versions were built on (a member cosigned on
+;;;; top of each); every key's replica has gone on past the fault.  The replicas step back to the
+;;;; update before it and the removal is recorded there.  (One version built on: its branch stands,
+;;;; and nothing steps back.  That is equivocation-fork-test's.)
 
 (in-package #:cl-deposits.test)
 
@@ -25,16 +27,34 @@
                (good-seq (up:update-seq good)))
           (nd:credit-onchain a la d1 2000000 :txid (u:sha256 (hx "5b02")))   ; the update the operator will sign a twin of
           (let ((ua (first (nd:record-history la))))
-            (nd:credit-onchain a la d1 4000000 :txid (u:sha256 (hx "5b03")))  ; and the ledger goes on past it
+            ;; and the ledger goes on past it, the first two members cosigning
+            (setf (getf (nd:node-adversary (third keys)) :refuse-cosign) t)
+            (nd:credit-onchain a la d1 4000000 :txid (u:sha256 (hx "5b03")))
+            (setf (getf (nd:node-adversary (third keys)) :refuse-cosign) nil)
             (check "every key's replica is two updates past the one before the fault"
                    (every (lambda (n) (= (lg:ledger-sequence (nd:record-ledger (replica n))) (+ good-seq 2))) keys))
             (check-equal "and holds all three credits" (mapcar #'balance keys) (make-list 5 :initial-element 7000000))
             (let* ((stale nil)
-                   (ub (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
-                                                       :seq (up:update-seq ua) :prev-hash (up:chain-hash good) :block-height *height*
-                                                       :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx "5bad")) 0 16))))))
-                         (up:sign-operator u (nd::node-priv a)) u))
+                   ;; the twin, and an update on top of it: both cosigned by the second and third
+                   ;; members, so the second cosigned on top of both versions
+                   (twin (lambda (like prev ledger tag)
+                           (let* ((desc (format nil "pk(~a)" (u:bytes->hex (up:compressed-pubkey (tk (+ 940000 tag))))))
+                                  (o (lg:fill-balance-commitments ledger (list :type :deposit-open :deposit-id (op:deposit-id desc) :descriptor desc
+                                                                               :receive-requires-sig nil)
+                                                                  (up:update-block-height like) (up:update-seq like)))
+                                  (u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes id)
+                                                            :seq (up:update-seq like) :prev-hash (up:chain-hash prev)
+                                                            :block-height (up:update-block-height like) :block-hash (up:update-block-hash like)
+                                                            :message (op:encode-operation o))))
+                             (dolist (m (list (second keys) (third keys)))
+                               (push (up:sign-cosignature u (nd::node-priv m) (nd:node-pubkey m) (nd::member-ledger-hash m)) (up:update-cosignatures u)))
+                             (up:sign-operator u (nd::node-priv a))
+                             u)))
+                   (ub (funcall twin ua good (nd::ledger-at la good-seq) 1))
+                   (ub1 (funcall twin (first (nd:record-history la)) ub
+                                 (let ((l (nd::ledger-at la good-seq))) (lg:apply-update l ub) l) 2))
                    (proof (fr:make-equivocation-proof (nd:node-pubkey a) (u:hex->bytes id) ua ub)))
+              (bus:bus-publish bus (cl-deposits.wire:update-event (nd::node-keypair a) ub1))   ; the relays hold what followed the twin
               (check "the twin is an equivocation with the update every replica applied"
                      (fr:verify-equivocation proof (reverse (nd:record-history (replica (first keys))))))
               ;; the last key drops every proof: it judges nothing, and follows what the vault signed
@@ -53,6 +73,8 @@
                   (check-equal "for fraud" (op:field (op:update-op rm) :vacate-reason) 1)
                   (check-equal "at the sequence of the fault" (up:update-seq rm) (up:update-seq ua))
                   (check-bytes "extending the update before it, not anyone's old tip" (up:update-prev-hash rm) (up:chain-hash good))
+                  (check-equal "it removes the member that cosigned on top of both versions, with the operator"
+                               (mapcar #'u:bytes->hex (op:field (op:update-op rm) :removed-keys)) (list (nd:node-pubkey-hex (second keys))))
                   (check "every key's replica holds the same removal as its tip"
                          (every (lambda (r u) (and u (equalp (up:chain-hash u) (up:chain-hash rm))
                                                    (= (lg:ledger-sequence (nd:record-ledger r)) (up:update-seq rm))

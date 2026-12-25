@@ -174,6 +174,9 @@
       (check "its proof is an Equivocation whose two updates the removed key cosigned"
              (and (equal (mapcar (lambda (p) (getf p :type)) proofs) '(:equivocation))
                   (member (up:x-only (first removed)) (fr:proof-accused-keys (first proofs)) :test #'equalp) t))
+      (check "and the two extend different updates: cosignatures on two that extend one convict nobody"
+             (let ((us (nd::proof-updates (first proofs))))
+               (and us (not (equalp (up:update-prev-hash (first us)) (up:update-prev-hash (second us)))))))
       (check "which verifies against the ledger" (every (lambda (p) (fr:verify-proof p :history updates)) proofs)))
     (check-equal "the keys left are four" (list (mapcar #'u:bytes->hex (op:field o :quorum-members)) (mapcar #'u:bytes->hex (op:field o :quorum-standbys)))
                  (list (coerce (w:jget v "quorum_members") 'list) (coerce (w:jget v "quorum_standbys") 'list)))

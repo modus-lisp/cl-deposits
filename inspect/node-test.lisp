@@ -2388,20 +2388,25 @@
                    (up:chain-hash (nd::record-update-at la (1+ n))))
       (check-bytes "on the genuine N" (up:chain-hash (nd::record-update-at rd n)) (up:chain-hash good))
       (check "no one is accused" (null (gethash id (nd::node-refused d))))))
-  ;; the twin the operator did sign is another matter: two statements in one slot (DEP-06), and d
-  ;; steps back to the update before them (DEP-23 §5)
+  ;; the twin the operator did sign is another matter: two statements in one slot (DEP-06).  The
+  ;; cosigned one was built on (N + 1 follows it), so its branch stands and the operator is removed
+  ;; at its tip (DEP-06 §Acting on a proof, two updates at one sequence)
   (multiple-value-bind (a d la id rd n) (%gap-setup "f1e")
     (let* ((good (nd::record-update-at la n)) (bare (second (%impostors a good))))
       (%relay-put d (list bare good))
       (nd::catch-up d rd)
-      (check "a twin the operator signed: d holds grounds against it, or its removal already stands at N"
+      (check "a twin the operator signed: d holds grounds against it, or its removal already stands past the cosigned branch"
              (or (nd::holds-proof-against-operator-p d rd)
-                 (eq (ignore-errors (op:update-type (nd::record-update-at rd n))) :quorum-removal)))
-      (check "and nothing of the operator's at or past that slot"
-             (loop for s from n to (lg:ledger-sequence (nd:record-ledger rd))
+                 (eq (ignore-errors (op:update-type (nd::record-update-at rd (+ n 2)))) :quorum-removal)))
+      (check-bytes "the cosigned update at that slot, which was built on, is the ledger's"
+                   (let ((u (nd::record-update-at rd n))) (and u (up:chain-hash u))) (up:chain-hash good))
+      (check-bytes "and the update that follows it"
+                   (let ((u (nd::record-update-at rd (1+ n)))) (and u (up:chain-hash u))) (up:chain-hash (nd::record-update-at la (1+ n))))
+      (check "nothing more of the operator's past them"
+             (loop for s from (+ n 2) to (lg:ledger-sequence (nd:record-ledger rd))
                    never (equalp (up:update-operator-id (nd::record-update-at rd s)) (nd:node-pubkey a))))
-      (check "both twins and what followed are kept beside the ledger"
-             (>= (length (gethash id (nd::node-beside d))) 1))))
+      (check "the bare twin is kept beside the ledger"
+             (find (up:chain-hash bare) (gethash id (nd::node-beside d)) :key #'up:chain-hash :test #'equalp))))
   (multiple-value-bind (a d la id rd n) (%gap-setup "f1b")
     (declare (ignore id))
     (let ((good (nd::record-update-at la n)))

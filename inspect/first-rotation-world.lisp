@@ -65,11 +65,14 @@
 
 (defun fr-cosigned-twice (w bad)
   "A fault found during the vacancy of W's ledger: the operator since removed signed two updates
-   onto its last tip, and the key BAD cosigned both.  The proof, which convicts BAD."
-  (let ((a (getf w :a)) (vacating (getf w :removal)))
+   at the sequence after its last tip, one onto that tip and one onto the update before it, and
+   the key BAD cosigned both.  The proof, which convicts BAD: it cosigned on top of two updates."
+  (let* ((a (getf w :a)) (vacating (getf w :removal))
+         (before (nd::record-update-at (getf w :la) (1- (up:update-seq vacating)))))
     (flet ((mk (tag)
              (let ((u (up:make-signed-update :operator-id (nd:node-pubkey a) :ledger-id (u:hex->bytes (getf w :id))
-                                             :seq (up:update-seq vacating) :prev-hash (up:update-prev-hash vacating)
+                                             :seq (up:update-seq vacating)
+                                             :prev-hash (if (string= tag "03") (up:update-prev-hash vacating) (up:update-prev-hash before))
                                              :block-height (up:update-block-height vacating)
                                              :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
                (push (up:sign-cosignature u (nd::node-priv bad) (nd:node-pubkey bad) (nd::member-ledger-hash bad)) (up:update-cosignatures u))
