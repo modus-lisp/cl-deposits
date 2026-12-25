@@ -212,6 +212,12 @@
                        (every (lambda (n) (let ((x (nd:record-ledger (nd:find-record n id)))) (and (lg:ledger-vacant x) (null (lg:ledger-operator-key x)))))
                               (cons a keys)))
                 (check "the removed operator no longer operates it" (not (nd:record-owned-p la)))
+                (check "every key's vault watch watches the vault the removal's move makes, each rung of it"
+                       (every (lambda (n)
+                                (let ((targets (nd::vault-watch-targets n)))
+                                  (every (lambda (rung) (find-if (lambda (e) (and (eql (second e) (up:update-seq u)) (equalp (third e) rung))) targets))
+                                         (fr::rotation-rungs (op:update-op u)))))
+                              keys))
                 (check-signals "and can append nothing" error (nd:credit-onchain a la d1 1000 :txid (u:sha256 (hx "c0ffee79"))))
                 (check-equal "four rungs, the shares paying for each" (length signed) 4)
                 (check "each spends the four-key vault under cl-consensus" (every (lambda (tx) (rot:verify-spend tx 0 old)) signed))

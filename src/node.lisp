@@ -8490,12 +8490,14 @@
   "((rec qb-seq txid vout) ...): for every base ledger we hold, the vault of each of its QuorumBegins: output
    VOUT of every rung (DEP-03 §Fee ladder, only one can confirm).  Every one, not the latest two: a vault the
    later QuorumBegins pass over still holds its money until it is spent, and the old quorum could take it
-   unseen (review 2026-12-22)."
+   unseen (review 2026-12-22).  And the vault of each of its QuorumRemovals (DEP-23 §5: a removal's move makes
+   the vault of the keys left, which holds the ledger's money from then on): the watch read QuorumBegins alone,
+   so after a removal it watched the vault the move had spent and not the one it made."
   (let ((out '()))
     (loop for rec being the hash-values of (node-ledgers node)
           unless (record-fork-p rec)
             do (ignore-errors
-                (dolist (u (record-updates-of rec :quorum-begin))
+                (dolist (u (append (record-updates-of rec :quorum-begin) (record-updates-of rec :quorum-removal)))
                   (let ((qb (op:update-op u)))
                     (dolist (txid (fr::rotation-rungs qb))
                       (push (list rec (up:update-seq u) txid (op:field qb :new-outpoint-vout)) out))))))
