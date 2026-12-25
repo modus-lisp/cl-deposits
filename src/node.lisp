@@ -236,7 +236,8 @@
   ;; rest on (JUDGE-LATER-P).  Each a plist (:key :hash :proof :content :needs :at).
   (parked-proofs (make-hash-table :test (quote equal) :synchronized t))
   (accusations nil)                            ; proof hash hex -> plist (ACCUSATIONS)
-  (answer-by nil)                              ; "spent id:txid" -> height (ANSWER-BY)
+  (answer-by nil)                              ; what is to be answered -> height (ANSWER-BY)
+  (dereliction-answered (make-hash-table :test #'equal :synchronized t))   ; ledger id -> when we were last accused of not disputing it
   ;; (ledger id hex . quorum_expiry) -> (next-republish . interval): the QuorumExpired proofs we
   ;; published (CHECK-EXPIRED-QUORUMS), each once, then on backoff or when the relays lost it.
   ;; DEP-03 Rotation ordering: our rotation_sign requests (event id -> the rotation's rung 0), and the
@@ -10969,7 +10970,8 @@
 (defun dereliction-verdict (node proof rec height-of-block)
   "FR:VERIFY-DISPUTE-DERELICTION of PROOF against REC, the accused's ledger, by what we hold of the
    defrauded one; and where it stands, by what the relays hold too: the accused may have entered or armed
-   while we were away.  Third value :UNKNOWN when the relays did not finish saying who acted."
+   while we were away.  Third value :UNKNOWN when the relays did not finish saying who acted, or the accused may
+   still answer: then a fourth, until when."
   (let* ((id (getf (getf (getf proof :evidence) :original-proof) :ledger-id)) (held (updates-of-ledger node id)))
     (flet ((verdict (updates)
              (fr:verify-dispute-dereliction proof (reverse (record-history rec)) height-of-block :output-in-block (chain-outputs node)
@@ -10982,10 +10984,13 @@
               (if (not all)
                   (values nil "not judged yet: the relays did not finish saying who acted" :unknown)
                   (multiple-value-bind (ok why unknown) (verdict (append held acts))
-                    (let ((waits (and ok (unheard node (parked-name proof)))))
-                      (if waits
-                          (values nil (format nil "not judged yet: ~a" waits) :unknown)
-                          (values ok why unknown)))))))))))
+                    ;; that it was shown the fraud is its accuser's word, at a date of its choosing
+                    (let* ((waits (and ok (unheard node (parked-name proof))))
+                           (until (and ok (not waits) (may-still-answer node proof (fr:dereliction-window proof held)))))
+                      (cond
+                        (waits (values nil (format nil "not judged yet: ~a" waits) :unknown))
+                        (until (values nil (format nil "no verdict: the accused may answer until block ~a" until) :unknown until))
+                        (t (values ok why unknown))))))))))))
 
 (defun grounds-class (enter-op enter-height governing-expiry fork-point-operator)
   "DEP-03 §Grounded arms from the DisputeEnter alone: :EXPIRY (grounded), :UNGROUNDED, or a proof to
@@ -15825,14 +15830,17 @@
 ;;; the signers of an honest rotation convicted and their vaults confiscated (2026-12-17).  So a judge counts the
 ;;; window from when the challenge was published as far as it knows: its own, or the one a proof carries, which
 ;;; it publishes itself the first time it finds nothing else wrong with that proof.
+;;; A dereliction is the same (DEP-19 §6).  That the accused was shown the fraud and the entry on it only its
+;;; accuser says: an operator and one member, who signed both in secret and dated the entry back, convicted every
+;;; other member of the quorum.  A judge publishes both and leaves the accused its own window from then.
 
 (defun answer-by-file (node) (and (node-data-dir node) (merge-pathnames "answer-by.sexp" (node-data-dir node))))
 
 (defvar *answer-by-lock* (bt:make-lock "answer-by"))
 
 (defun answer-by (node)
-  "\"SPENT-ID:TXID\" -> the height until which the signers of that spend may answer, set once and kept; loaded
-   from disk once.  Only spends of a vault that are on our chain have one."
+  "FR:RESTS-ON-SILENCE -> the height until which the accused may answer, set once and kept; loaded from disk once.
+   Only proofs that are otherwise valid have one."
   (or (node-answer-by node)
       (let ((f (answer-by-file node)) (h (make-hash-table :test #'equal :synchronized t)))
         (loop for (k until) in (and f (probe-file f) (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))
@@ -15860,33 +15868,43 @@
    waits: KEPT is what it keeps for the spend, W the signers' window.  Vector answer_by.json."
   (let ((until (or kept (+ tip w)))) (values until (< tip until))))
 
-(defun may-still-answer (node proof tx w)
-  "The height until which the signers of TX, whom the lapsed PROOF accuses, may still answer, W blocks their
-   window; NIL once it has passed.  It runs from our own challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else,
-   the first time, from the one we record now on our own ledger, cosigned (decision 45); a judge with no such
-   ledger publishes the one PROOF carries, and counts from then.  All of it is the judge's (ROOT-NODE): a view
-   that asks, as a confiscation's grounds are judged in, keeps no window of its own, has no ledger to record on
-   and no bus, and every pass began a new window from its tip (recorded signet, 5da94ea0, 2026-12-23)."
-  (let* ((node (root-node node)) (ev (getf proof :evidence)) (key (answer-key (getf ev :spent-ledger-id) tx))
+(defun publish-what-is-to-be-answered (node proof)
+  (let ((ev (getf proof :evidence)))
+    (if (fr:lapsed-spend-p proof)
+        (let ((tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex))))))
+          (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf ev :spent-ledger-id) (bytes->hex (btx:tx-txid tx)) (bytes->hex (rot:anchor-of tx))
+                                                                    (base64-encode (hex->bytes (getf ev :challenge-update))))))
+        (progn (broadcast-fraud node (getf ev :original-proof))
+               (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) (up:decode-update (hex->bytes (getf ev :disclosure-update)))))))))
+
+(defun may-still-answer (node proof w)
+  "The height until which the accused of PROOF, which rests on their silence (FR:RESTS-ON-SILENCE) and is
+   otherwise valid here, may still answer, W blocks their window; NIL once it has passed.  It runs from our own
+   challenge of the spend (PUBLISH-OWED-VAULT-SPENDS), else, the first time, from one we record now on a ledger of
+   our own, cosigned (decision 45); a judge with no such ledger, or of a dereliction, publishes what they are to
+   answer, and counts from then.  All of it is the judge's (ROOT-NODE): a view that asks, as a confiscation's
+   grounds are judged in, keeps no window of its own, has no ledger to record on and no bus, and every pass began a
+   new window from its tip (recorded signet, 5da94ea0, 2026-12-23)."
+  (let* ((node (root-node node)) (key (fr:rests-on-silence proof)) (ev (getf proof :evidence))
          (until (or (gethash key (answer-by node))
-                    (let ((u (and (own-challenge-ledger node)
-                                  (handler-case (open-spend-challenge node (list :tx (getf ev :spend-tx-hex) :id (getf ev :spent-ledger-id)))
-                                    (error (e) (log! node "could not record the challenge a proof carries: ~a" e) nil)))))
-                      (when u
-                        (let ((until (+ (up:update-block-height u) w)))
-                          (log! node "recorded a challenge of ~a's spend on our ledger at seq ~a: its signers may answer until ~a"
-                                (subseq (getf ev :spent-ledger-id) 0 8) (up:update-seq u) until)
-                          (note-answer-by node key until))))
-                    (and (own-challenge-ledger node) (answer-by-height nil (height node) w))   ; not recorded: no window yet
-                    (let ((until (answer-by-height nil (height node) w)) (txid (bytes->hex (btx:tx-txid tx))))
+                    (and (fr:lapsed-spend-p proof) (own-challenge-ledger node)
+                         (let ((u (handler-case (open-spend-challenge node (list :tx (getf ev :spend-tx-hex) :id (getf ev :spent-ledger-id)))
+                                    (error (e) (log! node "could not record the challenge a proof carries: ~a" e) nil))))
+                           (if u
+                               (let ((until (+ (up:update-block-height u) w)))
+                                 (log! node "recorded a challenge of ~a's spend on our ledger at seq ~a: its signers may answer until ~a"
+                                       (subseq (getf ev :spent-ledger-id) 0 8) (up:update-seq u) until)
+                                 (note-answer-by node key until))
+                               ;; not recorded: no window yet
+                               (answer-by-height nil (height node) w))))
+                    (let ((until (answer-by-height nil (height node) w)))
                       (handler-case
-                          (progn (bus:bus-publish (node-bus node) (w:spend-challenge-event (node-keypair node) (getf ev :spent-ledger-id) txid (bytes->hex (rot:anchor-of tx))
-                                                                                           (base64-encode (hex->bytes (getf ev :challenge-update)))))
-                                 (log! node "published the challenge of ~a's spend ~a that a proof carries: its signers may answer until ~a"
-                                       (subseq (getf ev :spent-ledger-id) 0 8) (subseq txid 0 16) until)
+                          (progn (publish-what-is-to-be-answered node proof)
+                                 (log! node "published what a ~(~a~) proof against ~a says it left unanswered: it may answer until ~a"
+                                       (getf proof :type) (subseq (getf proof :accused) 0 8) until)
                                  (note-answer-by node key until))
                         ;; nobody was asked: no window has begun
-                        (error (e) (log! node "could not publish the challenge a proof carries: ~a" e) until))))))
+                        (error (e) (log! node "could not publish what a proof says was left unanswered: ~a" e) until))))))
     (and (nth-value 1 (answer-by-height until (height node) w)) until)))
 
 (defun %vault-spend-proof-verdict (node proof)
@@ -15961,7 +15979,7 @@
                         (progn (unless (or *cut-read* *excused*) (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
                                ;; that its challenge went unanswered is its challenger's word, at a date of its choosing
                                (let ((until (and ok lapsed (not *cut-read*) (not (excused-here-p spent-id (btx:tx-txid tx)))
-                                                 (may-still-answer node proof tx (fr:spend-window history gseq)))))
+                                                 (may-still-answer node proof (fr:spend-window history gseq)))))
                                  (if until
                                      (values nil (format nil "no verdict: the spend's signers may answer until block ~a" until) :unknown until)
                                      (values ok why)))))))))))
@@ -16195,12 +16213,12 @@
   "What an accusation is filed under: the migration it is about, so the accused's ledger, the source's notice
    and its QuorumBegin.  The proof's own hash covers PROOF-UPDATE as well, and the accused signs a new one of
    those with each update: one unpaid migration had a window for each.  Of a lapsed vault spend, the spend
-   and the signer: anybody signs any number of challenges."
-  (when (fr:lapsed-spend-p proof)
-    (return-from fault-key
-      (bytes->hex (sha256 (cat (ascii->bytes (string-downcase (getf proof :ledger-id))) ;; the party, not the form of its key the proof names (DEP-06)
-                               (let ((a (string-downcase (getf proof :accused)))) (ascii->bytes (subseq a (max 0 (- (length a) 64)))))
-                               (btx:tx-txid (btx:parse-tx (bw:make-reader (hex->bytes (fr::e proof :spend-tx-hex))))))))))
+   and the signer: anybody signs any number of challenges.  Of a dereliction, the member and the fraud it left alone."
+  (let ((on (fr:rests-on-silence proof)))
+    (when on
+      (return-from fault-key
+        (bytes->hex (sha256 (cat (ascii->bytes (string-downcase (getf proof :ledger-id))) ;; the party, not the form of its key the proof names (DEP-06)
+                                 (let ((a (string-downcase (getf proof :accused)))) (ascii->bytes (subseq a (max 0 (- (length a) 64))))) (ascii->bytes on)))))))
   (let ((us (loop for k in '(:source-notice-update :source-qb-update)
                   collect (ignore-errors (up:chain-hash (up:decode-update (hex->bytes (fr::e proof k))))))))
     (bytes->hex (if (every #'identity us)
@@ -16236,10 +16254,16 @@
                                            :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
           (save-accusations node)))))
 
+(defparameter *most-against-one* 32 "Accusations held against one key, as many as proofs are parked against one ledger.")
+
 (defun hold-accusation (node proof until)
   "PROOF, whose accused may answer until UNTIL, is judged again then (DRIVE-ACCUSATIONS)."
   (let ((key (fault-key proof)) (h (accusations node)))
-    (unless (gethash key h)
+    (unless (or (gethash key h)
+                ;; an operator can make any number of frauds its member did not dispute: one is enough
+                (>= (loop for a being the hash-values of h
+                          count (string-equal (getf proof :accused) (or (getf (fr:json->proof (w:parse-json (getf a :proof))) :accused) "")))
+                    *most-against-one*))
       (setf (gethash key h) (list :until until :mine nil :proof (w:json (fr:proof->json proof)) :content *received-broadcast*))
       (save-accusations node))))
 
@@ -16272,7 +16296,7 @@
           for proof = (and a (fr:json->proof (w:parse-json (getf a :proof))))
           for rec = (and proof (find-record node (getf proof :ledger-id)))
           do (cond ((null a))
-                   ((or (and (null rec) (not (fr:lapsed-spend-p proof))) (and (> tip (+ (getf a :until) 144)) (getf a (if (getf a :mine) :tried :judged)))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
+                   ((or (and (null rec) (not (fr:rests-on-silence proof))) (and (> tip (+ (getf a :until) 144)) (getf a (if (getf a :mine) :tried :judged)))) (remhash k h) (save-accusations node))   ; acted on, or nothing of ours
                    ((getf a :mine) (unless (eql (getf a :tried) tip)
                                      (setf (gethash k h) (list* :tried tip (alexandria:remove-from-plist a :tried)))
                                      (answer-accusation node rec proof)))
@@ -16337,6 +16361,20 @@
            (enter-dispute node chain (lg:ledger-sequence l) :reason "unhonoured_obligation"
                                                             :fraud-proof-hash (fr:proof-hash proof) :fraud-proof proof)))))
 
+(defun answer-dereliction (node proof)
+  "PROOF accuses us of a dispute we did not enter.  What we signed in it goes out again, if we did: it was lost.  If
+   we did not, we judge the fraud now: our judges leave us the time.  Anybody can send any number of these, so once
+   in ten minutes for one ledger."
+  (let* ((original (getf (getf proof :evidence) :original-proof)) (id (getf original :ledger-id)) (now (get-universal-time)) (asked (node-dereliction-answered node)))
+    (when (and (stringp id) (> (- now (gethash id asked 0)) 600))
+      (when (> (hash-table-count asked) 256) (clrhash asked))
+      (setf (gethash id asked) now)
+      (let* ((fork (find-fork node id (node-pubkey node)))
+             (acts (and fork (append (fork-own-updates fork :dispute-enter) (fork-own-updates fork :dispute-armed)))))
+        (log! node "accused of not disputing ~a: ~a of our updates in its dispute sent again" (subseq id 0 8) (length acts))
+        (dolist (u acts) (bus:bus-publish (node-bus node) (w:update-event (node-keypair node) u)))
+        (let ((*received-broadcast* (w:json (fr:broadcast->json original)))) (dispatch-fraud node original))))))
+
 (defun handle-operator-fraud (node proof)
   (let* ((proof proof)
          (id (getf proof :ledger-id))
@@ -16359,6 +16397,8 @@
                                          (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l)))))
       (when (and (record-owned-p rec) (not (record-fork-p rec)) (fr:migration-proof-p proof) (verify-proof-here node proof :history (reverse (record-history rec))))
         (answer-accusation node rec proof))
+      (when (and (eq (getf proof :type) :dispute-dereliction) (same-party-p (ignore-errors (hex->bytes (getf proof :accused))) (node-pubkey node)))
+        (answer-dereliction node proof))
       (return-from handle-operator-fraud nil))
     ;; Already disputing (another proof came first): an offer proof is still owed at confiscation.
     (when (and rec (not (record-owned-p rec)) (offer-proof-p proof) (live-fork node id (node-pubkey node)))
@@ -16375,7 +16415,7 @@
                ;; an expiry our own watch enters on, once the wait is over and our copy is judged
                ;; (LAPSE-CALL): anyone can publish this proof (DEP-05 "A replica that is behind")
                (not (eq (getf proof :type) :quorum-expired)))
-      (multiple-value-bind (ok why unknown)
+      (multiple-value-bind (ok why unknown until)
           (let ((hob (or (node-height-of-block node)
                          ;; no chain view: trust our own tip for the anchor
                          (lambda (hash) (declare (ignore hash)) (height node)))))
@@ -16385,7 +16425,13 @@
                       (dereliction-verdict node proof rec hob)
                       (values nil "no original proof")))
                 (verify-proof-here node proof :history (reverse (record-history rec)) :prefix-ledger-fn (prefix-ledger-fn rec))))
-        (unless unknown (settle-parked-proof node proof))
+        (when (or until (not unknown)) (settle-parked-proof node proof))
+        (when (and (eq (getf proof :type) :dispute-dereliction) (boundp '*held-verdict*))
+          (setf *held-verdict* (cond (ok :stands) (unknown :unknown) (t :false))))
+        (when until
+          (hold-accusation node proof until)
+          (log! node "dereliction proof on ~a held: ~a" (subseq id 0 8) why)
+          (return-from handle-operator-fraud nil))
         (when (and ok (eq (getf proof :type) :uncredited-onchain-payment) (not (fr::e proof :source-qb-update)))
           ;; DEP-06: a proven-uncredited payment is owed at confiscation: keep it to record before arming
           (keep-obligation-proof node id proof))

@@ -80,6 +80,7 @@ lisp_gate request-auth inspect/request-auth-test.lisp
 lisp_gate offer-evidence inspect/offer-evidence-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 lisp_gate dereliction-open inspect/dereliction-open-test.lisp
+lisp_gate dereliction-late inspect/dereliction-late-test.lisp
 lisp_gate custodian inspect/custodian-test.lisp
 lisp_gate wallet-proof inspect/wallet-proof-vector-test.lisp
 lisp_gate deposit-depth inspect/deposit-depth-test.lisp
