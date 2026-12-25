@@ -147,18 +147,23 @@
       (sb-bsd-sockets:socket-close s))))
 
 (with-gate ("an entry the relay refused once convicts nobody")
-  (let ((once (first (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e))))))
-    (check (format nil "sent once, as until 2026-12-17: an honest member is convicted (~a)" (second once)) (first once)))
-  (let ((kept (first (judged-derelict #'bus:bus-publish))))
+  ;; the judge gives the accused its window to answer first (decision 47): judged again past it
+  (destructuring-bind (first once)
+      (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e)) :tip '(5000 5006))
+    (check-equal "sent once: no verdict while the accused may answer" (list (first first) (third first) (fourth first)) '(nil :unknown 5005))
+    (check (format nil "and past it, unanswered, an honest member is convicted, as until 2026-12-17 (~a)" (second once)) (first once)))
+  (dolist (kept (judged-derelict #'bus:bus-publish :tip '(5000 5006)))
     (check-equal "sent until it is confirmed: it is not" (list (first kept) (third kept)) '(nil nil))))
 
 (with-gate ("nobody is convicted of silence while a relay is gone, and a member that sat idle is later")
-  (destructuring-bind (first soon late)
-      (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e)) :gone t :tip '(5000 5071 5072))
+  (destructuring-bind (first soon asked late)
+      (judged-derelict (lambda (bus e) (cl-nostr.pool:pool-publish (cl-deposits.nostr-bus:nostr-bus-pool bus) e)) :gone t :tip '(5000 5071 5072 5078))
     (check-equal "no verdict" (list (first first) (third first)) '(nil :unknown))
     (check (format nil "and why: ~a" (second first)) (search "72 blocks at most" (second first)))
     (check-equal "nor a block before its time is up" (list (first soon) (third soon)) '(nil :unknown))
-    (check "then it is convicted on what the others give" (first late))))
+    (check-equal "then what the others give counts, and the accused has its window to answer (decision 47)"
+                 (list (first asked) (third asked) (fourth asked)) '(nil :unknown 5077))
+    (check "past it, unanswered, it is convicted" (first late))))
 
 ;;; Our own challenge: until a relay has it, nobody could answer.
 (defclass deaf-bus (bus:mock-bus) ((lasting :initform '() :accessor deaf-lasting)))
