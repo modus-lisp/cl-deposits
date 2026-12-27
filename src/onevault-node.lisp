@@ -219,12 +219,14 @@
     (log! node "removal on ~a takes a splice-in of ~a: ~a covers the shortfall, and the ~a beyond it stays in the move's outputs (§6)"
           (subseq (record-id-hex rec) 0 8) x least (- x least))))
 
-(defun record-removal (node rec &key removed reason proofs uncredited)
+(defun record-removal (node rec &key removed reason proofs uncredited on)
   "DEP-23 §5: record a QuorumRemoval on REC's ledger with our key, which must be one of its vault's
    and not among REMOVED.  REASON (1 fraud, 2 inactive, 3 expired) vacates the operator's seat;
    PROOFS is what convicts (a string); UNCREDITED ((deposit-id . msats) ...) the payments a
-   removal for fraud credits.  The vault's keys sign the record, then its move.  Returns (values
-   update rung-0-txid), the txid NIL while the move awaits signatures (SIGN-REMOVAL-MOVE)."
+   removal for fraud credits.  ON, when given, is the tip the caller took its turn on: a ledger
+   that has moved since records nothing.  The vault's keys sign the record, then its move.
+   Returns (values update rung-0-txid), the txid NIL while the move awaits signatures
+   (SIGN-REMOVAL-MOVE)."
   (when (record-fork-p rec) (fail "not a base ledger"))
   (unless (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'same-party-p) (fail "we hold no key of this vault"))
   (let ((update
@@ -232,6 +234,8 @@
             (let* ((ledger (record-ledger rec))
                    (height (max (height node) (up:update-block-height (tip rec))))
                    (anchor (up:chain-hash (tip rec))))
+              (when (and on (not (equalp on anchor)))
+                (fail "the ledger moved since our turn was taken (seq ~a now)" (lg:ledger-sequence ledger)))
               (multiple-value-bind (members standbys)
                   (lg:keys-left (mapcar #'lg:member-pubkey (lg:ledger-quorum-members ledger))
                                 (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys ledger)) removed)
@@ -1043,39 +1047,49 @@
 
 (defun drive-removal (node rec)
   "Record the removal REC's pending grounds ask for, if it is ours to record now.  Returns the
-   update, or NIL."
-  (let* ((id (record-id-hex rec)) (entry (gethash id (node-pending-removals node))))
-    (when (and entry (not (record-fork-p rec)) (unsettled-p node rec))
-      (settle-equivocation node rec)
-      (when (unsettled-p node rec)
-        (note-dispute node id "grounds for a removal, but the relays do not show what was built on the operator's two updates: not recording yet")
-        (return-from drive-removal nil)))
-    (when (and entry (not (record-fork-p rec)))
-      (handler-case
-          (multiple-value-bind (removed reason proofs) (pending-removal-terms node rec entry)
-            ;; ADVERSARY :hold-removals — a vault key that records no removal (see HANDLE-COSIGN)
-            (when (getf (node-adversary node) :hold-removals) (return-from drive-removal nil))
-            (let ((turn (removal-turn node rec removed))
-                  (waited (- (height node) (getf entry :since)))
-                  (ledger (record-ledger rec)))
-              (cond ((and (null removed) (null reason)) (remhash id (node-pending-removals node)) nil)
-                    ((null turn) (remhash id (node-pending-removals node)) nil)   ; we are convicted, or left the vault
-                    ;; §5 check 2: the operator acts first on a key of its vault
-                    ((and (null reason) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
-                          ;; §7: a seated winner that was passed over left the ledger vacant
-                          (not (passed-over-p node rec))
-                          (< waited (lg:dispute-response-blocks (lg:ledger-active-ruleset ledger))))
-                     nil)
-                    ((< waited (* turn *removal-turn-blocks*)) nil)
-                    ;; No move can be built from a vault that is gone (taken, DEP-23 Limits: "T
-                    ;; colluding keys take the vault"), and no key would sign the record.
-                    ((vault-gone-p node rec)
-                     (note-dispute node id "grounds for a removal, but the vault is spent or unknown on our chain: no move can be built") nil)
-                    ;; §5 check 3, DEP-19 §3: absence is said only of a replica the relays show whole
-                    ((and (eql reason 2) (not (eq (absence-currency node rec) :current)))
-                     (note-dispute node id "the operator looks inactive, but the relays do not show our replica current: not judging") nil)
-                    (t (note-dispute node id "recording a removal: ~a key(s)~@[, the operator for reason ~a~]" (length removed) reason)
-                       (values (record-removal node rec :removed removed :reason reason :proofs proofs))))))
+   update, or NIL.  The turn is taken under the ledger's ENTER-LOCK: NOTE-REMOVAL-GROUNDS keeps
+   the grounds and then steps the replica back under it, and the watch drives from a thread of
+   its own.  A pass that fell between the two took its place from the tip about to be dropped,
+   an order no other key computes (§5: every node orders the keys from the last conforming
+   update), and built on that tip.  The removal is recorded on the tip the turn was taken on, or
+   not at all."
+  (let ((id (record-id-hex rec)) (on nil) (removed nil) (reason nil) (proofs nil))
+    (bt:with-recursive-lock-held ((enter-lock node id))
+      (let ((entry (gethash id (node-pending-removals node))))
+        (when (and entry (not (record-fork-p rec)) (unsettled-p node rec))
+          (settle-equivocation node rec)
+          (when (unsettled-p node rec)
+            (note-dispute node id "grounds for a removal, but the relays do not show what was built on the operator's two updates: not recording yet")
+            (return-from drive-removal nil)))
+        (when (and entry (not (record-fork-p rec)))
+          (handler-case
+              (multiple-value-bind (out why carried) (pending-removal-terms node rec entry)
+                ;; ADVERSARY :hold-removals — a vault key that records no removal (see HANDLE-COSIGN)
+                (when (getf (node-adversary node) :hold-removals) (return-from drive-removal nil))
+                (let ((turn (removal-turn node rec out))
+                      (waited (- (height node) (getf entry :since)))
+                      (ledger (record-ledger rec)))
+                  (cond ((and (null out) (null why)) (remhash id (node-pending-removals node)))
+                        ((null turn) (remhash id (node-pending-removals node)))   ; we are convicted, or left the vault
+                        ;; §5 check 2: the operator acts first on a key of its vault
+                        ((and (null why) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
+                              ;; §7: a seated winner that was passed over left the ledger vacant
+                              (not (passed-over-p node rec))
+                              (< waited (lg:dispute-response-blocks (lg:ledger-active-ruleset ledger)))))
+                        ((< waited (* turn *removal-turn-blocks*)))
+                        ;; No move can be built from a vault that is gone (taken, DEP-23 Limits: "T
+                        ;; colluding keys take the vault"), and no key would sign the record.
+                        ((vault-gone-p node rec)
+                         (note-dispute node id "grounds for a removal, but the vault is spent or unknown on our chain: no move can be built"))
+                        ;; §5 check 3, DEP-19 §3: absence is said only of a replica the relays show whole
+                        ((and (eql why 2) (not (eq (absence-currency node rec) :current)))
+                         (note-dispute node id "the operator looks inactive, but the relays do not show our replica current: not judging"))
+                        (t (note-dispute node id "recording a removal: ~a key(s)~@[, the operator for reason ~a~]" (length out) why)
+                           (setf on (lg:ledger-chain-tip ledger) removed out reason why proofs carried)))))
+            (error (c) (log! node "removal on ~a not recorded: ~a" (subseq id 0 8) c))))))
+    ;; outside the lock: the record waits for the other keys' signatures, and theirs for ours
+    (when on
+      (handler-case (values (record-removal node rec :removed removed :reason reason :proofs proofs :on on))
         (error (c) (log! node "removal on ~a not recorded: ~a" (subseq id 0 8) c) nil)))))
 
 (defun vault-gone-p (node rec)
