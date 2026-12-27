@@ -2703,6 +2703,48 @@
       (sb-int:unencapsulate 'nd::send-request 'count))
     ))
 
+;;; DEP-03 Rotation ordering.  BEGIN-QUORUM records the QuorumBegin and gathers the rung signatures;
+;;; the watch's pass, on its own thread, resumes a rotation recorded but not yet signed.  One that
+;;; falls while the call is still gathering leaves the rotation to it.
+(with-gate ("a rotation's keys are asked once: the watch leaves a gathering in progress alone")
+  (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (sent 0)
+         (a (nd:make-node :priv (tk 11111111111111111171) :bus bus :height-fn hf :broadcast-fn (lambda (bytes) (incf sent) bytes t)))
+         (ms (loop for k in '(22222222222222222272 33333333333333333373 44444444444444444474)
+                   collect (nd:make-node :priv (tk k) :bus bus :height-fn hf)))
+         (la (nd:open-ledger a :reserves-id "genesis:askedonce" :reserves 15600000 :collateral 23400000))
+         (asked 0) (signed 0) (passes 0))
+    (dolist (m ms) (nd:open-ledger m :reserves-id (format nil "genesis:~a" (nd:node-pubkey-hex m))))
+    (flet ((seat () (dolist (m ms) (nd:add-member a la (nd:node-pubkey m) :member-ledger-id (nd::node-member-ledger-hex m)))))
+      (seat)
+      (nd:begin-quorum a la :funding-txid (u:sha256 (hx "1a7e52")) :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000)
+      (seat))
+    (nd:rotate-vault a la :timeout 20)
+    ;; the watch's pass runs once the call's request is about to go out: recorded, not yet signed
+    (sb-int:encapsulate 'nd::send-request 'once
+                        (lambda (f n l act p &rest r)
+                          (when (and (eq n a) (string= act "rotation_sign"))
+                            (when (= (incf asked) 1)
+                              (sb-thread:join-thread
+                               (sb-thread:make-thread (lambda () (nd::drive-rotation-rebroadcast a) (incf passes)) :name "watch"))))
+                          (apply f n l act p r)))
+    (sb-int:encapsulate 'nd::respond 'once
+                        (lambda (f n request success &rest kw)
+                          (when (and success (member n ms) (string= (w:event-action request) "rotation_sign")) (incf signed))
+                          (apply f n request success kw)))
+    (unwind-protect
+         (multiple-value-bind (qu reserves txid) (nd:begin-quorum a la)
+           (declare (ignore reserves))
+           (check "the QuorumBegin is recorded" (and qu t))
+           (check "the watch's pass ran while the call was gathering" (= passes 1))
+           (check "the call signed and broadcast the rotation" (and txid t))
+           (check "nothing of it is left pending" (null (nd::pending-rotation a la)))
+           (check-equal "the keys were asked once" asked 1)
+           (check "no key signed the ladder twice" (<= signed (length ms)))
+           (check-equal "rung 0 was broadcast once" sent 1)
+           (check "no ledger is left marked" (zerop (hash-table-count (nd::node-rung-gathering a)))))
+      (sb-int:unencapsulate 'nd::respond 'once)
+      (sb-int:unencapsulate 'nd::send-request 'once))))
+
 (with-gate ("ledger_history: answers are budgeted per member, strangers share one budget and cannot starve a member")
   (multiple-value-bind (a d la id) (%gap-setup "c1f")
     (declare (ignore la))

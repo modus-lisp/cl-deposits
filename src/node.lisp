@@ -220,6 +220,7 @@
   ;; DEP-23: ledger id hex -> the grounds we hold for a QuorumRemoval not yet recorded
   ;; (NOTE-REMOVAL-GROUNDS): a plist (:since height :proofs (json ...) :expired bool).
   (pending-removals (make-hash-table :test (quote equal) :synchronized t))
+  (rung-gathering (make-hash-table :test (quote equal) :synchronized t))   ; ledger ids whose rotation's rung signatures a thread is gathering now (GATHERING-RUNGS)
   ;; DEP-23 §5 "Where a proof is entered", DEP-06 DisputeDereliction (onevault-node.lisp)
   (disclosure-lock (bt:make-lock "disclosures"))
   (disclosure-record-lock (sb-thread:make-mutex :name "disclosure-record"))
@@ -2449,6 +2450,26 @@
 
 (defparameter *rung-sign-timeout* 90 "Seconds whoever gathers a move's rung signatures waits on the vault's keys.")
 
+;;; BEGIN-QUORUM records a rotation's QuorumBegin and gathers its rung signatures; the watch
+;;; (DRIVE-ROTATION-REBROADCAST, a thread of its own) resumes a rotation recorded and not yet
+;;; signed.  A pass that fell while the call was still waiting on the keys saw just that, and asked
+;;; them again: every key signed the ladder twice and the move was assembled and broadcast twice.
+;;; A ledger is marked while a thread gathers its rotation's signatures, and has one gatherer.
+(defun claim-rung-gathering (node rec)
+  "Mark REC as ours to gather its rotation's rung signatures.  NIL when another thread is at it."
+  (let ((table (node-rung-gathering node)) (id (record-id-hex rec)))
+    (sb-ext:with-locked-hash-table (table)
+      (unless (gethash id table) (setf (gethash id table) t)))))
+
+(defmacro gathering-rungs ((node rec) &body body)
+  "BODY, as the one gatherer of the rung signatures of REC's rotation.  Returns NIL, BODY not
+   run, while another thread gathers them."
+  (let ((n (gensym "NODE")) (r (gensym "REC")))
+    `(let ((,n ,node) (,r ,rec))
+       (when (claim-rung-gathering ,n ,r)
+         (unwind-protect (progn ,@body)
+           (remhash (record-id-hex ,r) (node-rung-gathering ,n)))))))
+
 (defun sign-rotation-rungs (node rec qb-update &key (timeout *rung-sign-timeout*))
   "DEP-03 Rotation ordering, steps 3-4: QB-UPDATE (final, published) names the rungs of the
    pending rotation.  Gather the spent vault's signatures on every rung from its keys
@@ -2542,7 +2563,7 @@
       ;; recorded already; only its signatures are missing
       (let ((qu (record-update-at rec (getf rotation :qb-seq))))
         (return-from begin-quorum
-          (values qu (record-reserves rec) (ignore-errors (sign-rotation-rungs node rec qu))))))
+          (values qu (record-reserves rec) (ignore-errors (gathering-rungs (node rec) (sign-rotation-rungs node rec qu)))))))
     (when rotation
       (let* ((new-msats (* 1000 (getf rotation :sats)))
              (ledger (record-ledger rec))
@@ -2620,14 +2641,18 @@
         (setf (record-reserves rec) reserves (record-pinned rec) nil)
         (if (null rotation)
             (values update reserves nil)
-            (progn
-              ;; Persisted before anyone signs: a restart resumes at the signatures.
-              (save-rotation node rec (append (list :qb-seq (up:update-seq update)) (record-rotation rec)))
+            (flet ((recorded ()
+                     ;; Persisted before anyone signs: a restart resumes at the signatures.
+                     (save-rotation node rec (append (list :qb-seq (up:update-seq update)) (record-rotation rec)))))
               (values update reserves
-                      (handler-case (sign-rotation-rungs node rec update)
-                        (error (c) (log! node "rotation of ~a recorded at seq ~a; its rungs await signatures: ~a"
-                                         (subseq (record-id-hex rec) 0 8) (up:update-seq update) c)
-                          nil)))))))))
+                      ;; marked before the watch can see it recorded: the gathering is ours
+                      (or (gathering-rungs (node rec)
+                            (recorded)
+                            (handler-case (sign-rotation-rungs node rec update)
+                              (error (c) (log! node "rotation of ~a recorded at seq ~a; its rungs await signatures: ~a"
+                                               (subseq (record-id-hex rec) 0 8) (up:update-seq update) c)
+                                nil)))
+                          (progn (unless (getf (record-rotation rec) :qb-seq) (recorded)) nil)))))))))
 
 (defun repeat-credit-refusal (rec o)
   "Member policy, never judged (a repeated outpoint is no rule break: ledgers were seeded with
@@ -4258,8 +4283,12 @@
                             (getf (getf r :plan) :vault-vout))
                       (clear-rotation node rec))
                      (t
-                       (handler-case (sign-rotation-rungs node rec qu :timeout 30)
-                         (error (c) (log! node "rotation of ~a still awaits its rung signatures: ~a" (subseq (record-id-hex rec) 0 8) c)))))))))
+                       ;; not beside a call that is gathering them now (BEGIN-QUORUM's): it has
+                       ;; asked the keys.  Read again once the gathering is ours: it may just have ended.
+                       (gathering-rungs (node rec)
+                         (when (getf (pending-rotation node rec) :qb-seq)
+                           (handler-case (sign-rotation-rungs node rec qu :timeout 30)
+                             (error (c) (log! node "rotation of ~a still awaits its rung signatures: ~a" (subseq (record-id-hex rec) 0 8) c)))))))))))
   (when (and (node-broadcast-fn node) (node-chain-fn node))
     (loop for rung0 being the hash-keys of (node-inflight-rotations node) using (hash-value e)
           do (let* ((rungs (getf e :rungs))
