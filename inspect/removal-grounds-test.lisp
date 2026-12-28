@@ -5,6 +5,7 @@
 ;;;; answers for what it cosigns as one seated by a QuorumBegin does.
 
 (load (merge-pathnames "removal-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "linked-world.lisp" (or *load-truename* *default-pathname-defaults*)))   ; LD-LAPSED-PROOF
 
 (in-package #:cl-deposits.test)
 
@@ -148,8 +149,12 @@
                          ;; the removal promoted one standby; the other is a standby still
                          (sb (find-if (lambda (k) (member (nd:node-pubkey k) (op:field o :quorum-standbys) :test #'equalp)) (list s2 s3)))
                          (fault (rw-signed m0 l0-id (1+ (up:update-seq tip)) (up:chain-hash tip) *height* (rw-close "0bad") (list m2 m1 sb)))
+                         ;; a QuorumBegin that seats a key the vault does not have (M1 again) needs T + 1 = 4
+                         ;; of its four keys (§4)
                          (record (rw-signed m0 l0-id (1+ (up:update-seq tip)) (up:chain-hash tip) *height*
-                                            (op:update-op (nd::record-latest l0 :quorum-begin)) (list m2 sb)))
+                                            (op:update-op (nd::record-latest l0 :quorum-begin)) (list m2 a s2 s3)))
+                         (draft (rw-signed m0 l0-id (1+ (up:update-seq tip)) (up:chain-hash tip) *height*
+                                           (op:update-op (nd::record-latest l0 :quorum-begin)) (list m2 sb a)))
                          (target (lambda (k) (hx (nd::node-member-ledger-hex k))))
                          (judge (lambda (k u gov) (nd::verify-received-proof a (fr:make-non-conforming-cosignature-proof (nd:node-pubkey k) (funcall target k) u gov)))))
                     (check "M2 cosigned a non-conforming update under the removal's vault: proven" (funcall judge m2 fault g))
@@ -159,8 +164,78 @@
                     (multiple-value-bind (ok why) (funcall judge sb fault g)
                       (check "a standby signs no ordinary update: its cosignature there is no key's" (and (not ok) (search "does not name the accused" why) t) why))
                     (check "a standby that cosigns a non-conforming record is proven" (funcall judge sb record g))
+                    (multiple-value-bind (ok why) (funcall judge sb draft g)
+                      (check "the same record with three of its four signatures is a draft: it proves nothing against who signed it"
+                             (and (not ok) (search "draft" why) t) why))
                     (multiple-value-bind (ok why) (funcall judge m2 fault (1+ g))
                       (check "the governing sequence must hold a record" (and (not ok) (search "no governing QuorumBegin or QuorumRemoval" why) t) why))))))
             (check "D has no removal: nothing can be built from a vault that is gone" (null (rg-removal la)))))))))
+
+(defvar *rg-answered* nil "The made-up spend of the gate below has an answer on the relays.")
+(defvar *rg-judged* '() "How each verdict on it was asked for: :STANDING or :AS-RECEIVED, newest first.")
+
+(with-gate ("removal grounds: a removal signed on a lapsed proof after the window stands, whatever is published afterwards")
+  ;; The spend, its challenge and its blocks are made up: the proof's own verifier is replaced by one that
+  ;; says what a judge of a true lapsed proof would, proven until an answer is published and rebutted after,
+  ;; unless it is asked as a final removal's verifier asks (:STANDING).  Everything around it is the node's.
+  (with-removal-world ()
+    (sb-int:encapsulate 'fr:verify-unauthorized-vault-spend 'rg-given
+                        (lambda (f proof history hob &key answered-fn answers-readable output-in-block standing)
+                          (declare (ignore f proof history hob answered-fn answers-readable output-in-block))
+                          (push (if standing :standing :as-received) *rg-judged*)
+                          (if (and *rg-answered* (not standing)) (values nil "the spend is answered") (values t nil))))
+    (unwind-protect
+         (let* ((*rg-answered* nil)
+                (x (ld-lapsed-proof a id l1-id (up:update-seq (nd::record-latest l1 :quorum-begin)) m0 "0a"))
+                (keys (list m0 m1 m2 s0)) (w (nd::lapsed-spend-window m0 x)) (start *height*))
+           ;; S1 will hear of the removal only after the answer
+           (setf (getf (nd:node-adversary s1) :lag-replica) id)
+           (dolist (k keys) (nd::handle-vault-spend-fraud k x))
+           (check "shown the proof, no key holds grounds yet: each has its own window to wait"
+                  (notany (lambda (k) (gethash id (nd::node-pending-removals k))) keys))
+           (setf *height* (+ start w -1))
+           (dolist (k keys) (nd::drive-accusations k))
+           (rw-drive keys (lambda () (rg-removal la)) :passes 2 :step 0)
+           (check "a block before its window ends no key has signed a removal" (null (rg-removal la)))
+           (setf *height* (+ start w))
+           (dolist (k keys) (nd::drive-accusations k))
+           (rw-drive keys (lambda () (rg-removal la)))
+           (let* ((rm (rg-removal la)) (o (and rm (op:update-op rm))))
+             (check "once their windows have ended the keys record the operator's removal" rm)
+             (when rm
+               (check "it carries the lapsed proof" (search "challenge_update" (op:field o :removal-proofs)))
+               (check "and the signatures of three keys of the vault"
+                      (not (fr:record-draft-p (nd:record-ledger (nd::pre-update-view (nd:find-record m0 id) (up:update-seq rm))) rm)))
+               (check "S1 has not seen it" (null (rg-removal (nd:find-record s1 id))))
+               ;; ---- an answer is published afterwards
+               (setf *rg-answered* t *rg-judged* '())
+               (check-signals "a key asked now to sign such a record refuses: the proof is rebutted" nd:node-error
+                 (nd::check-removal-proofs m2 (nd:find-record m2 id) o))
+               (check-equal "that verdict was asked for as a received proof's is" (first *rg-judged*) :as-received)
+               (setf (getf (nd:node-adversary s1) :lag-replica) nil *rg-judged* '())
+               (let ((r1 (nd:find-record s1 id)))
+                 ;; as a published record reaches a replica (HANDLE-UPDATE)
+                 (let ((why (handler-case (progn (nd::take-vault-record s1 r1 rm) nil) (error (c) (princ-to-string c)))))
+                   (check "a replica that meets the removal after the answer takes it: the removal stands"
+                          (let ((got (rg-removal r1))) (and (null why) got (equalp (up:chain-hash got) (up:chain-hash rm))))
+                          why))
+                 (check "the ledger is vacant on it" (lg:ledger-vacant (nd:record-ledger r1)))
+                 (check "it judged the proof as a final removal's" (member :standing *rg-judged*)))
+               (dolist (k keys) (nd::drive-accusations k) (nd::watch-pass k))
+               (check "the keys that signed keep it"
+                      (every (lambda (k) (let ((got (rg-removal (nd:find-record k id)))) (and got (equalp (up:chain-hash got) (up:chain-hash rm))))) keys))
+               ;; ---- and nobody is provable for having signed it
+               (let ((before (reverse (nd:record-history (nd::pre-update-view (nd:find-record m0 id) (up:update-seq rm)))))
+                     (qb (up:update-seq (nd::record-latest la :quorum-begin))))
+                 (check "the removal is no fault of its recorder"
+                        (not (fr:verify-non-conforming-update
+                              (fr:make-non-conforming-update-proof (up:update-operator-id rm) (hx id) rm) before)))
+                 (check "nor of a key that cosigned it"
+                        (notany (lambda (c) (fr:verify-non-conforming-cosignature
+                                             (fr:make-non-conforming-cosignature-proof (up:cosig-pubkey c) (u:sha256 (up:cosig-pubkey c)) rm qb) before))
+                                (up:update-cosignatures rm)))
+                 (check "no proof was published against a key of the vault"
+                        (notany (lambda (type) (rw-published bus type)) '(:non-conforming-update :non-conforming-cosignature :dispute-dereliction)))))))
+      (sb-int:unencapsulate 'fr:verify-unauthorized-vault-spend 'rg-given))))
 
 (report)

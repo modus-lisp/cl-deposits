@@ -661,8 +661,19 @@
                                     ("lapsed_but_answered" "absent" "0") ("lapsed_but_answered" "unread" "u")
                                     ;; what the accused did not sign needs no chain to refuse
                                     ("not_a_signer" "unread" "0") ("standby_did_not_sign" "unread" "0"))
-                do (format o "chain ~a ~a ~a~%" name r v))))))
-  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '()) (chains '())
+                do (format o "chain ~a ~a ~a~%" name r v))
+          ;; DEP-23 §5: a final removal that carries a lapsed proof stands whatever is published afterwards
+          (format o "# removal: a proof above judged as a final QuorumRemoval carries it (DEP-23 5), answers readable or not.~%")
+          (format o "# Its keys signed once the challenge's window had ended, and the removal is conforming whatever is~%")
+          (format o "# published afterwards: an answer, found or unread, does not rebut the lapsed form there.  Everything~%")
+          (format o "# else is judged as above.  1 proven, 0 rejected, u no verdict.~%")
+          (loop for (name r v) in '(("lapsed" "readable" "1") ("lapsed" "unreadable" "1")
+                                    ("lapsed_but_answered" "readable" "1") ("lapsed_but_answered" "unreadable" "1")
+                                    ("lapse_too_early" "readable" "0") ("challenge_of_another_spend" "readable" "0")
+                                    ("anchored_without_challenge" "readable" "0") ("unanchored_with_challenge" "readable" "0")
+                                    ("unanchored" "readable" "1") ("not_a_signer" "readable" "0"))
+                do (format o "removal ~a ~a ~a~%" name r v))))))
+  (let ((updates '()) (blocks (make-hash-table :test #'equalp)) (spends (make-hash-table :test #'equal)) (answers '()) (proofs '()) (judges '()) (chains '()) (removals '())
         (governing nil) (prevout nil))
     (with-open-file (in (vector-path "vault_spend_anchor.txt"))
       (loop for line = (read-line in nil) while line
@@ -676,6 +687,7 @@
                          ((string= (first w) "answer") (push (rest w) answers))
                          ((string= (first w) "judge") (push (rest w) judges))
                          ((string= (first w) "chain") (push (rest w) chains))
+                         ((string= (first w) "removal") (push (rest w) removals))
                          ((string= (first w) "proof")
                           (push (list (second w) (third w) (fourth w)
                                       (subseq line (+ (search (fourth w) line) (length (fourth w)) 1)))
@@ -723,6 +735,21 @@
                                                     :answers-readable (string= readable "readable"))
               (declare (ignore why))
               (check-equal (format nil "~a judged with answers ~a" name readable)
+                           (cond (ok "1") (unknown "u") (t "0")) want)))))
+      ;; DEP-23 §5: carried by a final removal, a lapsed proof is not rebutted by an answer
+      (check-equal "the vector judges ten proofs as a final removal carries them" (length removals) 10)
+      (dolist (r (reverse removals))
+        (destructuring-bind (name readable want) r
+          (let ((proof (fr:json->proof (w:parse-json (fourth (find name proofs :key #'first :test #'string=))))))
+            (multiple-value-bind (ok why unknown)
+                (fr:verify-unauthorized-vault-spend proof updates hob :output-in-block held
+                                                    :answered-fn (lambda (txid anchor reserves height)
+                                                                   (declare (ignore height))
+                                                                   (fr:rotation-answer updates anchor txid reserves))
+                                                    :answers-readable (string= readable "readable")
+                                                    :standing t)
+              (declare (ignore why))
+              (check-equal (format nil "~a in a final removal, answers ~a" name readable)
                            (cond (ok "1") (unknown "u") (t "0")) want)))))
       ;; DEP-06: the spend is in the block the proof names, on the judge's own chain
       (check-equal "the vector judges ten proofs by what the chain holds" (length chains) 10)

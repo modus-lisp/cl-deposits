@@ -3039,7 +3039,7 @@
            ;; there, is the ledger's: what we hold past that update is not (ours too, if we are the
            ;; operator it removes)
            (cond ((standing-removal-p node rec update)
-                  (check-removal-proofs node rec (op:update-op update) :unknown-ok t)
+                  (check-removal-proofs node rec (op:update-op update) :unknown-ok t :standing t)
                   (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
                  ;; ...or one that extends a branch of the operator's we did not take (an
                  ;; equivocation's standing one), which the relays hold cosigned link by link
@@ -3052,7 +3052,8 @@
                     (unless (record-owned-p rec) (hold-early node rec update)))
                    (t (when (eq (%op-type update) :quorum-removal)
                         ;; §5: a replica takes no removal whose proof it can judge and finds false
-                        (check-removal-proofs node rec (op:update-op update) :unknown-ok t))
+                        (check-removal-proofs node rec (op:update-op update) :unknown-ok t
+                                                                              :standing (not (fr:record-draft-p (record-ledger rec) update))))
                       (accept-update node rec update) (settle-ownership node rec))))))
     (if (record-owned-p rec)
         (bt:with-lock-held ((record-append-lock rec)) (take))
@@ -9061,6 +9062,12 @@
 ;;; proof enters it nowhere before its own window here has ended, so for such a proof its dereliction is counted
 ;;; from the end of that window (FR:DERELICTION-OPENS).
 
+(defvar *standing-removal* nil
+  "True while the proofs a final QuorumRemoval carries are judged (CHECK-REMOVAL-PROOFS, :STANDING): the removal
+   has the signatures of its vault's keys, each of which signed after its own window on a lapsed proof had
+   ended, and it is conforming whatever is published afterwards (DEP-23 §5).  A lapsed proof is then judged by
+   its spend, its challenge and its lapse: no answer rebuts it, and no window of ours is waited for.")
+
 (defun answer-by-file (node) (and (node-data-dir node) (merge-pathnames "answer-by.sexp" (node-data-dir node))))
 
 (defvar *answer-by-lock* (bt:make-lock "answer-by"))
@@ -9141,6 +9148,8 @@
                             (bytes->hex (getf ev :spend-block-hash))
                             (and (getf ev :lapse-block-hash) (bytes->hex (getf ev :lapse-block-hash)))))
                  (lapsed (getf ev :challenge-update))
+                 ;; a lapsed proof in a removal that is final: nothing of it rests on anyone's silence now
+                 (standing (and lapsed *standing-removal*))
                  (hit (gethash key (node-vault-spend-verdicts node))))
             ;; A lapsed form is judged afresh every time: an answer, however late, rebuts it.
             (if (and hit (not lapsed) (< (- (get-universal-time) (first hit)) *vault-spend-verdict-ttl*))
@@ -9157,7 +9166,7 @@
                   ;; Who sat on it is read from its chain, not only from a replica of ours: judged without
                   ;; one we knew nobody to ask for by name, and the thief's 32 answers, or anyone's, kept
                   ;; us from ever saying that nobody had answered (recorded spend 3f0e3cf8, 2026-12-17).
-                  (when lapsed (refresh-spend-answers node spent-id :parties (ledger-parties node spent-id history)
+                  (when (and lapsed (not standing)) (refresh-spend-answers node spent-id :parties (ledger-parties node spent-id history)
                                                                     :spend (and tx (bytes->hex (btx:tx-txid tx)))))
                   ;; A chain that stops short of the QuorumBegin the proof names says nothing of it: not
                   ;; "no such QuorumBegin", which refused a true proof for good wherever a relay withheld
@@ -9176,17 +9185,18 @@
                                           (declare (ignore txid anchor spend-height))
                                           (spend-answered-p node spent-id tx gseq reserves
                                                             :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts)))))
-                           :answers-readable (or (not lapsed) (answers-readable-p node spent-id gseq))
+                           :answers-readable (or (not lapsed) standing (answers-readable-p node spent-id gseq))
+                           :standing standing
                            :output-in-block (chain-outputs node))
                         (error (e) (return-from %vault-spend-proof-verdict
                                      (values nil (format nil "not judged yet: ~a" e) :unknown))))
-                    (let ((waits (and ok lapsed (not *cut-read*) (unheard node (parked-name proof)))))
+                    (let ((waits (and ok lapsed (not standing) (not *cut-read*) (unheard node (parked-name proof)))))
                       (when waits (return-from %vault-spend-proof-verdict (values nil (format nil "not judged yet: ~a" waits) :unknown))))
                     (if unknown
                         (values nil why :unknown)
-                        (progn (unless *cut-read* (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
+                        (progn (unless (or *cut-read* standing) (setf (gethash key (node-vault-spend-verdicts node)) (list (get-universal-time) ok why)))
                                ;; that its challenge went unanswered is its challenger's word, at a date of its choosing
-                               (let ((until (and ok lapsed (not *cut-read*)
+                               (let ((until (and ok lapsed (not standing) (not *cut-read*)
                                                  (may-still-answer node proof (fr:spend-window history gseq)))))
                                  (if until
                                      (values nil (format nil "no verdict: the spend's signers may answer until block ~a" until) :unknown until)

@@ -15,7 +15,7 @@
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
   (:export
            #:*answers-through* #:address-deposit-depth #:answer-window #:credit-terms #:even-keyed-proof #:even-keyed-update #:governing-service-response-blocks #:migration-fault #:migration-proof-p #:on-source-chain #:same-fault-key #:with-source-chain #:proof-hash #:evidence-bytes #:proof-discriminant
-           #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-non-conforming-update #:verify-proof
+           #:record-draft-p #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
@@ -778,7 +778,7 @@
               (values signers idx))))))))
 
 (defun verify-unauthorized-vault-spend (proof spent-history height-of-block &key answered-fn (answers-readable t)
-                                                                               (output-in-block #'no-chain-view))
+                                                                               (output-in-block #'no-chain-view) standing)
   "DEP-06 UnauthorizedVaultSpend.  SPENT-HISTORY is what we hold of the spent ledger (any order).
    The accused must have signed (to threshold) a spend of the vault (output 0 of a rung of the
    governing QuorumBegin) confirmed in the block the proof names.  Unanchored form: the spend
@@ -791,6 +791,10 @@
    (the relays and its own store): a lapsed form with no answer found is then no verdict, third
    value :UNKNOWN, never a conviction (DEP-06 §Spend challenge: a lapse is judged where answers
    are read).
+   STANDING: the proof is judged as a final QuorumRemoval carries it (DEP-23 §5).  Its keys signed
+   it once the challenge's window had ended, and it is conforming whatever is published afterwards:
+   the lapsed form is then judged by the spend, the challenge and the lapse alone, and no answer,
+   found or unread, rebuts it.
    The spend is read from our own chain (OUTPUT-IN-BLOCK, NO-CHAIN-VIEW's contract) in the block
    the proof names.  That block's height is where the spend is judged (the eligibility cut of a
    confiscation, the start of a challenge's window), so a block the prover chose is never taken
@@ -843,6 +847,8 @@
                                           ((null lapse) (values nil "the lapse block is not in our chain"))
                                           ((< lapse (+ (max (up:update-block-height cu) spend-height) w))
                                            (values nil (format nil "the challenge's window (~a blocks) has not lapsed" w)))
+                                          ;; a final removal stands, whatever was published since
+                                          (standing (values t nil))
                                           ((and answered-fn (funcall answered-fn txid anchor reserves spend-height))
                                            (values nil "the spend is answered"))
                                           ((not answers-readable)

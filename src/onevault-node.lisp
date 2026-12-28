@@ -545,12 +545,16 @@
 
 (setf lg:*removal-proof-checker* 'removal-proofs-convict)
 
-(defun check-removal-proofs (node rec o &key unknown-ok)
+(defun check-removal-proofs (node rec o &key unknown-ok standing)
   "§5 check 1, the evidence: every proof the QuorumRemoval O carries verifies on our own replicas
    and chain, by the verifier a broadcast proof meets.  A proof we cannot judge yet is refused
-   unless UNKNOWN-OK (a replica taking a record the vault's keys already signed)."
+   unless UNKNOWN-OK (a replica taking a record the vault's keys already signed).  STANDING: the
+   removal is final, it carries the signatures of its vault's keys.  What was published after they
+   signed does not undo it: a proof that a spend challenge lapsed is then judged without asking
+   whether the challenge has been answered since (*STANDING-REMOVAL*).  A key asked to sign the
+   record itself judges the proof as it stands now, answers included."
   (declare (ignorable rec))
-  (let ((text (op:field o :removal-proofs)))
+  (let ((text (op:field o :removal-proofs)) (*standing-removal* standing))
     (when text
       (dolist (proof (proofs-in-order (removal-proofs-of text)) t)
         (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
@@ -1554,7 +1558,7 @@
       (unless (equalp (lg:ledger-chain-tip (record-ledger view)) anchor) (fail "the record does not extend our replica"))
       (multiple-value-bind (rungs prevouts cur)
           (ecase (op:update-type update)
-            (:quorum-removal (check-removal-proofs node view o)
+            (:quorum-removal (check-removal-proofs node view o :standing (not (fr:record-draft-p (record-ledger view) update)))
              (removal-ladder node view o anchor :recorder (up:update-operator-id update)))
             (:quorum-begin (expected-ladder node view o (up:update-block-height update) anchor)))
         (unless (and rungs (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))

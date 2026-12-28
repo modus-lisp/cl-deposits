@@ -59,3 +59,17 @@ chain lapsed_but_answered absent 0
 chain lapsed_but_answered unread u
 chain not_a_signer unread 0
 chain standby_did_not_sign unread 0
+# removal: a proof above judged as a final QuorumRemoval carries it (DEP-23 5), answers readable or not.
+# Its keys signed once the challenge's window had ended, and the removal is conforming whatever is
+# published afterwards: an answer, found or unread, does not rebut the lapsed form there.  Everything
+# else is judged as above.  1 proven, 0 rejected, u no verdict.
+removal lapsed readable 1
+removal lapsed unreadable 1
+removal lapsed_but_answered readable 1
+removal lapsed_but_answered unreadable 1
+removal lapse_too_early readable 0
+removal challenge_of_another_spend readable 0
+removal anchored_without_challenge readable 0
+removal unanchored_with_challenge readable 0
+removal unanchored readable 1
+removal not_a_signer readable 0
