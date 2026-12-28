@@ -317,4 +317,22 @@
                    (and own (up:update-block-height own)) (w:jget v "own_challenge_height")))
     (check-equal "every case, and every verdict among them" (list n (sort seen #'string<)) '(6 ("invalid" "no verdict" "proven")))))
 
+;;; DEP-23 §6: the recorder's witness for input 1 of every rung comes with the request to cosign
+;;; the record, and a key signs only when each spends the outpoint its own chain shows.
+(with-gate ("one-vault vectors: what a key verifies of a removal's splice-in before it signs the record (DEP-23 §6)")
+  (let* ((v (vt-read "removal_splice_witnesses.json"))
+         (node (nd:make-node :priv (tk 99000000000000000017) :bus (bus:make-mock-bus) :height-fn (constantly 1)))
+         (rungs (map 'list (lambda (h) (btx:parse-tx (cl-consensus.wire:make-reader (hx h)))) (w:jget v "rungs")))
+         (vault (cons (w:jget v "spent_vault" "sats") (hx (w:jget v "spent_vault" "script"))))
+         (recorder (hx (w:jget v "recorder"))))
+    (check-equal "the move has two rungs" (length rungs) 2)
+    (loop for c across (w:jget v "cases")
+          do (let ((said (handler-case
+                             (progn (nd::check-splice-witnesses node nil rungs
+                                                                (vector vault (cons (w:jget v "splice_in_sats") (hx (w:jget c "splice_in_script"))))
+                                                                recorder (w:jget c "splice_witnesses"))
+                                    "signs")
+                           (error () "refuses"))))
+               (check-equal (w:jget c "name") said (w:jget c "verdict"))))))
+
 (report)

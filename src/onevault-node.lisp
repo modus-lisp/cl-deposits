@@ -123,13 +123,12 @@
 (defun removal-splice-witnesses (node rungs prevouts)
   "Our witness for input 1, the splice-in at our own key, of each of RUNGS, in rung order."
   ;; ADVERSARY :splice-witnesses — a recorder that would bind the vault's keys to a move it never
-  ;; completes: :withheld sends none, :forged signatures that are not ours, :short all but the last rung's.
+  ;; completes: :withheld sends none, :forged signatures that are not ours.
   (let ((how (getf (node-adversary node) :splice-witnesses)))
     (unless (eq how :withheld)
       (let ((ws (mapcar (lambda (tx) (list (key-path-signature node tx 1 prevouts))) rungs)))
         (case how
           (:forged (mapcar (lambda (w) (let ((sig (copy-seq (first w)))) (setf (aref sig 40) (logxor 1 (aref sig 40))) (list sig))) ws))
-          (:short (butlast ws))
           (t ws))))))
 
 (defun splice-witnesses-param (witnesses)
@@ -151,7 +150,7 @@
       (loop for tx in rungs for w in ws for i from 0
             do (let ((items (and (vectorp w) (not (stringp w)) (plusp (length w)) (every #'stringp w)
                                  (ignore-errors (map 'list #'hex->bytes w)))))
-                 (unless (and items (ignore-errors (chain:verify-input c (chain:with-input-witness c tx 1 items) 1 prevouts)))
+                 (unless (and items (ignore-errors (chain:verify-own-input c (chain:with-input-witness c tx 1 items) 1 prevouts)))
                    (fail "the recorder's signature on the splice-in does not verify for rung ~a" i)))))
     t))
 
