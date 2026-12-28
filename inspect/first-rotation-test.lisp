@@ -297,9 +297,11 @@
                 (let ((v (removal :vacant nil proofs)))
                   (check "that removal, on the update before the fault and carrying the proof, is the ledger's: two keys are left"
                          (and (lg::ledger-p v) (left-p v)) (format nil "~a" v)))
-                (let ((v (removal :fraud 1 proofs)))
-                  (check "so is one that vacates the winner's seat for fraud"
-                         (and (lg::ledger-p v) (left-p v) (lg:ledger-vacant v) (null (lg:ledger-seated v)) (null (lg:ledger-operator-key v)))
+                ;; §5, §7: passed over, the winner is the operator no longer.  A removal for fraud
+                ;; finds no operator to remove; before it was passed over that was the removal due.
+                (let ((v (removal :vacant 1 proofs)))
+                  (check "one that names fraud (vacate_reason 1) is not: the winner was passed over, and there is no operator to remove"
+                         (and (stringp v) (search "LEDGER-VACANT" v) t)
                          (format nil "~a" v)))
                 (check "without the proof neither is" (and (stringp (removal :vacant nil "[]")) (stringp (removal :fraud 1 "[]")))))
               ;; between nodes.  The vault of a ledger whose operator has not rotated holds no
@@ -595,5 +597,111 @@
                (and (member winner rest) su (>= (length (up:update-cosignatures su)) 3)
                     (eql (op:field (op:update-op su) :deciding-block-height) (getf w :deciding))))
         (check "the keys left agree" (fr-agree-p w rest))))))
+
+;;; DEP-23 §5: a winner seated and not yet passed over is the ledger's operator, and holds a key of
+;;; its vault.  Convicted then, it is removed as the operator it is: a removal for fraud
+;;; (vacate_reason 1) that removes its key.  It brought no collateral, so nothing is split; the
+;;; ledger is vacant again and succession starts again from that removal's confirmation.
+(with-gate ("a seated winner that signs twice before it is passed over is removed for fraud with its key, and succession starts again")
+  (let* ((*height* 14000) (w (fr-world 7900000 "g")) (id (getf w :id)) (keys (getf w :keys))
+         (d (getf w :deciding)) (w1 (fr-drive-seats w (+ d 3))) (rest (remove w1 keys))
+         (tip (first (nd:record-history (nd:find-record w1 id))))
+         (mk (lambda (tag)
+               (let ((u (up:make-signed-update :operator-id (nd:node-pubkey w1) :ledger-id (u:hex->bytes id)
+                                               :seq (1+ (up:update-seq tip)) :prev-hash (up:chain-hash tip) :block-height *height*
+                                               :message (op:encode-operation (list :type :deposit-close :deposit-id (subseq (u:sha256 (hx tag)) 0 16))))))
+                 (up:sign-operator u (nd::node-priv w1))
+                 u)))
+         (proof (fr:make-equivocation-proof (nd:node-pubkey w1) (u:hex->bytes id) (funcall mk "05") (funcall mk "06")))
+         (rk (find 0 rest :key (lambda (n) (nd::removal-turn n (nd:find-record n id) (list (nd:node-pubkey w1))))))
+         (rrec (nd:find-record rk id))
+         (seqs (lambda () (mapcar (lambda (n) (lg:ledger-sequence (fr-ledger w n))) rest)))
+         (before (funcall seqs))
+         (owed (lg:total-obligations (nd:record-ledger rrec)))
+         (splice (u:sha256 (hx "5ea7ed0a"))) (splice-spk (ov:pay-to-key-spk (nd:node-pubkey rk))))
+    (check-equal "the winner is seated: it operates the ledger, holds a key of its vault, and the ledger has no collateral"
+                 (let ((l (nd:record-ledger rrec)))
+                   (list (u:bytes->hex (getf (lg:ledger-seated l) :key)) (and (lg:ledger-vacant l) t)
+                         (and (member (nd:node-pubkey w1) (lg:vault-keys l) :test #'equalp) t) (lg:ledger-collateral-amount l)))
+                 (list (nd:node-pubkey-hex w1) nil t 0))
+    (check-equal "the ledger's rule: its removal for fraud takes the amounts of a ledger already vacant"
+                 (lg:removal-case (nd:record-ledger rrec) 1) :vacant)
+    (dolist (n (remove rk rest)) (nd::handle-operator-fraud n proof))
+    (nd::handle-operator-fraud rk proof)
+    (check-equal "the proof convicts the winner's key, and the grounds ask for a removal for fraud that removes it"
+                 (multiple-value-bind (removed reason) (nd::pending-removal-terms rk rrec (gethash id (nd::node-pending-removals rk)))
+                   (list (mapcar #'u:bytes->hex removed) reason))
+                 (list (list (nd:node-pubkey-hex w1)) 1))
+    (check-equal "there is no stake to pay the fee from: with no splice-in named nothing is recorded" (funcall seqs) before)
+    (funcall (getf w :fund) splice 0 2000 splice-spk)
+    (nd::set-removal-splice rk rrec splice 0)
+    (nd::drive-removals rk)
+    (let* ((u (nd::record-latest rrec :quorum-removal)) (o (op:update-op u))
+           (txid (op:field o :new-outpoint-txid))
+           (bytes (gethash txid (getf w :sent)))
+           (tx (and bytes (btx:parse-tx (cl-consensus.wire:make-reader bytes)))))
+      (check-equal "the removal is recorded by the key whose turn it is, without waiting for the operator, and the keys left take it"
+                   (list (u:bytes->hex (up:update-operator-id u)) (funcall seqs))
+                   (list (nd:node-pubkey-hex rk) (mapcar #'1+ before)))
+      (check-equal "it is a removal for fraud (vacate_reason 1) that removes the winner's key, and credits nothing"
+                   (list (mapcar #'u:bytes->hex (op:field o :removed-keys)) (op:field o :vacate-reason) (op:field o :uncredited))
+                   (list (list (nd:node-pubkey-hex w1)) 1 nil))
+      (check "it is not the removal that vacated the ledger before" (not (equalp (up:content-hash u) (up:content-hash (getf w :removal)))))
+      (check "its move was broadcast: the vault of the four keys left and the anchor, and no stake output"
+             (and tx (= (length (btx:tx-outputs tx)) 2)))
+      (check "the ledger is vacant again, nobody is seated, there is no collateral, and the vault is the four keys left"
+             (every (lambda (n) (let ((l (fr-ledger w n)))
+                                  (and (lg:ledger-vacant l) (null (lg:ledger-seated l)) (zerop (lg:ledger-collateral-amount l))
+                                       (>= (lg:ledger-reserves-amount l) owed)
+                                       (null (set-exclusive-or (lg:vault-keys l) (mapcar #'nd:node-pubkey rest) :test #'equalp)))))
+                    rest))
+      (check "the keys left agree" (fr-agree-p w rest))
+      ;; succession starts again from this removal's confirmation: round 1 of a new vacancy
+      (let ((h2 (+ *height* 5)))
+        (funcall (getf w :confirm) txid h2)
+        (setf *height* (+ h2 3 3))
+        (check-equal "a new succession: round 1, decided final_depth blocks after this removal's move confirmed"
+                     (subseq (multiple-value-list (nd:succession-round rk rrec)) 0 2) (list 1 (+ h2 3)))
+        (dolist (n rest) (nd::drive-seats n))
+        (let* ((su (nd::record-latest rrec :operator-seat)) (so (and su (op:update-op su)))
+               (op-key (lg:ledger-operator-key (fr-ledger w rk))))
+          (check "one of the four keys left takes the seat, with T of their signatures"
+                 (and su (member op-key (mapcar #'nd:node-pubkey rest) :test #'equalp)
+                      (not (equalp op-key (nd:node-pubkey w1))) (>= (length (up:update-cosignatures su)) 3) t))
+          (check-equal "its seat names this removal and this round's deciding block"
+                       (and so (list (u:bytes->hex (op:field so :removal-hash)) (op:field so :deciding-block-height)))
+                       (list (u:bytes->hex (up:content-hash u)) (+ h2 3)))
+          (check "the keys left agree on the seat" (fr-agree-p w rest)))))))
+
+;;; DEP-23 §5 check 1: a key signs no removal on a lapsed spend proof below the end of the window
+;;; the proof states, its challenge's signed height plus the spent ledger's window.
+(with-gate ("a key signs no removal on a lapsed spend proof before the window the proof states has ended")
+  (let* ((*height* 16000) (bus (bus:make-mock-bus)) (n (nd:make-node :priv (tk 41414141414141) :bus bus :height-fn (lambda () *height*)))
+         (v (w:parse-json (uiop:read-file-string (merge-pathnames "vectors/record_faults.json" (or *load-truename* *default-pathname-defaults*)))))
+         (rec (lambda (start)
+                (let ((c (find-if (lambda (c) (eql 0 (search start (w:jget c "name")))) (w:jget v "cases"))))
+                  (up:decode-update (hx (w:jget c "update"))))))
+         (at-end (funcall rec "a QuorumRemoval of key 3 on a proof that a challenge"))
+         (early (funcall rec "the same signed at 371, a block before the window ends"))
+         (window 72) (real (fdefinition 'nd::lapsed-spend-window)))
+    (check-equal "the two removals are signed at 372 and 371" (list (up:update-block-height at-end) (up:update-block-height early)) '(372 371))
+    (check-equal "the rule, with the window told: at 372 in time, at 371 early; untold, no answer"
+                 (list (multiple-value-list (fr:removal-lapse-fault (op:update-op at-end) 372 (lambda (p) (declare (ignore p)) 72)))
+                       (and (fr:removal-lapse-fault (op:update-op early) 371 (lambda (p) (declare (ignore p)) 72)) t)
+                       (multiple-value-list (fr:removal-lapse-fault (op:update-op early) 371 nil)))
+                 '((nil nil) t (nil t)))
+    (unwind-protect
+         (progn
+           (setf (fdefinition 'nd::lapsed-spend-window) (lambda (node p) (declare (ignore node p)) window))
+           (check-refused "a key asked to sign the one at 371 refuses: the window the proof states ends at 372" "window ends at 372"
+             (nd::check-removal-proofs n nil (op:update-op early) :height (up:update-block-height early)))
+           (check "the one at 372 is not refused for that"
+                  (let ((why (handler-case (progn (nd::check-removal-proofs n nil (op:update-op at-end) :height (up:update-block-height at-end)) nil)
+                               (error (e) (princ-to-string e)))))
+                    (not (and why (search "window ends at" why)))))
+           (setf window nil)
+           (check-refused "a key that cannot tell the spent ledger's window signs neither" "the spent ledger's window is not known"
+             (nd::check-removal-proofs n nil (op:update-op early) :height (up:update-block-height early))))
+      (setf (fdefinition 'nd::lapsed-spend-window) real))))
 
 (report)
