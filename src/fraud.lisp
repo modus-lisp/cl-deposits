@@ -15,7 +15,7 @@
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire) (#:schnorr #:secp256k1-fast.schnorr))
   (:export
            #:*answers-through* #:address-deposit-depth #:answer-window #:credit-terms #:even-keyed-proof #:even-keyed-update #:governing-service-response-blocks #:migration-fault #:migration-proof-p #:on-source-chain #:same-fault-key #:with-source-chain #:proof-hash #:evidence-bytes #:proof-discriminant
-           #:record-draft-p #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-non-conforming-update #:verify-proof
+           #:record-draft-p #:removal-lapse-fault #:carried-proofs #:lapse-window-end #:verify-equivocation #:equivocation-pair-p #:update-binds-to-ledger-p #:update-opens-ledger-p #:bound-hashes #:verify-non-conforming-update #:verify-proof
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
@@ -310,7 +310,113 @@
                  (pushnew (up:x-only (up:cosig-pubkey c)) seen :test #'equalp)))
              (< (length seen) required))))))
 
-(defun verify-non-conforming-update (proof history &key (prefix-ledger-fn #'lg:replay))
+;;; DEP-23 §5, §8.4, §10; DEP-06 "For NonConformingUpdate".  A QuorumRemoval and an OperatorSeat are
+;;; recorded by a key of the vault, not by the ledger's operator.  One that carries its signatures
+;;; and breaks a rule is non-conforming, and a NonConformingUpdate is brought against its recorder:
+;;; it convicts the recorder and every key that signed it (PROOF-ACCUSED-KEYS).  It convicts only on
+;;; what a verifier judges from the chain the record extends (which its previous_hash fixes) and the
+;;; record's own bytes.  What rests on anything else has no verdict here, and convicts nobody.
+
+(defparameter +record-rules+
+  '(:no-vault :removal-recorder :removed-keys :removal-empty :vacate-reason :ledger-vacant :seated-winner
+    :not-inactive :not-expired :uncredited :removal-proofs :keys-left :member-ledger-ids :removal-splice
+    :removal-amounts :not-vacant :seat-not-a-vault-key :passed-over)
+  "The rules of the fold whose breach by a QuorumRemoval or an OperatorSeat convicts its signers:
+   each is judged from the ledger before the record and the record alone.  A refusal of any other
+   kind (a reason this program does not implement, proofs it cannot read) is no verdict.")
+
+(defun carried-proofs (o)
+  "The proofs the QuorumRemoval O carries, as (values proofs unread): UNREAD when removal_proofs, or
+   an element of it, is not something this program reads as a proof."
+  (let ((text (op:field o :removal-proofs)))
+    (if (null text)
+        (values '() nil)
+        (let ((j (ignore-errors (w:parse-json text))) (unread nil))
+          (if (not (and (vectorp j) (not (stringp j))))
+              (values '() t)
+              (values (loop for p across j
+                            for proof = (ignore-errors (json->proof p))
+                            if (and proof (getf proof :type)) collect proof else do (setf unread t))
+                      unread))))))
+
+(defun lapse-window-end (proof w)
+  "The end of the window the lapsed vault-spend PROOF states, with W the spent ledger's window: the
+   signed block_height of the challenge it carries, plus W.  NIL when it carries no signed challenge."
+  (let* ((cu (ignore-errors (up:decode-update (hex->bytes (e proof :challenge-update)))))
+         (co (and cu (ignore-errors (challenge-op cu)))))
+    (and co (integerp w) (+ (up:update-block-height cu) w))))
+
+(defun removal-lapse-fault (o height spend-window)
+  "DEP-23 §5 check 1, for the lapsed vault-spend proofs the QuorumRemoval O carries: a removal
+   signed at HEIGHT (its block_height) is early when HEIGHT is below the end of the window a proof
+   states, its challenge's height plus w (LAPSE-WINDOW-END).  SPEND-WINDOW: a function of the proof
+   that returns w, the spent ledger's window, from the caller's copy of that ledger, or NIL when it
+   cannot tell.  (values why unknown): WHY a string when the removal is early; UNKNOWN true when
+   some proof's window could not be told and none was found early."
+  (let ((unknown nil))
+    (dolist (p (carried-proofs o) (values nil unknown))
+      (when (lapsed-spend-p p)
+        (let* ((w (and spend-window (funcall spend-window p))) (end (lapse-window-end p w)))
+          (cond ((null end) (setf unknown t))
+                ((< height end)
+                 (return (values (format nil "a removal signed at ~a carries a lapsed spend proof whose window ends at ~a" height end)
+                                 nil)))))))))
+
+(defun carried-proof-fault (o id prefix prefix-ledger-fn spend-window)
+  "The proofs the QuorumRemoval O carries that are judged with it: a NonConformingUpdate or an
+   Equivocation on the record's own ledger ID whose updates each follow an update of PREFIX, the
+   chain the record extends.  That chain is fixed by the record's previous_hash, so the verdict is
+   a function of what the record's signers signed.  (values why unknown): WHY when one of them does
+   not verify there (§5 check 1 fails); UNKNOWN when one could not be judged yet.  A proof of any
+   other kind is not judged here."
+  (let ((bound (bound-hashes prefix)) (unknown nil))
+    (dolist (p (carried-proofs o) (values nil unknown))
+      (when (and (member (getf p :type) '(:non-conforming-update :equivocation))
+                 (equal (getf p :ledger-id) (bytes->hex id)))
+        (let ((updates (ignore-errors
+                        (mapcar (lambda (k) (up:decode-update (hex->bytes (e p k))))
+                                (if (eq (getf p :type) :equivocation) '(:update-a-hex :update-b-hex) '(:fault-update-hex))))))
+          (when (and updates (every (lambda (u) (and (plusp (up:update-seq u)) (nth-value 1 (gethash (up:update-prev-hash u) bound)))) updates))
+            (multiple-value-bind (ok why unk)
+                (if (eq (getf p :type) :equivocation)
+                    (verify-equivocation p prefix :prefix-ledger-fn prefix-ledger-fn)
+                    (verify-non-conforming-update p prefix :prefix-ledger-fn prefix-ledger-fn :spend-window spend-window))
+              (cond (ok nil)
+                    ;; what this program cannot evaluate, it convicts nobody on (DEP-16 §Errors)
+                    ((or unk (cf:unjudged-p why)) (setf unknown t))
+                    (t (return (values (format nil "a ~(~a~) proof the removal carries does not verify: ~a" (getf p :type) why) nil)))))))))))
+
+(defun verify-recorded-fault (proof fault at pred pred-seq history prefix-ledger-fn spend-window)
+  "The verdict on PROOF, a NonConformingUpdate whose FAULT is a QuorumRemoval or an OperatorSeat that
+   follows PRED (at PRED-SEQ) on a one-vault ledger: AT is that ledger after PRED, ours to change.
+   (values ok why unknown)."
+  (let* ((seq (up:update-seq fault)) (o (op:update-op fault)) (height (up:update-block-height fault)))
+    (cond ((/= seq (e proof :fault-sequence)) (values nil "sequence mismatch"))
+          ;; DEP-23 §4: a record short of its signatures is a draft, and nobody is accused of one
+          ((record-draft-p at fault)
+           (values nil "a record short of its signatures is a draft: not an update, and no proof"))
+          ;; DEP-02 §Sequence: a skip or a rewind, by the update it chains onto alone
+          ((/= pred-seq (1- seq)) (values t (format nil "fault at seq ~a follows seq ~a" seq pred-seq)))
+          ((up:header-violation pred fault (lg:signed-header-applies-p at fault))
+           (values t (up:header-violation pred fault t)))
+          (t
+           (let ((prefix (sort (remove-if-not (lambda (u) (< (up:update-seq u) seq)) (copy-list history)) #'< :key #'up:update-seq))
+                 (refused (handler-case (progn (lg:apply-update at fault) nil)
+                            (lg:ledger-error (c) c))))
+             (cond ((and refused (member (lg::ledger-error-kind refused) +record-rules+)) (values t (princ-to-string refused)))
+                   (refused (values nil (format nil "no verdict: ~a" refused)))
+                   ((not (eq (op:operation-type o) :quorum-removal)) (values nil "the record applies cleanly: conforming"))
+                   (t
+                    ;; §5 check 1, as far as this ledger and the record say it
+                    (multiple-value-bind (early window-unknown) (removal-lapse-fault o height spend-window)
+                      (multiple-value-bind (false carried-unknown) (carried-proof-fault o (up:update-ledger-id fault) prefix prefix-ledger-fn spend-window)
+                        (cond (early (values t early))
+                              (false (values t false))
+                              ((or window-unknown carried-unknown)
+                               (values nil "no verdict: a proof the removal carries cannot be judged here yet" :unknown))
+                              (t (values nil "the record applies cleanly, and nothing it carries is judged false here: no verdict"))))))))))))
+
+(defun verify-non-conforming-update (proof history &key (prefix-ledger-fn #'lg:replay) spend-window)
   "HISTORY is the ledger's canonical chain.  The fault update must be signed by
    the accused and bound to this ledger (it opens it, or its previous_hash names
    one of its updates), and then either follow an update other than its
@@ -318,14 +424,23 @@
    apply.  A previous_hash that names nothing here is not proof: it may be an
    honest update of another ledger the same key operates, relabelled.
    PREFIX-LEDGER-FN builds the ledger after the fault's predecessor from the prefix of HISTORY
-   (default: a replay from genesis; a node passes one that starts from its replayed checkpoints)."
+   (default: a replay from genesis; a node passes one that starts from its replayed checkpoints).
+   The accused is the ledger's operator, or (DEP-23 §5, §8.4) the recorder of a QuorumRemoval or an
+   OperatorSeat on a one-vault ledger (VERIFY-RECORDED-FAULT).  SPEND-WINDOW: as REMOVAL-LAPSE-FAULT
+   takes it.  Third value :UNKNOWN when it cannot be judged yet."
   (handler-case
       (let* ((fault (up:decode-update (hex->bytes (e proof :fault-update-hex))))
              (seq (up:update-seq fault))
              (id (up:update-ledger-id fault))
              (bound (bound-hashes history))
              (prefix (sort (remove-if-not (lambda (u) (< (up:update-seq u) seq)) (copy-list history)) #'< :key #'up:update-seq))
-             (prefix-ledger nil))
+             (prefix-ledger nil)
+             ;; a record of a vault key's: the update it follows, and the one-vault ledger after it
+             (pred-seq (and (plusp seq) (member (ignore-errors (op:update-type fault)) '(:quorum-removal :operator-seat))
+                            (values (gethash (up:update-prev-hash fault) bound))))
+             (below (and pred-seq (sort (remove-if-not (lambda (u) (<= (up:update-seq u) pred-seq)) (copy-list history)) #'< :key #'up:update-seq)))
+             (at (and below (= (length below) (1+ pred-seq)) (ignore-errors (funcall prefix-ledger-fn below))))
+             (recorded (and at (lg:one-vault-p at))))
        (flet ((prefix-enforces-p (rule)
                 (declare (ignore rule))
                 (lg:signed-header-applies-p (or prefix-ledger (setf prefix-ledger (funcall prefix-ledger-fn prefix))) fault)))
@@ -333,6 +448,7 @@
                (values nil "accused is not the signer"))
               ((not (string= (bytes->hex id) (getf proof :ledger-id))) (values nil "ledger id mismatch"))
               ((not (up:verify-operator-signature fault)) (values nil "fault update is not validly signed"))
+              (recorded (verify-recorded-fault proof fault at (car (last below)) pred-seq history prefix-ledger-fn spend-window))
               ;; Who operates is judged where the fault attaches: after the update it chains onto
               ;; (a skip claims a later sequence than any the verifier holds).
               ((not (accused-operates-p (getf proof :accused) history
@@ -1469,12 +1585,12 @@
                            :operator-signature (w:jget offer "operator_signature"))))))
 
 
-(defun verify-proof (proof &key history (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) (source-chains #'no-source-chain) beside)
+(defun verify-proof (proof &key history (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay) (source-chains #'no-source-chain) beside spend-window)
   "(values ok reason) from PROOF's own evidence and the accused's HISTORY; third value :UNKNOWN when it
    cannot be judged yet (NO-VERDICT), which is no reason to reject it."
   (case (getf proof :type)
     (:equivocation (verify-equivocation proof history :prefix-ledger-fn prefix-ledger-fn :beside beside))
-    (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn))
+    (:non-conforming-update (verify-non-conforming-update proof history :prefix-ledger-fn prefix-ledger-fn :spend-window spend-window))
     (:dispute-dereliction (values nil "dereliction needs the ledgers it names: verify-dispute-dereliction"))
     (:vault-signature-refusal (values nil "a refusal needs the verifier's chain: verify-vault-signature-refusal"))
     (:uncredited-onchain-payment

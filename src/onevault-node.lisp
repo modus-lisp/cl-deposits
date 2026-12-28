@@ -9,11 +9,7 @@
 
 (defun removal-case (ledger o)
   "Which of §6's four cases the QuorumRemoval O is on LEDGER, as the ledger's fold reads it."
-  (let ((reason (op:field o :vacate-reason)))
-    (cond ((eql reason 1) :fraud)
-          (reason :absent)
-          ((and (lg:ledger-operator-key ledger) (not (lg:ledger-seated ledger))) :stays)
-          (t :vacant))))
+  (lg:removal-case ledger (op:field o :vacate-reason)))
 
 (defun removal-uncredited (o)
   "O's uncredited entries as ((deposit-id . msats) ...)."
@@ -581,7 +577,9 @@
    OPERATOR-ACCUSED-P, and one of an uncredited payment when UNCREDITED.  Whether each proof's
    evidence holds is judged against a history, which the fold has not: the node's part
    (CHECK-REMOVAL-PROOFS)."
-  (let* ((proofs (removal-proofs-of text))
+  (let* ((proofs (handler-case (removal-proofs-of text)
+                   ;; not something we read as proofs: refused, and (FR:+RECORD-RULES+) no verdict on its signers
+                   (error (c) (lg::fail :removal-proofs-unread (princ-to-string c)))))
          (convicted (loop for p in proofs append (fr:proof-accused-keys p)))
          ;; DEP-06: two forms of one proof (one same_fault) are one proof, and show a payment once
          (payments (remove-duplicates
@@ -602,16 +600,23 @@
 
 (setf lg:*removal-proof-checker* 'removal-proofs-convict)
 
-(defun check-removal-proofs (node rec o &key unknown-ok standing)
+(defun check-removal-proofs (node rec o &key unknown-ok standing height)
   "§5 check 1, the evidence: every proof the QuorumRemoval O carries verifies on our own replicas
    and chain, by the verifier a broadcast proof meets.  A proof we cannot judge yet is refused
    unless UNKNOWN-OK (a replica taking a record the vault's keys already signed).  STANDING: the
    removal is final, it carries the signatures of its vault's keys.  What was published after they
    signed does not undo it: a proof that a spend challenge lapsed is then judged without asking
    whether the challenge has been answered since (*STANDING-REMOVAL*).  A key asked to sign the
-   record itself judges the proof as it stands now, answers included."
+   record itself judges the proof as it stands now, answers included.  HEIGHT: the removal's signed
+   block_height.  A removal that carries a proof that a spend challenge lapsed is not signed below
+   the end of the window that proof states (FR:REMOVAL-LAPSE-FAULT); where we cannot tell the spent
+   ledger's window, it is a proof we cannot judge yet."
   (declare (ignorable rec))
   (let ((text (op:field o :removal-proofs)) (*standing-removal* standing))
+    (when (and text height)
+      (multiple-value-bind (early unknown) (fr:removal-lapse-fault o height (lambda (p) (lapsed-spend-window node p)))
+        (when early (fail "~a" early))
+        (when (and unknown (not unknown-ok)) (fail "a removal's lapsed spend proof cannot be judged here yet: the spent ledger's window is not known"))))
     (when text
       (dolist (proof (proofs-in-order (removal-proofs-of text)) t)
         (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
@@ -1071,7 +1076,16 @@
                        for p = (ignore-errors (fr:json->proof (w:parse-json s)))
                        when p collect (cons s p)))
          (vault (lg:vault-keys ledger))
+         (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
+                                 vault))
+         ;; §5: a winner seated and not yet passed over (by the height a removal of ours would carry)
+         (winner (let ((seated (lg:ledger-seated ledger)))
+                   (and seated (not (lg:seat-lapse ledger (max (height node) (lg:ledger-last-height ledger))))
+                        (getf seated :key))))
          (reason (cond ((and seat (some (lambda (sp) (proof-accuses-operator-p (cdr sp) ledger)) proofs)) 1)
+                       ;; ...whose key a proof convicts is removed as the operator it is: reason 1,
+                       ;; and the succession starts again
+                       ((and winner (member winner removed :test #'same-party-p)) 1)
                        ((and seat (getf entry :expired) (lg:ledger-quorum-expiry ledger)
                              (>= (height node) (lg:ledger-quorum-expiry ledger)))
                         3)
@@ -1079,8 +1093,6 @@
                        ((and seat (getf entry :inactive)
                              (>= (height node) (+ (lg:ledger-last-height ledger) (lg:inactivity-blocks (lg:ledger-active-ruleset ledger)))))
                         2)))
-         (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
-                                 vault))
          ;; carry what convicts: every proof against a key removed, and (reason 1) against the operator
          (carried (remove-if-not (lambda (sp)
                                    (or (and (eql reason 1) (proof-accuses-operator-p (cdr sp) ledger))
@@ -1615,7 +1627,8 @@
       (unless (equalp (lg:ledger-chain-tip (record-ledger view)) anchor) (fail "the record does not extend our replica"))
       (multiple-value-bind (rungs prevouts cur)
           (ecase (op:update-type update)
-            (:quorum-removal (check-removal-proofs node view o :standing (not (fr:record-draft-p (record-ledger view) update)))
+            (:quorum-removal (check-removal-proofs node view o :standing (not (fr:record-draft-p (record-ledger view) update))
+                                                           :height (up:update-block-height update))
              (removal-ladder node view o anchor :recorder (up:update-operator-id update)))
             (:quorum-begin (expected-ladder node view o (up:update-block-height update) anchor)))
         (unless (and rungs (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o))))

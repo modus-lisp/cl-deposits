@@ -3061,7 +3061,7 @@
            ;; there, is the ledger's: what we hold past that update is not (ours too, if we are the
            ;; operator it removes)
            (cond ((standing-removal-p node rec update)
-                  (check-removal-proofs node rec (op:update-op update) :unknown-ok t :standing t)
+                  (check-removal-proofs node rec (op:update-op update) :unknown-ok t :standing t :height (up:update-block-height update))
                   (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
                  ;; ...or one that extends a branch of the operator's we did not take (an
                  ;; equivocation's standing one), which the relays hold cosigned link by link
@@ -3075,7 +3075,8 @@
                    (t (when (eq (%op-type update) :quorum-removal)
                         ;; §5: a replica takes no removal whose proof it can judge and finds false
                         (check-removal-proofs node rec (op:update-op update) :unknown-ok t
-                                                                              :standing (not (fr:record-draft-p (record-ledger rec) update))))
+                                                                              :standing (not (fr:record-draft-p (record-ledger rec) update))
+                                                                              :height (up:update-block-height update)))
                       (accept-update node rec update) (settle-ownership node rec))))))
     (if (record-owned-p rec)
         (bt:with-lock-held ((record-append-lock rec)) (take))
@@ -3904,7 +3905,7 @@
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
                    ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
                    (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
-                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o recorder params))
+                   (check-removal-proofs node rec o :height block-height) (check-removal-absence node rec o) (check-removal-move node rec o recorder params))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -7584,7 +7585,9 @@
   "FR:VERIFY-PROOF of PROOF on NODE's own view of the chain; ARGS its :HISTORY and the rest."
   (apply #'fr:verify-proof proof
          :output-in-block (chain-outputs node)
-         :source-chains (source-chains-fn node) args))
+         :source-chains (source-chains-fn node)
+         ;; a recorded removal's lapsed proofs: the spent ledger's window, from our copy of it
+         :spend-window (lambda (p) (lapsed-spend-window node p)) args))
 
 (defun verify-received-proof (node proof)
   "VERIFY-PROOF-HELD; a failure while a replica it rests on stops short of what it needs is :UNKNOWN
@@ -8096,7 +8099,8 @@
         ;; wrong (an update applied twice); a replay that accepts the update means the fault is
         ;; ours.  Repair the replica and accuse no one.
         (multiple-value-bind (ok why) (ignore-errors (fr:verify-proof proof :history (reverse (record-history rec))
-                                                                             :prefix-ledger-fn (prefix-ledger-fn rec)))
+                                                                             :prefix-ledger-fn (prefix-ledger-fn rec)
+                                                                             :spend-window (lambda (p) (lapsed-spend-window node p))))
           (unless ok
             (log! node "NOT REPORTED: our replica of ~a refused seq ~a (~a) but a replay of its history accepts it (~a): repairing the replica"
                   (subseq id 0 8) (up:update-seq update) condition why)

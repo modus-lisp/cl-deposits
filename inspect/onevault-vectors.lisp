@@ -213,6 +213,157 @@
                                                                        (vv-hex (vv-pub cosigner)) co-proof))))
                                     (vv-hex (up:encode-update u))))))))
 
+;;; DEP-23 §5, §8.4, §10; DEP-06 "For NonConformingUpdate": a QuorumRemoval or an OperatorSeat that
+;;; carries its signatures and breaks a rule convicts its recorder and every key that signed it.
+
+(defun vv-removal (w case &key removed reason proofs (splice 0) vacate-height (over 0))
+  "A QuorumRemoval of W's vault as its books stand: CASE is §6's, REMOVED the keys that leave,
+   REASON its vacate_reason, PROOFS its removal_proofs text.  OVER: msats added to what it names."
+  (let* ((l (vv-ledger w))
+         (members (mapcar #'lg:member-pubkey (lg:ledger-quorum-members l)))
+         (standbys (mapcar #'lg:member-pubkey (lg:ledger-quorum-standbys l)))
+         (plan (ov:ledger-removal-plan l case nil (- (+ (length members) (length standbys)) (length removed)) splice)))
+    (multiple-value-bind (ms ss) (lg:keys-left members standbys removed)
+      (append (list :type :quorum-removal :reserves-id "vault after the removal" :spending-txid (u:sha256 (vv-tip-hash w))
+                    :new-outpoint-txid (u:sha256 (vv-tip-hash w)) :new-outpoint-vout 0
+                    :amount (+ over (ov:plan-reserves-msats plan)) :collateral-amount (ov:plan-collateral-msats plan) :ledger-hash (vv-tip-hash w)
+                    :quorum-members ms :quorum-standbys ss)
+              (when removed (list :removed-keys removed))
+              (when proofs (list :removal-proofs proofs))
+              (when reason (list :vacate-reason reason))
+              (when vacate-height (list :vacate-height vacate-height))
+              (when (plusp splice)
+                (list :splice-in-outpoint (u:cat (u:sha256 (hx "5911ce")) (u:int->be 0 4)) :splice-in-amount splice))))))
+
+(defun vv-proofs-text (&rest proofs) (format nil "[~{~a~^,~}]" (mapcar (lambda (p) (w:json (fr:proof->json p))) proofs)))
+
+(defun vv-lapsed-proof (accused challenge-height)
+  "A proof that a challenge of a spend lapsed, against key ACCUSED: its challenge is a QuorumChallenge
+   that key 5 signed on a ledger of its own at CHALLENGE-HEIGHT.  Only the challenge is real: the
+   cases that carry it turn on the height of the removal, never on whether the proof holds."
+  (let* ((spent (u:sha256 (hx "5be9d1ed9e"))) (anchor (u:sha256 (hx "a9c402")))
+         ;; version 2; one input, replaceable; one output, the anchor; no witness
+         (tx (u:cat (hx "02000000") (hx "01") (u:sha256 (hx "7a0170")) (hx "00000000") (hx "00") (hx "fdffffff")
+                    (hx "01") (hx "0000000000000000") (hx "22") (hx "6a20") anchor (hx "00000000")))
+         (challenge (let ((u (up:make-signed-update
+                              :operator-id (vv-pub 5) :ledger-id (u:sha256 (vv-pub 5)) :seq 7 :prev-hash (u:sha256 (hx "0c7a11e9"))
+                              :block-height challenge-height :block-hash (vv-block challenge-height)
+                              :message (op:encode-operation (list :type :quorum-challenge :challenged-ledger-id spent
+                                                                  :challenged-txid (u:sha256 (u:sha256 tx)) :challenged-anchor anchor)))))
+                      (up:sign-operator u (vv-priv 5))
+                      u)))
+    (list :type :unauthorized-vault-spend :accused (vv-hex (vv-pub accused)) :ledger-id (vv-hex (u:sha256 (vv-pub accused)))
+          :evidence (list :spent-ledger-id (vv-hex spent) :governing-quorumbegin-seq 6 :spend-tx-hex (vv-hex tx)
+                          :spend-block-hash (vv-block (- challenge-height 2)) :prevouts (list (format nil "100000:5120~a" (vv-hex anchor)))
+                          :challenge-update (vv-hex (up:encode-update challenge)) :lapse-block-hash (vv-block (+ challenge-height 72))))))
+
+(defun vv-fault-cases ()
+  "((name prefix prefix-updates update fold rule recorder-proof window cosigner) ...).  FOLD: whether
+   the ledger's fold takes the record; RULE the rule of the fold it breaks; RECORDER-PROOF the
+   verdict on a NonConformingUpdate against its recorder (:proven :invalid :unknown); WINDOW, when
+   given, the spent ledger's window as the verifier knows it (:none: it cannot tell); COSIGNER a key
+   whose cosignature it carries."
+  (multiple-value-bind (operating restaged gone removal) (vv-draft-world)
+    (declare (ignore restaged gone removal))
+    (multiple-value-bind (vacant seated four full winner others vacating) (vv-world)
+      (declare (ignore full))
+      (let* ((a (first others)) (b (second others))
+             (credit (first (vv-updates operating)))
+             ;; the operator signs two updates onto its tip
+             (twice (fr:make-equivocation-proof (vv-pub 0) (vv-id operating) (vv-update operating 0 130 (vv-add 6 1)) (vv-update operating 0 130 (vv-add 7 1))))
+             ;; an update of the operator's that conforms, called a fault
+             (honest (fr:make-non-conforming-update-proof (vv-pub 0) (vv-id operating) credit))
+             ;; the same two, by an operator that never operated this ledger
+             (stranger (fr:make-equivocation-proof (vv-pub 7) (vv-id operating) (vv-update operating 7 130 (vv-add 6 1)) (vv-update operating 7 130 (vv-add 7 1))))
+             (lapsed (vv-lapsed-proof 3 300))
+             ;; the seated winner signs two updates onto its seat
+             (winner-twice (fr:make-equivocation-proof (vv-pub winner) (vv-id seated) (vv-update seated winner 280 (vv-add a 0)) (vv-update seated winner 280 (vv-add b 0)))))
+        (flet ((c (name prefix w u fold rule proof &optional window cosigner) (list name prefix (vv-updates w) u fold rule proof window cosigner))
+               (inactive (&rest keys) (apply #'vv-removal operating :absent :reason 2 :vacate-height 120 keys))
+               (key-3 (height) (vv-update operating 1 height (vv-removal operating :stays :removed (list (vv-pub 3)) :proofs (vv-proofs-text lapsed)) '(1 2 4)))
+               (fraud (proof) (vv-update operating 1 130 (vv-removal operating :fraud :reason 1 :proofs (vv-proofs-text proof)) '(1 2 3))))
+          (list
+           ;; ---- the rules of the fold
+           (c "a QuorumRemoval of the inactive operator, signed at 264 by three keys of the vault" "operating" operating
+              (vv-update operating 1 264 (inactive) '(1 2 3)) t nil :invalid nil 2)
+           (c "the same signed at 263: the operator's last update is at 120, and 143 blocks are not the inactivity period" "operating" operating
+              (vv-update operating 1 263 (inactive) '(1 2 3)) nil "not-inactive" :proven nil 2)
+           (c "the same at 263 with two signatures: a draft" "operating" operating
+              (vv-update operating 1 263 (inactive) '(1 2)) nil "not-inactive" :invalid nil 2)
+           (c "a QuorumRemoval that names 1000 msat more than its vault holds" "operating" operating
+              (vv-update operating 1 264 (inactive :over 1000) '(1 2 3)) nil "removal-amounts" :proven nil 3)
+           (c "a QuorumRemoval of key 3 with no proof against it" "operating" operating
+              (vv-update operating 1 130 (vv-removal operating :stays :removed (list (vv-pub 3))) '(1 2 4)) nil "removal-proofs" :proven nil 4)
+           (c "a QuorumRemoval of the operator for fraud whose proof accuses another key" "operating" operating
+              (fraud stranger) nil "removal-proofs" :proven nil 2)
+           (c "a QuorumRemoval recorded by the key it removes" "operating" operating
+              (vv-update operating 3 130 (vv-removal operating :stays :removed (list (vv-pub 3)) :proofs (vv-proofs-text lapsed)) '(1 2 4))
+              nil "removal-recorder" :proven nil 2)
+           (c "an OperatorSeat signed at D + s = 414, when its round had ended" "vacant" vacant
+              (vv-update vacant winner 414 (vv-seat vacating 270) (cons winner others)) nil "passed-over" :proven nil a)
+           (c "the same signed a block before" "vacant" vacant
+              (vv-update vacant winner 413 (vv-seat vacating 270) (cons winner others)) t nil :invalid nil a)
+           (c "an OperatorSeat on a ledger that has its operator" "operating" operating
+              (vv-update operating 1 273 (vv-seat credit 270) '(1 2 3)) nil "not-vacant" :proven nil 2)
+           ;; ---- a proof the removal carries, judged on the chain the removal extends
+           (c "a QuorumRemoval of the operator for fraud that carries an Equivocation of two updates it signed onto the tip" "operating" operating
+              (fraud twice) t nil :invalid)
+           (c "one that carries a NonConformingUpdate whose update is on that chain and conforms" "operating" operating
+              (fraud honest) t nil :proven)
+           ;; ---- a removal on a lapsed spend proof: challenged at 300, the spent ledger's window 72
+           (c "a QuorumRemoval of key 3 on a proof that a challenge signed at 300 lapsed, signed at 372: the end of the window" "operating" operating
+              (key-3 372) t nil :invalid 72)
+           (c "the same signed at 371, a block before the window ends" "operating" operating (key-3 371) t nil :proven 72)
+           (c "the same at 371, judged by a verifier that cannot tell the spent ledger's window" "operating" operating (key-3 371) t nil :unknown :none)
+           (c "the same at 371 with two signatures: a draft" "operating" operating
+              (vv-update operating 1 371 (vv-removal operating :stays :removed (list (vv-pub 3)) :proofs (vv-proofs-text lapsed)) '(1 2)) t nil :invalid 72)
+           ;; ---- a seated winner convicted before it is passed over (D + s = 414)
+           (c "a QuorumRemoval for fraud (vacate_reason 1) of the seated winner, which removes its key; no stake, a splice-in pays the fee" "seated" seated
+              (vv-update seated a 300 (vv-removal seated :vacant :removed (list (vv-pub winner)) :reason 1 :proofs (vv-proofs-text winner-twice) :splice 5000000)
+                         (list a b 4))
+              t nil :invalid)
+           (c "the same with no vacate_reason: a seated winner's key leaves by a removal for fraud" "seated" seated
+              (vv-update seated a 300 (vv-removal seated :vacant :removed (list (vv-pub winner)) :proofs (vv-proofs-text winner-twice) :splice 5000000)
+                         (list a b 4))
+              nil "seated-winner" :proven nil b)
+           (c "a QuorumRemoval for fraud of the seated winner that leaves its key in the vault" "seated" seated
+              (vv-update seated a 300 (vv-removal seated :vacant :reason 1 :proofs (vv-proofs-text winner-twice) :splice 5000000) (list a b 4))
+              nil "seated-winner" :proven nil b)
+           (c "the winner passed over at 414: its key leaves as any key does, with no vacate_reason" "four_staged" four
+              (vv-update four a 500 (vv-removal four :vacant :removed (list (vv-pub winner)) :proofs (vv-proofs-text winner-twice) :splice 5000000)
+                         (list a b 4))
+              t nil :invalid)
+           (c "and a removal for fraud of it then finds no operator to remove" "four_staged" four
+              (vv-update four a 500 (vv-removal four :vacant :removed (list (vv-pub winner)) :reason 1 :proofs (vv-proofs-text winner-twice) :splice 5000000)
+                         (list a b 4))
+              nil "ledger-vacant" :proven nil b)))))))
+
+(defun vv-signers (u)
+  "The x-only keys of U's recorder and of every key whose cosignature on it verifies, sorted: whom a proven record convicts."
+  (sort (remove-duplicates
+         (cons (vv-hex (up:x-only (up:update-operator-id u)))
+               (loop for c in (up:update-cosignatures u)
+                     when (ignore-errors (up:verify-cosignature u c)) collect (vv-hex (up:x-only (up:cosig-pubkey c)))))
+         :test #'string=)
+        #'string<))
+
+(defun vv-fault-text ()
+  (let ((cases (vv-fault-cases)))
+    (format nil "{~%  \"description\": ~s,~%  \"ruleset\": \"one-vault-v10\", \"inactivity_blocks\": 144, \"succession_blocks\": 144,~%  \"prefixes\": ~a,~%  \"cases\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+            "DEP-23 5, 8.4 and 10, DEP-06 (For NonConformingUpdate), one-vault-v10: a QuorumRemoval or an OperatorSeat that carries its signatures and breaks a rule is non-conforming, and a NonConformingUpdate against its recorder (accused_pubkey the vault key that recorded it, ledger_id its ledger, the record as the fault update) convicts the recorder and every key whose cosignature on it verifies. Each case is one record (DEP-02 TLV, hex) after the updates of its prefix (oldest first). fold is whether the ledger's fold takes it, and rule the rule it breaks. recorder_proof is the verdict on that proof by a verifier that holds the prefix: proven; invalid (rejected: the record is a draft, or it conforms, or nothing this proof may judge is false); no verdict (it cannot be judged yet). A record convicts only on what is judged from the prefix and the record's own bytes: a rule of the fold; a NonConformingUpdate or an Equivocation it carries, on its own ledger, whose updates follow updates of the prefix and that does not verify there; and a block_height below the end of the window a lapsed spend proof it carries states, its challenge's signed block_height plus the spent ledger's window, given here as spend_window (null: the verifier cannot tell it). Any other proof it carries is not judged with it. cosigner_proof is the verdict on a NonConformingCosignature against cosigner under the record at governing_seq, and convicts the x-only keys a proven recorder_proof convicts. The second half is DEP-23 5 for a winner seated at D = 270 and not yet rotated (D + s = 414): convicted before it is passed over it is removed as the operator it is, by a removal with vacate_reason 1 that removes its key and takes the amounts of a ledger already vacant."
+            (vv-prefixes-json cases)
+            (loop for (name prefix updates u fold rule proof window cosigner) in cases
+                  collect (format nil "{\"name\": ~s, \"prefix\": ~s, \"record\": \"~(~a~)\", \"block_height\": ~a, \"fold\": ~:[false~;true~]~@[, \"rule\": ~s~]~@[, \"spend_window\": ~a~], \"recorder_proof\": ~s~@[~a~]~@[~a~], \"update\": \"~a\"}"
+                                  name prefix (substitute #\_ #\- (symbol-name (op:update-type u))) (up:update-block-height u) fold rule
+                                  (case window ((nil) nil) (:none "null") (t window))
+                                  (ecase proof (:proven "proven") (:invalid "invalid") (:unknown "no verdict"))
+                                  (and (eq proof :proven) (format nil ", \"convicts\": [~{\"~a\"~^, ~}]" (vv-signers u)))
+                                  (and cosigner
+                                       (format nil ", \"governing_seq\": ~a, \"cosigner\": \"~a\", \"cosigner_proof\": ~s"
+                                               (up:update-seq (find-if (lambda (p) (member (op:update-type p) '(:quorum-begin :quorum-removal))) updates))
+                                               (vv-hex (vv-pub cosigner)) (if (eq proof :proven) "proven" "invalid")))
+                                  (vv-hex (up:encode-update u)))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The files' text
 
@@ -265,5 +416,5 @@
 
 (defparameter *vv-files*
   '(("fold_passed_over.json" . vv-passed-over-text) ("fold_staging_cosign.json" . vv-staging-text) ("operator_seat.json" . vv-seat-text)
-    ("record_drafts.json" . vv-draft-text))
+    ("record_drafts.json" . vv-draft-text) ("record_faults.json" . vv-fault-text))
   "The vectors that are a function of this file alone.")

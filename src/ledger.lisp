@@ -34,7 +34,7 @@
            #:speculate #:fill-balance-commitments #:commitment-targets
            ;; DEP-23
            #:one-vault-p #:+one-vault-shapes+ #:one-vault-shape-p #:keys-left #:ledger-quorum-standbys #:ledger-vacant
-           #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p #:vault-signed-p #:staging-completes-p #:seat-lapse #:staged-full-p
+           #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p #:removal-case #:vault-signed-p #:staging-completes-p #:seat-lapse #:staged-full-p
            #:member-role #:member-succession-max #:member-added-height #:*removal-amounts* #:*removal-proof-checker*
            #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys
            #:key-notice-blocks #:succession-blocks #:inactivity-blocks #:dispute-response-blocks))
@@ -103,6 +103,15 @@
                     if (gone m) append (when spare (list (pop spare)))
                     else collect m)
               spare))))
+
+(defun removal-case (ledger reason)
+  "Which of DEP-23 §6's cases a QuorumRemoval with vacate_reason REASON is on LEDGER.  A seated
+   winner has brought no collateral yet (§8.5): its removal for fraud splits no stake, and the
+   amounts are those of a ledger already vacant."
+  (cond ((eql reason 1) (if (ledger-seated ledger) :vacant :fraud))
+        (reason :absent)
+        ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays)
+        (t :vacant)))
 
 (defvar *removal-amounts* nil
   "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats splice-outpoint)) returning
@@ -1241,15 +1250,27 @@
        (let* ((removed (f :removed-keys)) (reason (f :vacate-reason))
               (members (mapcar #'member-pubkey (ledger-quorum-members ledger)))
               (standbys (mapcar #'member-pubkey (ledger-quorum-standbys ledger)))
-              (keys (append members standbys)))
+              (keys (append members standbys))
+              ;; §5, §8.5: a winner seated and not yet rotated; PASSED once its round has ended (§8.1)
+              (seated (ledger-seated ledger))
+              (passed (and seated (seat-lapse ledger *block-height*)))
+              (winner-leaves (and seated (member (getf seated :key) removed :test #'equalp))))
          (unless (ledger-vault-current-p ledger) (fail :no-vault "a QuorumRemoval moves a vault"))
          (unless (and (member *update-operator* keys :test #'equalp) (not (member *update-operator* removed :test #'equalp)))
            (fail :removal-recorder "a QuorumRemoval is recorded by a vault key it does not remove"))
          (unless (and (subsetp removed keys :test #'equalp) (= (length removed) (length (remove-duplicates removed :test #'equalp))))
            (fail :removed-keys "removed_keys names each of the vault's keys at most once, and no other"))
-         (cond ((null reason) (unless removed (fail :removal-empty "a QuorumRemoval removes a key or the operator")))
+         (cond ((null reason)
+                (unless removed (fail :removal-empty "a QuorumRemoval removes a key or the operator"))
+                ;; §5: a seated winner convicted before it is passed over is the operator, and leaves as one
+                (when (and winner-leaves (not passed))
+                  (fail :seated-winner "a seated winner's key leaves by a removal for fraud (vacate_reason 1)")))
                ((not (<= 1 reason 4)) (fail :vacate-reason (format nil "~a" reason)))
-               ((or (ledger-vacant ledger) (null (ledger-operator-key ledger))) (fail :ledger-vacant "there is no operator to remove")))
+               ((or (ledger-vacant ledger) (null (ledger-operator-key ledger))) (fail :ledger-vacant "there is no operator to remove"))
+               ;; §7: passed over, it is the operator no longer; its key leaves as any key does
+               ((and (eql reason 1) passed) (fail :ledger-vacant "the seated winner was passed over: there is no operator to remove"))
+               ((and (eql reason 1) seated (not winner-leaves))
+                (fail :seated-winner "a removal of a seated winner for fraud removes its key")))
          (case reason
            (2 (unless (and (eql (f :vacate-height) (ledger-last-height ledger))
                            (>= *block-height* (+ (ledger-last-height ledger) (inactivity-blocks (ledger-active-ruleset ledger)))))
@@ -1259,6 +1280,7 @@
                 (fail :not-expired (format nil "quorum_expiry ~a, removal at ~a" (ledger-quorum-expiry ledger) *block-height*))))
            (4 (fail :unsupported "a wind-down is not implemented, so nothing resigns")))
          (when (and (f :uncredited) (not (eql reason 1))) (fail :uncredited "only a removal for fraud credits payments"))
+         (when (and (f :uncredited) seated) (fail :uncredited "a seated winner has brought no stake to credit a payment from"))
          (let ((uncredited (let ((b (f :uncredited)))
                              (unless (zerop (mod (length b) 24)) (fail :uncredited "entries are 24 bytes"))
                              (loop for i from 0 below (length b) by 24
@@ -1266,7 +1288,8 @@
            (when (or removed (eql reason 1))
              (unless (f :removal-proofs) (fail :removal-proofs "a removed key, and an operator removed for fraud, need a proof"))
              (when *removal-proof-checker*
-               (funcall *removal-proof-checker* ledger (f :removal-proofs) removed (eql reason 1) uncredited)))
+               ;; a seated winner's key is among REMOVED: the proof that convicts the key is the one against it
+               (funcall *removal-proof-checker* ledger (f :removal-proofs) removed (and (eql reason 1) (not seated)) uncredited)))
            (multiple-value-bind (members* standbys*) (keys-left members standbys removed)
              (unless (and (equalp (f :quorum-members) members*) (equalp (f :quorum-standbys) standbys*))
                (fail :keys-left "quorum_members and quorum_standbys are the keys left, standbys filling emptied seats"))
@@ -1284,15 +1307,18 @@
                    (fail :removal-splice "splice_in_outpoint is txid || vout, and splice_in_amount_msats its value"))))
              (unless *removal-amounts* (fail :unsupported "no removal amounts"))
              (multiple-value-bind (credits reserves collateral)
-                 (funcall *removal-amounts* ledger
-                          (cond ((eql reason 1) :fraud) (reason :absent)
-                                ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays) (t :vacant))
-                          (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0)
-                          (f :splice-in-outpoint))
+                 (handler-case
+                     (funcall *removal-amounts* ledger (removal-case ledger reason)
+                              (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0)
+                              (f :splice-in-outpoint))
+                   (ledger-error (e) (error e))
+                   ;; §6: the amounts do not allow the move (it needs a splice-in it does not name)
+                   (error (e) (fail :removal-amounts (princ-to-string e))))
                (unless (and (= (f :amount) reserves) (= (f :collateral-amount) collateral))
                  (fail :removal-amounts (format nil "reserves ~a and collateral ~a recorded, ~a and ~a due"
                                                 (f :amount) (f :collateral-amount) reserves collateral)))
-               (loop for (id) in uncredited for c in credits do (%credit (find-deposit ledger id) c))
+               (loop for (id) in uncredited for c in credits
+                     do (%credit (or (find-deposit ledger id) (fail :uncredited "an uncredited payment names no deposit of this ledger")) c))
                (let ((all (vault-key-members ledger)))
                  (flet ((records (ks) (mapcar (lambda (k) (let ((m (copy-structure (find k all :key #'member-pubkey :test #'equalp)))) m)) ks)))
                    (let ((ms (records members*)) (ss (records standbys*)))
