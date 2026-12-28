@@ -124,14 +124,16 @@ check "the removal took the place of the update op signed twice: sequence $SEQ0 
 bal_all() { local n; for n in "${NODES[@]}"; do [ "$(sx "$(cld_ctl "$n" "(:balance :ledger \"$L\" :deposit \"$D1\")")" ":BALANCE")" = "$1" ] || return 1; done; }
 check "the twinned credit is off every replica: w1 stands at 299599998 msat" bal_all 299599998
 check "no node has an operator for the ledger" all :OPERATOR NIL
-check "the books hold what is owed and no collateral" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(lf m1 :OBLIGATIONS) 0"
+# a vault holds whole sats: what is owed, to the sat above (a transfer's fee left it short of one)
+sat_above() { echo $(( ($1 + 999) / 1000 * 1000 )); }
+check "the books hold what is owed, to the sat above, and no collateral" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(sat_above "$(lf m1 :OBLIGATIONS)") 0"
 MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
 echo "   move $MOVE"; mine 1
 check "the move confirms, spending the vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
 check "signed by three of the vault's keys" eq "$(txj "$MOVE" | jq_ "print(sum(1 for w in t['vin'][0]['txinwitness'][:-2] if len(w) in (128, 130)))")" 3
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "its first output is the next vault, as every node names it" all :RESERVES-ID "$VAULT3"
-check "holding what the ledger owes its depositors" eq "$(txj "$MOVE" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" "$(lf m1 :OBLIGATIONS)"
+check "holding what the ledger owes its depositors, to the sat above" eq "$(txj "$MOVE" | jq_ "print(round(t['vout'][0]['value']*1e8)*1000)")" "$(sat_above "$(lf m1 :OBLIGATIONS)")"
 SHARES=$(txj "$MOVE" | jq_ "
 a={$(for n in "${OV_KEYS[@]}"; do printf "'%s':'%s'," "${ADDR[$n]}" "$n"; done)}
 s=sorted((a.get(o['scriptPubKey'].get('address'),'?'), round(o['value']*1e8)) for o in t['vout'][1:-1])
