@@ -134,6 +134,8 @@
                           :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx tag)) :prev-index 0 :script (hx "") :sequence #xfffffffd))
                           :outputs (list (btx:make-txout :value 1000 :script (hx "51"))
                                          (btx:make-txout :value 0 :script (rot:anchor-script (u:sha256 (hx (format nil "aa~a" tag))))))))
+         ;; read back from its bytes: a transaction has its txid once it is parsed
+         (tx (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx tx))))
          (cu (ld-signed challenger spent-id 1 (u:sha256 (hx "c4a1")) *height*
                         (list :type :quorum-challenge :challenged-ledger-id (hx spent-id) :challenged-txid (btx:tx-txid tx)
                               :challenged-anchor (rot:anchor-of tx)))))
