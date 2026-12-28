@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# devnet/onevault-smoke.sh — a one-vault (DEP-23) ledger through its life on the regtest devnet
-# (devnet/onevault.sh up), by the nodes' control sockets and real blocks:
+# devnet/onevault-smoke.sh — a one-vault (DEP-23) ledger through its life on the devnet
+# (devnet/onevault.sh up: regtest, or with OV_NET=signet a private signet), by the nodes' control
+# sockets and real blocks.  With a ticker (OV_BLOCK_EVERY) nothing is mined here: `mine N` waits
+# for N blocks, and what follows a broadcast is read in the mempool or in a block.  With
+# RESTARTS=1 the drawn key is killed during the key notice, its splice-in named, and started again.
 #   a  op stages m1 m2 m3 + s1 s2, funds the vault, records the first QuorumBegin
 #   b  a wallet deposit credited from an on-chain payment; a transfer; an exit requested
 #   c  a rotation: rungs signed by the vault's keys, rung 0 mined (it pays the exit)
@@ -31,19 +34,26 @@ stage() { local by=$1 n=$2 role=$3   # BY stages node N in ROLE (0 member, 1 sta
 txj()   { bcli getrawtransaction "$1" true; }
 jq_()   { python3 -c "import json,sys; t=json.load(sys.stdin); $1"; }
 vout_of() { txj "$1" | jq_ "print([o['n'] for o in t['vout'] if o['scriptPubKey'].get('address')=='$2'][0])"; }
-spender() { local t; for t in $(bcli getrawmempool | jq_ "print(' '.join(t))"); do   # the mempool tx spending TXID:VOUT
-              txj "$t" | jq_ "sys.exit(0 if any(i.get('txid')=='$1' and i['vout']==$2 for i in t['vin']) else 1)" && { echo "$t"; return 0; }; done; return 1; }
+spender() { local t h; for t in $(bcli getrawmempool | jq_ "print(' '.join(t))"); do   # the tx spending TXID:VOUT, in the mempool
+              txj "$t" | jq_ "sys.exit(0 if any(i.get('txid')=='$1' and i['vout']==$2 for i in t['vin']) else 1)" && { echo "$t"; return 0; }; done
+            h=$(bcli getblockcount) || return 1   # or in one of the last blocks: a ticker's block may have taken it
+            for h in $(seq "$h" -1 $((h - 12))); do
+              t=$(bcli getblock "$(bcli getblockhash "$h")" 2 | jq_ "print(next((x['txid'] for x in t['tx'] for i in x['vin'] if i.get('txid')=='$1' and i.get('vout')==$2), ''))")
+              [ -n "$t" ] && { echo "$t"; return 0; }; done; return 1; }
+DEPTH=3; [ "$CLD_CHAIN" = regtest ] && DEPTH=1   # final_depth, and the depth of a credit
+in_block() { [ "$(txj "$1" | jq_ "print(t.get('confirmations', 0) >= 1)")" = True ]; }
+confirm() { if [ "$OV_BLOCK_EVERY" -gt 0 ]; then wait_for $(( OV_BLOCK_EVERY * 6 + 60 )) in_block "$1"; else mine 1; fi; }   # its block is mined, or waited for
 spent() { [ -z "$(bcli gettxout "$1" "$2")" ]; }
 balance() { sx "$("$W" "$1" "$L" balance "$2")" ":BALANCE"; }
-pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payment, a block, the credit
+pay_in() {   # pay_in WALLET DEPOSIT SATS — a funding offer, an on-chain payment, DEPTH blocks, the credit
   local o a id tx v
   o=$("$W" "$1" "$L" offer $(( $3 * 2 ))); a=$(sx "$o" ":FUNDING-ADDRESS"); id=$(printf '%s' "$o" | grep -oE 'offer_id\\":\\"[0-9a-f]{64}' | grep -oE '[0-9a-f]{64}')
   [ -n "$a" ] && [ -n "$id" ] || { echo "      no offer: $o" >&2; return 1; }
-  tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine 1 && v=$(vout_of "$tx" "$a") || return 1
+  tx=$(wcli sendtoaddress "$a" "$(python3 -c "print('%.8f' % ($3/1e8))")") && mine "$DEPTH" && v=$(vout_of "$tx" "$a") || return 1
   # the operator credits at the depth its offer signed (credit_confirmations) and reads its chain's height
   # every few seconds: just after the block it may still answer "not yet", and a wallet asks again
-  local r i; for i in $(seq 1 20); do
-    r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet: the payment has"*) sleep 1;; *) break;; esac
+  local r i; for i in $(seq 1 30); do
+    r=$("$W" "$1" "$L" complete-offer "$id" "$tx" "$v"); case "$r" in *"not yet: the payment has"*) sleep 2;; *) break;; esac
   done
   okp "$r"
 }
@@ -97,9 +107,9 @@ QB=$(cld_ctl op "(:begin-quorum :ledger \"$L\")"); R0=$(sx "$QB" ":TXID")
 check "op records its QuorumBegin and the rungs are signed" [ -n "$R0" -a "$R0" != NIL ]
 check "the record names four rungs" eq "$(sx "$QB" ":RUNGS" | wc -w)" 4
 need "$([ "$R0" != NIL ] && echo "$R0")" "rung 0: $QB"
-check "rung 0 is in the mempool" eq "$(spender "$FTX" "$FV")" "$R0"
-mine 1
-check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $FTX $FV"
+check "rung 0 is broadcast, spending the funded vault" eq "$(spender "$FTX" "$FV")" "$R0"
+confirm "$R0"
+check "rung 0 confirms, spending the funded vault" eq "$(txj "$R0" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $FTX $FV"
 check "with three signatures by the vault's keys and no more" eq "$(txj "$R0" | jq_ "print(sum(1 for w in t['vin'][0]['txinwitness'][:-2] if len(w) in (128, 130)))")" 3
 VAULT2=$(txj "$R0" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "the old vault is spent" spent "$FTX" "$FV"
@@ -128,8 +138,8 @@ check "no node has an operator for the ledger" all :OPERATOR NIL
 sat_above() { echo $(( ($1 + 999) / 1000 * 1000 )); }
 check "the books hold what is owed, to the sat above, and no collateral" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(sat_above "$(lf m1 :OBLIGATIONS)") 0"
 MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"
-echo "   move $MOVE"; mine 1
-check "the move confirms, spending the vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations'), t['vin'][0]['txid'], t['vin'][0]['vout'])")" "1 $R0 0"
+echo "   move $MOVE"; confirm "$MOVE"
+check "the move confirms, spending the vault" eq "$(txj "$MOVE" | jq_ "print(t.get('confirmations', 0) >= 1, t['vin'][0]['txid'], t['vin'][0]['vout'])")" "True $R0 0"
 check "signed by three of the vault's keys" eq "$(txj "$MOVE" | jq_ "print(sum(1 for w in t['vin'][0]['txinwitness'][:-2] if len(w) in (128, 130)))")" 3
 VAULT3=$(txj "$MOVE" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 check "its first output is the next vault, as every node names it" all :RESERVES-ID "$VAULT3"
@@ -149,7 +159,7 @@ check "the last output is the anchor" eq "$(txj "$MOVE" | jq_ "print(t['vout'][-
 
 step "e  succession: the drawn key takes the seat, seats a new quorum and rotates"
 drawn() { WINNER=$(sx "$(cld_ctl m1 "(:succession :ledger \"$L\")")" ":WINNER"); [ -n "$WINNER" ] && [ "$WINNER" != NIL ]; }
-for i in 1 2 3 4 5 6 7 8; do drawn && break; mine 1; sleep 4; done
+for i in $(seq 1 $((2 * DEPTH + 6))); do drawn && break; mine 1; sleep 4; done
 check "final_depth blocks past the move a key is drawn" drawn
 need "$(drawn && echo y)" "a winner: $(cld_ctl m1 "(:succession :ledger \"$L\")")"
 WN=""; for n in "${OV_KEYS[@]}"; do [ "${PK[$n]}" = "$WINNER" ] && WN=$n; done; echo "   drawn: $WN"
@@ -166,18 +176,24 @@ OWN[$OV_FRESH]=$(own_ledger "$OV_FRESH")
 check "$OV_FRESH, a key outside the vault, declares a ledger of its own" [ -n "${OWN[$OV_FRESH]}" ]
 for n in "${OV_MEMBERS[@]}"; do [ "$n" = "$WN" ] && n=$OV_FRESH; check "$WN stages $n as a member" stage "$WN" "$n" 0; done
 for n in "${OV_STANDBYS[@]}"; do [ "$n" = "$WN" ] && n=$OV_FRESH; check "$WN stages $n as a standby" stage "$WN" "$n" 1; done
-STX=$(wcli sendtoaddress "${ADDR[$WN]}" 0.31); mine 1; SV=$(vout_of "$STX" "${ADDR[$WN]}"); need "$SV" "the splice-in output"
+STX=$(wcli sendtoaddress "${ADDR[$WN]}" 0.31); mine "$DEPTH"; SV=$(vout_of "$STX" "${ADDR[$WN]}"); need "$SV" "the splice-in output"
 FR=$(cld_ctl "$WN" "(:first-rotation :ledger \"$L\" :splice \"$STX:$SV\" :collateral-sats 30000000)")
 check "$WN names its splice-in ($STX:$SV, 0.31 BTC at its own key)" okp "$FR"
 check "the rotation is not due before the new key's notice" eq "$(sx "$FR" ":DUE")" NIL
 sleep $(( CLD_WATCH_SECONDS + 5 ))
 check "and the watch records none" [ -z "$(spender "$MOVE" 0)" ]
+if [ "${RESTARTS:-0}" = 1 ]; then
+  # the winner dies during the notice (SIGKILL) and comes back: nobody names its splice-in again
+  p=$(cld_pid "$WN") && kill -9 "$p" && _wait_gone "$p" 40; rm -f "$(cld_dir "$WN")/cld.pid"
+  check "$WN, killed during the key notice, restarts" start_cld "$WN"
+  check "it still holds the ledger's seat" eq "$(lf "$WN" :OWNED)" T
+fi
 echo "   mining the 144-block key notice"; mine 145
 FRT=$(wait_for 120 spender "$MOVE" 0 && spender "$MOVE" 0)
 check "once the notice has run the watch records the first rotation and broadcasts rung 0" [ -n "$FRT" ]
 need "$FRT" "the first rotation: $(cld_ctl "$WN" "(:log :tail 3)")"
-mine 1
-check "rung 0 confirms, spending the vacant ledger's vault and the splice-in" eq "$(txj "$FRT" | jq_ "print(t.get('confirmations'), sorted('%s:%d' % (i['txid'], i['vout']) for i in t['vin']) == sorted(['$MOVE:0', '$STX:$SV']))")" "1 True"
+confirm "$FRT"
+check "rung 0 confirms, spending the vacant ledger's vault and the splice-in" eq "$(txj "$FRT" | jq_ "print(t.get('confirmations', 0) >= 1, sorted('%s:%d' % (i['txid'], i['vout']) for i in t['vin']) == sorted(['$MOVE:0', '$STX:$SV']))")" "True True"
 VAULT4=$(txj "$FRT" | jq_ "print(t['vout'][0]['scriptPubKey']['address'])")
 NODES+=("$OV_FRESH")
 check "all seven nodes agree on the tip, $OV_FRESH's too" wait_for 30 agree
