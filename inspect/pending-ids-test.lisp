@@ -46,7 +46,7 @@
     (append o (list :witness (d17:sign-operation o (nd::wallet-signer wallet *payer-ledger* d))))))
 ;; a completion script must be one (DEP-16 validity, DEP-09 §At the lock): a 32-byte digest, not "00"
 (defun a-lock (wallet from to amount id &key (nonce 5) (script (format nil "sha256(~a)" (u:bytes->hex (u:sha256 (hx "00"))))))
-  (signed wallet (list :type :transfer-lock :transfer-nonce id :source-deposit-id from :destination-deposit-id to :amount amount :fee 0 :completion-script script
+  (signed wallet (list :type :transfer-lock :transfer-nonce id :source-deposit-id from :destination-deposit-id to :amount amount :fee (lg:transfer-fee-due nil amount) :completion-script script
                        :timeout-height 1500 :transfer-id id :nonce nonce :expiry 1144)))
 (defun a-withdrawal (wallet from amount id &key (nonce 5))
   (signed wallet (list :type :onchain-lock :deposit-id from :amount amount :fee-sats 1000 :destination-address "bcrt1qsomewhere" :withdrawal-id id :nonce nonce :expiry 1144)))

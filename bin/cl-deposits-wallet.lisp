@@ -99,7 +99,10 @@
            (multiple-value-bind (tid pre)
                (let ((from (funcall hx (first rest))) (to (funcall hx (second rest))) (amount (parse-integer (third rest))))
                  (cl-deposits.node:wallet-transfer wal ledger from to amount
-                                                   :height (parse-integer (or (fourth rest) "0")) :fee (parse-integer (or (fifth rest) "0"))
+                                                   :height (parse-integer (or (fourth rest) "0"))
+                                                   ;; FEE, the most the transfer may cost us: unless given, what the
+                                                   ;; schedule of a deposit that names none asks (DEP-07)
+                                                   :fee (if (fifth rest) (parse-integer (fifth rest)) (cl-deposits.ledger:transfer-fee-due nil amount))
                                                    ;; the same command again is this payment; --again, another
                                                    :preimage (cl-deposits.node:wallet-transfer-secret wal ledger from to amount nth-again)))
              (format t "~s~%" (list :transfer (funcall hex tid) :preimage (funcall hex pre)))))

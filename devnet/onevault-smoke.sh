@@ -82,7 +82,8 @@ check "w1's balance is 500000000 msat" eq "$(balance "w1-$RUN" "$D1")" 500000000
 T=$("$W" "w1-$RUN" "$L" transfer "$D1" "$D2" 200000000 "$(bcli getblockcount)")
 check "w1 locks a transfer of 200000000 msat to w2" [ -n "$(sx "$T" ":TRANSFER")" ]
 check "and completes it with the preimage" okp "$("$W" "w1-$RUN" "$L" complete "$(sx "$T" ":TRANSFER")" "$(sx "$T" ":PREIMAGE")")"
-check "balances 300000000 / 200000000" eq "$(balance "w1-$RUN" "$D1") $(balance "w2-$RUN" "$D2")" "300000000 200000000"
+# DEP-07: the lock declares the fee its deposit's schedule asks (2 msat and 20 bps: 400002), and the operator collects it
+check "balances 299599998 / 200000000: the transfer and its fee of 400002 left w1" eq "$(balance "w1-$RUN" "$D1") $(balance "w2-$RUN" "$D2")" "299599998 200000000"
 EXIT_ADDR=$(wcli getnewaddress)
 check "w2 asks to exit 50000 sats on chain" [ -n "$(sx "$("$W" "w2-$RUN" "$L" exit "$D2" 50000000 "$EXIT_ADDR" "$(bcli getblockcount)")" ":EXIT-REQUEST")" ]
 check "the exit is locked in its deposit" eq "$(sx "$("$W" "w2-$RUN" "$L" balance "$D2")" ":LOCKED")" 50000000
@@ -121,7 +122,7 @@ check "one key recorded it, the one whose turn it was:$REC" [ "$(echo $REC | wc 
 check "all six nodes agree on the tip, the removed operator's too" wait_for 30 agree
 check "the removal took the place of the update op signed twice: sequence $SEQ0 again, another tip" [ "$(lf m1 :SEQ)" = "$SEQ0" -a "$(tip m1)" != "$TIP0" ]
 bal_all() { local n; for n in "${NODES[@]}"; do [ "$(sx "$(cld_ctl "$n" "(:balance :ledger \"$L\" :deposit \"$D1\")")" ":BALANCE")" = "$1" ] || return 1; done; }
-check "the twinned credit is off every replica: w1 stands at 300000000 msat" bal_all 300000000
+check "the twinned credit is off every replica: w1 stands at 299599998 msat" bal_all 299599998
 check "no node has an operator for the ledger" all :OPERATOR NIL
 check "the books hold what is owed and no collateral" eq "$(lf m1 :RESERVES) $(lf m1 :COLLATERAL)" "$(lf m1 :OBLIGATIONS) 0"
 MOVE=$(wait_for 60 spender "$R0" 0 && spender "$R0" 0); need "$MOVE" "the removal's move in the mempool"

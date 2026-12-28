@@ -117,7 +117,7 @@
         (check-equal "still nothing committed" (funcall seq) before)
         (setf (getf (nd::node-adversary a) :sign-invalid) nil)
         (check "a lock at the cap is built and cosigned" (nd:wallet-transfer w1 id d1 d2 1000 :height 1000 :timeout-blocks cap :max-blocks cap))
-        (check "on every replica" (every (lambda (n) (= (funcall locked n) 1000)) (list a b c d)))))))
+        (check "on every replica" (every (lambda (n) (= (funcall locked n) 1004)) (list a b c d)))))))
 
 ;;; Ruled 2026-12-16, as the reference: a TransferComplete is judged on a ledger over its reserves as on
 ;;; any other.  It raises nothing (it moves a locked amount from one deposit to another); held to the
@@ -140,13 +140,13 @@
            (bal (lambda (d) (let ((x (lg:find-deposit (nd:record-ledger la) d))) (list (lg:deposit-balance x) (lg:deposit-locked-balance x))))))
       (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "0e5001")))
       (let ((tid (nd:wallet-lock-to w1 id d1 d2 40000 (u:sha256 preimage) :height h :timeout-blocks 20)))
-        (check-equal "the payer's 40000 are locked for the recipient" (funcall bal d1) '(100000 40000))
+        (check-equal "the payer's 40000 are locked for the recipient" (funcall bal d1) '(100000 40082))
         ;; the ledger is over its reserves, on every replica
         (dolist (n (cons a ms)) (setf (lg:ledger-reserves-amount (nd:record-ledger (nd:find-record n id))) 50000))
         (check "a credit is refused" (not (ignore-errors (nd:credit-onchain a la d2 1 :txid (u:sha256 (hx "0e5002"))))))
         (nd:wallet-complete-transfer w2 id tid preimage)
         (check-equal "the recipient's completion is committed, cosigned by its members, and pays it"
-                     (list (funcall bal d1) (funcall bal d2)) '((60000 0) (40000 0)))
+                     (list (funcall bal d1) (funcall bal d2)) '((59918 0) (40000 0)))
         (check "on every replica"
                (every (lambda (n) (= 40000 (lg:deposit-balance (lg:find-deposit (nd:record-ledger (nd:find-record n id)) d2)))) ms))))))
 

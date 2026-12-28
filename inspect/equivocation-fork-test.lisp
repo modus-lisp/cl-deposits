@@ -132,13 +132,13 @@
       (check "every key's copy, and the removed operator's, ends on it"
              (every (lambda (h) (equalp h (up:chain-hash rm))) (getf r :tips)))
       (check-equal "the payee holds the transfer and the payment in on every copy" (getf r :b2) (make-list 5 :initial-element 7000000))
-      (check-equal "the payer holds the rest" (getf r :b1) (make-list 5 :initial-element 6000000))
+      (check-equal "the payer holds the rest, less the transfer's fee of 8002" (getf r :b1) (make-list 5 :initial-element 5991998))
       (check "the ledger is vacant" (getf r :vacant))
       (check "the removal convicts the operator alone" (null (op:field (op:update-op rm) :removed-keys)))
       (check "its move is signed" (and tx t))
       (when tx
-        (check-equal "the next vault holds what is owed, the payee's 7000000 in it"
-                     (list (* 1000 (btx:txout-value (first (btx:tx-outputs tx)))) (getf r :owed)) (list 13000000 13000000))
+        (check-equal "the next vault holds what is owed, to the sat above, the payee's 7000000 in it"
+                     (list (* 1000 (btx:txout-value (first (btx:tx-outputs tx)))) (getf r :owed)) (list 12992000 12991998))
         (check-equal "the operator's stake is split among all five keys" (length (getf r :paid)) 5)))))
 
 ;;; ---------------------------------------------------------------------------

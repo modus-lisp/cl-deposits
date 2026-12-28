@@ -317,7 +317,8 @@
                                                                   "operator_name" "cl-deposits"
                                                                   "annual_fee_bps" 0 "deposit_fee_bps" 0 "withdrawal_fee_bps" 0 "invoice_fee_bps" 0
                                                                   "annualized_fixed_msats" 0 "fee_period_blocks" 2016
-                                                                  "transfer_fee_fixed_msats" 0 "transfer_fee_rate_bps" 0
+                                                                  "transfer_fee_fixed_msats" (op:transfer-fees-fixed-msats (lg::default-transfer-fees))
+                                                                  "transfer_fee_rate_bps" (op:transfer-fees-rate-bps (lg::default-transfer-fees))
                                                                   "max_deposit_msats" (lg:ledger-reserves-amount l) "min_deposit_msats" 1000
                                                                   "max_deposit_balance_msats" (lg:ledger-reserves-amount l)
                                                                   "reserves_amount_msats" (lg:ledger-reserves-amount l)

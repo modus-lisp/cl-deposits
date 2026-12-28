@@ -135,12 +135,12 @@
               (check-equal "d1 balance survives the restart" (nd:wallet-balance w1 id d1) 100000)
               (multiple-value-bind (tid pre) (nd:wallet-transfer w1 id d1 d2 40000 :height *height*)
                 (check "transfer locked after restart" tid)
-                (check-equal "balance and locked part" (multiple-value-list (nd:wallet-balance w1 id d1)) '(100000 40000))
+                (check-equal "balance and locked part" (multiple-value-list (nd:wallet-balance w1 id d1)) '(100000 40082))
                 ;; Everyone restarts with the transfer in flight; the wallet then completes it.
                 (destructuring-bind (a2 b2 c2 d2n) (restart-all (list a b c d) (list pa pb pc pd) bus hf)
                   (setf a a2 b b2 c c2 d d2n la (nd:find-record a id)))
                 (check "transfer completed after a mid-transfer restart" (nd:wallet-complete-transfer w1 id tid pre))
-                (check-equal "balances after the transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(60000 40000)))
+                (check-equal "balances after the transfer" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(59918 40000)))
               (check "members' replicas at A's tip"
                      (every (lambda (m) (equalp (lg:ledger-chain-tip (nd:record-ledger (nd:find-record m id))) (lg:ledger-chain-tip (nd:record-ledger la)))) (list b c d)))
               ;; --- Phase 3: the operator equivocates; the members remove it (DEP-23 §5); then they restart.

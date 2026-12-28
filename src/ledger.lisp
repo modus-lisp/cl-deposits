@@ -26,7 +26,7 @@
            #:migration-evidence #:offer-cosign-digest #:offer-digest #:signed-offer-cosign-digest #:apply-update-atomically #:restore-ledger
            #:consumed-notice-id #:accept-outstanding-p
            #:deposit #:deposit-id #:deposit-descriptor #:deposit-balance #:deposit-locked-balance
-           #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
+           #:deposit-fees #:deposit-last-fee-assessment #:deposit-transfer-fees #:transfer-fee-due #:deposit-available-balance #:deposit-seen-nonces #:deposit-nonces #:nonce-live-p #:nonce-set-live-count #:nonce-set-pairs #:nonce-set-count
            #:deposit-opened-at-block #:deposit-last-activity-block #:deposit-last-received-block #:*block-height*
            #:collateral-floor-bps #:collateral-meets-floor-p #:quorum-expiry-ceiling #:planned-quorum-expiry #:+min-collateral-bps-floor+ #:quorum-member #:member-pubkey #:member-ledger-id #:member-membership-until #:member-dispute-response-blocks
            #:apply-operation #:apply-update #:total-obligations #:find-deposit
@@ -213,6 +213,15 @@
    fixed portion on one replica and not the other; the signet soak's first balance commitments
    from a cl operator were 2 msat off at every Rust member (2026-10-30)."
   (op:make-transfer-fees :fixed-msats 2 :rate-bps 20))
+
+(defun transfer-fee-due (deposit amount)
+  "DEP-07 §Transfer Fees: what DEPOSIT's schedule asks for a transfer of AMOUNT msat out of it, fixed_msats
+   plus rate_bps of the amount rounded down; by the default schedule when DEPOSIT is NIL.  The least fee
+   an operator takes a TransferLock at: whether a lock's fee is enough is its operator's policy, and no
+   rule of the ledger (a replica checks only that a TransferComplete collects no more than the lock
+   declared)."
+  (let ((f (if deposit (deposit-transfer-fees deposit) (default-transfer-fees))))
+    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))
 
 ;;; DEP-17 §nonce and expiry: a deposit's accepted (nonce . expiry) pairs.  A persistent set, so
 ;;; that COPY-LEDGER (every speculative apply) shares it instead of copying it, with O(log n)

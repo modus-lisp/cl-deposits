@@ -5302,6 +5302,11 @@
            (unless (authorized-p node rec o src (op:field o :witness)) (fail "witness does not authorize this operation"))
            ;; a lock we hold already is that lock sent again: its witness was taken with it
            (unless (check-nonce node rec o)
+             ;; DEP-07: the lock's fee is the most the transfer may cost its sender.  Whether it is enough is
+             ;; ours to say, and nobody else's: below the deposit's schedule we do not take the lock.
+             (let ((due (lg:transfer-fee-due src (op:field o :amount))) (fee (or (op:field o :fee) 0)))
+               (when (< fee due)
+                 (fail "the fee of ~a msat is below the ~a msat this deposit's schedule asks for ~a msat" fee due (op:field o :amount))))
              (check-receive node rec (op:field o :destination-deposit-id) params (list :transfer (op:field o :transfer-id)))
              (append-operation node rec o))
            (respond node event t :result (w:json-object "transfer_id" (bytes->hex (op:field o :transfer-id))))))
@@ -7120,11 +7125,12 @@
    that pays with it is the same payment when it is run again.  N is the user's, not the list's: the same without it."
   (payment-secret (wallet-signer wal ledger-id-hex from) (wallet-network wal) (hex->bytes ledger-id-hex) to amount-msats n))
 
-(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee 0) preimage (timeout-blocks 144) (height 0) max-blocks receive-key)
+(defun wallet-transfer (wal ledger-id-hex from to amount-msats &key (fee (lg:transfer-fee-due nil amount-msats)) preimage (timeout-blocks 144) (height 0) max-blocks receive-key)
   "Lock AMOUNT from deposit FROM to deposit TO behind sha256(PREIMAGE), at random if not given.  Returns (values
    transfer-id preimage).  A transfer behind a hash is signed once (LOCK-ONCE): with the secret of the payment
    (WALLET-TRANSFER-SECRET) the same call again is the same payment.  The lock holds the money for TIMEOUT-BLOCKS, at
-   most MAX-BLOCKS (*MAX-LOCK-BLOCKS*).  RECEIVE-KEY: the destination owner's key, to sign the receive of this
+   most MAX-BLOCKS (*MAX-LOCK-BLOCKS*).  FEE is the most the transfer may cost us (DEP-07): unless given, what the
+   schedule of a deposit that names none asks, below which its operator does not take the lock.  RECEIVE-KEY: the destination owner's key, to sign the receive of this
    transfer (DEP-08)."
   (lock-blocks-allowed timeout-blocks max-blocks)
   (multiple-value-bind (height expiry told told-by) (wallet-height wal ledger-id-hex height :deposit from)
@@ -7385,7 +7391,7 @@
     (unless ok (fail "delivery_embed: ~a" err))
     res))
 
-(defun sign-lock (wal ledger-id-hex from to amount-msats hash &key (fee 0) point timeout-height nonce expiry)
+(defun sign-lock (wal ledger-id-hex from to amount-msats hash &key (fee (lg:transfer-fee-due nil amount-msats)) point timeout-height nonce expiry)
   "A TransferLock of WAL's behind an externally chosen sha256 HASH, or a POINT (33 bytes) for a PTLC leg."
   (let* ((transfer-nonce (random-aux))
          (o (list :type :transfer-lock :transfer-nonce transfer-nonce :source-deposit-id from :destination-deposit-id to
@@ -7418,7 +7424,7 @@
     (unless ok (wallet-failed "transfer_lock" err heard unanswered))
     (getf o :transfer-id)))
 
-(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee 0) (timeout-blocks 144) (height 0) point max-blocks)
+(defun wallet-lock-to (wal ledger-id-hex from to amount-msats hash &key (fee (lg:transfer-fee-due nil amount-msats)) (timeout-blocks 144) (height 0) point max-blocks)
   "A TransferLock behind an externally chosen sha256 HASH, or a POINT (33 bytes)
    for a PTLC leg; one for each (LOCK-ONCE).  Returns the transfer id.  At most MAX-BLOCKS (*MAX-LOCK-BLOCKS*)."
   (lock-blocks-allowed timeout-blocks max-blocks)

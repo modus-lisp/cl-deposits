@@ -61,7 +61,7 @@ T=$("$CLD_SRC/devnet/cld-wallet.sh" w1 "$L1" transfer "$W1" "$W2" 2000000 "$H");
 TID=$(sx "$T" ":TRANSFER"); PRE=$(sx "$T" ":PREIMAGE"); [ -n "$TID" ] || fail "transfer"
 "$CLD_SRC/devnet/cld-wallet.sh" w1 "$L1" complete "$TID" "$PRE" | grep -q ":STATUS :OK" || fail "complete"
 B1=$("$CLD_SRC/devnet/cld-wallet.sh" w1 "$L1" balance "$W1"); B2=$("$CLD_SRC/devnet/cld-wallet.sh" w2 "$L1" balance "$W2")
-[[ "$B1" == *":BALANCE 3000000"* && "$B2" == *":BALANCE 2000000"* ]] || fail "balances: $B1 / $B2"
+[[ "$B1" == *":BALANCE 2995998"* && "$B2" == *":BALANCE 2000000"* ]]   # less the fee the schedule asks: 4002 || fail "balances: $B1 / $B2"
 echo "   w1 $B1"; echo "   w2 $B2"
 
 step "9  replicas agree"

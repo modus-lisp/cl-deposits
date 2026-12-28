@@ -42,7 +42,7 @@
             (error e))))
       (nd:credit-onchain a la d2 1000 :txid (u:sha256 (hx "c1")))
       (check "settles after the burst" (settled bus))
-      (check-equal "balances" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(60000 41000))
+      (check-equal "balances" (list (nd:wallet-balance w1 id d1) (nd:wallet-balance w2 id d2)) '(59918 41000))
       (check "replicas at A's tip after the burst"
              (every (lambda (m) (equalp (lg:ledger-chain-tip (nd:record-ledger (nd:find-record m id))) (lg:ledger-chain-tip (nd:record-ledger la)))) (list b c d)))
       (check "no replica applied an update twice (history length = seq + 1)"
