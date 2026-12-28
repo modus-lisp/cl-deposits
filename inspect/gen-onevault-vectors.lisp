@@ -1,10 +1,10 @@
 ;;;; inspect/gen-onevault-vectors.lisp — writes the DEP-23 vectors of inspect/vectors/:
-;;;;   fold_passed_over.json, fold_staging_cosign.json, operator_seat.json   (onevault-vectors.lisp)
+;;;;   fold_passed_over.json, fold_staging_cosign.json, operator_seat.json, record_drafts.json   (onevault-vectors.lisp)
 ;;;;   vault_signature_refusal.json, removal_fraud.json                      (the removal world)
 ;;;;   linked_dereliction.json                                               (the linked world)
 ;;;;   removal_splice.json                                                   (the first-rotation world)
 ;;;; Run after harness.lisp:  inspect/run-onevault.sh inspect/gen-onevault-vectors.lisp
-;;;; The first three are a function of their source alone.  The others come from whole nodes over
+;;;; The first four are a function of their source alone.  The others come from whole nodes over
 ;;;; a mock bus, whose signatures differ from run to run: they are written once and checked from
 ;;;; the file (onevault-vector-test.lisp).  Each expectation is written out by hand below.
 ;;;; GV_ONLY names the files to write (comma-separated), to add one and leave the others as they are.

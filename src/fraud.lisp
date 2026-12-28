@@ -291,6 +291,25 @@
     (error (c) (values nil (princ-to-string c)))))
 
 
+(defun record-draft-p (ledger fault)
+  "DEP-23 §4, §10: FAULT is a record of DEP-23 (a QuorumBegin, a QuorumRemoval or an OperatorSeat)
+   that carries fewer signatures than LEDGER, its state before FAULT, asks of it: verified
+   cosignatures by distinct keys of the set it is judged against, the recorder's own among them.
+   Such a record is a draft.  It is refused, it is not an update, and it proves nothing against
+   whoever signed it: only a record that has its signatures and breaks a rule is non-conforming."
+  (let ((o (ignore-errors (op:update-op fault))))
+    (and o (lg:record-p o)
+         (lg:ruleset-rule-p (or (and (eq (op:operation-type o) :quorum-begin) (op:field o :protocol-version))
+                                (lg:ledger-active-ruleset ledger))
+                            :one-vault)
+         (multiple-value-bind (required signers) (lg:cosign-requirement ledger o (up:update-block-height fault))
+           (let ((seen '()))
+             (dolist (c (up:update-cosignatures fault))
+               (when (and (member (up:cosig-pubkey c) signers :key #'lg:member-pubkey :test #'same-x-p)
+                          (ignore-errors (up:verify-cosignature fault c)))
+                 (pushnew (up:x-only (up:cosig-pubkey c)) seen :test #'equalp)))
+             (< (length seen) required))))))
+
 (defun verify-non-conforming-update (proof history &key (prefix-ledger-fn #'lg:replay))
   "HISTORY is the ledger's canonical chain.  The fault update must be signed by
    the accused and bound to this ledger (it opens it, or its previous_hash names
@@ -329,6 +348,9 @@
               ((and (plusp seq) (/= (gethash (up:update-prev-hash fault) bound) (1- seq)))
                (values t (format nil "fault at seq ~a follows seq ~a" seq (gethash (up:update-prev-hash fault) bound))))
               ((/= (length prefix) seq) (values nil "history does not reach the fault's predecessor"))
+              ;; DEP-23 §4: a record short of its signatures is a draft, and nobody is accused of one
+              ((record-draft-p (or prefix-ledger (setf prefix-ledger (funcall prefix-ledger-fn prefix))) fault)
+               (values nil "a record short of its signatures is a draft: not an update, and no proof"))
               ((up:header-violation (car (last prefix)) fault (prefix-enforces-p :signed-header))
                ;; DEP-02 §Block height and hash: a height below its predecessor's, or no block
                ;; (anchor-ladder-v5, judged under the ruleset in force before the fault).

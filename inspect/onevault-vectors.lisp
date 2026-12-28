@@ -131,6 +131,88 @@
               (c "a key staged again in a full quorum completes it again" "full_staged" full (vv-add 5 1) (list a b) 3 :vault nil)
               (c "an update that leaves a full quorum short: the members" "full_staged" full (vv-drop 5) (list a b) 2 :members t))))))
 
+;;; DEP-23 §4, §10: a record short of its signatures is a draft, and a record that has them and
+;;; breaks a rule is non-conforming.
+
+(defun vv-draft-world ()
+  "(values operating restaged vacant removal winner others): the ledger with its first vault and one
+   deposit; the same after its operator staged the five keys again at height 400, key 6 in the place
+   of standby 5; and the ledger vacated at 264, with the removal that vacated it."
+  (let* ((w (%vv :id (op:compute-ledger-id (vv-pub 0) "genesis:onevault-vectors" 100)))
+         (desc (format nil "pk(~a)" (vv-hex (vv-pub 9)))) (dep (op:deposit-id desc)))
+    (vv-do w 0 100 (list :type :ledger-open :operator-id (vv-pub 0) :reserves-id "genesis:onevault-vectors" :genesis-block 100
+                         :reserves-amount 0 :collateral-amount 0))
+    (loop for k in '(1 2 3 4 5) for role in '(0 0 0 1 1) do (vv-do w 0 100 (vv-add k role)))
+    (vv-do w 0 110 (vv-begin w '(1 2 3) '(4 5) 80000000 20000000) '(1 2 3))
+    (flet ((filled (o height) (lg:fill-balance-commitments (vv-ledger w) o height (1+ (lg:ledger-sequence (vv-ledger w))))))
+      (vv-do w 0 120 (filled (list :type :deposit-open :deposit-id dep :descriptor desc) 120) '(1 2))
+      (vv-do w 0 120 (filled (list :type :onchain-credit :txid (u:sha256 (hx "c0ffee")) :vout 0 :deposit-id dep :amount 50000000
+                                   :funding-address (cl-consensus.encoding:segwit-encode "tb" 1 (up:x-only (vv-pub 9))))
+                             120)
+             '(1 2)))
+    (let ((operating (vv-fork w)) (restaged (vv-fork w)))
+      (loop for k in '(1 2 3 4 6) for role in '(0 0 0 1 1) do (vv-do restaged 0 400 (vv-add k role) '(1 2)))
+      (let* ((removal (vv-do w 1 264 (vv-inactive w 0) '(1 2 3)))
+             (winner (position (ov:draw-winner (vv-id w) (vv-block 270) (mapcar #'vv-pub '(1 2 3))) (mapcar #'vv-pub '(0 1 2 3)) :test #'equalp)))
+        (values operating restaged w removal winner (remove winner '(1 2 3)))))))
+
+(defun vv-draft-cases ()
+  "((name prefix prefix-updates update required final conforming accused-cosigner) ...).  REQUIRED is
+   the number of signatures the record needs, FINAL whether it carries them, CONFORMING whether
+   the ledger's rules take it; ACCUSED-COSIGNER (QuorumBegin cases) a key whose cosignature it carries."
+  (multiple-value-bind (operating restaged vacant removal winner others) (vv-draft-world)
+    (progn
+      (flet ((c (name prefix w u required final conforming &optional cosigner)
+               (list name prefix (vv-updates w) u required final conforming cosigner))
+             (rotation (height cosigners) (vv-update restaged 0 height (vv-begin restaged '(1 2 3) '(4 6) 80000000 20000000) cosigners))
+             (over (o) (let ((o (copy-list o))) (incf (getf o :amount) 1000) o)))
+        (list (c "a QuorumBegin that seats a new key, with its notice and its four signatures" "restaged" restaged (rotation 700 '(1 2 3 4)) 4 t t 2)
+              (c "the same with three signatures: a draft" "restaged" restaged (rotation 700 '(1 2 3)) 4 nil t 2)
+              (c "a QuorumBegin whose new key was staged 56 blocks before the exit cutoff, with its four signatures" "restaged" restaged
+                 (rotation 600 '(1 2 3 4)) 4 t nil 2)
+              (c "the same with three signatures: a draft, whatever else is wrong with it" "restaged" restaged (rotation 600 '(1 2 3)) 4 nil nil 2)
+              (c "the same with the operator's signature alone" "restaged" restaged (rotation 600 '()) 4 nil nil)
+              (c "the same signed by three keys of the vault and one that is not" "restaged" restaged (rotation 600 '(1 2 3 7)) 4 nil nil 2)
+              (c "a QuorumRemoval of the inactive operator with its three signatures" "operating" operating
+                 (vv-update operating 1 264 (vv-inactive operating 0) '(1 2 3)) 3 t t)
+              (c "the same with two: a draft" "operating" operating (vv-update operating 1 264 (vv-inactive operating 0) '(1 2)) 3 nil t)
+              (c "a QuorumRemoval that names 1000 msat more than its vault holds, with its three signatures" "operating" operating
+                 (vv-update operating 1 264 (over (vv-inactive operating 0)) '(1 2 3)) 3 t nil)
+              (c "the same with two: a draft" "operating" operating (vv-update operating 1 264 (over (vv-inactive operating 0)) '(1 2)) 3 nil nil)
+              (c "the drawn key's OperatorSeat with its three signatures" "vacant" vacant
+                 (vv-update vacant winner 273 (vv-seat removal 270) (cons winner others)) 3 t t)
+              (c "its OperatorSeat signed at D + s = 414, when its round had ended, with three signatures" "vacant" vacant
+                 (vv-update vacant winner 414 (vv-seat removal 270) (cons winner others)) 3 t nil)
+              (c "the same with two: a draft" "vacant" vacant (vv-update vacant winner 414 (vv-seat removal 270) others) 3 nil nil))))))
+
+(defun vv-draft-verdicts (prefix-updates u cosigner)
+  "(values operator-proof cosigner-proof): whether U, after PREFIX-UPDATES (newest first), proves its
+   recorder a NonConformingUpdate, and COSIGNER a NonConformingCosignature under the vault's record."
+  (let ((history (reverse prefix-updates))
+        (governing (find-if (lambda (p) (member (op:update-type p) '(:quorum-begin :quorum-removal))) prefix-updates)))
+    (values (and (fr:verify-non-conforming-update (fr:make-non-conforming-update-proof (up:update-operator-id u) (up:update-ledger-id u) u) history) t)
+            (and cosigner
+                 (fr:verify-non-conforming-cosignature
+                  (fr:make-non-conforming-cosignature-proof (vv-pub cosigner) (u:sha256 (vv-pub cosigner)) u (up:update-seq governing)) history)
+                 t))))
+
+(defun vv-draft-text ()
+  (let ((cases (vv-draft-cases)))
+    (format nil "{~%  \"description\": ~s,~%  \"ruleset\": \"one-vault-v10\", \"key_notice_blocks\": 144,~%  \"prefixes\": ~a,~%  \"cases\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+            "DEP-23 4 and 10 (one-vault-v10): a record short of its signatures is a draft, and a record that has them and breaks a rule is non-conforming. Each case is one record (DEP-02 TLV, hex) after the updates of its prefix (oldest first). required is the number of signatures DEP-23 4 asks of it, by distinct keys of the vault (a cosignature by any other key counts for nothing, and the record is refused); final is whether it carries them; conforming is whether the ledger's rules take it. A replica takes a record only if it is final and conforming. A record that is not final is refused and nobody is accused: it is no evidence against its recorder or against a key that cosigned it, whatever else is wrong with it. operator_proof (QuorumBegin cases) is the verdict on a NonConformingUpdate against the recorder with the record as its fault, and cosigner_proof the verdict on a NonConformingCosignature against cosigner, a key of the vault whose cosignature the record carries, under the vault's record at governing_seq: proven only when the record is final and breaks a rule. The QuorumBegins seat key 6, new to the vault and staged at height 400: with no exit_cutoff_height the cutoff is block_height less 144, so one signed at 600 gives 56 blocks' notice and one signed at 700 gives 156. The QuorumRemoval and OperatorSeat cases carry no proof verdict: their recorder is a key of the vault, and a NonConformingUpdate accuses a ledger's operator. cl-deposits inspect/gen-onevault-vectors.lisp."
+            (vv-prefixes-json cases)
+            (loop for (name prefix updates u required final conforming cosigner) in cases
+                  collect (let* ((op-proof (and final (not conforming))) (co-proof op-proof))   ; by hand, never asked of the verifier
+                            (format nil "{\"name\": ~s, \"prefix\": ~s, \"record\": \"~(~a~)\", \"block_height\": ~a, \"required\": ~a, \"final\": ~:[false~;true~], \"conforming\": ~:[false~;true~]~@[~a~], \"update\": \"~a\"}"
+                                    name prefix (substitute #\_ #\- (symbol-name (op:update-type u))) (up:update-block-height u) required final conforming
+                                    (and (eq (op:update-type u) :quorum-begin)
+                                         (format nil ", \"governing_seq\": ~a, \"operator_proof\": \"~:[invalid~;proven~]\"~@[~a~]"
+                                                 (up:update-seq (find-if (lambda (p) (member (op:update-type p) '(:quorum-begin :quorum-removal))) updates))
+                                                 op-proof
+                                                 (and cosigner (format nil ", \"cosigner\": \"~a\", \"cosigner_proof\": \"~:[invalid~;proven~]\""
+                                                                       (vv-hex (vv-pub cosigner)) co-proof))))
+                                    (vv-hex (up:encode-update u))))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; The files' text
 
@@ -182,5 +264,6 @@
               (vv-hex (up:encode-update (first (vv-updates seated))))))))
 
 (defparameter *vv-files*
-  '(("fold_passed_over.json" . vv-passed-over-text) ("fold_staging_cosign.json" . vv-staging-text) ("operator_seat.json" . vv-seat-text))
+  '(("fold_passed_over.json" . vv-passed-over-text) ("fold_staging_cosign.json" . vv-staging-text) ("operator_seat.json" . vv-seat-text)
+    ("record_drafts.json" . vv-draft-text))
   "The vectors that are a function of this file alone.")
