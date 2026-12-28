@@ -1797,7 +1797,13 @@
                                                       (and r (getf r :rungs) (not (getf r :qb-seq))
                                                            (eq (op:update-type update) :quorum-begin)
                                                            (coerce (getf r :rungs) 'vector)))
-                                *extra-cosign-params*))
+                                ;; DEP-20 §4: with them, our witness for input 1 of every rung
+                                (append (let ((r (record-rotation rec)))
+                                          (and r (getf r :splice-witnesses) (not (getf r :qb-seq))
+                                               (eq (op:update-type update) :quorum-begin)
+                                               (list "splice_witnesses"
+                                                     (coerce (mapcar (lambda (w) (coerce w 'vector)) (getf r :splice-witnesses)) 'vector))))
+                                        *extra-cosign-params*)))
          (signer-xs (mapcar (lambda (m) (x-hex (lg:member-pubkey m))) signers))
          (attempt 0))
     (labels ((take-round ()
@@ -2528,7 +2534,12 @@
                               (cond (vault-splice
                                      (chain:assemble c s 1 cur (mapcar (lambda (e) (cons (first e) (nth i (third e)))) have)))
                                     ;; a splice-in at our own key (the key path)
-                                    ((getf plan :splice-in) (attach-key-path-witness s 1 (key-path-signature node s 1 prevouts)))
+                                    ;; (DEP-20 §4: the witness the cosigners of the QuorumBegin verified)
+                                    ((getf plan :splice-in)
+                                     (chain:with-input-witness c s 1 (let ((w (nth i (getf r :splice-witnesses))))
+                                                                       (if w
+                                                                           (mapcar #'hex->bytes w)
+                                                                           (list (key-path-signature node s 1 prevouts))))))
                                     (t s))))))
         (dolist (s signed)
           (unless (chain:verify-move c s prevouts) (fail "the assembled rotation does not verify")))
@@ -2618,7 +2629,18 @@
                (when rungs
                  (unless (= (chain:vault-value (node-chain node) (first rungs) reserves) (getf rotation :sats))
                    (fail "the rotation's new vault moved since it was planned; rotate-vault again"))
-                 (setf (getf (record-rotation rec) :rungs) (mapcar (lambda (tx) (unsigned-tx-hex node tx)) rungs)))
+                 (setf (getf (record-rotation rec) :rungs) (mapcar (lambda (tx) (unsigned-tx-hex node tx)) rungs))
+                 ;; DEP-20 §4: a splice-in at our own key is signed now, on every rung, and the
+                 ;; witnesses ride in the request to cosign the record: a cosigner verifies them
+                 ;; before it signs.  They are kept with the plan and are the ones we assemble with.
+                 (let ((plan (getf rotation :plan)))
+                   (setf (getf (record-rotation rec) :splice-witnesses)
+                         (and (getf plan :splice-in) (not (getf plan :splice-vault-p))
+                              (mapcar (lambda (w) (mapcar #'bytes->hex w))
+                                      (own-splice-witnesses
+                                       node rungs
+                                       (plan-prevouts node plan (or (spent-vault node rec (getf plan :governing-seq))
+                                                                    (fail "the spent vault's QuorumBegin is gone")))))))))
                (if (and rotation (getf rotation :cutoff))
                    (let ((entries (nth-value 1 (settlement ledger (height node) (getf rotation :cutoff))))
                          (dentries (nth-value 2 (settlement ledger (height node) (getf rotation :cutoff))))
@@ -4113,7 +4135,7 @@
     (let* ((sp (op:field o :splice-in-outpoint))
            (splice (when sp
                      (let ((stxid (subseq sp 0 32)) (svout (be->int sp :start 32)))
-                       (multiple-value-bind (ssats sspk) (splice-prevout node stxid svout)
+                       (multiple-value-bind (ssats sspk) (splice-prevout node stxid svout (lg:ledger-operator-key (record-ledger rec)))
                          (unless (eql (op:field o :splice-in-amount) (* 1000 ssats))
                            (fail "splice_in_amount_msats is not the outpoint's value"))
                          (list stxid svout ssats sspk)))))
@@ -4143,11 +4165,12 @@
   (let ((c (node-chain node)))
     (every (lambda (a b) (equalp (chain:tx-unsigned-bytes c a) (chain:tx-unsigned-bytes c b))) ours theirs)))
 
-(defun check-rotation-rungs (node rec o proposed &optional (height (height node)))
+(defun check-rotation-rungs (node rec o proposed &optional (height (height node)) params)
   "DEP-03 Rotation ordering, step 2: PROPOSED (unsigned rungs, rung order) is, byte for byte, the
    ladder we build for the QuorumBegin O extending our tip, their txids are O's rotation_rungs
    (rung 0's its new outpoint), every output relays, and rung 0's amounts are O's.  Signals
-   otherwise.  Nothing is signed on chain yet, so there is no witness to check."
+   otherwise.  The vault's input is signed only once O is final, so it has no witness to check; a
+   splice-in at the operator's own key has one for every rung, in PARAMS, the request's (DEP-20 §4)."
   (unless proposed (fail "a rotating QuorumBegin must carry rotation_rungs_tx"))
   (unless (and (equalp (chain:tx-id (node-chain node) (first proposed)) (op:field o :new-outpoint-txid))
                (equalp (op:field o :spending-txid) (op:field o :new-outpoint-txid)))
@@ -4155,9 +4178,14 @@
   (let ((c (node-chain node)))
       (multiple-value-bind (ours prevouts cur2 splice next)
           (expected-ladder node rec o height (lg:ledger-chain-tip (record-ledger rec)))
-        (declare (ignore prevouts cur2))
         (unless (and ours (= (length ours) (length proposed)) (same-rungs-p node ours proposed))
           (fail "rotation_rungs_tx differ from the DEP-03 ladder we build"))
+        ;; DEP-20 §4: a recorded rotation must be broadcastable.  A splice-in whose script is the
+        ;; spent vault's own (a migration output, §8.3) is signed by the vault's keys with the
+        ;; rungs; any other is the operator's own, and its witness for every rung came with the request.
+        (when (and splice (not (equalp (fourth splice) (rs:reserves-spk cur2))))
+          (check-splice-witnesses node (record-ledger rec) ours prevouts (lg:ledger-operator-key (record-ledger rec))
+                                  (and params (w:jget params "splice_witnesses")) :what "rotation" :who "operator"))
         (unless (eql (op:field o :new-outpoint-vout) (chain:vault-vout c (first ours) next))
           (fail "rung 0 is not the QuorumBegin's new outpoint"))
         (unless (equal (mapcar #'bytes->hex (rung-ids node ours)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
@@ -4206,7 +4234,7 @@
   (if (and (has-quorum-begin-p rec) (not (record-fork-p rec)))
       (let ((rungs (mapcar (lambda (h) (chain:parse-tx (node-chain node) (hex->bytes h)))
                            (coerce (or (w:jget params "rotation_rungs_tx") #()) 'list))))
-        (check-rotation-rungs node rec o rungs height)
+        (check-rotation-rungs node rec o rungs height params)
         (check-reference-feerate node o height))
       (progn (check-reserves-outpoint node rec o) (check-reference-feerate node o height))))
 

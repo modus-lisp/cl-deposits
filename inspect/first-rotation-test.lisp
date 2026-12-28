@@ -129,7 +129,23 @@
                (nd:begin-quorum winner wrec :ruleset "one-vault-v10")))
       ;; one key of the old vault signs nothing: the winner's own signature is the fourth (§4)
       (setf (getf (nd:node-adversary (car (find 1 plan :key #'cdr :from-end t))) :refuse-cosign) t)
-      (nd::drive-first-rotations winner)
+      ;; DEP-20 §4: the operator's witness for input 1 of every rung comes with the request, and a key
+      ;; verifies it against the rungs it rebuilds before it signs the QuorumBegin: a recorded
+      ;; rotation must be broadcastable
+      (loop for (how label needle) in '((:withheld "no signature on its splice-in" "and none came")
+                                        (:forged "a signature on its splice-in that is not the operator's" "does not verify for rung 0"))
+            do (setf (getf (nd:node-adversary winner) :splice-witnesses) how)
+               (nd::drive-first-rotations winner)
+               (check-equal (format nil "a rotation asked for with ~a is not recorded" label) (funcall seq) before)
+               (check "the keys asked refused, and their logs say why"
+                      (<= 3 (count-if (lambda (n) (fr-logged-p n needle)) (remove winner keys)))))
+      (remf (nd:node-adversary winner) :splice-witnesses)
+      (let ((carried nil))
+        (sb-int:encapsulate 'nd::check-splice-witnesses 'fr-carried
+                            (lambda (f &rest args) (setf carried (sixth args)) (apply f args)))
+        (unwind-protect (nd::drive-first-rotations winner)
+          (sb-int:unencapsulate 'nd::check-splice-witnesses 'fr-carried))
+        (setf (getf w :carried) carried))
       (let* ((u (nd::record-latest wrec :quorum-begin)) (o (op:update-op u)) (l (nd:record-ledger wrec))
              (reserves (nd:record-reserves wrec)) (rtxid (first (fr:rotation-rungs o)))
              (signed-by (mapcar #'up:cosig-pubkey (up:update-cosignatures u)))
@@ -151,6 +167,10 @@
                 (prev (vector (cons (floor owed 1000) (ov:vault-spk old)) (cons 20000 splice-spk))))
             (check "the move spends the old vault and the splice-in under cl-consensus"
                    (and (= (length (btx:tx-inputs tx)) 2) (rot:verify-spend tx 0 prev) (rot:verify-spend tx 1 prev) t))
+            (check "input 1's witness is the one the request carried, which the keys verified before they signed the QuorumBegin"
+                   (let ((carried (getf w :carried)))
+                     (and (vectorp carried) (= (length carried) (/ (length (op:field o :rotation-rungs)) 32))
+                          (equal (mapcar #'u:bytes->hex (second (btx:tx-witnesses tx))) (coerce (aref carried 0) 'list)))))
             (check "signed by three keys of the old vault" (<= 3 (length (ov:vault-signers tx 0 old)) 5))
             (check-bytes "into the vault of the staged quorum" (btx:txout-script (first (btx:tx-outputs tx))) (rs:reserves-spk reserves))
             (check-equal "which holds the reserves and the collateral the record names"

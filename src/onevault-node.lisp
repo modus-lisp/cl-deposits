@@ -120,7 +120,7 @@
   "Rung 0's txid (hex) of a removal we recorded -> input 1's witness for each rung, as the request
    to cosign the record carried them.  Held in memory only: after a restart we sign again.")
 
-(defun removal-splice-witnesses (node rungs prevouts)
+(defun own-splice-witnesses (node rungs prevouts)
   "Our witness for input 1, the splice-in at our own key, of each of RUNGS, in rung order."
   ;; ADVERSARY :splice-witnesses — a recorder that would bind the vault's keys to a move it never
   ;; completes: :withheld sends none, :forged signatures that are not ours.
@@ -135,23 +135,23 @@
   "splice_witnesses: for each rung, input 1's witness as an array of hex stack items."
   (and witnesses (coerce (mapcar (lambda (w) (coerce (mapcar #'bytes->hex w) 'vector)) witnesses) 'vector)))
 
-(defun check-splice-witnesses (node ledger rungs prevouts recorder param)
-  "DEP-23 §6: what a key checks of a splice-in before it signs the record that names it.  The
-   outpoint pays RECORDER's own key, and PARAM, the request's splice_witnesses, holds for every one
-   of RUNGS (the move we rebuilt) a witness that spends it as input 1.  PREVOUTS is what our own
-   chain shows the rungs spend."
+(defun check-splice-witnesses (node ledger rungs prevouts recorder param &key (what "removal") (who "recorder"))
+  "DEP-23 §6, DEP-20 §4: what a key checks of a splice-in before it signs the record that names it
+   (WHAT, written by WHO).  The outpoint pays RECORDER's own key, and PARAM, the request's
+   splice_witnesses, holds for every one of RUNGS (the move we rebuilt) a witness that spends it as
+   input 1.  PREVOUTS is what our own chain shows the rungs spend."
   (let ((c (node-chain node)))
     (unless (and recorder (chain:own-output-p c ledger recorder (cdr (aref prevouts 1))))
-      (fail "the splice-in is not an output of the recorder's own key"))
+      (fail "the splice-in is not an output of the ~a's own key" who))
     (let ((ws (and (vectorp param) (not (stringp param)) (coerce param 'list))))
-      (unless ws (fail "a removal with a splice-in is asked for with its recorder's signatures on it (splice_witnesses), and none came"))
+      (unless ws (fail "a ~a with a splice-in is asked for with its ~a's signatures on it (splice_witnesses), and none came" what who))
       (unless (= (length ws) (length rungs))
         (fail "splice_witnesses holds ~a witnesses for the move's ~a rungs" (length ws) (length rungs)))
       (loop for tx in rungs for w in ws for i from 0
             do (let ((items (and (vectorp w) (not (stringp w)) (plusp (length w)) (every #'stringp w)
                                  (ignore-errors (map 'list #'hex->bytes w)))))
                  (unless (and items (ignore-errors (chain:verify-own-input c (chain:with-input-witness c tx 1 items) 1 prevouts)))
-                   (fail "the recorder's signature on the splice-in does not verify for rung ~a" i)))))
+                   (fail "the ~a's signature on the splice-in does not verify for rung ~a" who i)))))
     t))
 
 (defun removal-vault-gone-p (node rec)
@@ -316,7 +316,7 @@
                     (unless rungs (fail "the removal leaves nothing to build"))
                     (let* ((txid (chain:tx-id (node-chain node) (first rungs)))
                            ;; §6: input 1 is ours to sign, for every rung, before any key signs the record
-                           (witnesses (and splice (removal-splice-witnesses node rungs prevouts)))
+                           (witnesses (and splice (own-splice-witnesses node rungs prevouts)))
                            (op (list* :type :quorum-removal
                                       :reserves-id (rs:reserves-address next) :spending-txid txid :new-outpoint-txid txid
                                       :new-outpoint-vout (chain:vault-vout (node-chain node) (first rungs) next)
