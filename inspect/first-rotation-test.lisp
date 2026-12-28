@@ -512,6 +512,17 @@
                           (funcall seqs) before)
              (check "each signer's log says why" (every (lambda (n) (fr-logged-p n needle)) signers)))
     (dolist (n signers) (setf (nd::node-chain-fn n) cf))
+    ;; §6: the recorder's witness for input 1 comes with the request, and a key verifies it against
+    ;; the rung it rebuilds before it signs the record: a recorder that never signs its own input
+    ;; binds nobody (§4)
+    (loop for (how label needle) in '((:withheld "no signature on the splice-in" "and none came")
+                                      (:forged "a signature on the splice-in that is not its recorder's" "does not verify for rung 0"))
+          do (setf (getf (nd:node-adversary rk) :splice-witnesses) how)
+             (nd::drive-removals rk)
+             (check-equal (format nil "a request with ~a: the record gathers no signature but its recorder's" label)
+                          (funcall seqs) before)
+             (check "every key refused, and its log says why" (every (lambda (n) (fr-logged-p n needle)) signers)))
+    (remf (nd:node-adversary rk) :splice-witnesses)
     (nd::drive-removals rk)
     (let* ((u (nd::record-latest rrec :quorum-removal)) (o (op:update-op u))
            (txid (op:field o :new-outpoint-txid))
@@ -539,6 +550,9 @@
         (check "both inputs verify under cl-consensus: the vault's by its keys, the splice-in by the recorder's key"
                (let ((spent (vector old (cons 2000 splice-spk))))
                  (and (rot:verify-spend tx 0 spent) (rot:verify-spend tx 1 spent))))
+        (check "input 1's witness is the one the request carried, which the keys verified before they signed the record"
+               (let ((sent (gethash (u:bytes->hex txid) nd::*removal-splice-witnesses*)))
+                 (and sent (equalp (second (btx:tx-witnesses tx)) (first sent)))))
         (check "the splice-in paid the fee: reserves are the new vault and cover what is owed"
                (let ((l (fr-ledger w rk)))
                  (and (= (lg:ledger-reserves-amount l) (* 1000 (- (+ (car old) 2000) fee))) (>= (lg:ledger-reserves-amount l) owed)

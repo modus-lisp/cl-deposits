@@ -3882,7 +3882,7 @@
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
                    ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
                    (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
-                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o recorder))
+                   (check-removal-proofs node rec o) (check-removal-absence node rec o) (check-removal-move node rec o recorder params))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))

@@ -19,6 +19,7 @@
            #:rotation-rungs #:removal-plan #:removal-rungs #:spent-outputs
            #:tx-id #:tx-bytes #:tx-unsigned-bytes #:parse-tx #:vault-value #:vault-vout #:unrelayable
            #:sign-rung #:verify-rung #:assemble #:verify-move
+           #:own-output-p #:with-input-witness #:verify-input
            #:rung-bytes
            #:spend-anchor #:spend-signers))
 (in-package #:cl-deposits.chain)
@@ -158,6 +159,32 @@
 
 (defmethod verify-move ((c bitcoin) tx spent)
   (loop for i below (length (btx:tx-inputs tx)) always (rot:verify-spend tx i spent)))
+
+;;; DEP-23 §6: a splice-in is an output of its recorder's own key, and the recorder's witness for
+;;; it rides with the request to cosign the record.
+
+(defgeneric own-output-p (chain ledger key33 script)
+  (:documentation "SCRIPT (what an output pays) pays the key KEY33 of LEDGER itself, and nothing else can spend it."))
+(defgeneric with-input-witness (chain tx input witness)
+  (:documentation "TX with WITNESS, a list of stack items, on input INPUT."))
+(defgeneric verify-input (chain tx input spent)
+  (:documentation "Input INPUT of TX, as it is signed, spends its output of SPENT under the chain's own rules."))
+
+(defmethod own-output-p ((c bitcoin) ledger key33 script)
+  (declare (ignore ledger))
+  (let ((x (up:x-only key33)))
+    (or (equalp script (ov:pay-to-key-spk key33))          ; BIP-86, as §6 pays a key
+        ;; P2WPKH of the key, in either form of it
+        (some (lambda (parity) (equalp script (cat (octets 0 20) (bw:hash160 (cat (octets parity) x))))) '(2 3)))))
+
+(defmethod with-input-witness ((c bitcoin) tx input witness)
+  (let ((ws (let ((w (copy-list (btx:tx-witnesses tx)))) (setf (nth input w) (copy-list witness)) w)))
+    (btx:parse-tx (bw:make-reader
+                   (btx:serialize-tx
+                    (btx:make-tx :version (btx:tx-version tx) :inputs (btx:tx-inputs tx) :outputs (btx:tx-outputs tx)
+                                 :locktime (btx:tx-locktime tx) :witnesses ws :segwit-p t))))))
+
+(defmethod verify-input ((c bitcoin) tx input spent) (and (rot:verify-spend tx input spent) t))
 
 (defgeneric rung-bytes (chain signed)
   (:documentation "The signed rungs SIGNED as they are broadcast and published, rung order."))

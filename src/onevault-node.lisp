@@ -87,17 +87,21 @@
                                                 :splice (and splice (subseq splice 0 3)))))
         (values rungs (chain:spent-outputs c cur txid sats splice) cur next plan)))))
 
-(defun check-removal-move (node rec o recorder)
+(defun check-removal-move (node rec o recorder &optional params)
   "What a key checks before it signs the QuorumRemoval O, which RECORDER records, onto REC's tip:
    the move O names is, txid for txid, the one §6 builds; its vault is the vault of the keys left;
-   and the vault it spends, and any splice-in, are there to spend."
+   the vault it spends, and any splice-in, are there to spend; and a splice-in is RECORDER's own,
+   signed by it for every rung in PARAMS, the request (CHECK-SPLICE-WITNESSES)."
   (let ((tip (lg:ledger-chain-tip (record-ledger rec))))
     (unless (equalp (op:field o :ledger-hash) tip) (fail "a removal's ledger_hash is the chain hash it extends"))
     (multiple-value-bind (rungs prevouts cur next) (removal-ladder node rec o tip :recorder recorder :check-splice t)
-      (declare (ignore prevouts cur))
+      (declare (ignore cur))
       (unless rungs (fail "the removal leaves nothing to build"))
       (unless (equal (mapcar #'bytes->hex (rung-ids node rungs)) (mapcar #'bytes->hex (fr:rotation-rungs o)))
         (fail "rotation_rungs is not the move DEP-23 §6 builds"))
+      ;; §6: we are bound by the record once we sign it (§4), so input 1 is signed first
+      (when (op:field o :splice-in-outpoint)
+        (check-splice-witnesses node (record-ledger rec) rungs prevouts recorder (and params (w:jget params "splice_witnesses"))))
       (unless (and (equalp (op:field o :new-outpoint-txid) (chain:tx-id (node-chain node) (first rungs)))
                    (eql (op:field o :new-outpoint-vout) (chain:vault-vout (node-chain node) (first rungs) next))
                    (equalp (op:field o :spending-txid) (op:field o :new-outpoint-txid)))
@@ -107,6 +111,49 @@
       (dolist (tx rungs) (check-relayable node tx))
       (when (removal-vault-gone-p node rec) (fail "the vault is spent or unknown"))
       t)))
+
+;;; §6: the recorder signs input 1 of every rung before any key signs the record, and its
+;;; witnesses ride in the request to cosign it (splice_witnesses).  A key that signs the record is
+;;; bound to it (§4), so it signs only a record whose move the vault's keys can finish alone.
+
+(defvar *removal-splice-witnesses* (make-hash-table :test #'equal :synchronized t)
+  "Rung 0's txid (hex) of a removal we recorded -> input 1's witness for each rung, as the request
+   to cosign the record carried them.  Held in memory only: after a restart we sign again.")
+
+(defun removal-splice-witnesses (node rungs prevouts)
+  "Our witness for input 1, the splice-in at our own key, of each of RUNGS, in rung order."
+  ;; ADVERSARY :splice-witnesses — a recorder that would bind the vault's keys to a move it never
+  ;; completes: :withheld sends none, :forged signatures that are not ours, :short all but the last rung's.
+  (let ((how (getf (node-adversary node) :splice-witnesses)))
+    (unless (eq how :withheld)
+      (let ((ws (mapcar (lambda (tx) (list (key-path-signature node tx 1 prevouts))) rungs)))
+        (case how
+          (:forged (mapcar (lambda (w) (let ((sig (copy-seq (first w)))) (setf (aref sig 40) (logxor 1 (aref sig 40))) (list sig))) ws))
+          (:short (butlast ws))
+          (t ws))))))
+
+(defun splice-witnesses-param (witnesses)
+  "splice_witnesses: for each rung, input 1's witness as an array of hex stack items."
+  (and witnesses (coerce (mapcar (lambda (w) (coerce (mapcar #'bytes->hex w) 'vector)) witnesses) 'vector)))
+
+(defun check-splice-witnesses (node ledger rungs prevouts recorder param)
+  "DEP-23 §6: what a key checks of a splice-in before it signs the record that names it.  The
+   outpoint pays RECORDER's own key, and PARAM, the request's splice_witnesses, holds for every one
+   of RUNGS (the move we rebuilt) a witness that spends it as input 1.  PREVOUTS is what our own
+   chain shows the rungs spend."
+  (let ((c (node-chain node)))
+    (unless (and recorder (chain:own-output-p c ledger recorder (cdr (aref prevouts 1))))
+      (fail "the splice-in is not an output of the recorder's own key"))
+    (let ((ws (and (vectorp param) (not (stringp param)) (coerce param 'list))))
+      (unless ws (fail "a removal with a splice-in is asked for with its recorder's signatures on it (splice_witnesses), and none came"))
+      (unless (= (length ws) (length rungs))
+        (fail "splice_witnesses holds ~a witnesses for the move's ~a rungs" (length ws) (length rungs)))
+      (loop for tx in rungs for w in ws for i from 0
+            do (let ((items (and (vectorp w) (not (stringp w)) (plusp (length w)) (every #'stringp w)
+                                 (ignore-errors (map 'list #'hex->bytes w)))))
+                 (unless (and items (ignore-errors (chain:verify-input c (chain:with-input-witness c tx 1 items) 1 prevouts)))
+                   (fail "the recorder's signature on the splice-in does not verify for rung ~a" i)))))
+    t))
 
 (defun removal-vault-gone-p (node rec)
   "The vault REC names, which a removal's move spends, is not unspent in our chain view."
@@ -125,6 +172,7 @@
       (let* ((c (node-chain node)) (ledger (record-ledger view))
              (keys (rs:reserves-keys cur)) (need (rs:reserves-threshold cur))
              (me (our-chain-key node ledger))
+             (sent (and rungs (gethash (bytes->hex (chain:tx-id c (first rungs))) *removal-splice-witnesses*)))
              (sigs (and (member me keys :test #'equalp)
                         (list (list me (mapcar (lambda (tx) (chain:sign-rung c tx 0 prevouts cur (chain-secret node))) rungs))))))
         (when (< (length sigs) need)
@@ -149,9 +197,10 @@
                              collect (let ((s (chain:assemble c tx 0 cur (mapcar (lambda (e) (cons (first e) (nth i (second e))))
                                                                                  ;; the threshold and no more
                                                                                  (last sigs need)))))
-                                       ;; a splice-in is the recorder's own (DEP-20 §4): we sign it
+                                       ;; a splice-in is the recorder's own (§6): the witnesses the
+                                       ;; keys verified before they signed the record
                                        (if (op:field o :splice-in-outpoint)
-                                           (attach-key-path-witness s 1 (key-path-signature node s 1 prevouts))
+                                           (chain:with-input-witness c s 1 (or (nth i sent) (list (key-path-signature node s 1 prevouts))))
                                            s))))
                (bytes (chain:rung-bytes c signed))
                (txid0 (chain:tx-id c (first signed))))
@@ -167,10 +216,10 @@
                 (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length sigs))
           txid0)))))
 
-(defun commit-vault-record (node rec op height)
+(defun commit-vault-record (node rec op height &key extra)
   "Chain OP, a record a vault key writes (§4), onto REC with our key: checked against our replica,
-   signed by us and by the vault's keys to its requirement, applied and published.  The caller
-   holds REC's append lock."
+   signed by us and by the vault's keys to its requirement, applied and published.  EXTRA is more
+   (name value ...) for the request that asks them.  The caller holds REC's append lock."
   (let* ((ledger (record-ledger rec))
          ;; our key as the vault's record writes it (merge9 7032f1e: we know ourselves by x, and write our key
          ;; as the ledger names it), which is what the fold and every counter of signatures compare
@@ -183,7 +232,7 @@
       ;; §4: the recorder's own signature counts
       (push (up:sign-cosignature update (node-priv node) me (member-ledger-hash node rec))
             (up:update-cosignatures update))
-      (let ((*extra-cosign-params* (list "recorder" (bytes->hex me))))
+      (let ((*extra-cosign-params* (list* "recorder" (bytes->hex me) extra)))
         ;; our own signature is in: we are not among those still to answer (a round that falls
         ;; short is then settled when the others have answered, not when the response time is out)
         (solicit-cosignatures node rec update (remove (node-pubkey node) signers :key #'lg:member-pubkey :test #'same-party-p) required)))
@@ -264,9 +313,11 @@
                                                  :splice-in-amount (* 1000 (splice-prevout node (first sp) (second sp)))
                                                  terms))
                               (ladder)))))
-                    (declare (ignore prevouts cur))
+                    (declare (ignore cur))
                     (unless rungs (fail "the removal leaves nothing to build"))
                     (let* ((txid (chain:tx-id (node-chain node) (first rungs)))
+                           ;; §6: input 1 is ours to sign, for every rung, before any key signs the record
+                           (witnesses (and splice (removal-splice-witnesses node rungs prevouts)))
                            (op (list* :type :quorum-removal
                                       :reserves-id (rs:reserves-address next) :spending-txid txid :new-outpoint-txid txid
                                       :new-outpoint-vout (chain:vault-vout (node-chain node) (first rungs) next)
@@ -275,7 +326,14 @@
                                       :rotation-rungs (apply #'cat (rung-ids node rungs))
                                       terms))
                            (said (and splice (ignore-errors (log-removal-splice node rec op))))
-                           (update (commit-vault-record node rec op height)))
+                           (update (progn
+                                     (when (and splice (not (getf (node-adversary node) :splice-witnesses)))
+                                       (unless (ignore-errors (check-splice-witnesses node ledger rungs prevouts (node-pubkey node)
+                                                                                      (splice-witnesses-param witnesses)))
+                                         (fail "the outpoint named for the splice-in is not one our key spends alone: we record no removal that names it"))
+                                       (setf (gethash (bytes->hex txid) *removal-splice-witnesses*) witnesses))
+                                     (commit-vault-record node rec op height
+                                                          :extra (and witnesses (list "splice_witnesses" (splice-witnesses-param witnesses)))))))
                       (declare (ignore said))
                       (log! node "removal recorded on ~a at seq ~a: ~a key(s) removed~@[, the operator for reason ~a~]"
                             (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length removed) reason)
