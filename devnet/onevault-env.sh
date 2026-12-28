@@ -61,16 +61,21 @@ eval "$(declare -f mine | sed '1s/^mine /mine_now /')"   # _common.sh's mine: N 
 [ "$OV_NET" = regtest ] && eval "$(declare -f start_bitcoind | sed 's/|| mine 101/|| mine_now 101/')"
 ticker_running() { _pid_of "$CLD_ROOT/ticker.pid" >/dev/null; }
 ticker_loop() {
-  local next=$(( $(date +%s) + OV_BLOCK_EVERY )) now
+  local every=$OV_BLOCK_EVERY next now
+  next=$(( $(date +%s) + every ))
   while :; do
     now=$(date +%s); [ "$now" -lt "$next" ] && sleep $(( next - now ))
     mine_once 1 2>&1; echo "$(date -u +%T) height $(bcli getblockcount 2>/dev/null)"
-    next=$(( next + OV_BLOCK_EVERY )); now=$(date +%s); [ "$next" -lt "$now" ] && next=$now   # a slow block is not made up for
+    every=$(cat "$CLD_ROOT/ticker.every" 2>/dev/null); case "$every" in ''|*[!0-9]*|0) every=$OV_BLOCK_EVERY;; esac
+    next=$(( next + every )); now=$(date +%s); [ "$next" -lt "$now" ] && next=$now   # a slow block is not made up for
   done
 }
+# ticker_pace [SECONDS]: the ticker's interval from its next block on (none: OV_BLOCK_EVERY again).
+# Blocks do not come evenly on a network; a script slows them where it rehearses an hour's outage.
+ticker_pace() { if [ -n "${1:-}" ]; then echo "$1" > "$CLD_ROOT/ticker.every"; else rm -f "$CLD_ROOT/ticker.every"; fi; }
 start_ticker() {
   [ "$OV_BLOCK_EVERY" -gt 0 ] || return 0
-  ticker_running && return 0
+  ticker_running && return 0; rm -f "$CLD_ROOT/ticker.every"
   _spawn "$CLD_ROOT/ticker.pid" "$CLD_ROOT/ticker.log" bash "$_ov_here/onevault.sh" ticker-loop
 }
 stop_ticker() { local p; p=$(_pid_of "$CLD_ROOT/ticker.pid") && kill "$p" && _wait_gone "$p"; rm -f "$CLD_ROOT/ticker.pid"; }
