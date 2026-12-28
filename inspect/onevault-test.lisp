@@ -465,4 +465,23 @@
           (check-equal "five keys share what is left" (length (ov:rung-stakes (ov:plan-rung p 0))) 5)
           (check-equal "fraud needs a proof" (removal (lg:copy-ledger l) (first m) 130 :reason 1 :members m :standbys s :amount res) :removal-proofs))))))
 
+;;; §6: a splice-in is spent whole.  What it holds beyond the shortfall stays where the formulas
+;;; put it, and one on a removal that needs none is no ground to refuse.
+(with-gate ("a splice-in beyond the shortfall stays in the move (DEP-23 §6)")
+  (flet ((fee (splice-p) (ov:removal-fee-fn 5 2 splice-p)))
+    (let ((alone (ov:removal-plan :case :stays :vault 39000 :obligations-msats 0 :reserves-msats 30000000 :fee-fn (fee nil)))
+          (with (ov:removal-plan :case :stays :vault 39000 :splice 5000 :obligations-msats 0 :reserves-msats 30000000 :fee-fn (fee t))))
+      (check-equal "the operator stays and its collateral pays the fee without help: the splice-in, less what its own input costs, is collateral"
+                   (list (ov:plan-reserves-msats with) (ov:plan-collateral-msats with))
+                   (list (ov:plan-reserves-msats alone) (+ (ov:plan-collateral-msats alone) (* 1000 (- 5000 (* 2 68)))))))
+    (let ((f0 (funcall (fee t) 0 0))
+          (p (ov:removal-plan :case :vacant :vault 10000 :splice 5000 :obligations-msats 10000000 :reserves-msats 10000000 :fee-fn (fee t))))
+      (check-equal "a vacant ledger with no stake: the fee is the shortfall, and the rest is reserves"
+                   (list (ov:plan-reserves-msats p) (ov:plan-collateral-msats p) (ov:rung-next-vault (ov:plan-rung p 0)))
+                   (list (* 1000 (- 15000 f0)) 0 (- 15000 f0))))
+    (let ((p (ov:removal-plan :case :absent :vault 10000 :splice 5000 :obligations-msats 10000000 :reserves-msats 10000000 :fee-fn (fee t))))
+      (check-equal "the operator is removed for absence: the rest returns with its stake"
+                   (list (ov:rung-next-vault (ov:plan-rung p 0)) (ov:rung-stakes (ov:plan-rung p 0)))
+                   (list 10000 (list (- 5000 (funcall (fee t) 0 1))))))))
+
 (report)
