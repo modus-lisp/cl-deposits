@@ -9056,9 +9056,10 @@
 ;;; the signers of an honest rotation convicted and their vaults confiscated (2026-12-17).  So a judge counts the
 ;;; window from when the challenge was published as far as it knows: its own, or the one a proof carries, which
 ;;; it publishes itself the first time it finds nothing else wrong with that proof.
-;;; A dereliction is the same (DEP-19 §6).  That the accused was shown the fraud and the entry on it only its
-;;; accuser says: an operator and one member, who signed both in secret and dated the entry back, convicted every
-;;; other member of the quorum.  A judge publishes both and leaves the accused its own window from then.
+;;; A dereliction has no such window of the judge's: it is judged by what the accused's own signatures reach
+;;; (DEP-23 §10, FR:VERIFY-DISPUTE-DERELICTION), never by a height someone else wrote.  A key that holds a lapsed
+;;; proof enters it nowhere before its own window here has ended, so for such a proof its dereliction is counted
+;;; from the end of that window (FR:DERELICTION-OPENS).
 
 (defun answer-by-file (node) (and (node-data-dir node) (merge-pathnames "answer-by.sexp" (node-data-dir node))))
 

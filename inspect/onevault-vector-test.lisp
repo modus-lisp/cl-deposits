@@ -293,4 +293,28 @@
     (check-equal "every case, and every verdict among them" (list n (sort seen #'string<)) '(6 ("invalid" "no verdict" "proven")))
     (check-equal "the discriminant" (fr:proof-discriminant :dispute-dereliction) 4)))
 
+(with-gate ("one-vault vectors: a dereliction on a lapsed proof opens when the key's own challenge window ends (DEP-23 §10)")
+  (let* ((v (vt-read "lapsed_dereliction.json")) (n 0) (seen '())
+         (d (vt-updates (w:jget v "ledgers" (w:jget v "defrauded_ledger"))))
+         (m (vt-updates (w:jget v "ledgers" (w:jget v "member_ledger"))))
+         (accused (hx (w:jget v "accused"))))
+    (check-equal "the heights: visibility, the accused's own challenge, the spent ledger's window"
+                 (list (w:jget v "visibility_height") (- (w:jget v "own_challenge_height") (w:jget v "visibility_height")) (w:jget v "spend_window"))
+                 '(1013 100 72))
+    (loop for c across (w:jget v "cases")
+          for proof = (fr:json->proof (w:jget c "proof"))
+          for window = (multiple-value-bind (w given) (gethash "spend_window" c) (if given (and (integerp w) w) (w:jget v "spend_window")))
+          do (incf n)
+             (check-equal (format nil "~a: its hash" (w:jget c "name")) (u:bytes->hex (fr:proof-hash proof)) (w:jget c "hash"))
+             (check (format nil "~a: the proof it carries is a lapsed vault spend" (w:jget c "name")) (fr:lapsed-spend-p (fr::e proof :original-proof)))
+             (multiple-value-bind (ok why unknown)
+                 (fr:verify-dispute-dereliction proof m :declared-updates m :defrauded-updates d
+                                                        :verify-original (constantly t) :spend-window (constantly window))
+               (pushnew (vt-verdict ok unknown) seen :test #'string=)
+               (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why) (vt-verdict ok unknown) (w:jget c "verdict"))))
+    (let ((own (fr:own-challenge-of (fr::e (fr:json->proof (w:jget (aref (w:jget v "cases") 0) "proof")) :original-proof) m accused)))
+      (check-equal "the accused's own challenge is in its ledger, at the height the file gives"
+                   (and own (up:update-block-height own)) (w:jget v "own_challenge_height")))
+    (check-equal "every case, and every verdict among them" (list n (sort seen #'string<)) '(6 ("invalid" "no verdict" "proven")))))
+
 (report)

@@ -201,6 +201,57 @@
                                   (mapcar (lambda (k) (nd::vault-seat-ledger (nd::record-latest la :quorum-begin) k))
                                           (append (op:field (op:update-op rm) :quorum-members) (op:field (op:update-op rm) :quorum-standbys))))))))))))
 
+(with-gate ("linked dereliction: on a lapsed proof the window opens when the key's own challenge window ends (DEP-23 §10)")
+  (multiple-value-bind (x y w vis challenge a1 a2 a3 reported theirs all bus nodes recs enters) (ld-lapsed-road)
+    (declare (ignorable bus))
+    (destructuring-bind (a m0 m1 m2 s0 s1) nodes
+      (declare (ignorable a m0 m2 s0 s1))
+      (destructuring-bind (la l0 l1 l2) recs
+        (declare (ignorable la l0 l2))
+        (let* ((v (up:update-block-height vis)) (c (up:update-block-height challenge)))
+          (check-equal "the spent ledger's window, as M0 reads it: the default" w 72)
+          (check-equal "M1 challenged X itself 100 blocks after it cosigned the operator again" (- c v) 100)
+          (check "its challenge is on its own ledger, and names X's spend, not Y's"
+                 (and (equalp (up:encode-update (fr:own-challenge-of x theirs (nd:node-pubkey m1))) (up:encode-update challenge))
+                      (null (fr:own-challenge-of y theirs (nd:node-pubkey m1)))))
+          (check-equal "M1 entered neither proof" (length (ld-enters m1 l1)) 0)
+          (check-equal "the heights it signed at: V + 144, own end + 143, own end + 144"
+                       (mapcar #'up:update-block-height (list a1 a2 a3)) (list (+ v 144) (+ c w 143) (+ c w 144)))
+          ;; ---- M0's watch
+          (destructuring-bind (after-a1 after-a2 after-a3) reported
+            (check-equal "at V + 144 nobody is reported: until its own challenge's window ended M1 could enter the proof nowhere" (length after-a1) 0)
+            (check-equal "143 blocks after that window ended, still nobody" (length after-a2) 0)
+            (check-equal "144 blocks after, M1 is reported, on the update it signed then"
+                         (mapcar (lambda (p) (list (getf p :accused) (fr::e p :member-active-sequence) (fr::e p :original-fraud-hash))) after-a3)
+                         (list (list (nd:node-pubkey-hex m1) (up:update-seq a3) (u:bytes->hex (fr:proof-hash x)))))
+            ;; ---- the verifier, on the proof M0 published and on what could be made of it
+            (let ((px (first after-a3)))
+              (when px
+                (labels ((judge (p &key (window (constantly w)))
+                           (fr:verify-dispute-dereliction p theirs :declared-updates theirs :defrauded-updates all
+                                                                   :verify-original (constantly t) :spend-window window))
+                         (at (p u) (let ((q (copy-tree p))) (setf (getf (getf q :evidence) :member-active-sequence) (up:update-seq u)) q))
+                         (verdict (p &rest args) (multiple-value-bind (ok why unknown) (apply #'judge p args) (list (and ok t) (and unknown t) why))))
+                  (let ((py (ld-on-other px y (second enters))))
+                    (check "the proof on X verifies" (judge px))
+                    (check-equal "X with the update signed at V + 144: inside the window, which opened at the end of its own challenge's"
+                                 (subseq (verdict (at px a1)) 0 2) '(nil nil))
+                    (check "the verifier says which window" (search "own challenge window" (third (verdict (at px a1)))) (third (verdict (at px a1))))
+                    (check-equal "X with the update signed 143 blocks after that end" (subseq (verdict (at px a2)) 0 2) '(nil nil))
+                    (check "Y, a spend it never challenged, with the update signed at V + 144: that window opened at visibility"
+                           (judge (at py a1)) (third (verdict (at py a1))))
+                    (check-equal "a verifier that cannot tell the spent ledger's window has no verdict on X"
+                                 (subseq (verdict px :window (constantly nil)) 0 2) '(nil t))
+                    (check "and needs none for Y" (judge (at py a1) :window (constantly nil)))))))))))))
+
+(with-gate ("linked dereliction: a lapsed proof the key never challenged itself opens its window at visibility")
+  (multiple-value-bind (x y w vis challenge a1 a2 a3 reported) (ld-lapsed-road :challenge nil)
+    (declare (ignore y w challenge a2 a3))
+    (check-equal "M1 is reported at V + 144, on the update it signed then"
+                 (mapcar (lambda (p) (list (fr::e p :member-active-sequence) (fr::e p :original-fraud-hash))) (first reported))
+                 (list (list (up:update-seq a1) (u:bytes->hex (fr:proof-hash x)))))
+    (check-equal "which is 144 blocks past visibility" (- (up:update-block-height a1) (up:update-block-height vis)) 144)))
+
 (with-gate ("linked dereliction: a DisputeEnter recorded after the window closed does not acquit")
   (multiple-value-bind (p proof disc link vis inside active theirs all bus nodes recs) (ld-convicts t)
     (declare (ignorable proof disc link vis inside all bus))

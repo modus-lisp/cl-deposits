@@ -122,3 +122,81 @@
                       (check-equal "the activity" (fr::e p :member-active-sequence) (up:update-seq active))
                       (check-equal "and a record path of one update" (length (fr::e p :record-path)) 1)
                       (values p proof disc link vis inside active theirs all bus (list a m0 m1 m2 s0 s1) (list la l0 l1 l2)))))))))))))
+
+;;; A lapsed vault-spend proof (DEP-06 §Spend challenge) as the fraud a key sat on.  The spend itself
+;;; is not what these gates judge: the verdict on it is given (LD-WITH-SPEND-VERDICT), and what is
+;;; judged is when the window of the key's dereliction opens.
+
+(defun ld-lapsed-proof (accused d-id spent-id gseq challenger tag)
+  "A proof that ACCUSED signed an anchored spend of ledger SPENT-ID's vault whose challenge, by
+   CHALLENGER, lapsed; presented on D-ID, a ledger ACCUSED operates.  TAG tells one spend from another."
+  (let* ((tx (btx:make-tx :version 2 :locktime 0 :segwit-p nil :witnesses nil
+                          :inputs (list (btx:make-txin :prev-hash (u:sha256 (hx tag)) :prev-index 0 :script (hx "") :sequence #xfffffffd))
+                          :outputs (list (btx:make-txout :value 1000 :script (hx "51"))
+                                         (btx:make-txout :value 0 :script (rot:anchor-script (u:sha256 (hx (format nil "aa~a" tag))))))))
+         (cu (ld-signed challenger spent-id 1 (u:sha256 (hx "c4a1")) *height*
+                        (list :type :quorum-challenge :challenged-ledger-id (hx spent-id) :challenged-txid (btx:tx-txid tx)
+                              :challenged-anchor (rot:anchor-of tx)))))
+    (fr:make-unauthorized-vault-spend-proof (nd:node-pubkey accused) (hx d-id) (hx spent-id) gseq tx (vector (cons 2000 (hx "51")))
+                                            (u:sha256 (hx "b10c")) :challenge-update cu :lapse-block-hash (u:sha256 (hx "1a95e0")))))
+
+(defmacro ld-with-spend-verdict ((proven-p) &body body)
+  "BODY with every node's verdict on a vault-spend proof given: proven when PROVEN-P of it, else invalid."
+  `(progn (sb-int:encapsulate 'nd::vault-spend-proof-verdict 'ld-given
+                              (lambda (f node proof) (declare (ignore f node))
+                                (if (funcall ,proven-p proof) (values t nil) (values nil "taken as unproven"))))
+          (unwind-protect (progn ,@body) (sb-int:unencapsulate 'nd::vault-spend-proof-verdict 'ld-given))))
+
+(defun ld-challenge (node rec proof)
+  "NODE's own challenge of the spend PROOF is about, on REC, its own ledger."
+  (let* ((ev (getf proof :evidence)) (tx (btx:parse-tx (cl-consensus.wire:make-reader (hx (getf ev :spend-tx-hex))))))
+    (nd:append-operation node rec (list :type :quorum-challenge :challenged-ledger-id (hx (getf ev :spent-ledger-id))
+                                        :challenged-txid (btx:tx-txid tx) :challenged-anchor (rot:anchor-of tx)))))
+
+(defun ld-lapsed-road (&key (challenge t))
+  "M0 discloses two lapsed proofs against D's operator, of spends X and Y of L2's vault; the nodes take
+   X as proven and judge Y invalid, so only X moves them.  M1 signs over the disclosures, cosigns the
+   operator again at height V (visibility), and (with CHALLENGE) 100 blocks later challenges X itself,
+   on its own ledger; Y it never challenges.  It then signs at V + 144 (A1), at the end of its own
+   challenge's window + 143 (A2) and + 144 (A3), and enters nothing.
+   (values x y w vis challenge a1 a2 a3 reported theirs all bus nodes recs enters): W the spent
+   ledger's window as M0 reads it; REPORTED the dereliction proofs M0's watch had published after A1,
+   A2 and A3; ENTERS M0's two DisputeEnters, X's first."
+  (with-ld-world ()
+    (let* ((gseq (up:update-seq (nd::record-latest l2 :quorum-begin)))
+           (x (ld-lapsed-proof a id l2-id gseq m0 "01")) (y (ld-lapsed-proof a id l2-id gseq m0 "02"))
+           (x-hash (fr:proof-hash x)))
+      (ld-with-spend-verdict ((lambda (p) (equalp (fr:proof-hash p) x-hash)))
+        (let ((w (nd::lapsed-spend-window m0 x)) (reported '()))
+          (nd::note-disclosure m0 x) (nd::note-disclosure m0 y)
+          (check-equal "M0's ledger holds a DisputeEnter for each proof" (length (ld-enters m0 l0)) 2)
+          (incf *height*)
+          (let ((link (ld-without (a) (ld-open m1 l1))))
+            (check "M1 signs over M0's cosignature, which cites L0 past both" (ld-cosigned-by-p link m0))
+            (incf *height*)
+            (let ((vis (ld-open a la)) (v *height*))
+              (check "M1 cosigns the operator again, citing its ledger at the link"
+                     (eql (fr:member-link-in vis (nd:node-pubkey m1) (fr:content-hashes (list link))) (up:update-seq link)))
+              (incf *height* 100)
+              (let ((own (and challenge (ld-challenge m1 l1 x))))
+                (flet ((sign-at (height) (setf *height* height)
+                         (prog1 (ld-open m1 l1)
+                           (nd::drive-disclosures m0) (nd::watch-pass m0)
+                           (push (ld-derelictions bus) reported))))
+                  (let* ((a1 (sign-at (+ v 144)))
+                         (a2 (and challenge (sign-at (+ v 100 w 143))))
+                         (a3 (and challenge (sign-at (+ v 100 w 144)))))
+                    (values x y w vis own a1 a2 a3 (reverse reported)
+                            (copy-list (nd:record-history (nd:find-record m0 l1-id)))
+                            (copy-list (nd::defrauded-updates m0 (nd:find-record m0 id)))
+                            bus (list a m0 m1 m2 s0 s1) (list la l0 l1 l2) (reverse (ld-enters m0 l0)))))))))))))
+
+(defun ld-on-other (p original disclosure)
+  "The dereliction proof P, made instead on ORIGINAL, which the same discloser entered with DISCLOSURE,
+   one update after the DisputeEnter P names: the same link, visibility and activity."
+  (let ((q (copy-tree p)))
+    (setf (getf (getf q :evidence) :original-proof) original
+          (getf (getf q :evidence) :original-fraud-hash) (u:bytes->hex (fr:proof-hash original))
+          (getf (getf q :evidence) :disclosure-update) (u:bytes->hex (up:encode-update disclosure))
+          (getf (getf q :evidence) :record-path) (rest (fr::e p :record-path)))
+    q))

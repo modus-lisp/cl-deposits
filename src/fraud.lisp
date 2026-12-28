@@ -19,7 +19,7 @@
            #:proof->json #:json->proof #:requires-embedding-p #:entry-permitted-p #:proof-history-needs #:unmet-history-needs #:proof-verdict #:broadcast->json #:json->broadcast #:make-equivocation-proof
            #:make-non-conforming-update-proof #:uncredited-migration-proof #:lapsed-spend-p #:rests-on-silence #:latest-migration #:verify-censorship
            #:make-non-conforming-cosignature-proof #:verify-non-conforming-cosignature
-           #:make-dispute-dereliction-proof #:verify-dispute-dereliction #:disclosed-proof #:member-link-in #:content-hashes #:chain-back-from #:member-response-blocks #:+default-dispute-response-blocks+
+           #:make-dispute-dereliction-proof #:verify-dispute-dereliction #:own-challenge-of #:dereliction-opens #:disclosed-proof #:member-link-in #:content-hashes #:chain-back-from #:member-response-blocks #:+default-dispute-response-blocks+
            #:make-unauthorized-vault-spend-proof #:no-verdict #:no-chain-view #:verify-uncredited-lightning #:verify-unauthorized-vault-spend #:vault-spend-signers #:proof-accused-keys #:*cosignatures-decide*
            #:make-vault-signature-refusal-proof #:verify-vault-signature-refusal #:update-signed-by-p
            #:rotation-rungs #:rotation-answer #:answer-cosign-need #:key-cosignatures #:spend-window #:challenge-op #:spent-vault #:make-uncredited-offer-proof))
@@ -477,6 +477,40 @@
             (setf found (op:field o :dispute-response-blocks) at (up:update-seq u))))))
     (or found (lg:dispute-response-blocks ruleset))))
 
+(defun own-challenge-of (proof chain key33 &optional upto)
+  "The first QuorumChallenge (lowest sequence) among CHAIN, updates of a ledger KEY33 operates, that
+   KEY33 signed and that names the spend the lapsed vault-spend PROOF is about (its ledger, txid and
+   anchor); only at or below sequence UPTO when given.  NIL when there is none."
+  (let* ((ev (getf proof :evidence))
+         (tx (btx:parse-tx (bw:make-reader (hex->bytes (getf ev :spend-tx-hex)))))
+         (txid (btx:tx-txid tx)) (anchor (rot:anchor-of tx)) (spent (hex->bytes (getf ev :spent-ledger-id)))
+         (found nil))
+    (dolist (u chain found)
+      (when (and (or (null upto) (<= (up:update-seq u) upto))
+                 (or (null found) (< (up:update-seq u) (up:update-seq found)))
+                 (same-x-p (up:update-operator-id u) key33))
+        (let ((o (challenge-op u)))
+          (when (and o (equalp (op:field o :challenged-ledger-id) spent) (equalp (op:field o :challenged-txid) txid)
+                     (equalp (op:field o :challenged-anchor) anchor))
+            (setf found u)))))))
+
+(defun dereliction-opens (original visibility chain key33 upto spend-window)
+  "The height at which the window of KEY33's dereliction on ORIGINAL opens (DEP-23 §10): VISIBILITY's
+   signed height.  But a proof that a spend challenge lapsed has no verdict at a key before the end
+   of that key's own challenge window, and until then the key enters it nowhere (DEP-06 §Spend
+   challenge, The window is the judge's own): for such an ORIGINAL that KEY33 challenged itself on
+   CHAIN, its own ledger, at or below sequence UPTO (OWN-CHALLENGE-OF), the window opens no earlier
+   than that challenge's signed height plus w.  SPEND-WINDOW (original) -> w, the spent ledger's
+   window, from the caller's copy of that ledger.  Every height is one KEY33 signed.
+   (values height own-challenge), or (values NIL :unknown) when w is needed and cannot be told."
+  (let ((own (and (lapsed-spend-p original) (ignore-errors (own-challenge-of original chain key33 upto)))))
+    (if (null own)
+        (values (up:update-block-height visibility) nil)
+        (let ((w (and spend-window (funcall spend-window original))))
+          (if (integerp w)
+              (values (max (up:update-block-height visibility) (+ (up:update-block-height own) w)) own)
+              (values nil :unknown))))))
+
 (defun make-dispute-dereliction-proof (member33 ledger-id32 declared-ledger-id32 original-proof disclosure-update record-path
                                        link-update quorum-begin-update visibility-update member-active-update)
   "DEP-06, against MEMBER33 on LEDGER-ID32, a ledger it operates.  DISCLOSURE-UPDATE: a co-key's
@@ -497,9 +531,11 @@
                         :link-sequence (up:update-seq link-update)
                         :record-path (mapcar (lambda (u) (bytes->hex (up:encode-update u))) record-path))))
 
-(defun verify-dispute-dereliction (proof member-history &key declared-updates defrauded-updates verify-original
+(defun verify-dispute-dereliction (proof member-history &key declared-updates defrauded-updates verify-original spend-window
                                                              (output-in-block #'no-chain-view) (prefix-ledger-fn #'lg:replay))
-  "DEP-06's seven checks.  MEMBER-HISTORY: the verifier's copy of the ledger PROOF names (the one
+  "DEP-06's seven checks.  SPEND-WINDOW: as DERELICTION-OPENS takes it (an original that is a lapsed
+   vault spend the accused challenged itself opens its window when that challenge's window ends).
+    MEMBER-HISTORY: the verifier's copy of the ledger PROOF names (the one
    the accused is convicted on); DECLARED-UPDATES: its copy of member_ledger_id; DEFRAUDED-UPDATES:
    its copy of the defrauded ledger D.  Fails closed without them.  VERIFY-ORIGINAL (proof) ->
    (values ok reason unknown) judges an original whose evidence is not on D (a non-conforming
@@ -595,9 +631,15 @@
                     (window (member-response-blocks before-vis mk (up:update-seq rec))))
                 ;; 6. active past its own window
                 (when (lg:establishment-p (op:update-op active)) (no "the update at member_active_sequence only re-establishes a quorum"))
-                (when (< (up:update-block-height active) (+ (up:update-block-height vis) window))
-                  (no "member-active block only ~a past visibility; its window is ~a"
-                      (- (up:update-block-height active) (up:update-block-height vis)) window))
+                (multiple-value-bind (opens own) (dereliction-opens original vis l-chain mk (up:update-seq active) spend-window)
+                  (unless opens
+                    (later "the accused challenged the spend itself, and the spent ledger's window is not known here: its window opens when that one ends"))
+                  (when (< (up:update-block-height active) (+ opens window))
+                    (if (and own (> opens (up:update-block-height vis)))
+                        (no "member-active block only ~a past the end of the accused's own challenge window (block ~a); its window is ~a"
+                            (- (up:update-block-height active) opens) opens window)
+                        (no "member-active block only ~a past visibility; its window is ~a"
+                            (- (up:update-block-height active) (up:update-block-height vis)) window))))
                 ;; 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time
                 (when (some (lambda (u) (and (< seen (up:update-seq u)) (<= (up:update-seq u) (up:update-seq active))
                                              (same-x-p (up:update-operator-id u) mk)

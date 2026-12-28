@@ -1,7 +1,7 @@
 ;;;; inspect/gen-onevault-vectors.lisp — writes the DEP-23 vectors of inspect/vectors/:
 ;;;;   fold_passed_over.json, fold_staging_cosign.json, operator_seat.json, record_drafts.json   (onevault-vectors.lisp)
 ;;;;   vault_signature_refusal.json, removal_fraud.json                      (the removal world)
-;;;;   linked_dereliction.json                                               (the linked world)
+;;;;   linked_dereliction.json, lapsed_dereliction.json                      (the linked world)
 ;;;;   removal_splice.json                                                   (the first-rotation world)
 ;;;; Run after harness.lisp:  inspect/run-onevault.sh inspect/gen-onevault-vectors.lisp
 ;;;; The first four are a function of their source alone.  The others come from whole nodes over
@@ -116,6 +116,30 @@
                                        "defrauded_below" (format nil "~a" (up:update-seq vis)))))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; A linked dereliction on a lapsed vault-spend proof: when its window opens
+
+(defun gv-lapsed-world ()
+  (multiple-value-bind (x y w vis challenge a1 a2 a3 reported theirs all bus nodes recs enters) (ld-lapsed-road)
+    (declare (ignore x bus nodes))
+    (destructuring-bind (la l0 l1 l2) recs
+      (declare (ignore l0 l2))
+      (let* ((px (or (first (third reported)) (error "no dereliction was reported")))
+             (py (ld-on-other px y (second enters))))
+        (flet ((at (p u) (gv-with p :member-active-sequence (up:update-seq u))))
+          (gv-write "lapsed_dereliction.json"
+                    (format nil "{~%  \"description\": ~s,~%  \"defrauded_ledger\": \"~a\",~%  \"member_ledger\": \"~a\",~%  \"accused\": \"~a\",~%  \"dispute_response_blocks\": 144, \"spend_window\": ~a,~%  \"visibility_height\": ~a, \"own_challenge_height\": ~a,~%  \"ledgers\": {~%    \"~a\": ~a,~%    \"~a\": ~a~%  },~%  \"cases\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+                            "DEP-06 proof type 4, DisputeDereliction (DEP-23 10), when the proof the accused sat on says that a spend challenge lapsed (an UnauthorizedVaultSpend in its lapsed form). A key has no verdict on such a proof, and enters it nowhere, before the end of its own challenge's window, so the window of its dereliction opens then, not at visibility_update: at the later of visibility_update's signed height and, when the accused's own ledger holds a QuorumChallenge it signed that names the proof's spend (spent ledger, txid, anchor) at or below member_active_sequence, the first such update's signed height plus spend_window, the spent ledger's window. Every height is one the accused signed. This vector judges that clock and nothing else: the verdict on original_proof is given as proven (its spend, its challenge and its blocks are made up, and are not to be verified), and spend_window is given, as a verifier reads it from its own copy of the spent ledger. ledgers holds the verifier's copies (DEP-02 TLV, hex, oldest first) of the defrauded ledger D and of member_ledger, the ledger the accused operates and declared to D's vault. A co-key entered two such proofs on its own ledger, of spends X and Y. The accused signed over that co-key's cosignature, cosigned D's operator again at visibility_height, and at own_challenge_height recorded its own challenge of X on member_ledger; Y it never challenged. It then signed at visibility_height + 144, at own_challenge_height + spend_window + 143 and at own_challenge_height + spend_window + 144, and entered neither proof. Each case is a proof, its DEP-06 hash and the verdict: proven, invalid, or no verdict. A case with spend_window null is judged by a verifier that cannot tell the spent ledger's window. cl-deposits inspect/gen-onevault-vectors.lisp."
+                            (nd:record-id-hex la) (nd:record-id-hex l1) (getf px :accused) w
+                            (up:update-block-height vis) (up:update-block-height challenge)
+                            (nd:record-id-hex la) (gv-ledger all) (nd:record-id-hex l1) (gv-ledger theirs)
+                            (list (gv-case "X, which it challenged itself: it signed 144 blocks after its own challenge's window ended, and entered nothing" :proven px)
+                                  (gv-case "X with its update signed 144 blocks after visibility: its own challenge's window had not ended" :invalid (at px a1))
+                                  (gv-case "X with its update signed 143 blocks after its own challenge's window ended" :invalid (at px a2))
+                                  (gv-case "Y, which it never challenged, with its update signed 144 blocks after visibility: that window opened at visibility" :proven (at py a1))
+                                  (gv-case "X, judged by a verifier that cannot tell the spent ledger's window" :unknown px "spend_window" "null")
+                                  (gv-case "Y, judged by the same verifier: it needs no window" :proven (at py a1) "spend_window" "null")))))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; A removal from a vacant ledger with no stake: its move takes a splice-in
 
 (defun gv-splice-world ()
@@ -154,5 +178,6 @@
 (loop for (name . fn) in *vv-files* do (gv-write name (funcall fn)))
 (gv-removal-world)
 (gv-linked-world)
+(gv-lapsed-world)
 (gv-splice-world)
 (uiop:quit 0)

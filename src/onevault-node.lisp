@@ -1335,6 +1335,17 @@
   (when (node-pending-disclosures node) (record-disclosures node))
   nil)
 
+(defun lapsed-spend-window (node proof)
+  "w for the spend the lapsed vault-spend PROOF is about: the spent ledger's window at the record the
+   proof names (FR:SPEND-WINDOW), read from our copy of that ledger and the relays', as the proof's
+   own verdict reads it.  NIL when neither reaches that record."
+  (let* ((ev (getf proof :evidence)) (id (getf ev :spent-ledger-id)) (gseq (getf ev :governing-quorumbegin-seq))
+         (srec (and (stringp id) (find-record node id)))
+         (relay (and (stringp id) (ignore-errors (relay-chain node id))))
+         (history (if (and srec (not (record-fork-p srec))) (append (record-history srec) relay) relay)))
+    (and (integerp gseq) (some (lambda (u) (>= (up:update-seq u) gseq)) history)
+         (fr:spend-window history gseq))))
+
 (defun verify-dereliction-here (node proof)
   "PROOF, a DisputeDereliction, on our own copies of the three ledgers it names (DEP-06: the
    verifier's own copy).  (values ok why unknown)."
@@ -1351,6 +1362,8 @@
                                             :defrauded-updates (defrauded-updates node d)
                                             ;; an original whose fault is on another ledger, or on chain
                                             :verify-original (lambda (o) (verify-received-proof node o))
+                                            ;; a lapsed spend the accused challenged itself: its window opens when that one ends
+                                            :spend-window (lambda (o) (lapsed-spend-window node o))
                                             :output-in-block (chain-outputs node)
                                             :prefix-ledger-fn (prefix-ledger-fn d))))))
 
@@ -1453,10 +1466,19 @@
                               (window (and seen (fr:member-response-blocks (record-updates-of d :quorum-add-member) mk (up:update-seq gov)
                                                                          (lg:ledger-active-ruleset (record-ledger d)))))
                               (carries (lambda (u) (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:proof-hash p) h)))))
-                              (active (and seen (find-if (lambda (u) (and (> (up:update-seq u) seen)
-                                                                          (>= (up:update-block-height u) (+ (up:update-block-height vis) window))
-                                                                          (not (lg:establishment-p (op:update-op u)))))
-                                                         theirs))))
+                              (past (lambda (opens) (find-if (lambda (u) (and (> (up:update-seq u) seen)
+                                                                              (>= (up:update-block-height u) (+ opens window))
+                                                                              (not (lg:establishment-p (op:update-op u)))))
+                                                             theirs)))
+                              (active (and seen (funcall past (up:update-block-height vis))))
+                              ;; a lapsed spend the key challenged itself, before that activity: it could
+                              ;; enter the proof nowhere until its own challenge's window ended, and its
+                              ;; window opens then (FR:DERELICTION-OPENS, as the verifier counts it)
+                              (active (if (and active (fr:lapsed-spend-p proof))
+                                          (let ((opens (fr:dereliction-opens proof vis (record-updates-of mrec :quorum-challenge) mk (up:update-seq active)
+                                                                             (lambda (o) (lapsed-spend-window node o)))))
+                                            (and opens (funcall past opens)))
+                                          active)))
                          (cond ((null active))
                                ;; its answer, recorded before the activity that would convict it
                                ((find-if (lambda (u) (and (< seen (up:update-seq u)) (<= (up:update-seq u) (up:update-seq active)) (funcall carries u)))
