@@ -237,12 +237,13 @@
 
 (defvar *removal-splices* (make-hash-table :test #'equal :synchronized t)
   "\"our key:ledger id\" -> (txid vout): the outpoint of ours a removal we record on that ledger may
-   splice in when its amounts fall short (SET-REMOVAL-SPLICE).  Held in memory only.")
+   splice in when its amounts fall short (SET-REMOVAL-SPLICE).  Kept across a restart (SAVE-ONEVAULT).")
 
 (defun set-removal-splice (node rec txid vout)
   "Name the outpoint (ours, confirmed: DEP-20 §4) a removal we record on REC may take as its
    splice-in.  It is used only by a removal that §6 says needs one, and then whole."
-  (setf (gethash (seat-table-key node rec) *removal-splices*) (list txid vout)))
+  (setf (gethash (seat-table-key node rec) *removal-splices*) (list txid vout))
+  (save-onevault node))
 
 (defun log-removal-splice (node rec o)
   "Say what the splice-in of the removal O, just recorded on REC as it stood, brought beyond the
@@ -332,7 +333,9 @@
                       (declare (ignore said))
                       (log! node "removal recorded on ~a at seq ~a: ~a key(s) removed~@[, the operator for reason ~a~]"
                             (subseq (record-id-hex rec) 0 8) (up:update-seq update) (length removed) reason)
-                      (when splice (remhash (seat-table-key node rec) *removal-splices*))
+                      (when splice
+                        (remhash (seat-table-key node rec) *removal-splices*)
+                        (save-onevault node))
                       update))))))))
     (values update
             (handler-case (sign-removal-move node rec update)
@@ -418,7 +421,8 @@
 (defvar *cosigned-staging* (make-hash-table :test #'equal :synchronized t)
   "\"our key:ledger id\" -> (winner deciding-height): we cosigned an update of that round's winner
    that completed its staging in time (§8.4).  Our replica may not hold the update yet, or ever;
-   we still sign no OperatorSeat that reads the round as ended at D + s.")
+   we still sign no OperatorSeat that reads the round as ended at D + s.  Written to disk before
+   the cosignature leaves (SAVE-ONEVAULT): a restart does not forget what we signed.")
 
 (defun seat-table-key (node rec) (concatenate 'string (node-pubkey-hex node) ":" (record-id-hex rec)))
 
@@ -429,9 +433,10 @@
     (when (and seated (< height (+ (getf seated :height) (chain:succession-blocks (node-chain node)))))
       (let ((after (ignore-errors (lg:speculate l o height seq))))
         (when after
-          (if (full-staging-p after (getf seated :key))
-              (setf (gethash (seat-table-key node rec) *cosigned-staging*) (list (getf seated :key) (getf seated :height)))
-              (remhash (seat-table-key node rec) *cosigned-staging*)))))))
+          (let* ((key (seat-table-key node rec)) (was (gethash key *cosigned-staging*))
+                 (now (and (full-staging-p after (getf seated :key)) (list (getf seated :key) (getf seated :height)))))
+            (if now (setf (gethash key *cosigned-staging*) now) (remhash key *cosigned-staging*))
+            (unless (equalp was now) (let ((*durable* t)) (save-onevault node)))))))))
 
 (defun round-progress (rec winner deciding-height &optional node)
   "What REC holds of WINNER's round: (values seated-and-staged rotated), read at the heights the
@@ -485,7 +490,56 @@
 
 (defvar *seat-splices* (make-hash-table :test #'equal :synchronized t)
   "\"our key:ledger id\" -> (txid vout collateral-msats): the splice-in we named for the first
-   rotation of a ledger we were drawn to operate (SET-SEAT-SPLICE).  Held in memory only.")
+   rotation of a ledger we were drawn to operate (SET-SEAT-SPLICE).  Kept across a restart
+   (SAVE-ONEVAULT).")
+
+;;; What the three tables above hold of ours is kept beside the node's ledgers, in onevault.sexp,
+;;; and read back when the node starts (LOAD-DATA-DIR).  Without it a winner that had named its
+;;; collateral and restarted during the key notice rotated nothing and was passed over; a key
+;;; named a splice-in recorded no removal that needed one; and a key that had cosigned a winner's
+;;; staging complete could, restarted before its replica held that update, sign the next round's
+;;; OperatorSeat.  (*REMOVAL-SPLICE-WITNESSES* is not kept: a recorder signs its input again.)
+
+(defun onevault-file (node) (and (node-data-dir node) (merge-pathnames "onevault.sexp" (node-data-dir node))))
+
+(defvar *onevault-file-lock* (bt:make-lock "onevault-file"))
+
+(defun onevault-tables ()
+  (list (list :seat-splices *seat-splices*) (list :removal-splices *removal-splices*) (list :cosigned-staging *cosigned-staging*)))
+
+(defun onevault-entries (node table)
+  "TABLE's entries under NODE's key as ((ledger-id . value) ...), the byte vectors in a value as hex."
+  (let ((prefix (concatenate 'string (node-pubkey-hex node) ":")))
+    (sort (loop for k being the hash-keys of table using (hash-value v)
+                when (and (> (length k) (length prefix)) (string= prefix k :end1 (length prefix) :end2 (length prefix)))
+                  collect (cons (subseq k (length prefix))
+                                (mapcar (lambda (x) (if (and (vectorp x) (not (stringp x))) (bytes->hex x) x)) v)))
+          #'string< :key #'car)))
+
+(defun save-onevault (node)
+  "Write what the tables hold under NODE's key (beside, then renamed over)."
+  (let ((f (onevault-file node)))
+    (when f
+      (bt:with-lock-held (*onevault-file-lock*)
+        (ensure-directories-exist f)
+        (let ((tmp (make-pathname :type "tmp" :defaults f))
+              (plist (loop for (name table) in (onevault-tables) append (list name (onevault-entries node table)))))
+          (with-open-file (out tmp :direction :output :if-exists :supersede)
+            (with-standard-io-syntax (let ((*print-readably* nil)) (prin1 plist out)))
+            (when *durable* (fsync-stream out)))
+          (uiop:rename-file-overwriting-target tmp f)
+          (when *durable* (fsync-dir (node-data-dir node))))))))
+
+(defun load-onevault (node)
+  "Read back what SAVE-ONEVAULT wrote for NODE's key."
+  (let* ((f (onevault-file node))
+         (plist (and f (probe-file f)
+                     (ignore-errors (with-open-file (in f) (with-standard-io-syntax (let ((*read-eval* nil)) (read in))))))))
+    (loop for (name table) in (onevault-tables)
+          do (loop for entry in (getf plist name)
+                   do (when (and (consp entry) (stringp (car entry)) (listp (cdr entry)))
+                        (setf (gethash (concatenate 'string (node-pubkey-hex node) ":" (car entry)) table)
+                              (mapcar (lambda (x) (if (stringp x) (hex->bytes x) x)) (cdr entry))))))))
 
 (defun passed-over-p (node rec &optional (height (height node)))
   "§8.1: the winner seated on REC's ledger was passed over by HEIGHT, on our chain and replica: the
@@ -504,7 +558,9 @@
   (when (and (record-owned-p rec) (not (getf (node-adversary node) :keep-seat)) (passed-over-p node rec))
     (setf (record-owned-p rec) nil (record-pinned rec) nil)
     (clear-rotation node rec)
-    (remhash (seat-table-key node rec) *seat-splices*)
+    (when (gethash (seat-table-key node rec) *seat-splices*)
+      (remhash (seat-table-key node rec) *seat-splices*)
+      (save-onevault node))
     (log! node "we were passed over on ~a: its seat is the next round's, and we operate it no more" (subseq (record-id-hex rec) 0 8))
     t))
 
@@ -1277,7 +1333,8 @@
 (defun set-seat-splice (node rec txid vout &key collateral-msats)
   "Name the outpoint (ours, confirmed: DEP-20 §4) that brings REC's collateral at our first rotation
    of it; COLLATERAL-MSATS of its value goes to collateral and the rest to reserves (default: all)."
-  (setf (gethash (seat-table-key node rec) *seat-splices*) (list txid vout collateral-msats)))
+  (setf (gethash (seat-table-key node rec) *seat-splices*) (list txid vout collateral-msats))
+  (save-onevault node))
 
 (defun first-rotation-due-p (node rec)
   "§8.5: we hold REC's seat, have staged a full quorum without our key, and every key of it new to
@@ -1298,7 +1355,9 @@
              (when (and sp (not (record-fork-p rec)))
                (handler-case
                    (cond ((lost-seat-p node rec))
-                         ((not (lg:ledger-seated (record-ledger rec))) (remhash (seat-table-key node rec) *seat-splices*))
+                         ((not (lg:ledger-seated (record-ledger rec)))
+                          (remhash (seat-table-key node rec) *seat-splices*)
+                          (save-onevault node))
                          ((first-rotation-due-p node rec)
                           (rotate-vault node rec :splice (list (first sp) (second sp)))
                           (begin-quorum node rec :splice-collateral-msats (third sp))))

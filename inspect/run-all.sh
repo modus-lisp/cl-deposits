@@ -94,6 +94,7 @@ lisp_gate step-back inspect/step-back-test.lisp
 lisp_gate removal-order inspect/removal-order-test.lisp
 lisp_gate equivocation-fork inspect/equivocation-fork-test.lisp
 lisp_gate first-rotation inspect/first-rotation-test.lisp
+lisp_gate onevault-kept inspect/onevault-kept-test.lisp
 lisp_gate refusal inspect/refusal-test.lisp
 lisp_gate removal-grounds inspect/removal-grounds-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
