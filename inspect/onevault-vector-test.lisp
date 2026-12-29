@@ -375,4 +375,84 @@
                            (error () "refuses"))))
                (check-equal (w:jget c "name") said (w:jget c "verdict"))))))
 
+(with-gate ("a removal from the vault a higher rung made: the fold finds the rung, and the move spends what the chain holds")
+  (let* ((v (vt-read "removal_bumped_rung.json")) (updates (vt-updates (w:jget v "ledger"))) (l (lg:replay updates))
+         (r (up:decode-update (hx (w:jget v "removal")))) (o (op:update-op r))
+         (rungs (coerce (w:jget v "rungs") 'list))
+         (txs (mapcar (lambda (g) (btx:parse-tx (cl-consensus.wire:make-reader (hx (w:jget g "tx"))))) rungs))
+         (sv (w:jget v "spent_vault")) (k (w:jget v "confirmed_rung"))
+         (fees (coerce (w:jget v "rung_fees_sats") 'list))
+         (removed (vt-keys (w:jget v "removed_keys")))
+         (books (floor (+ (lg:ledger-reserves-amount l) (lg:ledger-collateral-amount l)) 1000))
+         (fee0 (* 2 (+ 46 (* 30 5) 43 43)))
+         (begin (find :quorum-begin (reverse updates) :key (lambda (u) (op:operation-type (op:update-op u))))))
+    (check-equal "the ledger is the one named" (u:bytes->hex (lg:ledger-id l)) (w:jget v "ledger_id"))
+    (check-equal "its books are rung 0's: the vault its last QuorumBegin records" books (w:jget v "recorded_vault_sats"))
+    (check-equal "the fold keeps what each rung of that record pays above rung 0" (lg:ledger-vault-rung-fees l) fees)
+    (check-equal "which is (2^i - 1) x fee_0" fees (list 0 fee0 (* 3 fee0) (* 7 fee0)))
+    (check-equal "the spent vault is the confirmed rung of that record, holding its fee less than the books"
+                 (list (u:bytes->hex (nth k (fr:rotation-rungs (op:update-op begin)))) (w:jget sv "sats"))
+                 (list (w:jget sv "txid") (- books (nth k fees))))
+    (check "the removal extends the ledger's last update, removes a key of the vault and leaves the operator"
+           (and (equalp (up:update-prev-hash r) (lg:ledger-chain-tip l)) (null (op:field o :vacate-reason))
+                (equal (mapcar #'u:bytes->hex (op:field o :removed-keys)) (coerce (w:jget v "removed_keys") 'list))
+                (subsetp removed (lg:vault-keys l) :test #'equalp)))
+    (multiple-value-bind (required signers) (lg:cosign-requirement l o (up:update-block-height r))
+      (check "signed by T of the vault's keys" (and (= required 3) (vt-signed-p r (mapcar #'lg:member-pubkey signers) required))))
+    (check-equal "the amounts it names" (list (op:field o :amount) (op:field o :collateral-amount))
+                 (list (w:jget v "reserves_amount_msats") (w:jget v "collateral_amount_msats")))
+    ;; §6 with V the vault on chain, and with V the books
+    (flet ((plan (short) (ov:ledger-removal-plan l :stays nil (- (length (lg:vault-keys l)) (length removed)) 0 :short short)))
+      (let ((p (plan (nth k fees))) (p0 (plan 0)))
+        (check-equal "they are §6's with V what the confirmed rung left: reserves unchanged, collateral 1000 (V - fee_0) less them"
+                     (list (ov:plan-reserves-msats p) (ov:plan-collateral-msats p))
+                     (list (lg:ledger-reserves-amount l) (- (* 1000 (- (w:jget sv "sats") fee0)) (lg:ledger-reserves-amount l))))
+        (check-equal "and the recorded ones" (list (ov:plan-reserves-msats p) (ov:plan-collateral-msats p))
+                     (list (op:field o :amount) (op:field o :collateral-amount)))
+        (check "with V the books they are not: rung 0's amounts would leave the move unminable"
+               (/= (ov:plan-collateral-msats p0) (op:field o :collateral-amount)))
+        (check-equal "each rung's next vault is the plan's" (mapcar (lambda (tx) (btx:txout-value (first (btx:tx-outputs tx)))) txs)
+                     (mapcar #'ov:rung-next-vault (ov:plan-rungs p)))
+        (check-equal "the fold's rung fees for the vault the removal makes" (ov:plan-rung-fees p) (coerce (w:jget v "rung_fees_after_sats") 'list))))
+    (check-equal "rotation_rungs lists the rungs' txids" (mapcar #'u:bytes->hex (fr:rotation-rungs o)) (mapcar (lambda (g) (w:jget g "txid")) rungs))
+    (check-equal "each tx is the transaction of its txid" (mapcar (lambda (tx) (u:bytes->hex (btx:tx-txid tx))) txs) (mapcar (lambda (g) (w:jget g "txid")) rungs))
+    (check "every rung spends the confirmed rung's output, and nothing else"
+           (every (lambda (tx) (and (= (length (btx:tx-inputs tx)) 1)
+                                    (equalp (btx:txin-prev-hash (first (btx:tx-inputs tx))) (hx (w:jget sv "txid")))
+                                    (= (btx:txin-prev-index (first (btx:tx-inputs tx))) (w:jget sv "vout"))))
+                  txs))
+    (check "each rung's outputs are the file's: the vault of the keys left, then the anchor at the removal's previous_hash"
+           (every (lambda (tx g) (and (equal (mapcar (lambda (out) (list (btx:txout-value out) (u:bytes->hex (btx:txout-script out)))) (btx:tx-outputs tx))
+                                             (map 'list (lambda (j) (list (w:jget j "sats") (w:jget j "script"))) (w:jget g "outputs")))
+                                      (= (length (btx:tx-outputs tx)) 2)))
+                  txs rungs))
+    (check-equal "rung 0 pays fee_0 out of what the vault holds, and each higher rung twice the one below"
+                 (mapcar (lambda (tx) (- (w:jget sv "sats") (reduce #'+ (mapcar #'btx:txout-value (btx:tx-outputs tx))))) txs)
+                 (list fee0 (* 2 fee0) (* 4 fee0) (* 8 fee0)))
+    ;; the fold, which reads no chain
+    (check "the fold takes the removal, and keeps its amounts and the rung fees of the vault it makes"
+           (progn (lg:apply-update l r)
+                  (and (equal (list (lg:ledger-reserves-amount l) (lg:ledger-collateral-amount l))
+                              (list (w:jget v "reserves_amount_msats") (w:jget v "collateral_amount_msats")))
+                       (equal (lg:ledger-vault-rung-fees l) (coerce (w:jget v "rung_fees_after_sats") 'list))
+                       (lg:ledger-operator-key l) (null (lg:ledger-vacant l))
+                       (= (length (lg:vault-keys l)) 4))))
+    ;; a node whose chain shows the confirmed rung rebuilds the move; one whose chain shows another value refuses
+    (flet ((node-on (sats)
+             (clrhash nd::*vault-rungs*)                 ; what a process remembers of the rung it saw confirm
+             (let* ((node (nd:make-node :priv (tk 99000000000000000018) :bus (bus:make-mock-bus) :height-fn (constantly (up:update-block-height r))
+                                        :chain-fn (lambda (txid vout &optional mempool)
+                                                    (declare (ignore mempool))
+                                                    (and (equalp txid (hx (w:jget sv "txid"))) (= vout (w:jget sv "vout"))
+                                                         (list :value-sats sats :confirmations 6 :spk (hx (w:jget sv "script")))))))
+                    (rec (nd::make-record :id-hex (w:jget v "ledger_id") :ledger (lg:make-ledger))))
+               (dolist (u updates) (nd::accept-update node rec u))
+               (handler-case (mapcar (lambda (tx) (u:bytes->hex (btx:tx-txid tx))) (nd::removal-ladder node rec o (up:update-prev-hash r)))
+                 (error (e) (princ-to-string e))))))
+      (check-equal "a node whose chain shows the confirmed rung rebuilds the same rungs from the ledger and the removal"
+                   (node-on (w:jget sv "sats")) (mapcar (lambda (g) (w:jget g "txid")) rungs))
+      (check "a node whose chain shows a value no rung of the record leaves builds nothing on it"
+             (let ((said (node-on (1- (w:jget sv "sats"))))) (and (stringp said) (search "no rung of the record" said) t))
+             (format nil "~a" (node-on (1- (w:jget sv "sats"))))))))
+
 (report)

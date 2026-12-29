@@ -89,6 +89,7 @@ CLD_TEST_TWINS=1 lisp_gate twins-partial-set inspect/partial-set-test.lisp
 lisp_gate onevault-vectors inspect/onevault-vector-test.lisp
 lisp_gate onevault inspect/onevault-test.lisp
 lisp_gate onevault-node inspect/onevault-node-test.lisp
+lisp_gate bumped-rung inspect/bumped-rung-test.lisp
 lisp_gate linked-dereliction inspect/linked-dereliction-test.lisp
 lisp_gate step-back inspect/step-back-test.lisp
 lisp_gate removal-order inspect/removal-order-test.lisp

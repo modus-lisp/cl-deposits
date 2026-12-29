@@ -4,6 +4,7 @@
 ;;;;   vault_signature_refusal.json, removal_fraud.json                      (the removal world)
 ;;;;   linked_dereliction.json, lapsed_dereliction.json                      (the linked world)
 ;;;;   removal_splice.json                                                   (the first-rotation world)
+;;;;   removal_bumped_rung.json                                              (the bumped-rung world)
 ;;;; Run after harness.lisp:  inspect/run-onevault.sh inspect/gen-onevault-vectors.lisp
 ;;;; The first five are a function of their source alone.  The others come from whole nodes over
 ;;;; a mock bus, whose signatures differ from run to run: they are written once and checked from
@@ -14,6 +15,7 @@
 (load (merge-pathnames "removal-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (load (merge-pathnames "linked-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 (load (merge-pathnames "first-rotation-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "bumped-rung-world.lisp" (or *load-truename* *default-pathname-defaults*)))
 
 (in-package #:cl-deposits.test)
 
@@ -176,9 +178,52 @@
                                                           (btx:tx-outputs tx))
                                                   (u:bytes->hex (btx:serialize-tx tx :witness nil)))))))))))
 
+;;; ---------------------------------------------------------------------------
+;;; A removal from the vault a higher rung made: the operator stays, a key leaves
+
+(defun gv-bumped-world ()
+  (let* ((*height* 21000) (w (br-world 990000 "vector")) (a (getf w :a)) (keys (getf w :keys)) (la (getf w :la)) (id (getf w :id))
+         (m0 (first keys)) (m2 (third keys)))
+    (funcall (getf w :stage))
+    (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
+    (let* ((u1 (nd:begin-quorum a la :ruleset "one-vault-v10")) (o1 (op:update-op u1))
+           (rungs1 (funcall (getf w :held) (op:field o1 :new-outpoint-txid)))
+           (made (second rungs1)))
+      ;; rung 0 goes six blocks unconfirmed; rung 1 confirms
+      (incf *height* 7)
+      (funcall (getf w :mine) made *height*)
+      (let* ((r0 (nd:find-record m0 id)) (l (nd:record-ledger r0))
+             (before (copy-list (nd:record-history r0)))
+             (books (floor (+ (lg:ledger-reserves-amount l) (lg:ledger-collateral-amount l)) 1000))
+             (fees (copy-list (lg:ledger-vault-rung-fees l)))
+             (proofs (format nil "[~a]" (w:json (fr:proof->json (br-equivocation a la id (list m2))))))
+             (r (nd:record-removal m0 r0 :removed (list (nd:node-pubkey m2)) :proofs proofs))
+             (o (op:update-op r)))
+        (multiple-value-bind (rungs prevouts cur next plan) (nd::removal-ladder m0 (nd::pre-update-view r0 (up:update-seq r)) o (up:update-prev-hash r))
+          (declare (ignore cur next))
+          (let ((in (first (btx:tx-inputs (first rungs)))))
+            (unless (equalp (btx:txin-prev-hash in) (btx:tx-txid made)) (error "the removal does not spend rung 1"))
+            (gv-write "removal_bumped_rung.json"
+                      (format nil "{~%  \"description\": ~s,~%  \"ledger_id\": \"~a\",~%  \"ledger\": ~a,~%  \"removal\": \"~a\",~%  \"recorder\": \"~a\", \"removed_keys\": [\"~a\"],~%  \"quorum_members\": [~{\"~a\"~^, ~}],~%  \"quorum_standbys\": [~{\"~a\"~^, ~}],~%  \"recorded_vault_sats\": ~a, \"rung_fees_sats\": [~{~a~^, ~}], \"confirmed_rung\": 1,~%  \"spent_vault\": {\"txid\": \"~a\", \"vout\": ~a, \"sats\": ~a, \"script\": \"~a\"},~%  \"reserves_amount_msats\": ~a, \"collateral_amount_msats\": ~a,~%  \"rung_fees_after_sats\": [~{~a~^, ~}],~%  \"rungs\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+                              "DEP-03 Fee ladder, DEP-23 5 and 6: a QuorumRemoval that removes one key of a vault a higher rung made, the operator staying (no vacate_reason; an Equivocation in removal_proofs whose two updates the removed key cosigned), and its move. ledger is every update before it (DEP-02 TLV, hex, oldest first). Its last QuorumBegin rotated the vault and names four rungs (type 286); its amounts are rung 0's, so its books say the vault holds recorded_vault_sats. rung_fees_sats is what each of those rungs pays above rung 0, in rung order, as every replica works it out from the ledger alone: (2^i - 1) x fee_0, fee_0 the ledger's feerate (2 sat/vB) times rotation_vsize (46 + 30 x 5 + 43 + 43). Rung 0 never confirmed and rung confirmed_rung did: spent_vault is its output 0 (txid in the byte order of rotation_rungs), which holds recorded_vault_sats less that rung's fee. removal extends the last update of ledger and carries the cosignatures of T = 3 of the vault's five keys. Its amounts are those of DEP-23 6 with V = spent_vault.sats: reserves unchanged, collateral 1000 x (V - fee_0) less the reserves. A replica that reads no chain takes it because those are the amounts of the books less one of rung_fees_sats, the lowest such, and with V = recorded_vault_sats they are not. rungs are the removal's own fee ladder, unsigned: each spends spent_vault into the vault of the four keys left (output 0), then the anchor, which carries the chain hash the removal extends; tx is each rung without witnesses and txid its id as rotation_rungs lists it. rung_fees_after_sats is what the fold keeps for the vault the removal makes. cl-deposits inspect/gen-onevault-vectors.lisp."
+                              id (gv-ledger before) (gv-hex r) (u:bytes->hex (up:update-operator-id r)) (nd:node-pubkey-hex m2)
+                              (mapcar #'u:bytes->hex (op:field o :quorum-members)) (mapcar #'u:bytes->hex (op:field o :quorum-standbys))
+                              books fees
+                              (u:bytes->hex (btx:txin-prev-hash in)) (btx:txin-prev-index in) (car (aref prevouts 0)) (u:bytes->hex (cdr (aref prevouts 0)))
+                              (ov:plan-reserves-msats plan) (ov:plan-collateral-msats plan)
+                              (ov:plan-rung-fees plan)
+                              (loop for tx in rungs
+                                    collect (format nil "{\"txid\": \"~a\", \"outputs\": [~{~a~^, ~}],~%     \"tx\": \"~a\"}"
+                                                    (u:bytes->hex (btx:tx-txid tx))
+                                                    (mapcar (lambda (out) (format nil "{\"sats\": ~a, \"script\": \"~a\"}" (btx:txout-value out) (u:bytes->hex (btx:txout-script out))))
+                                                            (btx:tx-outputs tx))
+                                                    (u:bytes->hex (btx:serialize-tx tx :witness nil))))))))))))
+
+
 (loop for (name . fn) in *vv-files* do (gv-write name (funcall fn)))
 (gv-removal-world)
 (gv-linked-world)
 (gv-lapsed-world)
 (gv-splice-world)
+(gv-bumped-world)
 (uiop:quit 0)
