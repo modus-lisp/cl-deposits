@@ -2546,9 +2546,8 @@
         (let ((bytes (chain:rung-bytes c signed))
               (txid0 (chain:tx-id c (first signed))))
           (note-rotation-rungs node txid0 bytes (up:update-block-height qb-update))
-          (when (node-broadcast-fn node)
-            (handler-case (funcall (node-broadcast-fn node) (first bytes))
-              (error (e) (log! node "rotation ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e))))
+          (handler-case (broadcast-rung node txid0 0)
+            (error (e) (log! node "rotation ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e)))
           (loop for b in bytes for i from 0
                 do (bus:bus-publish (node-bus node) (w:rotation-tx-event (node-keypair node) (record-id-hex rec)
                                                                          (up:update-seq qb-update) (bytes->hex b) i)))
@@ -4240,8 +4239,10 @@
       (progn (check-reserves-outpoint node rec o) (check-reference-feerate node o height))))
 
 ;;; DEP-03 §Fee ladder: every rung of a recorded rotation we hold, (re)broadcast until one confirms.
-;;; Rung i goes out once the QuorumBegin is 6·i blocks old with none confirmed: every holder
-;;; computes the same schedule, so all of them push the same rung.
+;;; Rung 0 goes out first, however old its record is.  Rung i + 1 goes out only once rung i has
+;;; been broadcast (by us, or seen in our mempool) and 6 blocks have passed since with none
+;;; confirmed.  The clock is each rung's own: a record whose signatures came late, or whose
+;;; holder was down, starts at rung 0 and pays rung 0's fee.
 
 (defparameter *rung-bump-blocks* 6 "DEP-03: blocks a rung may stay unconfirmed before the next replaces it.")
 
@@ -4252,9 +4253,46 @@
          (n (max (length rung-bytes) (length have)))
          (merged (loop for i below n collect (or (nth i rung-bytes) (nth i have)))))
     (setf (gethash rung0-txid (node-inflight-rotations node))
-          (list :rungs merged :qb-height (or qb-height (and e (getf e :qb-height)) 0)))))
+          (list :rungs merged :qb-height (or qb-height (and e (getf e :qb-height)) 0)
+                ;; ((rung . height) ...): the height at which we first broadcast each rung, or saw it
+                :sent (and e (getf e :sent))))))
 
 (defun rung-txid (node bytes) (chain:tx-id (node-chain node) (chain:parse-tx (node-chain node) bytes)))
+
+(defun note-rung-sent (node rung0-txid i)
+  "Rung I of the move whose rung 0 is RUNG0-TXID was broadcast, or is in our mempool, at our height:
+   its six blocks run from the first time (DEP-03 §Fee ladder)."
+  (let ((e (gethash rung0-txid (node-inflight-rotations node))))
+    (when (and e (not (assoc i (getf e :sent))))
+      (setf (gethash rung0-txid (node-inflight-rotations node))
+            (list :rungs (getf e :rungs) :qb-height (getf e :qb-height)
+                  :sent (acons i (height node) (getf e :sent)))))))
+
+(defun broadcast-rung (node rung0-txid i)
+  "Broadcast rung I of the move whose rung 0 is RUNG0-TXID, if we hold it, and start its clock.
+   Signals what the broadcast signals."
+  (let ((b (nth i (getf (gethash rung0-txid (node-inflight-rotations node)) :rungs))))
+    (when (and b (node-broadcast-fn node))
+      ;; a broadcast that is refused signals, and starts no clock
+      (multiple-value-prog1 (funcall (node-broadcast-fn node) b)
+        (note-rung-sent node rung0-txid i)))))
+
+(defun rung-to-broadcast (node rung0-txid)
+  "DEP-03 §Fee ladder: the rung of the unconfirmed move whose rung 0 is RUNG0-TXID to broadcast now.
+   The highest rung broadcast so far (by us, or one our mempool shows), or the one above it once
+   that rung is *RUNG-BUMP-BLOCKS* old and we hold the next; rung 0 while none was broadcast."
+  (let* ((e (gethash rung0-txid (node-inflight-rotations node))) (rungs (getf e :rungs)))
+    ;; a rung another holder broadcast: our mempool shows the vault it makes
+    (when (node-chain-fn node)
+      (loop for b in rungs for i from 0
+            when (and b (not (assoc i (getf (gethash rung0-txid (node-inflight-rotations node)) :sent)))
+                      (ignore-errors (funcall (node-chain-fn node) (rung-txid node b) 0)))
+              do (note-rung-sent node rung0-txid i)))
+    (let* ((sent (getf (gethash rung0-txid (node-inflight-rotations node)) :sent))
+           (top (and sent (reduce #'max sent :key #'car))))
+      (cond ((null top) 0)
+            ((and (>= (- (height node) (cdr (assoc top sent))) *rung-bump-blocks*) (nth (1+ top) rungs)) (1+ top))
+            (t top)))))
 
 (defun handle-rotation-tx (node event)
   "Kind 9107: keep a rung of a recorded rotation to (re)broadcast and bump, as any watcher may."
@@ -4292,9 +4330,9 @@
          t)))
 
 (defun drive-rotation-rebroadcast (node)
-  "DEP-03: rebroadcast every recorded rotation we hold until a rung confirms, moving to rung i
-   once its QuorumBegin is 6·i blocks old.  Also resumes the signing of a rotation of ours that
-   was recorded but not yet signed (a restart, or too few members answered)."
+  "DEP-03: rebroadcast every recorded rotation we hold until a rung confirms, moving up a rung
+   once the rung below has been out six blocks (RUNG-TO-BROADCAST).  Also resumes the signing of
+   a rotation of ours that was recorded but not yet signed (a restart, or too few members answered)."
   (loop for rec being the hash-values of (node-ledgers node)
         when (and (record-owned-p rec) (not (record-fork-p rec)))
           do (let ((r (pending-rotation node rec)))
@@ -4333,10 +4371,7 @@
                (cond
                  ((>= confs (settled-min-confs node)) (remhash rung0 (node-inflight-rotations node)))
                  ((plusp confs))
-                 (t
-                   (let* ((want (min (1- (length rungs)) (max 0 (floor (- (height node) (getf e :qb-height)) *rung-bump-blocks*))))
-                          (b (loop for i from want downto 0 thereis (nth i rungs))))
-                     (when b (ignore-errors (funcall (node-broadcast-fn node) b))))))))))
+                 (t (ignore-errors (broadcast-rung node rung0 (rung-to-broadcast node rung0)))))))))
 
 (defun check-reserves-outpoint (node rec o)
   "DEP-05 §QuorumBegin, a QuorumBegin with no vault to rotate: its reserves_id is the script of the quorum it

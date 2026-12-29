@@ -16,7 +16,7 @@
                     (#:schnorr #:secp256k1-fast.schnorr))
   (:export #:+ruleset+ #:+family+ #:threshold #:shape-p #:+shapes+ #:keys-left
            #:removal-plan #:removal-short #:plan-rung #:rung-next-vault #:rung-stakes #:plan-credits #:plan-reserves-msats
-           #:plan-collateral-msats #:plan-rungs
+           #:plan-collateral-msats #:plan-rungs #:plan-rung-fees
            #:succession-seed #:succession-score #:draw-winner #:succession-candidates #:round-end
            #:+succession-blocks+ #:+key-notice-blocks+ #:final-depth #:+dust+
            #:vault #:build-vault #:vault-keys #:vault-threshold #:vault-leaf #:vault-spk #:vault-address
@@ -64,6 +64,11 @@
   (:report (lambda (c s) (format s "removal: ~a; it needs a splice-in" (removal-short-what c)))))
 
 (defun plan-rung (plan i) (nth i (plan-rungs plan)))
+(defun plan-rung-fees (plan)
+  "Sats each rung of PLAN leaves the next vault below rung 0's (DEP-03 §Fee ladder), rung order: the
+   rung's extra fee when the operator stays, 0 where the stake outputs bear it."
+  (let ((v0 (car (first (plan-rungs plan)))))
+    (mapcar (lambda (r) (- v0 (car r))) (plan-rungs plan))))
 (defun rung-next-vault (rung) (car rung))
 (defun rung-stakes (rung) (cdr rung))
 
@@ -275,11 +280,12 @@
 ;;; ---------------------------------------------------------------------------
 ;;; A removal of a ledger's vault
 
-(defun ledger-removal-plan (ledger case uncredited recipients splice-msats &key return-spk)
-  "The §6 plan of a QuorumRemoval of LEDGER's vault as its books stand: the vault is what the
-   governing record says it holds, and the fee is at its reference feerate."
+(defun ledger-removal-plan (ledger case uncredited recipients splice-msats &key return-spk (short 0))
+  "The §6 plan of a QuorumRemoval of LEDGER's vault: the vault holds what the governing record says
+   less SHORT sats, the extra fee of the rung of that record's move that confirmed (DEP-03 §Fee
+   ladder: 0 for rung 0), and the fee is at its reference feerate."
   (removal-plan :case case
-                :vault (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000)
+                :vault (- (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000) short)
                 :splice (floor splice-msats 1000)
                 :obligations-msats (lg:total-obligations ledger)
                 :reserves-msats (lg:ledger-reserves-amount ledger)

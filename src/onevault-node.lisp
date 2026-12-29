@@ -61,14 +61,16 @@
            (left (remove-if (lambda (k) (member k removed :test #'same-party-p)) (lg:vault-keys ledger)))
            (books (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000))
            (splice (removal-splice node rec o recorder :check check-splice)))
-      ;; A vault made by a higher rung holds less than its record says; §6's amounts start from the
-      ;; record.  Not handled yet: refuse rather than build a move that cannot be mined.
-      (unless (= sats books)
-        (fail "the vault holds ~a sats and the ledger says ~a (a bumped rung?): removal from it is not implemented" sats books))
+      ;; DEP-03 §Fee ladder, DEP-23 §6: a vault made by a higher rung holds less than its record
+      ;; says, by that rung's extra fee, and §6's V is what it holds.  A value no rung of the record
+      ;; leaves is not this ledger's vault.
+      (unless (member (- books sats) (lg:ledger-vault-rung-fees ledger))
+        (fail "the vault holds ~a sats and the ledger says ~a: no rung of the record that made it leaves that" sats books))
       (let* ((return-spk (and (eq case :absent) (removal-return-spk node rec)))
-             (plan (chain:removal-plan c ledger case (mapcar #'cdr (removal-uncredited o)) (length left)
-                                       (if splice (* 1000 (third splice)) 0)
-                                       :return-to return-spk :splice (op:field o :splice-in-outpoint)))
+             (uncredited (mapcar #'cdr (removal-uncredited o)))
+             (x (if splice (* 1000 (third splice)) 0))
+             (plan (chain:removal-plan c ledger case uncredited (length left) x
+                                       :return-to return-spk :splice (op:field o :splice-in-outpoint) :short (- books sats)))
              (next (vault-of node ledger :operator (lg:ledger-operator-key ledger)
                              :members (op:field o :quorum-members) :standbys (op:field o :quorum-standbys)
                              :ledger-hash (op:field o :ledger-hash) :quorum-expiry (lg:ledger-quorum-expiry ledger)
@@ -81,6 +83,17 @@
                            ((:stays :vacant) '())))
              (rungs (chain:removal-rungs c plan :vault-txid txid :vault-vout vout :next next :stakes stake-spks :anchor anchor
                                                 :splice (and splice (subseq splice 0 3)))))
+        ;; A replica that reads no chain takes the lowest rung whose amounts are the record's (the
+        ;; fold).  Where that rung would credit otherwise than the one our chain holds, the record
+        ;; would be folded two ways: it is not built.
+        (let ((read (loop for short in (lg:ledger-vault-rung-fees ledger)
+                          for p = (ignore-errors (chain:removal-plan c ledger case uncredited (length left) x :short short))
+                          when (and p (= (cl-deposits.onevault:plan-reserves-msats p) (cl-deposits.onevault:plan-reserves-msats plan))
+                                    (= (cl-deposits.onevault:plan-collateral-msats p) (cl-deposits.onevault:plan-collateral-msats plan)))
+                            return p)))
+          (unless (and read (equal (cl-deposits.onevault:plan-credits read) (cl-deposits.onevault:plan-credits plan)))
+            (fail "the removal's amounts do not tell which rung made the vault (~a sats below its record): its credits would be read two ways"
+                  (- books sats))))
         (values rungs (chain:spent-outputs c cur txid sats splice) cur next plan)))))
 
 (defun check-removal-move (node rec o recorder &optional params)
@@ -201,9 +214,8 @@
                (txid0 (chain:tx-id c (first signed))))
           (dolist (s signed) (unless (chain:verify-move c s prevouts) (fail "the assembled removal does not verify")))
           (note-rotation-rungs node txid0 bytes (up:update-block-height update))
-          (when (node-broadcast-fn node)
-            (handler-case (funcall (node-broadcast-fn node) (first bytes))
-              (error (e) (log! node "removal ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e))))
+          (handler-case (broadcast-rung node txid0 0)
+            (error (e) (log! node "removal ~a broadcast failed: ~a" (subseq (bytes->hex txid0) 0 16) e)))
           (loop for b in bytes for i from 0
                 do (bus:bus-publish (node-bus node) (w:rotation-tx-event (node-keypair node) (record-id-hex rec)
                                                                          (up:update-seq update) (bytes->hex b) i)))
@@ -253,11 +265,15 @@
          (x (floor (op:field o :splice-in-amount) 1000))
          (left (- (length (lg:vault-keys ledger)) (length (op:field o :removed-keys))))
          (return-spk (and (eq case :absent) (removal-return-spk node rec)))
+         ;; what the vault holds below its books (a higher rung made it, DEP-03 §Fee ladder)
+         (short (- (floor (+ (lg:ledger-reserves-amount ledger) (lg:ledger-collateral-amount ledger)) 1000)
+                   (nth-value 3 (named-reserves node rec))))
          (least (let ((lo 1) (hi x))        ; the plan takes any amount at or above the shortfall
                   (loop while (< lo hi)
                         do (let ((mid (floor (+ lo hi) 2)))
                              (if (ignore-errors (chain:removal-plan (node-chain node) ledger case (mapcar #'cdr (removal-uncredited o)) left
-                                                                    (* 1000 mid) :return-to return-spk :splice (op:field o :splice-in-outpoint)))
+                                                                    (* 1000 mid) :return-to return-spk :splice (op:field o :splice-in-outpoint)
+                                                                    :short short))
                                  (setf hi mid)
                                  (setf lo (1+ mid)))))
                   lo)))

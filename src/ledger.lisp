@@ -36,6 +36,7 @@
            #:one-vault-p #:+one-vault-shapes+ #:one-vault-shape-p #:keys-left #:ledger-quorum-standbys #:ledger-vacant
            #:ledger-seated #:ledger-drawn #:ledger-last-height #:vault-keys #:vault-key-members #:record-p #:removal-case #:vault-signed-p #:staging-completes-p #:seat-lapse #:staged-full-p
            #:member-role #:member-succession-max #:member-added-height #:*removal-amounts* #:*removal-proof-checker*
+           #:ledger-vault-rung-fees #:rotation-rung-fees
            #:+inactivity-blocks+ #:+key-notice-blocks+ #:new-vault-keys
            #:key-notice-blocks #:succession-blocks #:inactivity-blocks #:dispute-response-blocks))
 (in-package #:cl-deposits.ledger)
@@ -114,9 +115,11 @@
         (t :vacant)))
 
 (defvar *removal-amounts* nil
-  "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats splice-outpoint)) returning
-   (values credits reserves-msats collateral-msats) for a QuorumRemoval of LEDGER's vault (DEP-23 §6),
-   or signalling when the amounts do not allow it.")
+  "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats splice-outpoint short-sats))
+   returning (values credits reserves-msats collateral-msats rung-fees) for a QuorumRemoval of LEDGER's vault
+   (DEP-23 §6), or signalling when the amounts do not allow it.  SHORT-SATS is what the vault holds below its
+   books (the confirmed rung's extra fee, DEP-03 §Fee ladder); RUNG-FEES what each rung of the removal's own
+   move pays above its rung 0 out of the vault it makes.")
 (defvar *removal-proof-checker* nil
   "Set by the fraud package: (lambda (ledger proofs-json accused-keys operator-accused-p uncredited))
    signalling unless PROOFS-JSON holds a valid proof against each of ACCUSED-KEYS, one against the
@@ -409,6 +412,9 @@
   (vacant nil)                      ; (:seq s :height h) of the QuorumRemoval that removed the operator; NIL when one is seated
   (seated nil)                      ; (:key k :height h) of an OperatorSeat whose first rotation is not yet recorded
   (drawn '())                       ; keys that took the seat during this vacancy
+  ;; DEP-03 §Fee ladder: sats each rung of the move that made the vault pays above its rung 0, rung
+  ;; order (the first is 0).  The vault holds its books less one of these: the confirmed rung's.
+  (vault-rung-fees '(0))
   (last-height 0))                  ; the block_height of the last update applied
 
 (defun make-ledger () (%make-ledger))
@@ -734,6 +740,32 @@
              (ledger-pending-exits ledger))
     (sort due #'< :key (lambda (c) (getf (cdr c) :seq)))))
 
+(defun rotation-rung-fees (ledger o height)
+  "DEP-03 §Fee ladder: sats each rung of the rotation the QuorumBegin O records at HEIGHT pays above its
+   rung 0, rung order, from LEDGER as it stood before O: (2^i - 1) x fee_0, fee_0 the governing feerate
+   times rotation_vsize over the outputs this rotation pays.  (0) for a QuorumBegin that names one rung
+   or rotates no vault of DEP-23.  The splice term is the vault's own script's for a credited migration
+   output (DEP-20 §8.3), a key's otherwise."
+  (let ((n (floor (length (or (op:field o :rotation-rungs) #())) 32)))
+    (if (or (< n 2) (not (ledger-vault-current-p ledger)) (not (one-vault-p ledger)))
+        (list 0)
+        (let* ((cutoff (or (op:field o :exit-cutoff-height) (- height +exit-cutoff-margin+)))
+               (voters (length (vault-keys ledger)))
+               (sp (op:field o :splice-in-outpoint))
+               (accepted (getf (ledger-dormancy-accept ledger) :outpoint))
+               (vsize (+ 46 (* 30 voters)
+                         (+ 9 34)                                     ; the new vault
+                         (loop for (nil . e) in (due-exits ledger height cutoff) sum (+ 9 (length (getf e :exit-address))))
+                         (loop for (nil nil spk) in (dormancy-spin-outs ledger cutoff) sum (+ 9 (length spk)))
+                         (+ 9 34)                                     ; the anchor
+                         (cond ((null sp) 0)
+                               ((and accepted (= (length sp) 36) (equalp (subseq sp 0 32) (car accepted))
+                                     (= (be->int sp :start 32) (cdr accepted)))
+                                (+ 41 (* 30 voters)))
+                               (t 68))))
+               (fee0 (* (rotation-feerate ledger) vsize)))
+          (loop for i below (min n 4) collect (* (1- (expt 2 i)) fee0))))))
+
 (defun %release-expired-exits (ledger height)
   (let ((gone '()))
     (maphash (lambda (id e) (when (and (getf e :expires-at) (<= (getf e :expires-at) height)) (push (cons id e) gone)))
@@ -977,6 +1009,7 @@
              (ledger-collateral-amount ledger) (f :collateral-amount)))
       (:quorum-begin
        (let* ((declared (f :quorum-members))
+              (rung-fees '(0))
               (staged-before (ledger-next-quorum-members ledger))
               ;; DEP-23: standbys are seated too, and held to the same declarations and floors
               (promoted (remove-if-not (lambda (m) (member (member-pubkey m) (append declared (f :quorum-standbys)) :test #'equalp))
@@ -1043,6 +1076,8 @@
          (let* ((cutoff (or (op:field o :exit-cutoff-height) (- *block-height* +exit-cutoff-margin+)))
                 (spins (dormancy-spin-outs ledger cutoff))
                 (nexits (length (op:field o :exit-outputs))))
+           ;; read before the exits are settled: the fee is over the outputs this rotation pays
+           (setf rung-fees (rotation-rung-fees ledger o *block-height*))
            (%settle-exits ledger o)
            (let ((entries (op:field o :dormancy-outputs)))
              (unless (and (= (length spins) (length entries))
@@ -1091,6 +1126,7 @@
                (ledger-reserves-key ledger) (f :reserves-id)
                (ledger-reserves-amount ledger) (f :amount)
                (ledger-collateral-amount ledger) (f :collateral-amount)
+               (ledger-vault-rung-fees ledger) rung-fees
                (ledger-quorum-expiry ledger) (f :quorum-expiry)
                (ledger-max-op-expiry-blocks ledger) (f :max-op-expiry-blocks)
                (ledger-active-ruleset ledger) (f :protocol-version)
@@ -1306,17 +1342,26 @@
                  (unless (and sp x (= (length sp) 36) (plusp x) (zerop (mod x 1000)))
                    (fail :removal-splice "splice_in_outpoint is txid || vout, and splice_in_amount_msats its value"))))
              (unless *removal-amounts* (fail :unsupported "no removal amounts"))
-             (multiple-value-bind (credits reserves collateral)
-                 (handler-case
-                     (funcall *removal-amounts* ledger (removal-case ledger reason)
-                              (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0)
-                              (f :splice-in-outpoint))
-                   (ledger-error (e) (error e))
-                   ;; §6: the amounts do not allow the move (it needs a splice-in it does not name)
-                   (error (e) (fail :removal-amounts (princ-to-string e))))
-               (unless (and (= (f :amount) reserves) (= (f :collateral-amount) collateral))
-                 (fail :removal-amounts (format nil "reserves ~a and collateral ~a recorded, ~a and ~a due"
-                                                (f :amount) (f :collateral-amount) reserves collateral)))
+             ;; §6: V is what the vault holds, its books less the extra fee of the rung that made it
+             ;; (DEP-03 §Fee ladder).  The fold reads no chain: the rung is the lowest whose amounts
+             ;; are the ones recorded.  Refused as rung 0 refuses it when none is.
+             (multiple-value-bind (credits reserves collateral rung-fees)
+                 (let ((refusal nil))
+                   (dolist (short (or (ledger-vault-rung-fees ledger) '(0))
+                                  (if (typep refusal 'ledger-error) (error refusal) (fail :removal-amounts refusal)))
+                     (handler-case
+                         (multiple-value-bind (credits reserves collateral rung-fees)
+                             (funcall *removal-amounts* ledger (removal-case ledger reason)
+                                      (mapcar #'cdr uncredited) (- (length keys) (length removed)) (or (f :splice-in-amount) 0)
+                                      (f :splice-in-outpoint) short)
+                           (when (and (= (f :amount) reserves) (= (f :collateral-amount) collateral))
+                             (return (values credits reserves collateral rung-fees)))
+                           (unless refusal
+                             (setf refusal (format nil "reserves ~a and collateral ~a recorded, ~a and ~a due"
+                                                   (f :amount) (f :collateral-amount) reserves collateral))))
+                       (ledger-error (e) (unless refusal (setf refusal e)))
+                       ;; §6: the amounts do not allow the move (it needs a splice-in it does not name)
+                       (error (e) (unless refusal (setf refusal (princ-to-string e)))))))
                (loop for (id) in uncredited for c in credits
                      do (%credit (or (find-deposit ledger id) (fail :uncredited "an uncredited payment names no deposit of this ledger")) c))
                (let ((all (vault-key-members ledger)))
@@ -1326,7 +1371,8 @@
                      (setf (ledger-quorum-members ledger) ms (ledger-quorum-standbys ledger) ss))))
                (setf (ledger-reserves-key ledger) (f :reserves-id)
                      (ledger-reserves-amount ledger) reserves
-                     (ledger-collateral-amount ledger) collateral)
+                     (ledger-collateral-amount ledger) collateral
+                     (ledger-vault-rung-fees ledger) (or rung-fees '(0)))
                (when reason
                  (setf (ledger-operator-key ledger) nil
                        (ledger-vacant ledger) (list :seq *update-seq* :height *block-height*)

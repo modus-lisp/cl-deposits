@@ -80,8 +80,9 @@
   (:documentation "DEP-03 §Fee ladder: the unsigned rungs of a rotation, rung 0 first.  The vault TXID:VOUT of VAULT-SATS
    and VOTERS keys moves to NEW-VAULT-SPK less EXTRAS ((destination . amount) ...), with SPLICE
    (txid vout amount) added, under ANCHOR.  NIL if rung 0 leaves the new vault below dust."))
-(defgeneric removal-plan (chain ledger case uncredited recipients splice-msats &key return-to splice)
-  (:documentation "DEP-23 §6: the amounts (an OV plan) of a QuorumRemoval of LEDGER's vault as its books stand.  SPLICE is the
+(defgeneric removal-plan (chain ledger case uncredited recipients splice-msats &key return-to splice short)
+  (:documentation "DEP-23 §6: the amounts (an OV plan) of a QuorumRemoval of LEDGER's vault, which holds its books less
+   SHORT (the extra fee of the rung that made it, DEP-03 §Fee ladder; 0 for rung 0).  SPLICE is the
    record's splice_in_outpoint (txid || vout)."))
 (defgeneric removal-rungs (chain plan &key vault-txid vault-vout next stakes anchor splice)
   (:documentation "The unsigned rungs of a removal's move from its PLAN: the vault TXID:VOUT moves to the vault NEXT,
@@ -93,9 +94,9 @@
 (defmethod rotation-rungs ((c bitcoin) &rest args &key &allow-other-keys)
   (apply #'rot:build-ladder :locktime 0 args))
 
-(defmethod removal-plan ((c bitcoin) ledger case uncredited recipients splice-msats &key return-to splice)
+(defmethod removal-plan ((c bitcoin) ledger case uncredited recipients splice-msats &key return-to splice (short 0))
   (declare (ignore splice))
-  (ov:ledger-removal-plan ledger case uncredited recipients splice-msats :return-spk return-to))
+  (ov:ledger-removal-plan ledger case uncredited recipients splice-msats :return-spk return-to :short (or short 0)))
 
 (defmethod removal-rungs ((c bitcoin) plan &key vault-txid vault-vout next stakes anchor splice)
   (loop for r in (ov:plan-rungs plan)
@@ -227,8 +228,8 @@
 (register-chain ov:+family+ (make-instance 'bitcoin))
 
 (setf lg:*removal-amounts*
-      (lambda (ledger case uncredited recipients splice-msats &optional splice)
+      (lambda (ledger case uncredited recipients splice-msats &optional splice (short 0))
         (let ((p (handler-case (removal-plan (ruleset-chain (lg:ledger-active-ruleset ledger)) ledger case uncredited recipients splice-msats
-                                             :splice splice)
+                                             :splice splice :short short)
                    (error (e) (error 'lg:ledger-error :kind :removal-amounts :detail (princ-to-string e))))))
-          (values (ov:plan-credits p) (ov:plan-reserves-msats p) (ov:plan-collateral-msats p)))))
+          (values (ov:plan-credits p) (ov:plan-reserves-msats p) (ov:plan-collateral-msats p) (ov:plan-rung-fees p)))))
