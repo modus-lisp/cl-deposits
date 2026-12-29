@@ -92,8 +92,8 @@
                                     (= (cl-deposits.onevault:plan-collateral-msats p) (cl-deposits.onevault:plan-collateral-msats plan)))
                             return p)))
           (unless (and read (equal (cl-deposits.onevault:plan-credits read) (cl-deposits.onevault:plan-credits plan)))
-            (fail "the removal's amounts do not tell which rung made the vault (~a sats below its record): its credits would be read two ways"
-                  (- books sats))))
+            ;; §6: such a removal needs a splice-in, which its recorder supplies
+            (error 'cl-deposits.onevault:removal-short :what "its amounts do not tell which rung made the vault")))
         (values rungs (chain:spent-outputs c cur txid sats splice) cur next plan)))))
 
 (defun check-removal-move (node rec o recorder &optional params)
