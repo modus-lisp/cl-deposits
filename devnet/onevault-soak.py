@@ -214,19 +214,28 @@ def pay_in(w, L, sats):
         if "not yet" not in str(r): break
         time.sleep(3)
     return ok(r), r
+# Ledgers no customer uses: their operator's two wallets move a little between them when nothing was recorded for BEAT
+# blocks.  An operator silent for 144 is removed (DEP-23 section 5, reason 2), online or not, and no node breaks its own
+# silence; that an operator keeps two deposits, or a short fee period, is the user's ruling (2026-12-30).
+QUIET = E.get("SOAK_QUIET", "L6").split(","); BEAT = int(E.get("SOAK_BEAT_BLOCKS", "72"))
 def traffic(name):
-    d = {}
+    d = {}; last = [None, 0]
     def say(what, good, why=""): ev("PAY" if good else "PAY-REFUSED", name, what, "" if good else str(why)[-220:])
     while not STOP.wait(random.uniform(3, 12)):
         l = STATE["ledgers"][name]; L = l["id"]
         if l["phase"] != "normal": continue
         try:
+            if name in QUIET:
+                b = best(L); h = height()
+                if not b or b[":SEQ"] != last[0]: last = [b and b[":SEQ"], h]
+                if len(d) == 2 and h - last[1] < BEAT: continue
             for w in (f"{name}a", f"{name}b"):
                 if w not in d:
                     x = wal(w, L, "open"); d[w] = x.get(":DEPOSIT")
                     if not d[w]: say("open", False, x); del d[w]; break
             if len(d) < 2: continue
             w, z = random.sample(sorted(d), 2); bal = (wal(w, L, "balance", d[w]).get(":BALANCE") or 0); x = random.random()
+            if name in QUIET: x = .5   # a transfer
             if bal < 60000000 or x < .15: say("in", *pay_in(w, L, random.randrange(100000, 400000)))
             elif x < .9:
                 r = wal(w, L, "transfer", d[w], d[z], random.randrange(1000, 30000) * 1000, height())
