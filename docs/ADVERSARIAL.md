@@ -2986,3 +2986,35 @@ The custody reading (DEP-04 "Reading a long ledger", proposed) is no longer what
 | Made-up ledger ids filled the table of answered derelictions, and a member re-sent nothing for ten minutes (deposits-rust, READ) | **fixed**: only ledgers held count (both). A junk proof naming a held ledger still delays that one re-sending by ten minutes: accepted, the judges publish the fraud too |
 | 32 held accusations against one key shield it from a 33rd until that is sent again (both, READ) | **open**; the count is now by the party, not by how its key is written |
 | The custody reading's walk took a page a relay cut short for the end of what there was (deposits-rust, `walk_events`; found by `pool_fetch_gate`, 2026-12-24) | **fixed**: an error, so the ledger is unread |
+
+## The one-vault design on a devnet of twenty nodes (2026-12-30)
+
+Fourteen cl nodes, six deposits-nodes, ten ledgers of 3 + 2, 5 + 4 and 7 + 4 keys, both implementations as operators and as keys, a block every 4 s, windows of 144 blocks. `devnet/onevault-soak.py` runs it (payments, rotations, successions, an oracle over every node's copy and the chain); `faults` adds crashes, freezes, relay and Esplora outages, reorgs of 1 and 2 blocks and an operator silent for more than 144 blocks; `devnet/onevault-attacks.py` attacks it. All RUN.
+
+### Faults found
+
+| Finding | State |
+|---|---|
+| Two threads of one cl node wrote its signed-marks file at once: the rename failed, and the node signed no more as an operator until started again. Safe, and stopped (also on merge9) | **fixed**, `*marks-lock*`; gate `signed-marks` |
+| deposits-node took no quorum of more than 8 keys: no 5 + 4, no 7 + 4 | **fixed**, `MAX_QUORUM_MEMBERS` 11 |
+| deposits-node could not open a one-vault ledger, and spent the funding before it said so | **fixed**: it opens them (5 + 4 and 7 + 4 of mixed keys RUN here) |
+| deposits-node of several ledgers cited, in `member_ledger_hash`, the first that had joined the operator, in the order of a HashMap, not the one its seat names. cl takes no such cosignature: updates stood one short | **fixed**; `a_member_of_several_ledgers_cites_the_one_its_seat_names` |
+| What a wallet warns of in a quorum was read off the newest updates alone (cl 100, deposits-wallet 1000 to 2000): then seats agreed to were warned of, and a seat nobody agreed to was **warned of no more** (also on merge9) | **fixed**: the updates that seat a quorum are kept with the state; gate `seat-warnings`, `a_kept_chain_gives_the_warnings_the_whole_of_it_does` |
+| deposits-node asked for nothing published while its relay was away; the gap showed only when something newer came, and behind an operator gone silent nothing does: a vault key stayed short of the tip | **fixed**; `an_update_sent_while_the_relay_was_away_is_fetched_when_it_is_back` |
+| An operator that is online loses a ledger nobody uses for 144 blocks (reason 2): neither node breaks its own silence | **ruled**: no new operation. The operator keeps two deposits and moves a little between them, or sets a short fee period (deposits-node collects by itself, every 2016 blocks unless told; cl does not) |
+| `first-rotation --splice` takes an outpoint that is absent, spent, too small or another's without a word (both): a mistyped one is found only when the rotation is due | **open**, minor: a second window of 144 blocks is left to name another |
+
+### Attacks, and what came of them
+
+| Attack | Came to |
+|---|---|
+| T - 1 of the vault's keys sign a spend to themselves (2 of 5, 4 of 9) | no transaction |
+| The operator locks a depositor's money without its signature; then with one key that cosigns blindly | refused by the others (both implementations), not on the ledger |
+| N - T keys silent through a rotation (operator cl; operator deposits-node) | rotated |
+| The operator signs two updates at one sequence (3 + 2, 5 + 4) | removed for reason 1 within a block, its stake gone, the depositors' reserves whole in the new vault |
+| The same, and N - T keys sign no removal; or sign it and keep back their signatures on its move | removed within a block, and the vault moved |
+| The convicted operator goes on publishing | no other cl node that holds the ledger follows it |
+| The member drawn never acts | passed over after 144 blocks, another drawn |
+| An operator silent for more than 144 blocks, amid crashes, outages and reorgs | removed for reason 2 on the true tip of both its ledgers; both successors rotated in (cl; deposits-node on 5 + 4) |
+
+Not run: T or more colluding keys (they hold the vault, by design; what DEP-23 §10 then proves of them is gated, not run here), a removal raced by a rotation, wind-down (not built).

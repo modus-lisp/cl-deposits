@@ -116,9 +116,9 @@ def each(f, xs):
 def who(pk): return next((n for n, k in STATE["pk"].items() if k == pk), None)
 def operator_of(L):   # "" while it is vacant, None when nobody answers
     b = best(L); return b and ("" if b[":VACANT"] else who(b[":OPERATOR"]))
-def stage(op, L, n, role):
+def stage(op, L, n, role, tries=12):
     why = "no longer its operator"
-    for _ in range(12):
+    for _ in range(tries):
         if operator_of(L) not in (op, None): break
         if op in CL:
             r = ctl(op, f'(:add-member :ledger "{L}" :member "{STATE["pk"][n]}" :member-ledger "{STATE["own"][n]}" :role {role} :succession-max-msat 100000000000)', 180)
@@ -154,7 +154,7 @@ def form(name, op, ms, ss):
     else:
         m = re.search(r"(tb1[0-9a-z]+)", rcli(op, "ledger", "address", L))
         if not m: return ev("FORM", name, op, "no address")
-        pay(m[1], 50000000); blocks(4)
+        pay(m[1], 50010000); blocks(4)
         for _ in range(8):
             time.sleep(15); r = rcli(op, "quorum", "begin", L, "--collateral-ratio", "0.6")
             if active(L): break
@@ -182,12 +182,16 @@ def rotate(name, l):
     done = until(120, lambda: (best(L) or {}).get(":RESERVES-ID") not in (before, None))
     ev("ROTATED" if done else "ROTATE-FAILED", name, op, "" if done else why); l["rotated"] = height(); save()
 def succeed(name, l, b):   # what a drawn winner's operator does by hand; its node may be down for any step, so each is tried until taken
-    op, L = l["op"], l["id"]; vault = l["members"] + l["standbys"]; k = (3, 2) if len(vault) == 5 else (5, 4)
+    op, L = l["op"], l["id"]; vault = l["members"] + l["standbys"]; k = {5: (3, 2), 9: (5, 4), 11: (7, 4)}[len(vault)]
     if not l.get("plan"):
         keep = [n for n in vault if n != op]; keep += random.sample([n for n in NODES if n not in vault and n != op], sum(k) - len(keep))
         l["plan"] = [keep[:k[0]], keep[k[0]:]]; l["splice"] = pay(STATE["addr"][op], 31000000); save(); blocks(4)
     (ms, ss), (t, v) = l["plan"], l["splice"]
-    if not stage_all(op, L, ms, ss): return ev("SEAT", name, op, "could not stage")
+    for role, ns in enumerate((ms, ss)):   # one that does not consent is replaced
+        for i in range(len(ns)):
+            while not stage(op, L, ns[i], role, 2):
+                if operator_of(L) not in (op, None): return ev("SEAT", name, op, "lost the seat again")
+                ns[i] = random.choice([n for n in NODES if n != op and n not in ms + ss]); save()
     r = ctl(op, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 180) if op in CL else \
         rcli(op, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
     ev("SPLICE", name, op, f"{t[:12]}:{v}", str(r)[-160:])
@@ -206,7 +210,7 @@ def care(name):   # one ledger's operator: rotations; and succession, when the l
                 ev("SUCCEEDED", name, op, "blocks", height() - l["since"]); l.update(phase="normal", rotated=height()); save()
             elif os.path.exists(f"{SOAK}/hold-{name}"): continue   # an attack has this one in hand
             elif l["phase"] == "seated" and not l.get("spliced"): succeed(name, l, b)
-            elif l["phase"] == "normal" and height() - l["rotated"] > ROTATE + random.randrange(40): rotate(name, l)
+            elif l["phase"] == "normal" and height() - l["rotated"] > ROTATE * (6 if name in QUIET else 1) + random.randrange(40): rotate(name, l)
         except Exception as e: ev("CARE", name, type(e).__name__, e)
 ROTATE = int(E.get("SOAK_ROTATE_BLOCKS", "180"))
 def wal(w, L, *a, timeout=150):
@@ -228,6 +232,7 @@ def pay_in(w, L, sats):
 # Ledgers no customer uses: their operator's two wallets move a little between them when nothing was recorded for BEAT
 # blocks.  An operator silent for 144 is removed (DEP-23 section 5, reason 2), online or not, and no node breaks its own
 # silence; that an operator keeps two deposits, or a short fee period, is the user's ruling (2026-12-30).
+# Rotated rarely: a rotation is an update too.
 QUIET = E.get("SOAK_QUIET", "L6").split(","); BEAT = int(E.get("SOAK_BEAT_BLOCKS", "72"))
 def traffic(name):
     d = STATE.setdefault("deposits", {}).setdefault(name, {}); last = [None, 0]
@@ -381,11 +386,17 @@ def main(cmd):
         for n in CL: pay(STATE["addr"][n], 2000000)
         p = plan(); each(lambda x: form(*x), [(a, b, tuple(c), tuple(d)) for a, b, c, d in p]); print({k: v["op"] for k, v in STATE["ledgers"].items()})
     elif cmd == "run":
+        for f in [f for f in os.listdir(SOAK) if re.fullmatch(r"new-\w+\.json", f)]: STATE["ledgers"][f[4:-5]] = json.load(open(f"{SOAK}/{f}")); save(); os.remove(f"{SOAK}/{f}")
         signal.signal(signal.SIGTERM, lambda *_: STOP.set()); ev("RUN", list(STATE["ledgers"]))
         ts = [threading.Thread(target=oracle)] + [threading.Thread(target=f, args=(n,)) for n in STATE["ledgers"] for f in (care, traffic)]
         [t.start() for t in ts]; [t.join() for t in ts]
     elif cmd == "faults":
         signal.signal(signal.SIGTERM, lambda *_: STOP.set()); faults(int(sys.argv[2]) if len(sys.argv) > 2 else int(time.time()))
+    elif cmd == "open":   # open NAME OPERATOR MEMBERS STANDBYS: one more ledger; `run` takes it up when it starts next
+        nm, op, k = sys.argv[2], sys.argv[3], tuple(map(int, sys.argv[4:6])); q = [n for n in NODES if n != op]; random.Random(nm).shuffle(q)
+        r = [n for n in q if n in RUST][:sum(k) // 3 + 1]; q = r + [n for n in q if n in CL][:sum(k) - len(r)]; random.Random(nm + "q").shuffle(q)
+        globals()["save"] = lambda: None; form(nm, op, q[:k[0]], q[k[0]:]); l = STATE["ledgers"].get(nm); print(l)   # state.json is `run`'s
+        if l: json.dump(l, open(f"{SOAK}/new-{nm}.json", "w"))
     elif cmd == "status": print(open(SOAK + "/status.txt").read()); print(sh(["tail", "-n", "20", SOAK + "/violations.log"]))
     elif cmd == "down":
         for n in RUST: kill(n, signal.SIGTERM)
