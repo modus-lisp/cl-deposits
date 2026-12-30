@@ -46,7 +46,7 @@
   "The amount an invoice asks for, in msat, or NIL for an amountless invoice."
   (if (and (> (length bolt11) 70) (string= "lnmock" (subseq bolt11 0 6)))
       (let ((digits (subseq bolt11 7 (- (length bolt11) 64))))
-        (and (plusp (length digits)) (every #'digit-char-p digits) (parse-integer digits)))
+        (ignore-errors (digits->int digits)))
       (cl-deposits.lightning.decode:invoice-amount-msat bolt11)))
 
 (defun invoice-cosign-message (ledger-id-hex payment-hash deposit-id amount-msat signer-ledger-hash)

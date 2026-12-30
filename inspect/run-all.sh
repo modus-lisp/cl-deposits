@@ -65,6 +65,7 @@ lisp_gate credit-window inspect/credit-window-test.lisp
 lisp_gate signed-offer inspect/signed-offer-test.lisp
 lisp_gate pending-ids inspect/pending-ids-test.lisp
 lisp_gate forge inspect/forge-test.lisp
+lisp_gate record-forms inspect/record-forms-test.lisp
 lisp_gate offer-vectors inspect/offer-evidence-vector-test.lisp
 lisp_gate wallet-proof inspect/wallet-proof-vector-test.lisp
 lisp_gate batch inspect/batch-test.lisp

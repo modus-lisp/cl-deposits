@@ -2028,6 +2028,9 @@
               (declare (ignore id lk))
               (when (op:field op bk)
                 (setf op (lg::op-with op bk (1+ (op:field op bk)))))))))))
+    ;; DEP-02 §Reading a record: judged as read from the bytes we would sign, as a member will.  A field of a
+    ;; request that is empty or malformed is refused here, not after asking everyone to cosign it.
+    (setf op (handler-case (op:decode-operation (op:encode-operation op)) (error (c) (fail "~a" c))))
     ;; Would it apply?  Check on a copy before asking anyone to cosign it.
     ;; ADVERSARY :sign-invalid — an operator that asks its quorum to cosign an
     ;; operation its own validator rejects (red team #1).
@@ -7960,7 +7963,7 @@
 (defun parse-splice-param (node param)
   "\"txidhex:vout\" (rotation_sign) -> (txid vout sats spk), looked up on our chain (DEP-20 §4)."
   (when param
-    (let* ((colon (position #\: param)) (txid (hex->bytes (subseq param 0 colon))) (vout (parse-integer param :start (1+ colon))))
+    (let* ((colon (position #\: param)) (txid (hex->bytes (subseq param 0 colon))) (vout (digits->int param :start (1+ colon))))
       (multiple-value-bind (sats spk) (splice-prevout node txid vout) (list txid vout sats spk)))))
 
 (defun pre-update-view (rec seq)
@@ -9792,7 +9795,7 @@
                (cond ((>= v 0)
                       (setf bits (logior (logand (ash bits 6) #xffffff) v)) (incf nbits 6)
                       (when (>= nbits 8) (decf nbits 8) (setf (aref out j) (ldb (byte 8 nbits) bits)) (incf j)))
-                     ((= v -2))
+                     ((= code 61))      ; padding: our own files' lines, written by BASE64-ENCODE
                      (t (error "bad base64 byte ~a" code)))))
     (if (= j (length out)) out (subseq out 0 j))))
 

@@ -189,7 +189,10 @@ def succeed(name, l, b):   # what a drawn winner's operator does by hand; its no
     (ms, ss), (t, v) = l["plan"], l["splice"]
     for role, ns in enumerate((ms, ss)):   # one that does not consent is replaced
         for i in range(len(ns)):
+            had = (best(L) or {}).get(":STAGED") or 0
             while not stage(op, L, ns[i], role, 2):
+                time.sleep(10)   # its consent may come after we stopped waiting: one key too many is no quorum
+                if ((best(L) or {}).get(":STAGED") or 0) > had: break
                 if operator_of(L) not in (op, None): return ev("SEAT", name, op, "lost the seat again")
                 ns[i] = random.choice([n for n in NODES if n != op and n not in ms + ss]); save()
     r = ctl(op, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 180) if op in CL else \

@@ -3002,7 +3002,8 @@ Fourteen cl nodes, six deposits-nodes, ten ledgers of 3 + 2, 5 + 4 and 7 + 4 key
 | What a wallet warns of in a quorum was read off the newest updates alone (cl 100, deposits-wallet 1000 to 2000): then seats agreed to were warned of, and a seat nobody agreed to was **warned of no more** (also on merge9) | **fixed**: the updates that seat a quorum are kept with the state; gate `seat-warnings`, `a_kept_chain_gives_the_warnings_the_whole_of_it_does` |
 | deposits-node asked for nothing published while its relay was away; the gap showed only when something newer came, and behind an operator gone silent nothing does: a vault key stayed short of the tip | **fixed**; `an_update_sent_while_the_relay_was_away_is_fetched_when_it_is_back` |
 | An operator that is online loses a ledger nobody uses for 144 blocks (reason 2): neither node breaks its own silence | **ruled**: no new operation. The operator keeps two deposits and moves a little between them, or sets a short fee period (deposits-node collects by itself, every 2016 blocks unless told; cl does not) |
-| `first-rotation --splice` takes an outpoint that is absent, spent, too small or another's without a word (both): a mistyped one is found only when the rotation is due | **open**, minor: a second window of 144 blocks is left to name another |
+| `first-rotation --splice` took an outpoint that is absent, spent or another's without a word (both): a mistyped one was found only when the rotation was due | **fixed**: it is looked at when it is named. One that is too small is still found when the move is built, and a second window of 144 blocks is left to name another |
+| Neither node says that a staged quorum is of no shape (six keys, a consent having come after its request timed out): that winner was passed over after its first window | **open**, minor |
 
 ### Attacks, and what came of them
 
@@ -3014,7 +3015,21 @@ Fourteen cl nodes, six deposits-nodes, ten ledgers of 3 + 2, 5 + 4 and 7 + 4 key
 | The operator signs two updates at one sequence (3 + 2, 5 + 4) | removed for reason 1 within a block, its stake gone, the depositors' reserves whole in the new vault |
 | The same, and N - T keys sign no removal; or sign it and keep back their signatures on its move | removed within a block, and the vault moved |
 | The convicted operator goes on publishing | no other cl node that holds the ledger follows it |
+| The drawn member names coins that are absent, spent, too small, another's, when its first rotation is due | each refused, nothing moved; good money then rotated the vault |
 | The member drawn never acts | passed over after 144 blocks, another drawn |
 | An operator silent for more than 144 blocks, amid crashes, outages and reorgs | removed for reason 2 on the true tip of both its ledgers; both successors rotated in (cl; deposits-node on 5 + 4) |
+
+### What bytes are a record: the two programs compared (2026-12-30)
+
+`record_forms.json` (DEP-02, "Reading a record"), made on an earlier branch, was run on both programs of this design, and extended with its own records. All 4,115 updates the devnet had published read in both.
+
+| Finding | State |
+|---|---|
+| deposits-node read 25 forms that are no record: an operation without a required field, with an unknown even field, with fields of a wrong size; an update with a cosignature cut short, read as one with fewer. cl refuses most of them: a quorum of both kinds of node stops at one, or splits | **fixed**, one table of fields for both |
+| cl read 36 that are none, most of them refused by deposits-node: base64 without its padding, with spaces or bits left over; text that is not UTF-8; keys on no curve; lists of none; fees cut short; QuorumRemoval's `uncredited` with bytes left over | **fixed** |
+| **deposits-node still read the operations of the design before DEP-23** (DisputeAcquire 55, DisputeYield 56, DisputeArmed 57, ObligationRecord 106), and `custody.rs` handed the ledger to the member that signs a DisputeEnter, a DisputeArmed and a DisputeAcquire. Its readers without a chain, wallets among them, check no payout: any one key of the vault could have shown them a new operator. Read from the code, whose comments say as much, and from the recorded ledger of the old design that the vector holds; not run against a one-vault ledger | **fixed**: they are no operations; `every_reading_names_one_custodian`, `verified_chain_vector` |
+| An operator judged its own operation as it had built it, not as its bytes read: a request with a malformed field had it ask its whole quorum for cosignatures it cannot get | **fixed** in both, where the update is built |
+| cl spent 41 s on one invoice of 180,000 characters, and 4 s on 200,000 digits in an invoice, a proof or a splice outpoint: each can come from a stranger | **fixed**: at most 20 digits; gate `record-forms` |
+| The message of an update was hashed again for each of its cosignatures, and an update may carry any number | **fixed** in both: hashed once, and at most 11 cosignatures |
 
 Not run: T or more colluding keys (they hold the vault, by design; what DEP-23 §10 then proves of them is gated, not run here), a removal raced by a rotation, wind-down (not built).

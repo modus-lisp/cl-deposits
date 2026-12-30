@@ -47,16 +47,16 @@
      (:ledger-hash 42 :bytes32) (:quorum-members 6 :pubkeys) (:collateral-amount 88 :u64)
      (:quorum-member-ledger-ids 276 :ledger-ids :optional) (:protocol-version 286 :string :optional)
      (:exit-cutoff-height 278 :u32 :optional) (:exit-outputs 280 :exit-outputs :optional)
-     (:splice-in-outpoint 282 :bytes :optional) (:splice-in-amount 284 :u64 :optional)
+     (:splice-in-outpoint 282 :outpoint :optional) (:splice-in-amount 284 :u64 :optional)
      (:reference-feerate 292 :u32 :optional) (:dormancy-outputs 336 :exit-outputs :optional)
      (:migration-manifest 316 :manifest :optional) (:migration-receiver 288 :pubkey :optional)
      (:migration-vout 290 :u32 :optional) (:consumed-notice 344 :bytes32 :optional)
-     (:rotation-rungs 358 :bytes :optional)
+     (:rotation-rungs 358 :txids :optional)
      ;; DEP-05 §Operation expiry window: odd, so a node that does not know it skips it
      (:max-op-expiry-blocks 375 :u32 :optional)
      ;; DEP-23 §2, §6: the standbys in the order they fill member seats; where an absent operator's
      ;; stake returns (odd: optional)
-     (:quorum-standbys 434 :pubkeys :optional) (:collateral-return 421 :bytes :optional))
+     (:quorum-standbys 434 :optional-pubkeys :optional) (:collateral-return 421 :bytes :optional))
     (20 :deposit-open
      (:deposit-id 200 :deposit-id) (:descriptor 202 :string) (:fees 12 :fees :optional)
      (:transfer-fees 226 :transfer-fees :optional) (:payment-hash 14 :bytes32 :optional)
@@ -126,11 +126,11 @@
      (:new-outpoint-vout 92 :u32) (:amount 2 :u64) (:ledger-hash 42 :bytes32)
      (:quorum-members 6 :pubkeys) (:collateral-amount 88 :u64)
      (:quorum-member-ledger-ids 276 :ledger-ids :optional)
-     (:splice-in-outpoint 282 :bytes :optional) (:splice-in-amount 284 :u64 :optional)
-     (:rotation-rungs 358 :bytes :optional)
-     (:removed-keys 424 :pubkeys :optional) (:removal-proofs 426 :string :optional)
+     (:splice-in-outpoint 282 :outpoint :optional) (:splice-in-amount 284 :u64 :optional)
+     (:rotation-rungs 358 :txids :optional)
+     (:removed-keys 424 :optional-pubkeys :optional) (:removal-proofs 426 :string :optional)
      (:vacate-reason 428 :u8 :optional) (:vacate-height 430 :u32 :optional)
-     (:uncredited 432 :bytes :optional) (:quorum-standbys 434 :pubkeys :optional))
+     (:uncredited 432 :credits :optional) (:quorum-standbys 434 :optional-pubkeys :optional))
     ;; DEP-23 §8.4: the drawn key takes the seat
     (121 :operator-seat
      (:removal-hash 438 :bytes32) (:deciding-block-hash 440 :bytes32) (:deciding-block-height 442 :u32))
@@ -211,8 +211,10 @@
 (defun decode-witness (bytes)
   (multiple-value-bind (n pos) (tlv:read-bigsize bytes 0)
     (let ((stack '()))
+      (when (> n 1000) (error 'op-error :detail "a witness of more than 1,000 elements"))
       (dotimes (i n)
         (multiple-value-bind (len p) (tlv:read-bigsize bytes pos)
+          (when (> len 520) (error 'op-error :detail "a witness element of more than 520 bytes"))
           (when (> (+ p len) (length bytes)) (error 'op-error :detail "truncated witness"))
           (push (subseq bytes p (+ p len)) stack)
           (setf pos (+ p len))))
@@ -225,9 +227,9 @@
 
 (defun decode-fees (bytes)
   (let ((a (tlv:decode bytes)))
-    (make-fees :annualized-msats (be->int (tlv:field a 0))
-               :annualized-bps (be->int (tlv:field a 2))
-               :frequency-blocks (be->int (tlv:field a 4)))))
+    (make-fees :annualized-msats (%int (tlv:field a 0) 8 "fees")
+               :annualized-bps (%int (tlv:field a 2) 2 "fees")
+               :frequency-blocks (%int (tlv:field a 4) 4 "fees"))))
 
 (defun encode-fees (f)
   (tlv:encode `((0 . ,(int->be (fees-annualized-msats f) 8))
@@ -236,15 +238,21 @@
 
 (defun decode-transfer-fees (bytes)
   (let ((a (tlv:decode bytes)))
-    (make-transfer-fees :fixed-msats (be->int (tlv:field a 0)) :rate-bps (be->int (tlv:field a 2)))))
+    (make-transfer-fees :fixed-msats (%int (tlv:field a 0) 8 "transfer fees") :rate-bps (%int (tlv:field a 2) 2 "transfer fees"))))
 
 (defun encode-transfer-fees (f)
   (tlv:encode `((0 . ,(int->be (transfer-fees-fixed-msats f) 8))
                 (2 . ,(int->be (transfer-fees-rate-bps f) 2)))))
 
+(defun %point (bytes name)
+  "BYTES, a compressed key.  deposits-rust reads no other, so an operation that names one does not
+   decode (it stood in a quorum here that the other never saw)."
+  (unless (up:compressed-point-p (%fixed bytes 33 name)) (error 'op-error :detail (format nil "~a: not a public key" name)))
+  bytes)
+
 (defun decode-pubkeys (bytes)
   (unless (zerop (mod (length bytes) 33)) (error 'op-error :detail "pubkey list not a multiple of 33"))
-  (loop for i from 0 below (length bytes) by 33 collect (subseq bytes i (+ i 33))))
+  (loop for i from 0 below (length bytes) by 33 collect (%point (subseq bytes i (+ i 33)) "pubkey list")))
 
 (defun decode-ledger-ids (bytes)
   "u8 length-prefixed UTF-8 strings, back to back."
@@ -257,7 +265,13 @@
     (nreverse out)))
 
 (defun encode-ledger-ids (ids)
-  (apply #'cat (loop for id in ids collect (cat (octets (length id)) (ascii->bytes id)))))
+  (apply #'cat (loop for id in ids for b = (ascii->bytes id) collect (cat (octets (length b)) b))))
+
+(defun decode-txids (bytes name)
+  "BYTES, txids back to back, at least one."
+  (unless (and (plusp (length bytes)) (zerop (mod (length bytes) 32)))
+    (error 'op-error :detail (format nil "~a: not a list of 32-byte txids" name)))
+  bytes)
 
 (defun decode-exit-outputs (bytes)
   "DEP-02 type 280: repeated deposit_id(16) || amount_msats(8) || vout(4), as ((id amount vout) ...)."
@@ -343,7 +357,13 @@
         (t (let ((bad (find-if-not #'batchable-p ops)))
              (when bad (format nil "operation ~a may not be carried in a Batch" (discriminant (operation-type bad))))))))
 
+(defparameter +left-out-when-empty+ '(:ledger-ids :exit-outputs :manifest :optional-pubkeys :credits)
+  "Kinds of list that a record leaves out when there is nothing in them.")
+
 (defun decode-kind (kind bytes name)
+  ;; A list of none is said by leaving the field out, so an operation has one encoding (DEP-02).
+  (when (and (member kind +left-out-when-empty+) (zerop (length bytes)))
+    (error 'op-error :detail (format nil "~a: a list of none" name)))
   (ecase kind
     (:batch-ops (decode-batch-ops bytes))
     (:u8 (%int bytes 1 name)) (:u16 (%int bytes 2 name)) (:u32 (%int bytes 4 name)) (:u64 (%int bytes 8 name))
@@ -351,10 +371,12 @@
     (:sequence (let ((n (%int bytes 8 name))) (when (= n #xffffffffffffffff) (error 'op-error :detail "2^64 - 1 is no sequence")) n))
     (:bool (let ((b (%int bytes 1 name))) (unless (<= b 1) (error 'op-error :detail "bool not 0/1")) (= b 1)))
     (:bytes bytes) (:bytes20 (%fixed bytes 20 name)) (:bytes32 (%fixed bytes 32 name)) (:bytes64 (%fixed bytes 64 name))
-    (:pubkey (%fixed bytes 33 name)) (:deposit-id (%fixed bytes 16 name))
+    (:pubkey (%point bytes name)) (:deposit-id (%fixed bytes 16 name))
     (:string (bytes->ascii bytes))
     (:witness (decode-witness bytes)) (:fees (decode-fees bytes)) (:transfer-fees (decode-transfer-fees bytes))
-    (:pubkeys (decode-pubkeys bytes)) (:ledger-ids (decode-ledger-ids bytes))
+    ((:pubkeys :optional-pubkeys) (decode-pubkeys bytes)) (:ledger-ids (decode-ledger-ids bytes))
+    (:credits (unless (zerop (mod (length bytes) 24)) (error 'op-error :detail (format nil "~a: not a list of 24-byte entries" name))) bytes)
+    (:outpoint (%fixed bytes 36 name)) (:txids (decode-txids bytes name))
     (:exit-outputs (decode-exit-outputs bytes)) (:manifest (decode-manifest bytes))))
 
 (defun encode-kind (kind value)
@@ -362,10 +384,10 @@
     (:batch-ops (encode-batch-ops value))
     (:u8 (int->be value 1)) (:u16 (int->be value 2)) (:u32 (int->be value 4)) ((:u64 :sequence) (int->be value 8))
     (:bool (octets (if value 1 0)))
-    ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id) value)
+    ((:bytes :bytes20 :bytes32 :bytes64 :pubkey :deposit-id :outpoint :txids :credits) value)
     (:string (ascii->bytes value))
     (:witness (encode-witness value)) (:fees (encode-fees value)) (:transfer-fees (encode-transfer-fees value))
-    (:pubkeys (apply #'cat value)) (:ledger-ids (encode-ledger-ids value))
+    ((:pubkeys :optional-pubkeys) (apply #'cat value)) (:ledger-ids (encode-ledger-ids value))
     (:exit-outputs (encode-exit-outputs value)) (:manifest (encode-manifest value))))
 
 ;;; ---------------------------------------------------------------------------
@@ -431,7 +453,8 @@
          (records (list (cons 0 (octets (first entry))))))
     (loop for (name tag kind . flags) in (cddr entry)
           do (let ((cell (member name op)))
-               (cond (cell (push (cons tag (encode-kind kind (second cell))) records))
+               (cond ((and cell (null (second cell)) (member kind +left-out-when-empty+)))
+                     (cell (push (cons tag (encode-kind kind (second cell))) records))
                      ((member :optional flags))
                      (t (error 'op-error :detail (format nil "~a: missing ~a" type name))))))
     ;; pass-through unknown odd tags (stored under their integer key)
