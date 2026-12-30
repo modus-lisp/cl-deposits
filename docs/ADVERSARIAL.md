@@ -3032,4 +3032,28 @@ Fourteen cl nodes, six deposits-nodes, ten ledgers of 3 + 2, 5 + 4 and 7 + 4 key
 | cl spent 41 s on one invoice of 180,000 characters, and 4 s on 200,000 digits in an invoice, a proof or a splice outpoint: each can come from a stranger | **fixed**: at most 20 digits; gate `record-forms` |
 | The message of an update was hashed again for each of its cosignatures, and an update may carry any number | **fixed** in both: hashed once, and at most 11 cosignatures |
 
+### One thread owns a node: what the merge of master found (2026-12-30)
+
+The nodes on one owner thread ran 43 minutes of random faults on the devnet: 41 crashes, 32 freezes, 17 reorgs, relay, bitcoind and explorer stopped 15 times, two operators silenced and removed for reason 2. No ledger was lost and no money moved wrongly.
+
+| Finding | State |
+|---|---|
+| What was bound for one request was seen by other lanes that ran while it waited: another ledger's cosign request would have carried its parameters | **fixed**, `own:per-task`; gate `owner` |
+| Six kinds of lock were held across a wait, a wallet's list of what it had sent among them: what ran meanwhile could never have them | **fixed**, owner locks; every gate fails when a node waits with another lock held |
+| A node could apply a removal inside its own append | **fixed**, `with-appends` |
+| An event refused a busy ledger was run again also after it had recorded something | **fixed**: not after a commit |
+| A read from the relays stopped the whole node, up to 5 s (master too) | **fixed**; gate `nostr-bus` |
+| A relay's word that it stored an update was heard only during some read, and an idle node sent it again for ever (master too) | **fixed**; gate `nostr-bus` |
+| Waits nest on one stack: one that is over returns when those above it are. The main loop was held 130 s under a watch pass while a node was being frozen and its explorer stopped; what the node serves ran on | **open**, measured by the control command `(:waits)` |
+
+### A DisputeEnter on its recorder's own ledger (2026-12-30)
+
+Found by that run: the operator of a ledger recorded two proofs there, and both deposits-node keys of its vault stayed at that sequence while the cl keys went on. Vector `own_dispute_enter.json`.
+
+| Finding | State |
+|---|---|
+| deposits-node judged a DisputeEnter as the fork it was before DEP-23: refused from the operator, taken from a member; and its state would have become Disputed, for good | **fixed**; both nodes then caught up by themselves |
+| cl took the history that comes with a consent request without asking who wrote each update: on a ledger without a quorum, whose updates need no cosignature, anyone could write on a member's copy | **fixed**, asked at the one door every update passes |
+| **deposits-node never records a DisputeEnter**, which DEP-23 §5 asks of every key that holds a proof. It could be proven derelict for it only by cosigning the accused operator again, which it refuses once it holds the proof | **open** |
+
 Not run: T or more colluding keys (they hold the vault, by design; what DEP-23 §10 then proves of them is gated, not run here), a removal raced by a rotation, wind-down (not built).
