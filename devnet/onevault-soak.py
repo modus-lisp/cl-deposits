@@ -114,8 +114,12 @@ def each(f, xs):
 
 # -- what an operator does, on either implementation
 def who(pk): return next((n for n, k in STATE["pk"].items() if k == pk), None)
+def operator_of(L):   # "" while it is vacant, None when nobody answers
+    b = best(L); return b and ("" if b[":VACANT"] else who(b[":OPERATOR"]))
 def stage(op, L, n, role):
+    why = "no longer its operator"
     for _ in range(12):
+        if operator_of(L) not in (op, None): break
         if op in CL:
             r = ctl(op, f'(:add-member :ledger "{L}" :member "{STATE["pk"][n]}" :member-ledger "{STATE["own"][n]}" :role {role} :succession-max-msat 100000000000)', 180)
             if ok(r): return True
@@ -177,6 +181,17 @@ def rotate(name, l):
     else: why = rcli(op, "quorum", "begin", L, timeout=300).strip()[-300:]
     done = until(120, lambda: (best(L) or {}).get(":RESERVES-ID") not in (before, None))
     ev("ROTATED" if done else "ROTATE-FAILED", name, op, "" if done else why); l["rotated"] = height(); save()
+def succeed(name, l, b):   # what a drawn winner's operator does by hand; its node may be down for any step, so each is tried until taken
+    op, L = l["op"], l["id"]; vault = l["members"] + l["standbys"]; k = (3, 2) if len(vault) == 5 else (5, 4)
+    if not l.get("plan"):
+        keep = [n for n in vault if n != op]; keep += random.sample([n for n in NODES if n not in vault and n != op], sum(k) - len(keep))
+        l["plan"] = [keep[:k[0]], keep[k[0]:]]; l["splice"] = pay(STATE["addr"][op], 31000000); save(); blocks(4)
+    (ms, ss), (t, v) = l["plan"], l["splice"]
+    if not stage_all(op, L, ms, ss): return ev("SEAT", name, op, "could not stage")
+    r = ctl(op, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 180) if op in CL else \
+        rcli(op, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
+    ev("SPLICE", name, op, f"{t[:12]}:{v}", str(r)[-160:])
+    if ":OK" in str(r) or "Splice-in named" in str(r): l.update(members=ms, standbys=ss, spliced=True); save()
 def care(name):   # one ledger's operator: rotations; and succession, when the ledger loses it
     while not STOP.wait(6):
         l = STATE["ledgers"][name]; L = l["id"]; b = best(L)
@@ -185,19 +200,11 @@ def care(name):   # one ledger's operator: rotations; and succession, when the l
             op = who(b[":OPERATOR"]) if b[":OPERATOR"] else None
             if b[":VACANT"]:
                 if l["phase"] != "vacant": ev("VACANT", name, "was", l["op"]); l.update(phase="vacant", since=height()); save()
-            elif op and op != l["op"]:
-                ev("SEATED", name, op); l.update(op=op, phase="seated", since=height()); save()
-                vault = l["members"] + l["standbys"]; keep = [n for n in vault if n != op]
-                k = (3, 2) if len(vault) == 5 else (5, 4)
-                keep += random.sample([n for n in NODES if n not in vault and n != op], sum(k) - len(keep)); ms, ss = keep[:k[0]], keep[k[0]:]
-                if not stage_all(op, L, ms, ss): ev("SEAT", name, op, "could not stage"); continue
-                t, v = pay(STATE["addr"][op], 31000000); blocks(4)
-                r = ctl(op, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 180) if op in CL else \
-                    rcli(op, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
-                ev("SPLICE", name, op, f"{t[:12]}:{v}", str(r)[-160:]); l.update(members=ms, standbys=ss); save()
-            elif l["phase"] == "vacant" and op == l["op"]: l["phase"] = "seated"; save()   # drawn again
+            elif op and (op != l["op"] or l["phase"] == "vacant" or l["phase"] == "normal" and not b[":COLLATERAL"]):   # the last: the same one drawn again
+                ev("SEATED", name, op); l.update(op=op, phase="seated", since=height(), plan=None, splice=None, spliced=False); save()
             elif l["phase"] == "seated" and b[":COLLATERAL"]:
                 ev("SUCCEEDED", name, op, "blocks", height() - l["since"]); l.update(phase="normal", rotated=height()); save()
+            elif l["phase"] == "seated" and not l.get("spliced"): succeed(name, l, b)
             elif l["phase"] == "normal" and height() - l["rotated"] > ROTATE + random.randrange(40): rotate(name, l)
         except Exception as e: ev("CARE", name, type(e).__name__, e)
 ROTATE = int(E.get("SOAK_ROTATE_BLOCKS", "180"))
