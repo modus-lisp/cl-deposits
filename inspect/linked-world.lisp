@@ -123,6 +123,38 @@
                       (check-equal "and a record path of one update" (length (fr::e p :record-path)) 1)
                       (values p proof disc link vis inside active theirs all bus (list a m0 m1 m2 s0 s1) (list la l0 l1 l2)))))))))))))
 
+;;; One proof in two forms (DEP-06: one fault earns one entry).
+
+(defun ld-other-form (proof)
+  "PROOF with its accused under the other parity byte: another hash, the same fault."
+  (let ((q (copy-tree proof)) (k (getf proof :accused)))
+    (setf (getf q :accused) (format nil "~a~a" (if (string= (subseq k 0 2) "02") "03" "02") (subseq k 2)))
+    q))
+
+(defun ld-enter (node rec proof)
+  "NODE records its DisputeEnter carrying PROOF on REC."
+  (nd:append-operation node rec (list :type :dispute-enter :last-valid-sequence 0 :reason "equivocation" :fraud-proof-hash (fr:proof-hash proof)
+                                      :fraud-proof (w:json (fr:broadcast->json proof)))))
+
+(defun ld-answered-road (answer)
+  "M0 enters the proof against D's operator in its other form.  M1 signs over that, cosigns the
+   operator again, then, with ANSWER, enters the proof in the form it was made in, and signs past
+   its window.  (values p theirs all id l1-id): the dereliction proof M0 could make of it."
+  (with-ld-world ()
+    (let ((form (ld-other-form proof)))
+      (check "another hash, one fault" (and (not (equalp (fr:proof-hash form) (fr:proof-hash proof)))
+                                            (equalp (fr:same-fault-key form) (fr:same-fault-key proof))))
+      (let* ((disc (ld-enter m0 l0 form))
+             (link (progn (incf *height*) (ld-without (a) (ld-open m1 l1))))
+             (vis (progn (incf *height*) (ld-open a la))))
+        (incf *height*)
+        (when answer (ld-enter m1 l1 proof))
+        (incf *height* 144)
+        (let ((active (ld-open m1 l1)))
+          (values (fr:make-dispute-dereliction-proof (nd:node-pubkey m1) (hx l1-id) (hx l1-id) form disc '() link
+                                                     (nd::record-latest la :quorum-begin) vis active)
+                  (copy-list (nd:record-history l1)) (copy-list (nd:record-history la)) id l1-id))))))
+
 ;;; A lapsed vault-spend proof (DEP-06 §Spend challenge) as the fraud a key sat on.  The spend itself
 ;;; is not what these gates judge: the verdict on it is given (LD-WITH-SPEND-VERDICT), and what is
 ;;; judged is when the window of the key's dereliction opens.

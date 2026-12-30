@@ -352,6 +352,18 @@
     (check-equal "every case, and every verdict among them" (list n (sort seen #'string<)) '(6 ("invalid" "no verdict" "proven")))
     (check-equal "the discriminant" (fr:proof-discriminant :dispute-dereliction) 4)))
 
+(with-gate ("one-vault vectors: a proof entered in another form is entered (DEP-06, DEP-23 §10)")
+  (let ((n 0))
+    (loop for c across (w:jget (vt-read "answered_dereliction.json") "cases")
+          for proof = (fr:json->proof (w:jget c "proof"))
+          for d = (vt-updates (w:jget c "defrauded_ledger")) for m = (vt-updates (w:jget c "member_ledger"))
+          do (incf n)
+             (check-equal (format nil "~a: its hash" (w:jget c "name")) (u:bytes->hex (fr:proof-hash proof)) (w:jget c "hash"))
+             (multiple-value-bind (ok why unknown)
+                 (fr:verify-dispute-dereliction proof m :declared-updates m :defrauded-updates d)
+               (check-equal (format nil "~a~@[ (~a)~]" (w:jget c "name") why) (vt-verdict ok unknown) (w:jget c "verdict"))))
+    (check-equal "both cases" n 2)))
+
 (with-gate ("one-vault vectors: a dereliction on a lapsed proof opens when the key's own challenge window ends (DEP-23 §10)")
   (let* ((v (vt-read "lapsed_dereliction.json")) (n 0) (seen '())
          (d (vt-updates (w:jget v "ledgers" (w:jget v "defrauded_ledger"))))

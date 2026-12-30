@@ -3,6 +3,7 @@
 ;;;;   record_faults.json                                                    (onevault-vectors.lisp)
 ;;;;   vault_signature_refusal.json, removal_fraud.json                      (the removal world)
 ;;;;   linked_dereliction.json, lapsed_dereliction.json                      (the linked world)
+;;;;   answered_dereliction.json                                             (the linked world)
 ;;;;   removal_splice.json                                                   (the first-rotation world)
 ;;;;   removal_bumped_rung.json                                              (the bumped-rung world)
 ;;;; Run after harness.lisp:  inspect/run-onevault.sh inspect/gen-onevault-vectors.lisp
@@ -119,6 +120,20 @@
                                        "defrauded_below" (format nil "~a" (up:update-seq vis)))))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; A linked dereliction whose accused had entered the proof in its other form
+
+(defun gv-answered-world ()
+  (flet ((world (answer name verdict)
+           (multiple-value-bind (p theirs all id l1-id) (ld-answered-road answer)
+             (gv-case name verdict p "defrauded_ledger" (gv-ledger all) "member_ledger" (gv-ledger theirs)
+                      "ledger_ids" (format nil "[\"~a\", \"~a\"]" id l1-id)))))
+    (gv-write "answered_dereliction.json"
+              (format nil "{~%  \"description\": ~s,~%  \"cases\": [~%~{    ~a~^,~%~}~%  ]~%}~%"
+                      "DEP-06, The accused is a party (one fault earns one entry), for the answer to a DisputeDereliction (type 4, DEP-23 10). In both cases the disclosure carries an Equivocation proof whose accused is written with the other parity byte: another proof_hash, the same same_fault. In the first the accused entered that proof, in the form it was made in, in time: it has answered. In the second it entered nothing. defrauded_ledger and member_ledger are the verifier's copies (DEP-02 TLV, hex, oldest first), ledger_ids their ids; hash is the proof's proof_hash."
+                      (list (world t "the accused entered the proof in its other form" :invalid)
+                            (world nil "the accused entered nothing" :proven))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; A linked dereliction on a lapsed vault-spend proof: when its window opens
 
 (defun gv-lapsed-world ()
@@ -223,6 +238,7 @@
 (loop for (name . fn) in *vv-files* do (gv-write name (funcall fn)))
 (gv-removal-world)
 (gv-linked-world)
+(gv-answered-world)
 (gv-lapsed-world)
 (gv-splice-world)
 (gv-bumped-world)

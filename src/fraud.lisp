@@ -756,10 +756,13 @@
                             (- (up:update-block-height active) opens) opens window)
                         (no "member-active block only ~a past visibility; its window is ~a"
                             (- (up:update-block-height active) (up:update-block-height vis)) window))))
-                ;; 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time
+                ;; 7. its answer: a DisputeEnter carrying the proof, on its declared ledger, in time.  In
+                ;; whichever form (DEP-06: one fault earns one entry): by its hash, a discloser that wrote
+                ;; the proof with another parity byte convicted a key that had entered it.
                 (when (some (lambda (u) (and (< seen (up:update-seq u)) (<= (up:update-seq u) (up:update-seq active))
                                              (same-x-p (up:update-operator-id u) mk)
-                                             (let ((p (disclosed-proof u))) (and p (equalp (proof-hash p) h)))))
+                                             (let ((p (disclosed-proof u)))
+                                               (and p (equalp (same-fault-key p) (same-fault-key original))))))
                             l-chain)
                   (no "the accused recorded a DisputeEnter carrying the proof before member_active_sequence"))
                 (values t nil))))))

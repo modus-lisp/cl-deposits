@@ -1413,10 +1413,10 @@
                     (ignore-errors (equalp (fr:proof-hash (fr:json->broadcast (w:parse-json got))) (fr:proof-hash proof))))))
     (if same got (w:json (fr:broadcast->json proof)))))
 
-(defun own-disclosure (node own hash)
-  "Our DisputeEnter on OWN that carries the proof of HASH, or NIL."
+(defun own-disclosure (node own fault)
+  "Our DisputeEnter on OWN that carries a proof of FAULT (FR:SAME-FAULT-KEY) in whichever form, or NIL."
   (find-if (lambda (u) (and (same-party-p (up:update-operator-id u) (node-pubkey node))
-                            (equalp (op:field (op:update-op u) :fraud-proof-hash) hash)))
+                            (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:same-fault-key p) fault)))))
            (record-updates-of own :dispute-enter)))
 
 (defun proof-last-valid-sequence (node proof)
@@ -1432,9 +1432,11 @@
   "We hold verified grounds with PROOF: it is owed a DisputeEnter of our own ledger (§5).  Never
    for a proof that accuses us."
   (unless (ignore-errors (equalp (hex->bytes (getf proof :accused)) (node-pubkey node)))
-    (let ((entry (list (fr:proof-hash proof) (proof-text proof) (getf proof :type) (proof-last-valid-sequence node proof))))
+    ;; one fault, one entry, in whichever forms its proof comes (DEP-06)
+    (let ((entry (list (fr:proof-hash proof) (proof-text proof) (getf proof :type) (proof-last-valid-sequence node proof)
+                       (fr:same-fault-key proof))))
       (bt:with-lock-held ((node-disclosure-lock node))
-        (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp)))
+        (pushnew entry (node-pending-disclosures node) :key #'fifth :test #'equalp)))
     (record-disclosures node)))
 
 (defun record-disclosures (node)
@@ -1448,9 +1450,9 @@
         (loop
           (let ((entry (bt:with-lock-held ((node-disclosure-lock node)) (pop (node-pending-disclosures node)))))
             (unless entry (return))
-            (destructuring-bind (hash text type last-valid) entry
+            (destructuring-bind (hash text type last-valid fault) entry
               (handler-case
-                  (unless (own-disclosure node own hash)
+                  (unless (own-disclosure node own fault)
                     (push (append-operation node own (list :type :dispute-enter :last-valid-sequence last-valid
                                                            :reason (substitute #\_ #\- (string-downcase (symbol-name type)))
                                                            :fraud-proof-hash hash :fraud-proof text))
@@ -1460,11 +1462,11 @@
                 (error (c)
                   (note-dispute node (record-id-hex own) "DisputeEnter for proof ~a not recorded yet: ~a" (subseq (bytes->hex hash) 0 8) c)
                   (bt:with-lock-held ((node-disclosure-lock node))
-                    (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp))
+                    (pushnew entry (node-pending-disclosures node) :key #'fifth :test #'equalp))
                   (return))
                 (own:owner-busy ()
                   (bt:with-lock-held ((node-disclosure-lock node))
-                    (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp))
+                    (pushnew entry (node-pending-disclosures node) :key #'fifth :test #'equalp))
                   (return))))))))
     (nreverse done)))
 
@@ -1595,7 +1597,7 @@
    Report every co-key of D's vault that signed over a cosignature of ours citing OWN at or past
    DISC (the link), then cosigned that operator on D citing its own ledger at or past there
    (visibility), and stayed active past its window with no DisputeEnter of its own."
-  (let* ((us (node-pubkey node)) (h (fr:proof-hash proof)) (h-hex (bytes->hex h))
+  (let* ((us (node-pubkey node)) (h-hex (bytes->hex (fr:proof-hash proof))) (fault (fr:same-fault-key proof))
          (d (find-record node (getf proof :ledger-id)))
          (operator (ignore-errors (hex->bytes (getf proof :accused)))))
     (when (and d operator (not (record-fork-p d)))
@@ -1638,7 +1640,7 @@
                               (seen (and seated (fr:member-link-in vis mk after)))
                               (window (and seen (fr:member-response-blocks (record-updates-of d :quorum-add-member) mk (up:update-seq gov)
                                                                          (lg:ledger-active-ruleset (record-ledger d)))))
-                              (carries (lambda (u) (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:proof-hash p) h)))))
+                              (carries (lambda (u) (let ((p (fr:disclosed-proof u))) (and p (equalp (fr:same-fault-key p) fault)))))
                               (past (lambda (opens) (find-if (lambda (u) (and (> (up:update-seq u) seen)
                                                                               (>= (up:update-block-height u) (+ opens window))
                                                                               (not (lg:establishment-p (op:update-op u)))))
