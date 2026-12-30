@@ -4126,16 +4126,54 @@
    floor — or one bad exit makes the whole rotation unbroadcastable."
   (let ((why (chain:unrelayable (node-chain node) tx))) (when why (fail "~a" why))))
 
-(defun expected-ladder (node rec o height anchor)
+(defvar *judged-spend* nil
+  "(TX . PREVOUTS) while a spend is judged: PREVOUTS ((sats . spk)...) in TX's input order, from our
+   own chain read or committed by TX's own signatures (BIP341 sighashes commit every input's amount and script).
+   Without PREVOUTS, (TX): the spend is known and what its inputs held is asked of the chain.")
+
+(defun judged-splice-prevout (node txid vout owner)
+  "DEP-06 §Spend challenge: what the splice-in TXID:VOUT of a recorded move held, for a judge that
+   rebuilds the move: (values sats spk).  A move that has confirmed has spent its own splice-in, so
+   the UTXO set no longer shows it, and a judge that asked only there rebuilt no rotation with a
+   splice-in once it was in a block: every key challenged it, and its lapse convicted its signers
+   (signet rehearsal, 2026-12-30).  Read from the spend being judged (*JUDGED-SPEND*: its prevouts
+   are our own chain read, or committed by the spend's signatures); else from the output while it
+   is unspent; else from the transaction that made it.  A judged spend that does not spend the
+   outpoint is not the record's move, whatever the chain shows.  Signals CHAIN-UNREAD when nothing
+   shows the output: no verdict, never \"not rebuilt\"."
+  (destructuring-bind (&optional tx . prevouts) *judged-spend*
+    (let ((i (and tx (position-if (lambda (in) (and (equalp (btx:txin-prev-hash in) txid) (= (btx:txin-prev-index in) vout)))
+                                  (btx:tx-inputs tx)))))
+      (when (and tx (null i))
+        (fail "the spend does not spend the splice-in ~a:~a its record names" (bytes->hex txid) vout))
+      (when (and i (< i (length prevouts)))
+        (let ((pv (elt prevouts i)))
+          (return-from judged-splice-prevout (values (car pv) (cdr pv)))))))
+  (let ((info (and (node-chain-fn node) (funcall (node-chain-fn node) txid vout))))
+    (when info
+      (return-from judged-splice-prevout
+        (values (getf info :value-sats) (or (getf info :spk) (p2tr-spk (up:x-only owner) (octets)))))))
+  (let ((made (and (node-tx-fn node) (funcall (node-tx-fn node) txid))))
+    (if (and made (< vout (length (btx:tx-outputs made))))
+        (let ((out (elt (btx:tx-outputs made) vout)))
+          (values (btx:txout-value out) (btx:txout-script out)))
+        (chain-unread "our chain shows nothing of the splice-in ~a:~a, spent or not" (bytes->hex txid) vout))))
+
+(defun expected-ladder (node rec o height anchor &key judging)
   "DEP-03: the rungs of the rotation the QuorumBegin O (signed at HEIGHT, extending the update
    whose chain hash is ANCHOR) records, built from REC as it stood before O.  The
    new vault is the reserves O's own fields give (members, ledger hash, expiry, ruleset), which
-   must be O's reserves_id.  (values rungs prevouts reserves splice new-vault)."
+   must be O's reserves_id.  (values rungs prevouts reserves splice new-vault).  A signer looks a
+   splice-in up unspent and confirmed (DEP-20 §4); JUDGING, the move may have confirmed and spent
+   it (JUDGED-SPLICE-PREVOUT)."
   (multiple-value-bind (cur txid vout sats operator) (named-reserves node rec)
     (let* ((sp (op:field o :splice-in-outpoint))
            (splice (when sp
                      (let ((stxid (subseq sp 0 32)) (svout (be->int sp :start 32)))
-                       (multiple-value-bind (ssats sspk) (splice-prevout node stxid svout (lg:ledger-operator-key (record-ledger rec)))
+                       (multiple-value-bind (ssats sspk)
+                           (if judging
+                               (judged-splice-prevout node stxid svout (lg:ledger-operator-key (record-ledger rec)))
+                               (splice-prevout node stxid svout (lg:ledger-operator-key (record-ledger rec))))
                          (unless (eql (op:field o :splice-in-amount) (* 1000 ssats))
                            (fail "splice_in_amount_msats is not the outpoint's value"))
                          (list stxid svout ssats sspk)))))
@@ -7759,10 +7797,6 @@
 (defvar *vault-rungs* (make-hash-table :test #'equalp :synchronized t)
   "rung-0 txid -> (txid sats): which rung of a fee ladder confirmed (DEP-03), once seen confirmed.")
 
-(defvar *judged-spend* nil
-  "(TX . PREVOUTS) while a spend is judged: PREVOUTS ((sats . spk)...) in TX's input order, from our
-   own chain read or committed by TX's own signatures (BIP341 sighashes commit every input amount).")
-
 (defun judged-spend-rung (rungs vout)
   "DEP-03 §Fee ladder: the rung the spend being judged (*JUDGED-SPEND*) spends, as (txid sats), read
    from the spend itself: its input names the rung that confirmed, its prevout the vault's value.
@@ -8309,10 +8343,15 @@
     (let ((view (pre-update-view rec seq))
           (o (op:update-op ans)))
       (and (equalp (lg:ledger-chain-tip (record-ledger view)) anchor)
-           (let ((rungs (ignore-errors
-                         (ecase (op:update-type ans)
-                           (:quorum-removal (removal-ladder node view o anchor :recorder (up:update-operator-id ans)))
-                           (:quorum-begin (expected-ladder node view o (up:update-block-height ans) anchor))))))
+           ;; a move the rules do not build from the record is not rebuilt; one our chain did not
+           ;; answer for is not judged (DEP-06: an unanswered question is never \"no such output\")
+           (let ((rungs (handler-case
+                            (let ((*judged-spend* (or *judged-spend* (list tx))))
+                              (ecase (op:update-type ans)
+                                (:quorum-removal (removal-ladder node view o anchor :recorder (up:update-operator-id ans)))
+                                (:quorum-begin (expected-ladder node view o (up:update-block-height ans) anchor :judging t))))
+                          (chain-unread (e) (error e))
+                          (error () nil))))
              (and (find (btx:serialize-tx tx :witness nil) rungs
                         :key (lambda (r) (btx:serialize-tx r :witness nil)) :test #'equalp)
                   t))))))

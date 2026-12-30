@@ -178,7 +178,27 @@
             (check "every other key's node finds the move answered by the record"
                    (every (lambda (n) (nd::authorised-spend-p n (nd:find-record n id) tx)) (remove winner keys)))
             (funcall (getf w :confirm) rtxid (1+ *height*))
-            (incf *height* 2)))
+            (incf *height* 2)
+            ;; DEP-06 §Spend challenge: the move has confirmed, and its splice-in is spent with it.  A
+            ;; judge rebuilds it from the record and the spend, whose inputs say what the splice-in held.
+            (let ((spend (list :tx (u:bytes->hex (btx:serialize-tx tx)) :prevouts (coerce prev 'list) :height (1- *height*)
+                               :block-hash (funcall (getf w :bh) (1- *height*))))
+                  (gseq (up:update-seq (getf w :removal))))
+              (check "the splice-in is spent on every node's chain"
+                     (null (funcall (nd:node-chain-fn winner) splice 0)))
+              (check "once the move has confirmed every key's watch still finds it answered: no key that signed its rungs, none that did not, nor the key it seats challenges it"
+                     (notany (lambda (n) (nd::note-vault-spend n (nd:find-record n id) spend gseq)) (append keys (list new a))))
+              (check "and the record answers it, rebuilt"
+                     (every (lambda (n) (let ((r (nd:find-record n id)))
+                                          (and (nd::spend-answered-p n id tx gseq (nd::spent-vault n r gseq) :prevouts (coerce prev 'list)) t)))
+                            (append keys (list new a))))
+              ;; a record that names the spend and another splice-in does not rebuild it: said of the
+              ;; record, with no chain asked
+              (check "a spend that does not spend the splice-in its record names is not rebuilt from it"
+                     (let* ((r (nd:find-record (first staged) id))
+                            (lie (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx tx)))))
+                       (setf (btx:txin-prev-index (second (btx:tx-inputs lie))) 7)
+                       (not (nd::answer-rebuilds-p (first staged) id (nd::record-latest r :quorum-begin) lie)))))))
         (check "the succession is over" (and (null (lg:ledger-seated l)) (null (lg:ledger-vacant l)) (null (nd:succession-round winner wrec))))
         (check "the winner's key holds no key of the new vault" (not (member (nd:node-pubkey winner) (lg:vault-keys l) :test #'equalp)))
         (check-equal "the new vault is the staged quorum's" (mapcar #'u:bytes->hex (lg:vault-keys l)) (mapcar #'nd:node-pubkey-hex staged))
