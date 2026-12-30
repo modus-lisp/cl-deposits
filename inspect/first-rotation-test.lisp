@@ -117,10 +117,17 @@
         (progn (nd:rotate-vault winner wrec :ruleset "one-vault-v10" :splice (list splice 0))
                (nd:begin-quorum winner wrec :ruleset "one-vault-v10" :splice-collateral-msats 8000000)))
       ;; the watch: it rotates with the splice-in named for it, and not before the notice has run
+      ;; an outpoint is looked at when it is named: one the chain does not show, and one of another key
+      (check-refused "an outpoint our chain does not show is not named" "nothing is named"
+        (nd::check-named-splice winner wrec splice 7))
+      (funcall (getf w :fund) splice 1 20000 (ov:pay-to-key-spk (nd:node-pubkey new)))
+      (check-refused "nor is one that pays another key" "does not pay our own key"
+        (nd::check-named-splice winner wrec splice 1))
       (check-equal "the splice-in is named on the control socket; the rotation is not due yet"
-                   (cl-deposits.daemon:handle-command winner (list :first-rotation :ledger id :collateral-sats 8000
-                                                                   :splice (format nil "~a:0" (u:bytes->hex (reverse splice)))))
-                   "(:STATUS :OK :DUE NIL)")
+                   (let ((r (cl-deposits.daemon:handle-command winner (list :first-rotation :ledger id :collateral-sats 8000
+                                                                           :splice (format nil "~a:0" (u:bytes->hex (reverse splice)))))))
+                     (subseq r 0 (min (length r) 34)))
+                   "(:STATUS :OK :DUE NIL :SATS 20000 ")
       (nd::drive-first-rotations winner)
       (check-equal "nor does the watch record one" (funcall seq) before)
       (setf *height* (+ staged-at ov:+key-notice-blocks+ 1))
@@ -374,7 +381,7 @@
                 (check-equal "an outpoint of its own is named on the control socket"
                              (cl-deposits.daemon:handle-command rk (list :removal-splice :ledger id
                                                                          :splice (format nil "~a:0" (u:bytes->hex (reverse splice)))))
-                             "(:STATUS :OK)")
+                             "(:STATUS :OK :SATS 3000 :CONFIRMATIONS 6)")
                 (dolist (n honest) (nd::drive-removals n))
                 (let* ((u (nd::record-latest rrec :quorum-removal)) (o (op:update-op u))
                        (txid (op:field o :new-outpoint-txid))

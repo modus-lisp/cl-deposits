@@ -251,6 +251,22 @@
   "\"our key:ledger id\" -> (txid vout): the outpoint of ours a removal we record on that ledger may
    splice in when its amounts fall short (SET-REMOVAL-SPLICE).  Kept across a restart (SAVE-ONEVAULT).")
 
+;;; An outpoint named for a splice-in is looked at when it is named: one mistyped was found only when its
+;;; move was due, with one window less to name another (one-vault devnet, 2026-12-30).
+(defun check-named-splice (node rec txid vout)
+  "TXID:VOUT, named for a splice-in on REC, as our chain shows it now: (values sats confirmations).
+   Fails on one our chain does not show unspent, and on one that pays another script than our own key's.
+   Its depth is not asked here (it may be named before it is deep) and its size cannot be: what a move
+   needs is known when the move is built.  A node with no view of the chain checks nothing."
+  (when (node-chain-fn node)
+    (let ((info (funcall (node-chain-fn node) txid vout)))
+      (unless info
+        (fail "the outpoint ~a:~a is not an unspent output our chain or mempool shows: nothing is named" (bytes->hex txid) vout))
+      (when (and (getf info :spk)
+                 (not (chain:own-output-p (node-chain node) (record-ledger rec) (node-pubkey node) (getf info :spk))))
+        (fail "the outpoint ~a:~a does not pay our own key: nothing is named" (bytes->hex txid) vout))
+      (values (getf info :value-sats) (or (getf info :confirmations) 0)))))
+
 (defun set-removal-splice (node rec txid vout)
   "Name the outpoint (ours, confirmed: DEP-20 §4) a removal we record on REC may take as its
    splice-in.  It is used only by a removal that §6 says needs one, and then whole."

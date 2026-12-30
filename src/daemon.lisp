@@ -137,14 +137,18 @@
          (let ((rec (rec! node form)))
            (ok :seq (up:update-seq (nd:take-seat node rec)))))
         (:first-rotation
-         (let* ((rec (rec! node form)) (sp (arg form :splice)) (c (position #\: sp)))
-           (nd::set-seat-splice node rec (txid-bytes (subseq sp 0 c)) (parse-integer sp :start (1+ c))
-                                :collateral-msats (and (arg form :collateral-sats) (* 1000 (arg form :collateral-sats))))
-           (ok :due (and (nd::first-rotation-due-p node rec) t))))
+         (let* ((rec (rec! node form)) (sp (arg form :splice)) (c (position #\: sp))
+                (txid (txid-bytes (subseq sp 0 c))) (vout (parse-integer sp :start (1+ c))))
+           (multiple-value-bind (sats confs) (nd::check-named-splice node rec txid vout)
+             (nd::set-seat-splice node rec txid vout
+                                  :collateral-msats (and (arg form :collateral-sats) (* 1000 (arg form :collateral-sats))))
+             (ok :due (and (nd::first-rotation-due-p node rec) t) :sats sats :confirmations confs))))
         (:removal-splice
-         (let* ((rec (rec! node form)) (sp (arg form :splice)) (c (position #\: sp)))
-           (nd::set-removal-splice node rec (txid-bytes (subseq sp 0 c)) (parse-integer sp :start (1+ c)))
-           (ok)))
+         (let* ((rec (rec! node form)) (sp (arg form :splice)) (c (position #\: sp))
+                (txid (txid-bytes (subseq sp 0 c))) (vout (parse-integer sp :start (1+ c))))
+           (multiple-value-bind (sats confs) (nd::check-named-splice node rec txid vout)
+             (nd::set-removal-splice node rec txid vout)
+             (ok :sats sats :confirmations confs))))
         (:remove
          (let ((rec (rec! node form)))
            (multiple-value-bind (u txid)
