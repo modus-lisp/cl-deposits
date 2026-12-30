@@ -388,4 +388,25 @@
               (check "the update the relay lost is completed from the mark, its very bytes"
                      (and at (equalp (up:encode-update at) (up:encode-update lost)))))
             (check "and the next is signed after it" (and (null refusal) (= (lg:ledger-sequence (nd:record-ledger l2)) (1+ (up:update-seq lost)))))))))))
+
+;;; An operator of several ledgers signs on each in a thread of its own, and the marks are one file: two writes of it
+;;; at once took each other's new file away, and the node signed nothing more (one-vault devnet of 20 nodes, 2026-12-30).
+(with-gate ("signed marks: an operator that signs on many ledgers at once keeps every mark, and goes on signing")
+  (let* ((w (make-world :name (format nil "sm-many-~a" (scratch-id)) :bus (bus:make-mock-bus)))
+         (a (w-node w (gen-priv w 0) :dir t)))
+    (setf *height* 1000)
+    (sm-call "USE-SIGNED-MARKS" a (sm-marks w))
+    (let* ((recs (loop for i below 8 collect (nd:open-ledger a :reserves-id (format nil "genesis:many-~a" i) :genesis-block 1000)))
+           (refused '()) (lock (bt:make-lock))
+           (threads (loop for r in recs collect
+                      (let ((r r))
+                        (bt:make-thread
+                         (lambda () (handler-case (loop repeat 40 do (nd::note-signed-mark a r (first (nd:record-history r))))
+                                      (error (e) (bt:with-lock-held (lock) (push (princ-to-string e) refused))))))))))
+      (mapc #'bt:join-thread threads)
+      (check (format nil "no write failed~@[: ~a~]" (first refused)) (null refused))
+      (check "the node still signs" (hash-table-p (nd::node-marks a)))
+      (let ((table (ignore-errors (nd::parse-signed-marks (uiop:read-file-string (sm-marks w))))))
+        (check-equal "the file is whole and holds a mark for each" (and table (hash-table-count table)) 8)))
+    (nd:stop-node a)))
 (report)

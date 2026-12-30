@@ -1501,9 +1501,16 @@
           (fail "this key has already signed seq ~a of ~a as its operator (signed-marks file ~a): not signing another update at seq ~a; this data dir is behind the ledger"
                 (car m) (subseq (record-id-hex rec) 0 8) (node-marks-file node) seq))))))
 
+(defvar *marks-lock* (bt:make-lock "signed marks")
+  "One write of the marks file at a time: each ledger's operations are signed in a thread of its own, and all go into
+   the one file by the one new file beside it.")
+
 (defun note-signed-mark (node rec update)
   "UPDATE, which we signed as operator on REC, into the marks file, before it leaves the process."
-  (when (and (node-marks-file node) (marked-record-p rec) (hash-table-p (node-marks node)))
+  (when (and (node-marks-file node) (marked-record-p rec) (node-marks node))
+   (bt:with-lock-held (*marks-lock*)
+    ;; a write that failed in another thread while we waited: ours would leave without its mark
+    (when (consp (node-marks node)) (check-signed-mark node rec update))
     (setf (gethash (record-id-hex rec) (node-marks node)) (cons (up:update-seq update) (up:operator-digest update))
           ;; the update as signed, in the same write: should we die before it is kept, the next process completes it
           (gethash (record-id-hex rec) (node-marks-drafts node)) (up:encode-update update)
@@ -1518,7 +1525,7 @@
         (log! node "SIGNED-MARKS FILE ~a could not be written (~a): seq ~a of ~a is not kept and not published, and this process signs nothing more as an operator; start it again once the file can be written"
               (node-marks-file node) e (up:update-seq update) (subseq (record-id-hex rec) 0 8))
         (fail "the signed-marks file ~a could not be written (~a): seq ~a of ~a is neither kept nor published, and this process signs nothing more as an operator until it is started again"
-              (node-marks-file node) e (up:update-seq update) (subseq (record-id-hex rec) 0 8))))))
+              (node-marks-file node) e (up:update-seq update) (subseq (record-id-hex rec) 0 8)))))))
 
 (defun use-signed-marks (node path)
   "Keep NODE's marks in the file PATH from now on.  Called once its data dir is loaded: what the file and the

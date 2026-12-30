@@ -31,6 +31,8 @@ OV_PORT_BASE="${OV_PORT_BASE:-10300}"
 OV_OPERATOR=op; OV_MEMBERS=(m1 m2 m3); OV_STANDBYS=(s1 s2); OV_KEYS=("${OV_MEMBERS[@]}" "${OV_STANDBYS[@]}"); OV_FRESH=n1
 CLD_NODES=(); _i=0; for _n in "$OV_OPERATOR" "${OV_KEYS[@]}" "$OV_FRESH"; do _i=$((_i+1)); CLD_NODES+=("$_n:$((OV_PORT_BASE+_i))"); done
 REF_NODES=()
+# OV_CLD_NODES="c1:10401 c2:10402 ...": other cl nodes than the seven above (devnet/onevault-soak.py)
+[ -n "${OV_CLD_NODES:-}" ] && read -ra CLD_NODES <<<"$OV_CLD_NODES"
 
 if [ "$OV_NET" = signet ]; then
   # _common.sh's signet is the shared devnet under $SIGNET_ROOT: here it is a private chain under CLD_ROOT
