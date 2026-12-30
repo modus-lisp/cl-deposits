@@ -292,6 +292,7 @@ def plan():
     return out
 def main(cmd):
     if cmd == "up":
+        print(bash('compile_cl "$CLD_SRC" 2>&1 | tail -2'))   # once: nodes that start together write one cache, over each other
         print(bash("start_bitcoind && start_relay && start_esplora && start_ticker; bcli getblockcount")); print(each(start, NODES))
     elif cmd == "setup":
         each(identity, NODES); save(); print(len(STATE["pk"]), "identities")
