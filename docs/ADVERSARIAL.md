@@ -3054,6 +3054,7 @@ Found by that run: the operator of a ledger recorded two proofs there, and both 
 |---|---|
 | deposits-node judged a DisputeEnter as the fork it was before DEP-23: refused from the operator, taken from a member; and its state would have become Disputed, for good | **fixed**; both nodes then caught up by themselves |
 | cl took the history that comes with a consent request without asking who wrote each update: on a ledger without a quorum, whose updates need no cosignature, anyone could write on a member's copy | **fixed**, asked at the one door every update passes |
-| **deposits-node never records a DisputeEnter**, which DEP-23 §5 asks of every key that holds a proof. It could be proven derelict for it only by cosigning the accused operator again, which it refuses once it holds the proof | **open** |
+| deposits-node never recorded a DisputeEnter, which DEP-23 §5 asks of every key that holds a proof | **fixed**; on the devnet both deposits-node keys of a vault entered the proof within seconds of its operator signing twice |
+| **An honest key could be convicted of dereliction**: both judges looked for its entry by the hash of the proof as disclosed, so a discloser that wrote the accused with the other parity byte convicted a key that had entered the proof. cl also recorded an entry for each form it was sent | **fixed**, by `same_fault`; vector `answered_dereliction.json`, whose first case the old rule judges proven |
 
 Not run: T or more colluding keys (they hold the vault, by design; what DEP-23 §10 then proves of them is gated, not run here), a removal raced by a rotation, wind-down (not built).
