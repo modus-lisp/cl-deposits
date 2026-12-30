@@ -397,7 +397,7 @@
   ;; DEP-03 §Fee ladder: sats each rung of the move that made the vault pays above its rung 0, rung
   ;; order (the first is 0).  The vault holds its books less one of these: the confirmed rung's.
   (vault-rung-fees '(0))
-  (last-height 0))
+  (last-height 0))                  ; the block_height of the last update applied
 
 (defun removal-case (ledger reason)
   "Which of DEP-23 §6's cases a QuorumRemoval with vacate_reason REASON is on LEDGER.  A seated
@@ -415,7 +415,7 @@
    rule of the ledger (a replica checks only that a TransferComplete collects no more than the lock
    declared)."
   (let ((f (if deposit (deposit-transfer-fees deposit) (default-transfer-fees))))
-    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))                  ; the block_height of the last update applied
+    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))
 
 (defun make-ledger () (%make-ledger))
 
