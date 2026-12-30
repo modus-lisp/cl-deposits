@@ -53,6 +53,25 @@
                  (check (format nil "~a: the ledger's rules take it either way" (w:jget c "name")) (lg::ledger-p (lg:apply-update l u))))))
     (check-equal "every case" n 10)))
 
+(with-gate ("one-vault vectors: a DisputeEnter is its recorder's own ledger's (DEP-23 §5)")
+  ;; By a node's own door, which every update passes whoever brings it: a request's history was not
+  ;; asked who wrote it, and a member's entry on another's ledger was taken there.
+  (let* ((v (vt-read "own_dispute_enter.json")) (n 0))
+    (loop for c across (w:jget v "cases")
+          for u = (up:decode-update (hx (w:jget c "update")))
+          for chain = (vt-updates (w:jget v "chains" (w:jget c "after")))
+          for node = (nd:make-node :priv (tk 5) :bus (bus:make-mock-bus) :height-fn (lambda () 100))
+          for rec = (nd::make-record :id-hex (u:bytes->hex (up:update-ledger-id u)) :ledger (lg:make-ledger))
+          do (incf n)
+             (dolist (x chain) (lg:apply-update (nd:record-ledger rec) x) (nd::record-push rec x))
+             (setf (gethash (nd:record-id-hex rec) (nd::node-ledgers node)) rec)
+             (check-equal (w:jget c "name")
+                          (eq :applied (handler-case (nd::accept-update node rec u) (error () nil)))
+                          (vt-true (w:jget c "accepted")))
+             (check-equal (format nil "~a: a reader without a replica says the same" (w:jget c "name"))
+                          (null (nd::chain-may-follow (lg:replay chain) nil u)) (vt-true (w:jget c "accepted"))))
+    (check-equal "every case" n 10)))
+
 (with-gate ("one-vault vectors: a record short of its signatures is a draft (DEP-23 §4, §10)")
   (let* ((v (vt-read "record_drafts.json")) (n 0) (drafts 0) (proven 0))
     (loop for c across (w:jget v "cases")

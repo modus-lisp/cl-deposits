@@ -3215,6 +3215,17 @@
           ((and (zerop required) (null (up:update-cosignatures update))) t)
           (t (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required)))))
 
+(defun may-write-p (ledger op by)
+  "Whether the key BY may write the operation OP as the next update of LEDGER: a QuorumRemoval or an
+   OperatorSeat any key of its vault (DEP-23 §4), a LedgerOpen the operator it names, every other update,
+   a DisputeEnter among them (DEP-23 §5), the ledger's operator; each by party.  As deposits-rust's
+   acceptance::authored; vector own_dispute_enter.json."
+  (let ((type (op:operation-type op)))
+    (cond ((eq type :ledger-open) (same-party-p by (op:field op :operator-id)))
+          ((member type '(:quorum-removal :operator-seat))
+           (and (lg:one-vault-p ledger) (member by (lg:vault-keys ledger) :test #'same-party-p) t))
+          (t (same-party-p by (lg:ledger-operator-key ledger))))))
+
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
     (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
@@ -3223,6 +3234,9 @@
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
       (report-conflict node rec update)
       (return-from %accept-update :echo))
+    ;; whoever brings it: the history sent with a request came here unasked (2026-12-30)
+    (unless (or (record-fork-p rec) (may-write-p ledger op (up:update-operator-id update)))
+      (fail "seq ~a: not by who may write it" (up:update-seq update)))
     (multiple-value-bind (ok why) (cosigned-p ledger op update)
       (unless ok
         ;; Still the operator's word, against another it signed for this sequence: one we hold
@@ -6476,13 +6490,8 @@
    that it is authentic.  A QuorumRemoval or an OperatorSeat is a vault key's to write (DEP-23 §4),
    every other update the operator's, each by party."
   (declare (ignore after))
-  (let* ((op (op:decode-operation (up:update-message update)))
-         (type (op:operation-type op)) (by (up:update-operator-id update)))
-    (or (unless (cond ((eq type :ledger-open) (same-party-p by (op:field op :operator-id)))
-                      ((member type '(:quorum-removal :operator-seat))
-                       (and (lg:one-vault-p ledger) (member by (lg:vault-keys ledger) :test #'same-party-p)))
-                      (t (same-party-p by (lg:ledger-operator-key ledger))))
-          "not by who may write it")
+  (let ((op (op:decode-operation (up:update-message update))))
+    (or (unless (may-write-p ledger op (up:update-operator-id update)) "not by who may write it")
         (multiple-value-bind (ok why) (cosigned-p ledger op update)
           (unless ok (if (eq why :uncosignable) "no threshold cosigns it" (or why "not cosigned")))))))
 
