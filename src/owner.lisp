@@ -27,14 +27,14 @@
 (defpackage #:cl-deposits.owner
   (:use #:cl)
   (:import-from #:bobbin.owner
-                #:owner-p #:pump #:pause-for #:wait-until #:*task* #:task-name #:pump-depth
+                #:owner-p #:pump #:*task* #:task-name #:pump-depth
                 #:lane #:lane-p #:lane-name #:lane-items #:lane-push #:lane-push-front
                 #:lane-close #:lane-busy-p #:lane-idle-p #:lane-live-p #:lane-depth #:lane-runs
                 #:timer #:cancel-timer #:timer-live-p #:timer-runs
                 #:owner-lock #:with-owner-lock #:owner-busy #:owner-lock-held-p
                 #:owner-call #:owner-post #:owner-call-error #:owner-call-error-message
                 #:run-work #:work-error #:work-local #:work-quiet-p)
-  (:export #:per-task #:as-task #:owner-p #:pump #:pause-for #:wait-until #:*task* #:task-name #:pump-depth
+  (:export #:waits-held #:per-task #:as-task #:owner-p #:pump #:pause-for #:wait-until #:*task* #:task-name #:pump-depth
            #:lane #:make-lane #:lane-p #:lane-name #:lane-items #:lane-push #:lane-push-front #:lane-close
            #:lane-busy-p #:lane-idle-p #:lane-live-p #:lane-depth #:lane-runs
            #:timer #:every-seconds #:after-seconds #:cancel-timer #:timer-live-p #:timer-runs
@@ -55,9 +55,10 @@
 
 (defvar *per-task* '() "The variables PER-TASK named.")
 (defun per-task (&rest variables) (dolist (v variables) (pushnew v *per-task*)))
+(defvar *last-run* nil "The name of the task that ran last.")
 (defmacro as-task (&body body)
   "BODY with every PER-TASK variable NIL."
-  `(progv *per-task* (mapcar (constantly nil) *per-task*) ,@body))
+  `(progv *per-task* (mapcar (constantly nil) *per-task*) (multiple-value-prog1 (progn ,@body) (setf *last-run* (task-name)))))
 
 (defun make-lane (&rest keys &key run &allow-other-keys)
   "BOBBIN.OWNER:MAKE-LANE; each item runs AS-TASK."
@@ -66,3 +67,31 @@
   (apply #'bobbin.owner:every-seconds interval (lambda () (as-task (funcall fn))) keys))
 (defun after-seconds (seconds fn &rest keys)
   (apply #'bobbin.owner:after-seconds seconds (lambda () (as-task (funcall fn))) keys))
+
+;;; HOW LONG A WAIT IS HELD.  Waits nest: one whose answer has come returns only when what runs above it is over,
+;;; its waits included.  Counted here by the task that was held, and shown by the control command (:waits).
+
+(defvar *waits-held* (make-hash-table :test #'equal) "task name -> (waits . (times held over a second, longest, by whom)).")
+
+(defun wait-until (predicate &key (timeout 5) (step 0.05))
+  "BOBBIN.OWNER:WAIT-UNTIL, timing what each of its pumps ran."
+  (unless (owner-p) (return-from wait-until (bobbin.owner:wait-until predicate :timeout timeout :step step)))
+  (let* ((name (task-name)) (e (or (gethash name *waits-held*) (setf (gethash name *waits-held*) (list 0 0 0 nil))))
+         (hz internal-time-units-per-second) (deadline (+ (get-internal-real-time) (round (* timeout hz)))))
+    (incf (first e))
+    (flet ((pump (seconds)
+             (let* ((t0 (get-internal-real-time)) (did (bobbin.owner:pump seconds))
+                    (held (- (/ (- (get-internal-real-time) t0) hz) seconds)))
+               (when (> held 1) (incf (second e)))
+               (when (> held (third e)) (setf (third e) (float held 1.0) (fourth e) *last-run*))
+               did)))
+      (loop (let ((v (funcall predicate)) (left (/ (- deadline (get-internal-real-time)) hz)))
+              (when (or v (<= left 0)) (return v))
+              (let ((slice (max 0 (min step left))))
+                (unless (pump 0) (pump slice))))))))
+
+(defun pause-for (seconds) (wait-until (constantly nil) :timeout seconds :step (max seconds 0.001)) nil)
+
+(defun waits-held ()
+  "((task waits held-over-a-second longest-seconds last-above) ...), the longest first."
+  (sort (loop for k being the hash-keys of *waits-held* using (hash-value v) collect (cons k (copy-list v))) #'> :key #'fourth))

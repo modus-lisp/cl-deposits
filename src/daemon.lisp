@@ -18,6 +18,7 @@
 ;;;;   (:balance :ledger "hex" :deposit "hex")
 ;;;;   (:tip :ledger "hex")
 ;;;;   (:advertise :ledger "hex")
+;;;;   (:waits)                                  how long each task's waits were held up (src/owner.lisp)
 ;;;;   (:address)                                 the node key's address
 
 (defpackage #:cl-deposits.daemon
@@ -302,6 +303,7 @@
         (:dispute-enter (let ((rec (rec! node form)))   ; DEP-23 §5: grounds toward a removal; no fork
                           (nd:enter-dispute node rec (lg:ledger-sequence (nd:record-ledger rec)) :reason (arg form :reason "fraud"))
                           (ok)))
+        (:waits (ok :depth (own:pump-depth) :held (own:waits-held)))   ; how long finished waits were held by what ran above them
         (:address (ok :address (nd::our-target-address node)))   ; the node key's P2TR key-path address
         ;; The tip's height from getblockchaininfo: the node's cached height lags a just-mined block
         ;; by up to 3 s (*HEIGHT-TTL-SECONDS*).

@@ -197,7 +197,7 @@ s.server_close()
     (sb-thread:join-thread server :default nil))
   ;; --- 4. one pump for cl-consensus's net layer and our lanes and timers ---
   (let ((nl-pause (find-symbol "PAUSE-FOR" "CL-CONSENSUS.NETLOOP")))
-    (check "the net layer's PAUSE-FOR is ours (bobbin's owner loop)" (eq nl-pause 'own:pause-for)))
+    (check "the net layer waits in the loop ours does (bobbin's owner loop)" (eq nl-pause 'bobbin.owner:pause-for)))
   (%net-composition)
   (check "usocket is not loaded" (not (find-package "USOCKET"))))
 
