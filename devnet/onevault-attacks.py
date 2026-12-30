@@ -54,6 +54,12 @@ def convict(**switches):   # the operator signs two updates at one sequence: a v
     r = ctl(OP, f'(:equivocate :ledger "{L}")'); gone = until(420, lambda: operator_of(L) not in (OP, None))
     said = sh(["bash", "-c", f"grep -ah 'removal recorded on {L[:8]}' {ROOT}/*/node.log | grep -oE 'at seq .*' | sort -t' ' -k3n | tail -1"]).strip()
     verdict(gone and "reason 1" in said, "operator", OP, "gone after", height() - h, "blocks;", said, "stake was", stake, "now", (best(L) or {}).get(":COLLATERAL"), "" if ok(r) else r); return gone
+def shield(how):   # as many keys as may be faulty stand by a convicted operator: they sign no removal, or keep its move to themselves
+    ks = CLK[:len(KEYS) - T]; named({k: how for k in ks}); [adv(k, **({"hold_removals": True} if how == "holds" else {"withhold_rungs": f'"{L[:16]}"'})) for k in ks]; v = vault(); before = held(v)
+    try:
+        gone = convict(); moved = until(240, lambda: held(v) == 0)
+    finally: [adv(k, hold_removals=False, withhold_rungs=False) for k in ks]
+    verdict(gone and moved, how, ks, "removed", gone, "the vault's move confirmed", moved, "was", before, "now", held(vault()))
 def seated(old, secs=300):   # the operator drawn next
     until(secs, lambda: operator_of(L) not in (old, "", None)); w = operator_of(L); return w if w not in (old, "", None) else None
 def keepseat():   # convicted, it goes on as the operator: nobody follows it
@@ -71,21 +77,36 @@ def noshow():   # the member drawn never acts: it is passed over and another is 
     finally: kill(w, signal.SIGCONT)
     verdict(x, "drawn", w, "silent; after", height() - h, "blocks the seat is", x)
 def badsplice():   # the member drawn names money that is not there, spent, too small, another's: none seats it
-    open(f"{SOAK}/hold-{ledger}", "w").close()
+    open(f"{SOAK}/hold-{ledger}", "w").close(); print("holding", flush=True)
     try:
-        if not convict(): return
-        w = seated(OP)
+        b = best(L); w = operator_of(L) if not b[":COLLATERAL"] and not b[":VACANT"] else convict() and seated(OP)   # one drawn already will do
         if not w: return verdict(False, "nobody drawn")
         while (STATE.update(json.load(open(SOAK + "/state.json"))) or STATE["ledgers"][ledger]["op"]) != w: time.sleep(3)
         vault_ = KEYS; keep = [n for n in vault_ if n != w]; k = {3: 3, 5: 5}[T]; keep += random.sample([n for n in NODES if n not in vault_ and n != w], len(KEYS) - len(keep))
-        staged = stage_all(w, L, keep[:k], keep[k:]); blocks(1)
+        for i in range(len(keep)):
+            while not stage(w, L, keep[i], int(i >= k), 2):
+                if operator_of(L) not in (w, None): return print(w, "lost the seat")
+                keep[i] = random.choice([n for n in NODES if n != w and n not in keep])
         small, other = pay(STATE["addr"][w], 100000), pay(btc("getnewaddress", wallet=miner()), 31000000); blocks(4)
-        sp = btc("getblock", btc("getblockhash", height() - 3), 2); old = next(("%s" % i["txid"], i["vout"]) for t in sp["tx"][1:] for i in t["vin"])
+        old = next((i["txid"], i["vout"]) for back in range(3, 200) for t in btc("getblock", btc("getblockhash", height() - back), 2)["tx"][1:] for i in t["vin"])
         said = {}
         for what, (t, v) in {"absent": ("ab" * 32, 0), "spent": old, "small": small, "another's": other}.items():
             r = ctl(w, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 120) if w in CL else rcli(w, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
             said[what] = str(r)[-130:]; blocks(3)
         bad = ctl(w, f'(:begin-quorum :ledger "{L}")', 120) if w in CL else rcli(w, "quorum", "begin", L, timeout=200)[-200:]; b = best(L)
-        verdict(not b[":COLLATERAL"], w, "staged", staged, said, "begin:", str(bad)[-200:], "collateral", b[":COLLATERAL"])
+        verdict(not b[":COLLATERAL"], w, said, "begin:", str(bad)[-200:], "collateral", b[":COLLATERAL"])
     finally: os.remove(f"{SOAK}/hold-{ledger}")   # the soak's driver ends it honestly
-if __name__ == "__main__": {"convict": convict, "keepseat": keepseat, "noshow": noshow, "badsplice": badsplice, "theft": lambda: theft(int(sys.argv[3])), "withhold": withhold, "forge": lambda: forge(int(sys.argv[3]))}[name]()
+def latesplice():   # the same money named by a winner whose quorum is staged, at the time its first rotation is due; then good money
+    open(f"{SOAK}/hold-{ledger}", "w").close(); w = operator_of(L); say = {}
+    def name_it(t, v): return ctl(w, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 120) if w in CL else rcli(w, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
+    try:
+        due = lambda: "Due now: true" in str(name_it("ab" * 32, 0)) or ":DUE': 'T'" in str(name_it("ab" * 32, 0))
+        if not until(EVERY * 200, due): return print("never due")
+        blocks(5); say["absent"] = best(L)[":COLLATERAL"]
+        old = next((i["txid"], i["vout"]) for back in range(3, 200) for t in btc("getblock", btc("getblockhash", height() - back), 2)["tx"][1:] for i in t["vin"])
+        coins = {"spent": old, "small": pay(STATE["addr"][w], 100000), "another's": pay(btc("getnewaddress", wallet=miner()), 31000000)}; good = pay(STATE["addr"][w], 31000000); blocks(4)
+        for what, c in coins.items(): name_it(*c); blocks(6); say[what] = best(L)[":COLLATERAL"]
+        name_it(*good); done = until(EVERY * 40, lambda: best(L)[":COLLATERAL"])
+        verdict(done and not any(say.values()), w, "collateral after each:", say, "after good money:", best(L)[":COLLATERAL"])
+    finally: os.remove(f"{SOAK}/hold-{ledger}")
+if __name__ == "__main__": {"latesplice": latesplice, "holds": lambda: shield("holds"), "withholds": lambda: shield("withholds"), "convict": convict, "keepseat": keepseat, "noshow": noshow, "badsplice": badsplice, "theft": lambda: theft(int(sys.argv[3])), "withhold": withhold, "forge": lambda: forge(int(sys.argv[3]))}[name]()
