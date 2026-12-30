@@ -204,6 +204,7 @@ def care(name):   # one ledger's operator: rotations; and succession, when the l
                 ev("SEATED", name, op); l.update(op=op, phase="seated", since=height(), plan=None, splice=None, spliced=False); save()
             elif l["phase"] == "seated" and b[":COLLATERAL"]:
                 ev("SUCCEEDED", name, op, "blocks", height() - l["since"]); l.update(phase="normal", rotated=height()); save()
+            elif os.path.exists(f"{SOAK}/hold-{name}"): continue   # an attack has this one in hand
             elif l["phase"] == "seated" and not l.get("spliced"): succeed(name, l, b)
             elif l["phase"] == "normal" and height() - l["rotated"] > ROTATE + random.randrange(40): rotate(name, l)
         except Exception as e: ev("CARE", name, type(e).__name__, e)
