@@ -204,6 +204,7 @@
   (tx-height-fn nil)                           ; (lambda (txid)) -> the height of the block it confirmed in, or NIL (OUTPUT-BLOCK-HEIGHT)
   (mempool-spend-fn nil)                       ; (lambda (txid vout)) -> the unconfirmed transaction that spends it, or NIL
   (tx-fn nil)                                  ; (lambda (txid)) -> (values parsed-tx confirmations), or NIL when unknown
+  (own-conduct-said (make-hash-table :test (quote equal) :synchronized t))   ; spend tx hex -> T: a proof over a spend we signed, said once
   (chain-state-fn nil)                         ; (lambda ()) -> plist :blocks :headers :ibd :tip-time :chain (CHAIN-FAULT)
   (chain-state (list :at 0))   ; what CHAIN-FAULT last found
   (awaited (make-hash-table :test (quote equal) :synchronized t))   ; what -> (since why logged-at), AWAIT-VERDICT
@@ -8987,6 +8988,19 @@
                        (log! node "vault watch: ~a's spend ~a is answered by its anchor (~a)" (subseq id 0 8)
                              (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) (if (chain:spend-anchor (node-chain node) tx) "a record that rebuilds it" "-"))
                        nil)
+                      ;; DEP-06 §Spend challenge: a spend our own key signed is one we rebuilt from a final
+                      ;; record before we signed it.  A judgement of ours that finds it unanswered is our
+                      ;; judge's fault: we challenge nothing and accuse nobody over it.  Kept, done, so
+                      ;; that it is said once.
+                      ((own-signature-p node signers)
+                       (log-own-conduct node id tx)
+                       (setf (gethash key (node-reported-vault-spend node))
+                             (list :id id :qb qb :tx (getf spend :tx) :height (getf spend :height)
+                                   :block-hash (bytes->hex (getf spend :block-hash))
+                                   :prevouts (getf (getf probe :evidence) :prevouts)
+                                   :form (if anchor :challenge :unanchored)
+                                   :signers (mapcar #'bytes->hex signers) :published (list "self") :own t :done t))
+                       t)
                       (t
                        (if anchor
                            (log! node "VAULT SPEND CHALLENGED: ~a's reserves were spent by ~a, anchored at ~a, and nothing we hold answers it; challenging (~a signers)"
@@ -9000,6 +9014,26 @@
                                    :form (if anchor :challenge :unanchored)
                                    :signers (mapcar #'bytes->hex signers) :published '()))
                        t))))))))))
+
+(defun own-signature-p (node signers)
+  "Our own key is among SIGNERS (x-only keys, bytes or hex) of a vault spend."
+  (let ((x (up:x-only (node-pubkey node))))
+    (and (member x signers :test (lambda (a b) (equalp a (if (stringp b) (hex->bytes b) b)))) t)))
+
+(defun own-signed-spend-p (node history gseq tx prevouts)
+  "DEP-06 §Spend challenge, \"Why this cannot frame an honest signer\": our own key's signature
+   verifies on TX's spend of the vault the record at GSEQ of HISTORY made (PREVOUTS as a proof
+   carries them, \"sats:script\").  We sign a rung only for a final record that names it, and
+   only as the byte-identical rebuild from our replica: such a spend has an answer, and we hold no
+   proof over it true, against any of its signers."
+  (ignore-errors
+   (multiple-value-bind (reserves rungs vout) (fr:spent-vault history gseq)
+     (and reserves
+          (own-signature-p node (fr:vault-spend-signers tx (fr::parse-prevouts prevouts) reserves rungs vout))))))
+
+(defun log-own-conduct (node id-hex tx)
+  (log! node "VAULT SPEND JUDGEMENT DISAGREES WITH OUR OWN CONDUCT: ~a's spend ~a is one we signed, and our judge finds nothing that answers it; no challenge and no proof against anyone"
+        (subseq id-hex 0 8) (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16)))
 
 (defun challenge-heard (node e cu)
   "The height at which a relay first had CU, our challenge of owed entry E's spend, or NIL: nobody's silence
@@ -9113,7 +9147,17 @@
                        (await-verdict node (format nil "vault spend ~a" key) (chain-fault node))
                        (setf lapse nil complete nil))
                      (when (or lapse (getf e :answered)) (verdict-reached node (format nil "vault spend ~a" key)))
-                     (when (or (and (eq (getf e :form) :unanchored) (not (chain-fault node))) lapse)
+                     ;; DEP-06: never a proof over a spend our own key signed, against any of its signers.
+                     ;; We signed it as the rebuild of a final record, so a judgement that calls it theft
+                     ;; is our judge's error, and the proofs it would send are ones we know to be false
+                     ;; (signet rehearsal, 2026-12-30: three keys proved their two co-signers each over a
+                     ;; rotation all of them had signed, and removals were recorded on those proofs).
+                     (when (and (or (eq (getf e :form) :unanchored) lapse) (own-signature-p node (getf e :signers)))
+                       (unless (member "self" (getf e :published) :test #'string=)
+                         (log-own-conduct node (getf e :id) tx)
+                         (push "self" (getf e :published)))
+                       (setf lapse nil complete nil (getf e :own) t (getf e :done) t changed t))
+                     (when (and (not (getf e :own)) (or (and (eq (getf e :form) :unanchored) (not (chain-fault node))) lapse))
                        (dolist (xh (getf e :signers))
                          (let ((x (hex->bytes xh)))
                           ;; Never a proof against our own key: we know our own signatures were not a
@@ -9293,10 +9337,20 @@
                            ;; no verdict where we cannot read the places answers go
                            ;; ... at the height our own chain holds the spend at, never one the
                            ;; proof names.
+                           ;; A spend our own key signed has an answer, whatever our judge finds now: we
+                           ;; signed it as the rebuild of a final record (OWN-SIGNED-SPEND-P).
                            :answered-fn (lambda (txid anchor reserves spend-height)
                                           (declare (ignore txid anchor spend-height))
-                                          (spend-answered-p node spent-id tx gseq reserves
-                                                            :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts)))))
+                                          (flet ((answered ()
+                                                   (spend-answered-p node spent-id tx gseq reserves
+                                                                     :prevouts (ignore-errors (fr::parse-prevouts (getf ev :prevouts))))))
+                                            (if (own-signed-spend-p node history gseq tx (getf ev :prevouts))
+                                                (or (ignore-errors (answered))
+                                                    (progn (unless (gethash (getf ev :spend-tx-hex) (node-own-conduct-said node))
+                                                             (setf (gethash (getf ev :spend-tx-hex) (node-own-conduct-said node)) t)
+                                                             (log-own-conduct node spent-id tx))
+                                                           t))
+                                                (answered))))
                            :answers-readable (or (not lapsed) standing (answers-readable-p node spent-id gseq))
                            :standing standing
                            :output-in-block (chain-outputs node))

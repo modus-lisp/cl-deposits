@@ -198,7 +198,41 @@
                      (let* ((r (nd:find-record (first staged) id))
                             (lie (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx tx)))))
                        (setf (btx:txin-prev-index (second (btx:tx-inputs lie))) 7)
-                       (not (nd::answer-rebuilds-p (first staged) id (nd::record-latest r :quorum-begin) lie)))))))
+                       (not (nd::answer-rebuilds-p (first staged) id (nd::record-latest r :quorum-begin) lie))))
+              ;; DEP-06 §Spend challenge: a key signs a rung only as the rebuild of a final record, so a
+              ;; spend its own key signed is authorised whatever its judge finds later.  A judge at
+              ;; fault (here: nothing rebuilds) makes it challenge nothing and accuse nobody.
+              (let* ((signed (ov:vault-signers tx 0 old))
+                     (signer (find-if (lambda (n) (member (up:x-only (nd:node-pubkey n)) signed :test #'equalp)) keys))
+                     (other (find-if-not (lambda (n) (member (up:x-only (nd:node-pubkey n)) signed :test #'equalp)) keys))
+                     (prevs (mapcar (lambda (pv) (format nil "~a:~a" (car pv) (u:bytes->hex (cdr pv)))) (coerce prev 'list)))
+                     (table (nd::node-reported-vault-spend signer)) (sent 0))
+                (flet ((entry () (loop for e being the hash-values of table using (hash-key k)
+                                       when (and (listp e) (equal (getf e :tx) (getf spend :tx))) return (values e k))))
+                  (check "its own signature on the spend is known to a key that signed, and to no other"
+                         (and (nd::own-signed-spend-p signer (nd:record-history (nd:find-record signer id)) gseq tx prevs)
+                              (not (nd::own-signed-spend-p other (nd:record-history (nd:find-record other id)) gseq tx prevs))))
+                  (sb-int:encapsulate 'nd::answer-rebuilds-p 'fr-fault (lambda (f &rest args) (declare (ignore f args)) nil))
+                  (sb-int:encapsulate 'nd::broadcast-fraud 'fr-count (lambda (f &rest args) (declare (ignore f args)) (incf sent) nil))
+                  (unwind-protect
+                       (progn
+                         (nd::note-vault-spend signer (nd:find-record signer id) spend gseq)
+                         (multiple-value-bind (e k) (entry)
+                           (check "a key whose judge does not rebuild a move it signed itself opens no challenge of it"
+                                  (and e (getf e :done) (null (getf e :challenge)) t))
+                           (check "and says that its judgement disagrees with its own conduct"
+                                  (fr-logged-p signer "DISAGREES WITH OUR OWN CONDUCT"))
+                           (nd::publish-owed-vault-spends signer)
+                           ;; what a node before this rule kept owed: proven at the next pass
+                           (when e
+                             (setf (gethash k table)
+                                   (list* :form :unanchored :published '()
+                                          (loop for (p v) on e by #'cddr unless (member p '(:done :own :form :published)) append (list p v))))
+                             (nd::publish-owed-vault-spends signer)
+                             (remhash k table))
+                           (check-equal "and it proves the spend against none of its co-signers" sent 0)))
+                    (sb-int:unencapsulate 'nd::answer-rebuilds-p 'fr-fault)
+                    (sb-int:unencapsulate 'nd::broadcast-fraud 'fr-count)))))))
         (check "the succession is over" (and (null (lg:ledger-seated l)) (null (lg:ledger-vacant l)) (null (nd:succession-round winner wrec))))
         (check "the winner's key holds no key of the new vault" (not (member (nd:node-pubkey winner) (lg:vault-keys l) :test #'equalp)))
         (check-equal "the new vault is the staged quorum's" (mapcar #'u:bytes->hex (lg:vault-keys l)) (mapcar #'nd:node-pubkey-hex staged))
