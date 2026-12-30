@@ -11,7 +11,7 @@
 (defvar *withdrawal-root* (asdf:system-source-directory "cl-deposits"))
 
 (defun withdrawal-port ()
-  (let ((s (usocket:socket-listen "127.0.0.1" 0))) (unwind-protect (usocket:get-local-port s) (usocket:socket-close s))))
+  (free-port))
 
 (defun withdrawal-relay (dir port &optional (rule (or (uiop:getenv "RELAY_WITHDRAWAL_RULE") "1")))
   (let ((p (u:launch-program-guarded
@@ -22,7 +22,7 @@
                   "--load" (namestring (merge-pathnames "devnet/beacon-relay.lisp" *withdrawal-root*)) "--end-toplevel-options")
             :output (format nil "~arelay.log" dir) :if-output-exists :supersede :error-output :output)))
     (unless (loop repeat 1200 thereis (search "listening" (or (ignore-errors (uiop:read-file-string (format nil "~arelay.log" dir))) ""))
-                  do (sleep 0.5))
+                  do (own:pause-for 0.5))
       (error "the relay did not come up: ~arelay.log" dir))
     p))
 
@@ -58,45 +58,39 @@
                         (pub (bus)))
                    (ecase attack
                      (:pre-delete
-                      (bus:bus-publish pub (funcall del (list (list "e" tid)))) (sleep 2)
+                      (bus:bus-publish pub (funcall del (list (list "e" tid)))) (own:pause-for 2)
                       (dolist (e events) (bus:bus-publish pub e)))
                      (:same-batch
-                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (sleep 1)
+                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (own:pause-for 1)
                       (bus:bus-publish pub target) (bus:bus-publish pub (funcall del (list (list "e" tid))))
                       (dolist (e (subseq events 4)) (bus:bus-publish pub e)))
                      (:same-batch-reverse
-                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (sleep 1)
+                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (own:pause-for 1)
                       (bus:bus-publish pub (funcall del (list (list "e" tid)))) (bus:bus-publish pub target)
                       (dolist (e (subseq events 4)) (bus:bus-publish pub e)))
                      (:two-connections
-                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (sleep 1)
+                      (dolist (e (subseq events 0 3)) (bus:bus-publish pub e)) (own:pause-for 1)
                       (let ((pub2 (bus))) (bus:bus-publish pub target) (bus:bus-publish pub2 (funcall del (list (list "e" tid)))))
                       (dolist (e (subseq events 4)) (bus:bus-publish pub e)))
                      (:a-tag
-                      (dolist (e events) (bus:bus-publish pub e)) (sleep 1)
+                      (dolist (e events) (bus:bus-publish pub e)) (own:pause-for 1)
                       (bus:bus-publish pub (funcall del (list (list "a" (format nil "9100:~a:~a" (u:bytes->hex (cl-nostr.event:event-pubkey target)) (subseq id 0 16)))))))
                      (:upper-e
-                      (dolist (e events) (bus:bus-publish pub e)) (sleep 1)
+                      (dolist (e events) (bus:bus-publish pub e)) (own:pause-for 1)
                       (bus:bus-publish pub (funcall del (list (list "e" (string-upcase tid))))))
                      (:pre-delete-other-sender
-                      (bus:bus-publish pub (funcall del (list (list "e" tid)))) (sleep 1)
+                      (bus:bus-publish pub (funcall del (list (list "e" tid)))) (own:pause-for 1)
                       (let ((pub2 (bus))) (dolist (e events) (bus:bus-publish pub2 e))))
                      (:threads
                       (let ((b2 (bus)))
-                        (bus:bus-publish pub (first events)) (sleep 1)
+                        (bus:bus-publish pub (first events)) (own:pause-for 1)
                         (loop for e in (rest events) for k from 1 do
                           (let* ((d (funcall del (list (list "e" (cl-nostr.event:event-id e)))))
-                                 (go nil) (m (bt:make-lock)) (cv (bt:make-condition-variable))
-                                 (th (list (bt:make-thread (lambda () (bt:with-lock-held (m) (loop until go do (bt:condition-wait cv m)))
-                                                             (bus:bus-publish pub e)))
-                                           (bt:make-thread (lambda () (bt:with-lock-held (m) (loop until go do (bt:condition-wait cv m)))
-                                                             (sleep (/ (mod k 8) 4000.0))
-                                                             (bus:bus-publish b2 d))))))
-                            (sleep 0.05)
-                            (bt:with-lock-held (m) (setf go t) (bt:condition-notify cv) (bt:condition-notify cv))
-                            (mapc #'bt:join-thread th)
-                            (sleep 0.1))))))
-                   (sleep 3)
+                                 (k k))
+                            (at-once (lambda () (bus:bus-publish pub e))
+                                     (lambda () (own:pause-for (/ (mod k 8) 4000.0)) (bus:bus-publish b2 d)))
+                            (own:pause-for 0.1))))))
+                   (own:pause-for 3)
                    (let ((seqs (sort (mapcar (lambda (e) (up:update-seq (w:event->update e)))
                                              (bus:bus-fetch (bus) (cl-nostr.filter:make-filter :kinds (list w:+kind-update+)
                                                                                                 :tags (list (cons "d" (list (subseq id 0 16)))))))

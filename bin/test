@@ -1,0 +1,20 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/test — cl-deposits's tests, offline: the compile gate, then the vectors, nodes,
+;;;; and all the others of inspect/run-all.sh (each in a fresh $LISP; inspect/gates.lisp).  Exits 0 only if every check passed.  `bin/test --help'.
+
+(require :asdf)
+(when (intersection (uiop:command-line-arguments) '("-h" "--help") :test #'string=)
+  (format t "usage: bin/test~%~%Run cl-deposits's offline gate suite.  No network; the sockets gate~%~
+             needs python3 (a fake bitcoind on 127.0.0.1).~%~%~
+             environment:~%  LISP            the Lisp to run on (default: sbcl)~%  ~
+             PROPERTY_SEED   reproduce a property-gate run~%  ~
+             CHAOS_SEED      reproduce a chaos-gate run~%  ~
+             GATE_LOG_DIR    where each gate's log goes (default: the temporary directory)~%")
+  (uiop:quit 0))
+
+(load (merge-pathnames "load.lisp" *load-truename*))   ; this tree and its deps/, at their pins
+
+(uiop:quit (handler-case (progn (handler-bind ((warning #'muffle-warning))
+                                  (asdf:test-system "cl-deposits"))
+                                (format t "~&cl-deposits: every test passed~%") 0)
+             (error (e) (format t "~&cl-deposits: FAILED: ~a~%" e) 1)))

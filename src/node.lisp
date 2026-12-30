@@ -29,7 +29,7 @@
                     (#:fr #:cl-deposits.fraud) (#:rot #:cl-deposits.rotation) (#:chain #:cl-deposits.chain)
                     (#:d16 #:cl-deposits.dep16)
                     (#:btx #:cl-consensus.tx) (#:bw #:cl-consensus.wire)
-                    (#:schnorr #:secp256k1-fast.schnorr))
+                    (#:schnorr #:secp256k1-fast.schnorr) (#:own #:cl-deposits.owner))
   (:export
            #:awaited #:chain-fault #:payments-in #:read-missed #:request #:verified-ledger #:wallet-ledger #:wallet-prove-payment #:wallet-verified-lock #:node #:make-node #:node-pubkey #:node-pubkey-hex #:node-ledgers #:node-log #:node-chain
            #:record #:record-ledger #:record-history #:record-owned-p #:record-id-hex #:record-reserves
@@ -77,13 +77,13 @@
   fork-p fork-of fork-operator                 ; a dispute fork: of which ledger, signed by whom
   last-event-id                                ; Nostr id of the last update we published
   (persisted 0)                                ; how many history entries the file on disk holds (append-only save)
-  (append-lock (bt:make-lock "append"))        ; one append at a time per owned ledger, cosign wait included
+  (append-lock nil)                            ; unused: one append at a time is OWN:WITH-OWNER-LOCK (WITH-APPENDS)
   (drive-lock (bt:make-recursive-lock "dispute-drive"))   ; a fork of ours: one drive of it at a time (DRIVE-LOCK)
   ;; One writer at a time on a replica: the replica lane, a cosign or consent request and a
-  ;; rotation check each caught up the same record from their own threads, applied the same
+  ;; rotation check each caught up the same record from their own tasks, applied the same
   ;; update twice, and the doubled balance read as a cl operator's BalanceCommitmentMismatch
   ;; (signet soak, 2026-10-30).  Recursive: catch-up applies through ACCEPT-UPDATE.
-  (apply-lock (sb-thread:make-mutex :name "replica apply"))
+  (apply-lock nil)                             ; unused: one writer is OWN:WITH-OWNER-LOCK (WITH-REPLICA-WRITER)
   rotation                                     ; broadcast rotation awaiting its QuorumBegin (plist; persisted)
   (offers (make-hash-table :test #'equalp))    ; DEP-10 funding offers we made: offer id -> plist
   ;; Kept current by RECORD-PUSH, so steady-state questions cost what changed, not the chain's
@@ -131,6 +131,24 @@
   (lock (sb-thread:make-mutex :name "cold"))
   (cache (make-hash-table :synchronized t)))   ; sequence -> an update read lately (bounded)
 
+(defun append-key (rec) "The owner lock of the appends to REC, a ledger of ours." (list :append rec))
+(defmacro with-appends ((rec) &body body)
+  "One append at a time on a ledger of ours, its cosign round included.  Another task's append is suspended
+   in its cosign wait, below us on the stack, and cannot end while we wait: whoever wanted this one is run
+   again later (OWN:OWNER-BUSY).  It is refused where it first asks, before anything of it is signed.
+   From inside this task's own append to it: an error.  Nothing else goes on a ledger in the middle of one."
+  (let ((key (gensym "KEY")) (inside (gensym "INSIDE")))
+    `(let* ((,key (append-key ,rec)) (,inside (own:owner-lock-held-p ,key)))
+       (own:with-owner-lock (,key)
+         (when ,inside (fail "an append to this ledger is under way"))
+         ,@body))))
+
+(defmacro with-replica-writer ((rec) &body body)
+  "One writer at a time on a replica (see the record's apply-lock note): re-entrant for the task
+   writing it (catch-up applies through ACCEPT-UPDATE); another task's write, suspended in a wait,
+   makes this one run again later (OWN:OWNER-BUSY)."
+  `(own:with-owner-lock ((list :apply ,rec)) ,@body))
+
 (defstruct (node (:constructor %make-node))
   priv pubkey pubkey-hex keypair bus network
   ;; USE-SIGNED-MARKS: the file of the highest sequence we signed as each ledger's operator, and its content
@@ -169,7 +187,7 @@
   (output-in-block nil)                        ; FR:NO-CHAIN-VIEW's contract: what our chain holds at (txid vout block-hash)
   (block-outputs-fn nil)                       ; height -> (values hash prev-hash ((txid vout sats spk) ...)), NIL above the tip (DRIVE-OFFER-WATCH)
   (offer-watch nil)                            ; (scanned-height . ((height . hash) ...)) newest first, once loaded
-  (offer-watch-lock (bt:make-lock "offer-watch"))  ; one pass of the offer watch at a time: it owns the scan state and its file
+  (offer-watch-lock nil)  ; one pass of the offer watch at a time: it owns the scan state and its file
   (height-of-block nil)                        ; (lambda (hash32)) -> height or NIL (fraud-proof anchors)
   (rung-requests (make-hash-table :test 'equal :synchronized t))   ; rotation rungs asked for, and the answers
   (rung-answers (make-hash-table :test 'equal :synchronized t))    ; that came after their round (KEEP-RUNG-ANSWER)
@@ -224,7 +242,7 @@
   (rung-gathering (make-hash-table :test (quote equal) :synchronized t))   ; ledger ids whose rotation's rung signatures a thread is gathering now (GATHERING-RUNGS)
   ;; DEP-23 §5 "Where a proof is entered", DEP-06 DisputeDereliction (onevault-node.lisp)
   (disclosure-lock (bt:make-lock "disclosures"))
-  (disclosure-record-lock (sb-thread:make-mutex :name "disclosure-record"))
+  (disclosure-record-lock nil)
   (pending-disclosures '())                    ; proof texts we hold verified grounds on, not yet a DisputeEnter of our own ledger
   (heard-disclosures (make-hash-table :test (quote equalp) :synchronized t))   ; content hash of a co-key's DisputeEnter a cosignature showed us
   (disclosure-queue '())                       ; those not judged yet: (proof . text)
@@ -276,7 +294,10 @@
       (setf (get (intern (node-pubkey-hex node) :keyword) 'actions) (make-hash-table :test #'equal :synchronized t))))
 (defun run-hooks (node rec update)
   (let ((o (op:decode-operation (up:update-message update))))
-    (dolist (h (node-hooks node)) (handler-case (funcall h rec update o) (error (e) (log! node "hook: ~a" e))))))
+    (dolist (h (node-hooks node)) (handler-case (funcall h rec update o)
+                                    (error (e) (log! node "hook: ~a" e))
+                                    ;; UPDATE is applied and published: whoever appended it is not run again
+                                    (own:owner-busy (c) (log! node "hook: not run, ~a" c))))))
 
 (defun make-node (&key chain-state-fn mempool-spend-fn priv bus (network "signet") chain height-fn data-dir chain-fn spender-fn utxos-fn (min-confs 1) ln relays broadcast-fn height-of-block output-in-block block-hash-fn feerate-fn tx-confs-fn tx-fn tx-height-fn block-outputs-fn)
   (let* ((priv (w:even-y-privkey priv))     ; a pooled copy this node owns
@@ -294,14 +315,16 @@
                            ;; for a replica we had lost, and rebuilt it from the relay: 80k
                            ;; updates, racing the load, through every fork's updates too.
                            :loading (and data-dir t)) priv)))
-    ;; On a real relay, events arrive on the reader thread.  Responses are
-    ;; consumed inline (they only wake a waiter); requests and updates go to a
-    ;; worker, because handling a request may itself wait for responses.
+    ;; On a real relay, events arrive from the relay.  Responses are consumed inline (they only
+    ;; wake a waiter); requests and updates go to the node's two lanes (cl-deposits.owner), because
+    ;; handling a request may itself wait for responses.  A lane runs on the owner thread, one
+    ;; event at a time, and while one waits the other runs (the waits pump).
     (when (bus:bus-async-p bus)
-      (setf (node-worker node)
-            (bt:make-thread (lambda () (worker-loop node)) :name "cld-worker"))
-      (setf (node-fast-worker node)
-            (bt:make-thread (lambda () (fast-worker-loop node)) :name "cld-cosigner"))
+      (let ((ready (lambda () (not (node-loading node)))))   ; see above: the lanes wait for the load
+        (setf (node-worker node)
+              (own:make-lane :name "cld-worker" :ready ready :run (lambda (item) (declare (ignore item)) (worker-step node)))
+              (node-fast-worker node)
+              (own:make-lane :name "cld-cosigner" :ready ready :run (lambda (item) (declare (ignore item)) (fast-worker-step node)))))
       (when (typep bus 'bus:chaos-bus)
         ;; Both lanes: the replica lane applies the updates.  Counting the main one alone let a
         ;; test look at a replica whose update was still queued (chaos gate, 2026-12-16).
@@ -326,24 +349,39 @@
   "Leave the bus and stop the worker: what a process exit does, for tests that
    then rebuild the node from its data dir."
   (bus:bus-unsubscribe (node-bus node) (node-subscription node))
-  (when (node-worker node) (ignore-errors (bt:destroy-thread (node-worker node))) (setf (node-worker node) nil))
-  (when (node-fast-worker node) (ignore-errors (bt:destroy-thread (node-fast-worker node))) (setf (node-fast-worker node) nil))
+  (when (node-worker node) (own:lane-close (node-worker node)) (setf (node-worker node) nil))
+  (when (node-fast-worker node) (own:lane-close (node-fast-worker node)) (setf (node-fast-worker node) nil))
+  (setf (node-inbox node) '() (node-fast-inbox node) '())
+  (stop-node-work node)
   node)
 
 (defun enqueue (node event)
-  (bt:with-lock-held ((node-inbox-lock node))
-    (setf (node-inbox node) (append (node-inbox node) (list event)))
-    (bt:condition-notify (node-inbox-cv node))))
+  (setf (node-inbox node) (append (node-inbox node) (list event)))
+  (when (node-worker node) (own:lane-push (node-worker node) :next)))
 
-(defun worker-loop (node)
-  (loop while (node-loading node) do (sleep 0.1))   ; see make-node
-  (loop
-    (let ((event (bt:with-lock-held ((node-inbox-lock node))
-                   (loop until (node-inbox node) do (bt:condition-wait (node-inbox-cv node) (node-inbox-lock node)))
-                   (setf (node-busy node) t)
-                   (pop (node-inbox node)))))
+(defvar *committed* nil "While a lane handles an event: a cons whose car is T once an update of ours is signed and recorded.")
+
+(defun requeue-on-busy (node event place)
+  "A handler refused an owner lock another (suspended) task holds: forget we saw EVENT and put it
+   back first in PLACE (:inbox or :fast), so the lane runs it again (OWN:OWNER-BUSY reaches the
+   lane runner, which waits a little).  Never after a commit of its own: run again it would act twice.  It
+   is refused where it first asks for a ledger (WITH-APPENDS), so that one is said, not expected."
+  (when (car *committed*)
+    (log! node "NOT RUN AGAIN: an event was refused a ledger after it had committed to another: ~a" (if (functionp event) "queued work" (ev:event-id event)))
+    (return-from requeue-on-busy nil))
+  (unless (functionp event)
+    (bt:with-lock-held ((node-lock node)) (remhash (ev:event-id event) (node-seen node))))
+  (if (eq place :inbox) (push event (node-inbox node)) (push event (node-fast-inbox node))))
+
+(defun worker-step (node)
+  "The main lane's next event (one lane item per queued event)."
+  (let ((event (pop (node-inbox node))))
+    (when event
+      (setf (node-busy node) t *committed* (list nil))
       ;; A function is work queued for this lane (KICK-PROOF-CATCH-UP's re-judge).
-      (unwind-protect (if (functionp event) (ignore-errors (funcall event)) (handle-event node event))
+      (unwind-protect
+           (handler-bind ((own:owner-busy (lambda (c) (declare (ignore c)) (requeue-on-busy node event :inbox))))
+             (if (functionp event) (ignore-errors (funcall event)) (handle-event node event)))
         (setf (node-busy node) nil)))))
 
 (defun cosign-request-event-p (event)
@@ -370,7 +408,7 @@
   ;; traffic.  A cosign request goes ahead of everything queued except earlier cosign
   ;; requests and its own ledger's events (the updates it chains onto, see the lane note
   ;; on NODE).  Behind a burst of other ledgers' updates it missed the operator's window.
-  (bt:with-lock-held ((node-fast-lock node))
+  (progn
     (setf (node-fast-inbox node)
           (if (cosign-request-event-p event)
               (let* ((inbox (node-fast-inbox node)) (ledger (fast-event-ledger event))
@@ -380,20 +418,17 @@
                     (append (subseq inbox 0 (1+ after)) (list event) (nthcdr (1+ after) inbox))
                     (cons event inbox)))
               (append (node-fast-inbox node) (list event))))
-    (bt:condition-notify (node-fast-cv node))))
+    (when (node-fast-worker node) (own:lane-push (node-fast-worker node) :next))))
 
-(defun fast-worker-loop (node)
-  ;; Replicas are applied and read here only; the main worker mutates owned
-  ;; records.  What the two share (the seen table, the ledgers table) is locked.
-  (loop while (node-loading node) do (sleep 0.1))   ; see make-node
-  (loop
-    (let ((event (bt:with-lock-held ((node-fast-lock node))
-                   (loop until (node-fast-inbox node) do (bt:condition-wait (node-fast-cv node) (node-fast-lock node)))
-                   (setf (node-fast-busy node) t)
-                   (pop (node-fast-inbox node)))))
-      (unwind-protect (handle-event node event)
+(defun fast-worker-step (node)
+  ;; Replicas are applied and read here only; the main lane mutates owned records.
+  (let ((event (pop (node-fast-inbox node))))
+    (when event
+      (setf (node-fast-busy node) t *committed* (list nil))
+      (unwind-protect
+           (handler-bind ((own:owner-busy (lambda (c) (declare (ignore c)) (requeue-on-busy node event :fast))))
+             (handle-event node event))
         (setf (node-fast-busy node) nil)))))
-
 (defun inbox-depths (node)
   "(:inbox N :cosign-inbox N) — how far behind the two lanes are."
   (list :inbox (length (node-inbox node)) :cosign-inbox (length (node-fast-inbox node))))
@@ -594,11 +629,7 @@
    *CHECKPOINT-EVERY* updates and three encodings of the state, ~2 s on a soaked ledger, used to
    sit in front of the operator's cosign round and the replica's next update): a copy of the live
    state is queued, and one background worker replays, compares and persists.  NIL: in line.")
-(defvar *ckpt-queue* '())
-(defvar *ckpt-lock* (bt:make-lock "checkpoint queue"))
-(defvar *ckpt-cv* (bt:make-condition-variable))
-(defvar *ckpt-worker* nil)
-(defvar *ckpt-busy* nil)
+(defvar *ckpt-lane* nil "The lane the checkpoints are finished on, one at a time.")
 
 (defun ckpt-event (rec fmt &rest args)
   (sb-ext:atomic-push (apply #'format nil fmt args) (record-ckpt-events rec)))
@@ -653,27 +684,11 @@
             (error (e) (ckpt-event rec "checkpoint ~a at ~a: not written (~a)" (subseq (record-id-hex rec) 0 8) seq e))))))))
 
 (defun enqueue-checkpoint (rec seq snapshot)
-  (bt:with-lock-held (*ckpt-lock*)
-    (setf *ckpt-queue* (append *ckpt-queue* (list (list rec seq snapshot))))
-    (unless (and *ckpt-worker* (bt:thread-alive-p *ckpt-worker*))
-      (setf *ckpt-worker* (bt:make-thread #'checkpoint-worker-loop :name "cld-checkpoints")))
-    (bt:condition-notify *ckpt-cv*)))
-
-(defun checkpoint-worker-loop ()
-  (loop (let ((job (bt:with-lock-held (*ckpt-lock*)
-                     (loop until *ckpt-queue* do (bt:condition-wait *ckpt-cv* *ckpt-lock*))
-                     (setf *ckpt-busy* t)
-                     (pop *ckpt-queue*))))
-          (unwind-protect (ignore-errors (apply #'finish-checkpoint job))
-            (bt:with-lock-held (*ckpt-lock*) (setf *ckpt-busy* nil) (bt:condition-notify *ckpt-cv*))))))
-
+  (unless (own:lane-live-p *ckpt-lane*) (setf *ckpt-lane* (own:make-lane :name "cld-checkpoints")))
+  (own:lane-push *ckpt-lane* (lambda () (ignore-errors (finish-checkpoint rec seq snapshot)))))
 (defun checkpoint-quiesce (&optional (timeout 600))
   "Wait until every queued checkpoint is finished (tests, shutdown).  T if it is."
-  (let ((deadline (+ (get-universal-time) timeout)))
-    (loop (when (bt:with-lock-held (*ckpt-lock*) (and (null *ckpt-queue*) (not *ckpt-busy*))) (return t))
-          (when (> (get-universal-time) deadline) (return nil))
-          (sleep 0.01))))
-
+  (own:wait-until (lambda () (or (null *ckpt-lane*) (own:lane-idle-p *ckpt-lane*))) :timeout timeout :step 0.01))
 (defun carry-checkpoint-repair (rec)
   "A background checkpoint found the live state wrong at its sequence: the replay, carried forward
    over what REC has applied since, becomes the live state (on the thread that owns it)."
@@ -1296,13 +1311,12 @@
 
 (defun wait-for (node request-id want &key (timeout *cosign-timeout*))
   "Block until WANT responses (or DONE) for REQUEST-ID, or TIMEOUT.  Returns the responses."
+  ;; Responses arrive on the owner while it pumps (OWN:WAIT-UNTIL), so this wait lets the
+  ;; node's other lanes, the drives and the timers run.
   (let ((wt (gethash request-id (node-pending node))))
-    (bt:with-lock-held ((waiter-lock wt))
-      (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
-            until (or (waiter-done wt) (>= (waiter-count wt) want)
-                      (and (waiter-settled wt) (funcall (waiter-settled wt) (waiter-responses wt)))
-                      (> (get-internal-real-time) deadline))
-            do (bt:condition-wait (waiter-cv wt) (waiter-lock wt) :timeout 0.2)))
+    (own:wait-until (lambda () (or (waiter-done wt) (>= (waiter-count wt) want)
+                                   (and (waiter-settled wt) (funcall (waiter-settled wt) (waiter-responses wt)))))
+                    :timeout timeout :step 0.2)
     (remhash request-id (node-pending node))
     (reverse (waiter-responses wt))))
 
@@ -1502,7 +1516,7 @@
                 (car m) (subseq (record-id-hex rec) 0 8) (node-marks-file node) seq))))))
 
 (defvar *marks-lock* (bt:make-lock "signed marks")
-  "One write of the marks file at a time: each ledger's operations are signed in a thread of its own, and all go into
+  "One write of the marks file at a time: each ledger's operations are signed in a task of its own, and all go into
    the one file by the one new file beside it.")
 
 (defun note-signed-mark (node rec update)
@@ -1607,6 +1621,7 @@
 
 (defun keep-and-publish (node rec update)
   "UPDATE, signed by us and applied to REC's ledger: recorded, made durable, published."
+  (when *committed* (setf (car *committed*) t))
   (record-push rec update)
   (let ((pending (let ((*durable* (durable-update-p rec update))) (write-ahead node rec update))))
     (when *before-publish-hook* (funcall *before-publish-hook* node rec update))
@@ -1860,14 +1875,14 @@
                  (republish-missed node rec r))
                (take-round)
                (incf attempt)
-               (unless (enough) (sleep 0.3))))
+               (unless (enough) (own:pause-for 0.3))))
     (when (< (length (up:update-cosignatures update)) required)
       (fail "only ~a of ~a cosignatures for seq ~a" (length (up:update-cosignatures update)) required (up:update-seq update)))
     (end-cosign-round node update)
     update))
 
 
-(defvar *crediting-offers* nil "True while this thread is crediting what our offers were paid.")
+(defvar *crediting-offers* nil "True while this task is crediting what our offers were paid.")
 
 ;;; An operator restored from an older backup, or from nothing, must not sign where it signed before: a second
 ;;; update of the ledger's operator at one sequence is an Equivocation anyone who holds both proves, and its
@@ -1990,7 +2005,7 @@
   ;; traffic a rotation never won that race and only succeeded post-expiry,
   ;; when value-moving operations were being refused and nothing competed.
   (multiple-value-prog1
-  (bt:with-lock-held ((record-append-lock rec))
+  (with-appends (rec)
    ;; again, under the lock: the ledger may have been handed on while we waited, and an update
    ;; signed on a record no longer ours would be a second one at its sequence
    (unless (record-owned-p rec) (fail "not our ledger any more"))
@@ -2468,7 +2483,7 @@
 (defparameter *rung-sign-timeout* 90 "Seconds whoever gathers a move's rung signatures waits on the vault's keys.")
 
 ;;; BEGIN-QUORUM records a rotation's QuorumBegin and gathers its rung signatures; the watch
-;;; (DRIVE-ROTATION-REBROADCAST, a thread of its own) resumes a rotation recorded and not yet
+;;; (DRIVE-ROTATION-REBROADCAST, a timer of its own) resumes a rotation recorded and not yet
 ;;; signed.  A pass that fell while the call was still waiting on the keys saw just that, and asked
 ;;; them again: every key signed the ladder twice and the move was assembled and broadcast twice.
 ;;; A ledger is marked while a thread gathers its rotation's signatures, and has one gatherer.
@@ -3089,7 +3104,7 @@
                                                                               :height (up:update-block-height update)))
                       (accept-update node rec update) (settle-ownership node rec))))))
     (if (record-owned-p rec)
-        (bt:with-lock-held ((record-append-lock rec)) (take))
+        (with-appends (rec) (take))
         (take))))
 
 (defun handle-update (node event)
@@ -3150,7 +3165,7 @@
 
 (defun accept-update (node rec update)
   "Validate an operator's update against our replica and apply it, one writer at a time."
-  (sb-thread:with-recursive-lock ((record-apply-lock rec))
+  (with-replica-writer (rec)
     (let ((r (%accept-update node rec update)))
       (when (eq r :applied) (apply-early node rec))
       r)))
@@ -3317,7 +3332,7 @@
   "A replica that missed an update (a restart, a relay that dropped us) can never
    apply another: every later one fails 'expected seq N'.  Fetch the operator's
    chain past our sequence and apply it in order.  Returns how many applied."
-  (sb-thread:with-recursive-lock ((record-apply-lock rec)) (%catch-up node rec)))
+  (with-replica-writer (rec) (%catch-up node rec)))
 
 (defun %catch-up (node rec)
   (let ((ledger (record-ledger rec)) (n 0) (from (lg:ledger-sequence (record-ledger rec))) (window 200))
@@ -3516,7 +3531,7 @@
    how many."
   (let ((n 0) (id (hex->bytes (record-id-hex rec))))
     (when (or (record-owned-p rec) (lagging-p node (record-id-hex rec))) (return-from apply-update-run 0))
-    (sb-thread:with-recursive-lock ((record-apply-lock rec))
+    (with-replica-writer (rec)
       (let ((ledger (record-ledger rec))
             (operator (if (record-fork-p rec) (record-fork-operator rec) (lg:ledger-operator-key (record-ledger rec)))))
         (dolist (u (mapcar (lambda (u) (restored-in node (record-id-hex rec) u)) updates))   ; as HANDLE-UPDATE
@@ -3854,7 +3869,7 @@
                (let ((ours (loop repeat *cosign-tip-wait-seconds*
                                  while (and (> block-height (height node))
                                             (<= (- block-height (height node)) *cosign-height-tolerance*))
-                                 do (sleep 1)
+                                 do (own:pause-for 1)
                                  finally (return (height node)))))
                  (when (plusp ours)
                    (when (> (- block-height ours) *cosign-height-tolerance*)
@@ -5088,7 +5103,7 @@
   (let ((n 0) (read (node-block-outputs-fn node)) (*crediting-offers* t))
     ;; ADVERSARY :withhold-credit — an operator that leaves what its offers were paid uncredited
     (when (and read (not (getf (node-adversary node) :withhold-credit)))
-     (bt:with-lock-held ((node-offer-watch-lock node))
+     (own:with-owner-lock ((list :offer-watch (bytes->hex (node-pubkey node))))
       (let* ((tip (height node))
              (last (- tip (1- (deposit-depth node))))   ; DEP-10 §Depth: what is in it is deep enough
              (st (offer-watch-state node))
@@ -5711,7 +5726,7 @@
                                    (case st
                                      (:succeeded (setf outcome :succeeded preimage pre) (return))
                                      (:failed (setf outcome :failed) (return))
-                                     (t (sleep 0.5))))))
+                                     (t (own:pause-for 0.5))))))
                ;; Declined before any HTLC went out: nothing was sent, so the lock
                ;; can be released.
                ;; Unless the Lightning node holds the payment on record all the same (in flight,
@@ -6092,7 +6107,8 @@
     n))
 
 (defun start-transfer-timeout-poller (node &key (interval 30))
-  (bt:make-thread (lambda () (loop (sleep interval) (ignore-errors (fail-expired-transfers node)))) :name "cld-timeouts"))
+  "FAIL-EXPIRED-TRANSFERS every INTERVAL s, a timer on the owner thread (OWN:CANCEL-TIMER stops it)."
+  (own:every-seconds interval (lambda () (ignore-errors (fail-expired-transfers node))) :name "cld-timeouts"))
 
 ;;; DEP-19 / DEP-11: a quorum member disputes an operator who let the quorum
 ;;; lapse.  CHECK-EXPIRED-QUORUMS was only reachable from the control socket,
@@ -6376,7 +6392,7 @@
       (wstep :removals (lambda () (drive-removals node)))
       (wstep :refusals (lambda () (report-refusals node)))
       (wstep :seats (lambda () (drive-seats node) (drive-first-rotations node)))
-      ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own thread.
+      ;; The vault watch is not a step: VAULT-WATCH-PASS runs it on its own timer.
       (wstep :migration-watch (lambda () (drive-migration-watch node)))
       (wstep :offer-watch (lambda () (drive-offer-watch node)))
       (wstep :rotation-rebroadcast (lambda () (drive-rotation-rebroadcast node))))
@@ -6404,20 +6420,16 @@
 (defvar *vault-watch-stats* (make-hash-table :test #'equalp :synchronized t)
   "node pubkey -> plist :passes :last-ms :max-ms :current-since (universal time, while a pass runs).")
 
-(defvar *vault-watch-locks* (make-hash-table :test #'equalp :synchronized t))
-
 (defun vault-watch-pass (node)
   "One timed DRIVE-VAULT-WATCH, never two at once for a node (its thread and the :vault-watch
-   control command).  It has its own thread, not a step of WATCH-PASS: regtest 1120-063204 (40cb3c4)
+   control command).  It has its own timer, not a step of WATCH-PASS: regtest 1120-063204 (40cb3c4)
    had cld364's first pass after a restart spend 20 minutes in another step before the vault
    watch's turn, and a theft went unreported for the 300 s it had.  A theft proof must not wait
    on that."
   (let* ((pk (node-pubkey node))
-         (lock (sb-ext:with-locked-hash-table (*vault-watch-locks*)
-                 (or (gethash pk *vault-watch-locks*)
-                     (setf (gethash pk *vault-watch-locks*) (bt:make-lock "vault-watch")))))
          (t0 (get-internal-real-time)))
-    (bt:with-lock-held (lock)
+    ;; held by a pass suspended in a wait: the caller runs it again later (OWN:OWNER-BUSY)
+    (own:with-owner-lock ((list :vault-watch (bytes->hex pk)))
       (setf (getf (gethash pk *vault-watch-stats*) :current-since) (get-universal-time))
       (unwind-protect (drive-vault-watch node)
         (let ((st (alexandria:remove-from-plist (gethash pk *vault-watch-stats*) :current-since))
@@ -6432,22 +6444,22 @@
             (let ((c (getf st :current-since))) (and c (list :current (- (get-universal-time) c)))))))
 
 (defun start-expiry-watch (node &key (interval 60) (vault-interval 30))
-  "Start the expiry watch (WATCH-PASS every INTERVAL s) and the vault watch (VAULT-WATCH-PASS every
-   VAULT-INTERVAL s) on threads of their own; return (values expiry-thread vault-thread)."
-  (let ((vault (bt:make-thread (lambda () (loop (sleep vault-interval)
-                                                (handler-case (progn (vault-watch-pass node) (verdict-reached node "the vault watch"))
-                                                  (error (e) (await-verdict node "the vault watch" e)))))
-                               :name "cld-vault-watch")))
-    (values (bt:make-thread (lambda () (loop (sleep interval) (watch-pass node)))
-                            :name "cld-expiry")
+  "Start the expiry watch (WATCH-PASS every INTERVAL s), the vault watch (VAULT-WATCH-PASS every VAULT-INTERVAL
+   s) and START-RELAY-GAP-WATCH, timers of their own on the owner thread; return (values expiry-timer
+   vault-timer gaps-timer) (OWN:CANCEL-TIMER stops one).  Separate timers, so a watch pass waiting in a step
+   does not hold the vault watch back: the wait pumps, and the vault timer runs inside it."
+  (let ((vault (own:every-seconds vault-interval
+                                  (lambda () (handler-case (progn (vault-watch-pass node) (verdict-reached node "the vault watch"))
+                                               (error (e) (await-verdict node "the vault watch" e))))
+                                  :name "cld-vault-watch")))
+    (values (own:every-seconds interval (lambda () (watch-pass node)) :name "cld-expiry")
             vault
             (start-relay-gap-watch node))))
-
 (defun start-invoice-poller (node &key (interval 3))
-  (bt:make-thread (lambda () (loop (sleep interval)
-                                   (ignore-errors (credit-paid-invoices node))
-                                   (ignore-errors (settle-pending-payments node))))
-                 :name "cld-invoices"))
+  (own:every-seconds interval (lambda ()
+                                (ignore-errors (credit-paid-invoices node))
+                                (ignore-errors (settle-pending-payments node)))
+                     :name "cld-invoices"))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Wallet: a key, a bus, and the requests it can make
@@ -6880,9 +6892,8 @@
     (bus:bus-publish (wallet-bus wal) event)
     (loop with deadline = (+ (get-internal-real-time) (* timeout internal-time-units-per-second))
           with reread = nil
-          do (bt:with-lock-held ((waiter-lock wt))
-               (loop until (or (waiter-responses wt) (and (waiter-held wt) (not reread)) (> (get-internal-real-time) deadline))
-                     do (bt:condition-wait (waiter-cv wt) (waiter-lock wt) :timeout 0.2)))
+          do (own:wait-until (lambda () (or (waiter-responses wt) (and (waiter-held wt) (not reread))))
+                             :timeout (max 0 (/ (- deadline (get-internal-real-time)) internal-time-units-per-second)) :step 0.2)
              (when (or (waiter-responses wt) reread (null (waiter-held wt))) (return))
              ;; Someone we do not take for the operator answered.  A dispute may have moved the
              ;; ledger since we read it: read it again, once, and take what its operator said.
@@ -7054,14 +7065,13 @@
             (when (= round 2)
               (fail "nothing sent: the relays' chain of ledger ~a ends at update ~d, and its operator has another end, so what was paid before cannot be told"
                     short (lg:ledger-sequence ledger)))
-            (sleep 1)))))))
+            (own:pause-for 1)))))))
 
-(defvar *sent-lock* (bt:make-recursive-lock "wallet-sent"))
 
 (defun call-with-sent (wal fn)
-  "FN with WAL's list read and nobody else between reading it and adding to it: no thread, and no other
-   command with the same SENT-FILE."
-  (bt:with-recursive-lock-held (*sent-lock*)
+  "FN with WAL's list read and nobody else between reading it and adding to it: no other task of ours
+   (OWN:OWNER-BUSY: FN waits for answers), and no other command with the same SENT-FILE."
+  (own:with-owner-lock ((list :wallet-sent (let ((file (wallet-sent-file wal))) (if file (namestring file) wal))))
     (let ((file (wallet-sent-file wal)))
       (if (null file)
           (funcall fn)
@@ -7420,7 +7430,7 @@
         ;; sent is not stored, and the command exits
         (loop until (bus:bus-fetch (wallet-bus wal) (flt:make-filter :ids (list (ev:event-id event))))
               do (when (> (get-universal-time) end) (fail "no relay holds the proof just sent: send it again"))
-                 (sleep 0.5))))))
+                 (own:pause-for 0.5))))))
 
 (defun wallet-migrate (wal from-ledger-hex deposit-id amount-msats to-ledger-hex &key (height 0) (blocks-valid 288))
   "DEP-20 §10: move AMOUNT-MSATS from DEPOSIT-ID on FROM-LEDGER-HEX to our deposit on
@@ -7636,16 +7646,9 @@
   (cond ((and accused33 (same-party-p accused33 us)) "the proof accuses us")   ; US in either parity: a proof names a party, whatever the form
         ((and operator33 (same-party-p operator33 us)) "we operate the ledger")))
 
-(defvar *enter-locks* (make-hash-table :test #'equalp))
-(defvar *enter-locks-lock* (bt:make-lock "enter-locks"))
-
 (defun enter-lock (node id-hex)
-  "One recursive lock per (node, disputed ledger), held across ENTER-DISPUTE."
-  (let ((key (cons (node-pubkey node) id-hex)))
-    (bt:with-lock-held (*enter-locks-lock*)
-      (or (gethash key *enter-locks*) (setf (gethash key *enter-locks*) (bt:make-recursive-lock "enter-dispute"))))))
-
-
+  "The owner lock (OWN:WITH-OWNER-LOCK) of one (node, disputed ledger), held across ENTER-DISPUTE."
+  (list :enter (bytes->hex (node-pubkey node)) id-hex))
 (defun our-target-address (node)
   (cl-consensus.encoding:segwit-encode (rs:hrp-for (intern (string-upcase (node-network node)) :keyword)) 1
                                        (subseq (cl-deposits.onevault:pay-to-key-spk (node-pubkey node)) 2)))
@@ -8079,7 +8082,7 @@
   (declare (ignore last-valid-seq))
   ;; nothing is acted on while our own chain cannot be read: what we would judge by is not there
   (let ((fault (chain-fault node))) (when fault (chain-unread "~a" fault)))
-  (bt:with-recursive-lock-held ((enter-lock node (record-id-hex rec)))
+  (own:with-owner-lock ((enter-lock node (record-id-hex rec)))
     (let ((why (self-dispute-refusal (node-pubkey node) (and fraud-proof (ignore-errors (hex->bytes (getf fraud-proof :accused))))
                                      (let ((l (record-ledger rec))) (and l (lg:ledger-operator-key l))))))
       (cond (why (note-dispute node (record-id-hex rec) "not acting (~a): ~a" reason why))
@@ -8141,7 +8144,7 @@
 (defun repair-replica (node rec)
   "Rebuild REC's state from its history, one update per sequence along the chain, and forget
    the refusal, so catch-up resumes.  For a replica whose state disagrees with a replay."
-  (sb-thread:with-recursive-lock ((record-apply-lock rec))
+  (with-replica-writer (rec)
     (let* ((seen (make-hash-table)) (chain '()))
       (dolist (u (reverse (record-history rec)))
         (unless (gethash (up:update-seq u) seen)
@@ -9544,26 +9547,29 @@
       t)))
 
 (defun kick-proof-catch-up (node id seq)
-  "Catch our replica of ID up to SEQ on a thread of its own (one per ledger at a time), then have
-   the parked proofs judged again: on the main worker when the node runs one, else on that thread.
-   Returns the thread, or NIL when one is already running for ID, or when we are blind to ID on the
-   relays (RELAY-BLIND-P)."
+  "Catch our replica of ID up to SEQ on a lane of its own (one per ledger at a time; OWN:MAKE-LANE),
+   not on the handler's, then have the parked proofs judged again: on the main worker when the node
+   runs one, else on that lane.  Returns the lane, or NIL when one is already running for ID, or
+   when we are blind to ID on the relays (RELAY-BLIND-P)."
   (let ((running (gethash id (node-proof-catch-ups node))))
-    (unless (or (and running (bt:thread-alive-p running)) (relay-blind-p node id))
-      ;; Under the table's lock: a thread that finished before it was entered left its entry for good.
-      (sb-ext:with-locked-hash-table ((node-proof-catch-ups node))
-        (setf (gethash id (node-proof-catch-ups node))
-              (bt:make-thread
-               (lambda ()
-                 (unwind-protect
-                      (let ((r (find-record node id)))
-                        (when r (ignore-errors (catch-up-to node r seq)))
-                        (if (node-worker node)
-                            (enqueue node (lambda () (rejudge-parked-proofs node)))
-                            (ignore-errors (rejudge-parked-proofs node))))
-                   (remhash id (node-proof-catch-ups node))))
-               :name "cld-proof-catch-up"))))))
+    (unless (or (own:lane-live-p running) (relay-blind-p node id))
+      (let ((lane (own:make-lane :name "cld-proof-catch-up" :close-when-empty t)))
+        (own:lane-push lane
+                       (lambda ()
+                         (unwind-protect
+                              (let ((r (find-record node id)))
+                                (when r (ignore-errors (catch-up-to node r seq)))
+                                (if (node-worker node)
+                                    (enqueue node (lambda () (rejudge-parked-proofs node)))
+                                    (ignore-errors (rejudge-parked-proofs node))))
+                           (remhash id (node-proof-catch-ups node)))))
+        (setf (gethash id (node-proof-catch-ups node)) lane)))))
 
+
+(defun stop-node-work (node)
+  "Close the lanes a node started for itself (its proof catch-ups): STOP-NODE."
+  (loop for lane being the hash-values of (node-proof-catch-ups node) do (own:lane-close lane))
+  (clrhash (node-proof-catch-ups node)))
 (defun parked-name (proof)
   (format nil "fraud proof ~a (~(~a~)) against ~a" (subseq (bytes->hex (fr:proof-hash proof)) 0 16) (getf proof :type) (subseq (getf proof :ledger-id) 0 8)))
 
@@ -10020,6 +10026,7 @@
   (let* ((dir (node-data-dir node))
          (log-lock (bt:make-lock "load-log"))
          (files (directory (merge-pathnames "ledger_*.json" dir))))
+    (declare (ignorable log-lock))
     (flet ((load-one (f)
              (handler-case
                  (let* ((first (with-open-file (in f) (read-line in)))
@@ -10029,11 +10036,9 @@
                    (bt:with-lock-held (log-lock)
                      (funcall log-fn "loaded ~a (~a)" (file-namestring f) (if (record-owned-p rec) "ours" "replica"))))
                (error (e) (bt:with-lock-held (log-lock) (funcall log-fn "could not load ~a: ~a" f e))))))
-      ;; In parallel: the files are independent and a restart waited on them one at a time.  A
-      ;; fork file (ledger_<id>_fork_<op>.json) is of the design DEP-23 replaced: not loaded.
-      (mapc #'bt:join-thread
-            (mapcar (lambda (f) (bt:make-thread (lambda () (load-one f)) :name "cld-load"))
-                    (remove-if (lambda (f) (search "_fork_" (file-namestring f))) files))))
+      ;; On the owner thread, one file at a time: a record is the node's.  (Its lines are read and
+      ;; decoded in parallel, READ-LEDGER-FILE.)  A fork file (ledger_<id>_fork_<op>.json) is of the design DEP-23 replaced: not loaded.
+      (mapc #'load-one (remove-if (lambda (f) (search "_fork_" (file-namestring f))) files)))
     (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
     (handler-case (load-invoices node) (error (e) (funcall log-fn "could not load invoices: ~a" e)))
     (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))
@@ -10042,16 +10047,17 @@
     node))
 
 (defun start-ladder-fill (node)
-  "One background thread: each base record's missing rungs, largest ledger first."
+  "A lane of its own: each base record's missing rungs, largest ledger first."
   (let ((recs (sort (loop for r being the hash-values of (node-ledgers node)
                           when (and (ladder-base-p r) (record-ladder-dir r)) collect r)
                     #'> :key #'record-count)))
     (when recs
-      (bt:make-thread (lambda ()
-                        (dolist (r recs)
-                          (let ((n (handler-case (fill-ladder r) (error () 0))))
-                            (when (plusp n) (log! node "ladder: wrote ~a rungs of ~a" n (subseq (record-id-hex r) 0 8))))))
-                      :name "cld-ladder-fill"))))
+      (let ((lane (own:make-lane :name "cld-ladder-fill" :close-when-empty t)))
+        (dolist (r recs lane)
+          (let ((r r))
+            (own:lane-push lane (lambda ()
+                                  (let ((n (handler-case (fill-ladder r) (error () 0))))
+                                    (when (plusp n) (log! node "ladder: wrote ~a rungs of ~a" n (subseq (record-id-hex r) 0 8))))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Helpers of the checks above

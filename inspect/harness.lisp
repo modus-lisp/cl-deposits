@@ -8,7 +8,7 @@
                     (#:lg #:cl-deposits.ledger) (#:d17 #:cl-deposits.dep17) (#:d16 #:cl-deposits.dep16) (#:rs #:cl-deposits.reserves) (#:rot #:cl-deposits.rotation) (#:ov #:cl-deposits.onevault)
                     (#:btx #:cl-consensus.tx) (#:nd #:cl-deposits.node) (#:w #:cl-deposits.wire)
                     (#:bus #:cl-deposits.bus) (#:box #:cl-deposits.outbox) (#:ln #:cl-deposits.lightning) (#:fr #:cl-deposits.fraud) (#:cr #:cl-deposits.courier)
-                    (#:secp #:secp256k1-fast.schnorr))
+                    (#:secp #:secp256k1-fast.schnorr) (#:own #:cl-deposits.owner))
   (:export #:check #:check-equal #:check-bytes #:check-signals #:with-gate #:report
            #:*failures* #:*checks* #:tk #:hx #:read-json-string-array #:vector-path #:scratch-id #:scratch))
 (in-package #:cl-deposits.test)
@@ -290,6 +290,46 @@ test integer (or already such a buffer, returned as is).  Tests only."
                             *refusal-traces*))))))
             (funcall atomically ledger update)))))
 
+;;; ports of this machine, for relays and servers of a gate's own
+(require :sb-bsd-sockets)
+(defun free-port ()
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect (progn (sb-bsd-sockets:socket-bind s #(127 0 0 1) 0) (nth-value 1 (sb-bsd-sockets:socket-name s)))
+      (sb-bsd-sockets:socket-close s))))
+(defun listening-p (port)
+  (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+    (unwind-protect (handler-case (progn (sb-bsd-sockets:socket-connect s #(127 0 0 1) port) t) (error () nil))
+      (sb-bsd-sockets:socket-close s))))
+
+;;; Several tasks at once, as a node has them: a lane each (cl-deposits.owner), so one that waits lets the
+;;; others go on.
+(defun start-tasks (&rest thunks)
+  (loop for f in thunks collect (let ((l (own:make-lane :name "test task" :close-when-empty t))) (own:lane-push l f) l)))
+(defun tasks-over (tasks &key (timeout 600))
+  "Pump until TASKS are done, or TIMEOUT; T if they are."
+  (own:wait-until (lambda () (notany #'own:lane-live-p tasks)) :timeout timeout :step 0.02))
+(defun at-once (&rest thunks) (or (tasks-over (apply #'start-tasks thunks)) (error "tasks started at once are not over")))
+
+;;; NO LOCK IS HELD WHILE THE OWNER PUMPS.  A wait runs other lanes' work on this same thread
+;;; (cl-deposits.owner): one of them that wants a mutex the waiting task holds can never have it.  With threads
+;;; it waited its turn.  Such a lock is to be an OWN:WITH-OWNER-LOCK.  Every gate fails on one, whether or not
+;;; anything else wanted it that time.
+(defvar *held-mutexes* '() "The names of the mutexes this thread holds.")
+(defvar *pumped-holding* (make-hash-table :test #'equal) "(mutex names) -> where, the first time.")
+(dolist (f '(sb-thread::call-with-mutex sb-thread::call-with-recursive-lock))
+  (sb-int:encapsulate f 'held (lambda (f thunk mutex &rest more)
+                                (let ((*held-mutexes* (cons (sb-thread:mutex-name mutex) *held-mutexes*))) (apply f thunk mutex more)))))
+(sb-int:encapsulate 'bobbin.owner::%owner-pump 'held
+                    (lambda (f &rest args)
+                      (let ((held *held-mutexes*))
+                        (when (and held (not (gethash held *pumped-holding*)))
+                          (setf (gethash held *pumped-holding*)
+                                (loop for (name) in (sb-debug:list-backtrace :count 60)
+                                      when (and (symbolp name) (symbol-package name)
+                                                (uiop:string-prefix-p "CL-DEPOSITS" (package-name (symbol-package name))))
+                                        collect name)))
+                        (let ((*held-mutexes* '())) (apply f args)))))
+
 (defun report ()
   (when (fboundp 'twin-report) (funcall 'twin-report))   ; CLD_TEST_TWINS (inspect/twin-verifiers.lisp)
   (when *twin-bus-mode*
@@ -306,6 +346,9 @@ test integer (or already such a buffer, returned as is).  Tests only."
       (format t "~&~a~%  refused once folded, then applied: ~(~{~a~^ ~}~)~%" *gate* types)
       (check (format nil "~a operation types, each refused after its whole fold: the state is as before" (length types))
              (null *refusal-traces*) (format nil "~s" *refusal-traces*))))
+  (let ((*gate* "no lock is held while the owner pumps"))
+    (loop for held being the hash-keys of *pumped-holding* using (hash-value where)
+          do (check (format nil "~{~a~^, ~} held across a wait" held) nil (format nil "~{~a~^ < ~}" where))))
   (format t "~&~%~a checks, ~a failures~%" *checks* (length *failures*))
   (dolist (f (reverse *failures*)) (format t "  ~a~%" f))
   (scratch-done (null *failures*))

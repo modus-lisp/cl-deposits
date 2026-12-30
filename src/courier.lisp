@@ -16,7 +16,7 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:nd #:cl-deposits.node) (#:w #:cl-deposits.wire) (#:op #:cl-deposits.operation)
                     (#:lg #:cl-deposits.ledger) (#:ev #:cl-nostr.event) (#:bus #:cl-deposits.bus) (#:k #:cl-nostr.keys)
-                    (#:up #:cl-deposits.update) (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast))
+                    (#:up #:cl-deposits.update) (#:d17 #:cl-deposits.dep17) (#:secp #:secp256k1-fast) (#:own #:cl-deposits.owner))
   (:export #:courier #:make-courier #:courier-node #:courier-serve #:advertise-courier #:courier-routes #:courier-tick #:start-courier #:stop-courier
            #:route-fee #:courier-advertisement #:wallet-route #:*ptlc-routes* #:check-cost #:+kind-courier-ad+ #:+leg-delta+ #:point-add #:scalar-add))
 (in-package #:cl-deposits.courier)
@@ -312,7 +312,10 @@
           (when (getf r :busy) (flag :again t) (return))
           (flag :busy t) (flag :again nil)))
       (handler-case (step-route c (gethash key (courier-routes c)) resend)
-        (error (e) (nd::log! (courier-node c) "courier: ~a" e)))
+        (error (e) (nd::log! (courier-node c) "courier: ~a" e))
+        ;; a ledger this step appends to is held by a task suspended below us: this step again, a little later.
+        ;; (Never on to our caller, whose own append has just been published: COURIER-OBSERVE.)
+        (own:owner-busy () (own:after-seconds 0.2 (lambda () (carry c key :resend resend)) :name "courier")))
       (bt:with-recursive-lock-held ((courier-lock c))
         (flag :busy nil)
         (unless (getf (gethash key (courier-routes c)) :again) (return)))
@@ -338,16 +341,11 @@
 
 (defun start-courier (c &key (interval 15))
   (setf (courier-thread c)
-        (bt:make-thread (lambda ()
-                          (loop while (courier-thread c)
-                                do (handler-case (courier-tick c)
-                                     (error (e) (nd::log! (courier-node c) "courier: ~a" e)))
-                                   (sleep interval)))
-                        :name "courier"))
+        (own:every-seconds interval (lambda () (handler-case (courier-tick c)
+                                                 (error (e) (nd::log! (courier-node c) "courier: ~a" e))))
+                           :name "courier" :first 0))
   c)
-
-(defun stop-courier (c) (setf (courier-thread c) nil))
-
+(defun stop-courier (c) (when (courier-thread c) (own:cancel-timer (courier-thread c))) (setf (courier-thread c) nil))
 ;;; The sender's side
 
 (defun check-cost (payment leaves arrives asked &optional max-sats)

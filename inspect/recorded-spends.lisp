@@ -103,7 +103,7 @@
                                       collect (let ((said (verdict tx h)))
                                                 ;; no verdict while the outcomes of unjudged grounds are being tried: ask again after
                                                 (loop repeat 3 while (string= said "no verdict")
-                                                      do (loop while nd::*outcome-jobs* do (sleep 0.1))
+                                                      do (loop while nd::*outcome-jobs* do (own:pause-for 0.1))
                                                          (clrhash nd::*rebuilt-misses*)
                                                          (setf said (verdict tx h)))
                                                 said)))
@@ -127,7 +127,7 @@
             do (let ((said (if (and settled until)
                                (let ((said (funcall verdict tx h)))
                                  (loop repeat 3 while (string= said "no verdict")
-                                       do (loop while nd::*outcome-jobs* do (sleep 0.1))
+                                       do (loop while nd::*outcome-jobs* do (own:pause-for 0.1))
                                           (clrhash nd::*rebuilt-misses*)
                                           (setf said (funcall verdict tx h)))
                                  said)

@@ -24,7 +24,8 @@
   (:use #:cl #:cl-deposits.util)
   (:local-nicknames (#:nd #:cl-deposits.node) (#:lg #:cl-deposits.ledger) (#:up #:cl-deposits.update)
                     (#:op #:cl-deposits.operation) (#:rs #:cl-deposits.reserves) (#:w #:cl-deposits.wire)
-                    (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud))
+                    (#:bus #:cl-deposits.bus) (#:js #:json-simple) (#:fr #:cl-deposits.fraud)
+                    (#:sock #:cl-transport.sockets) (#:own #:cl-deposits.owner))
   (:export #:handle-command #:start-control-server #:bitcoin-cli-height-fn #:bitcoin-cli-chain-fn #:bitcoin-cli-mempool-spend-fn #:run-cli
            #:bitcoin-cli-broadcast-fn #:bitcoin-cli-tx-fn #:bitcoin-cli-height-of-block-fn #:bitcoin-cli-output-fn #:bitcoin-cli-block-outputs-fn #:bitcoin-cli-block-hash-fn #:bitcoin-cli-utxos-fn #:bitcoin-cli-spender-fn #:bitcoin-cli-feerate-fn #:bitcoin-cli-tx-confs-fn #:bitcoin-cli-tx-height-fn #:bitcoin-cli-chain-state-fn))
 (in-package #:cl-deposits.daemon)
@@ -87,7 +88,7 @@
            (let ((sprof (find-package :sb-sprof)))
              (funcall (intern "RESET" sprof))
              (funcall (intern "START-PROFILING" sprof) :mode :cpu :sample-interval 0.005 :threads :all)
-             (sleep secs)
+             (own:pause-for secs)
              (funcall (intern "STOP-PROFILING" sprof))
              (ok :report (with-output-to-string (*standard-output*)
                            (funcall (intern "REPORT" sprof) :type :flat :max top))))))
@@ -337,29 +338,55 @@
            (ok))))
     (error (e) (let ((*print-pretty* nil)) (format nil "~s" (list :status :error :message (princ-to-string e)))))))
 
-(defun start-control-server (node port)
-  (let ((sock (usocket:socket-listen "127.0.0.1" port :reuse-address t)))
-    (bt:make-thread
-     (lambda ()
-       (loop
-         (let ((client (usocket:socket-accept sock)))
-           (bt:make-thread
-            (lambda ()
-              (handler-case
-                  (let ((stream (usocket:socket-stream client)))
-                    (loop for line = (read-line stream nil nil) while line
-                          do (let* ((form (handler-case (let ((*read-eval* nil)) (read-from-string line)) (error () nil)))
-                                    (reply (if (consp form) (handle-command node form) "(:status :error :message \"unreadable\")")))
-                               (write-line reply stream) (finish-output stream)
-                               ;; Not one of our clients.  A web page can make a browser here POST to
-                               ;; this port, and its body must not be read as commands after the headers.
-                               (unless (consp form) (return)))))
-                (error () nil))
-              (ignore-errors (usocket:socket-close client)))
-            :name "cld-control-client"))))
-     :name "cld-control")
-    port))
+(defvar *control-nodes* (make-hash-table) "Control server id -> its node (the owner's).")
+(defvar *control-next* 0)
 
+(defun control-form (id form)
+  "On the owner (OWN:OWNER-CALL from a control client's thread): the reply to one control FORM for
+   control server ID's node."
+  (own:as-task (handle-command (gethash id *control-nodes*) form)))
+
+(defun %control-client (sock id)
+  "One control connection, on its own thread: lines in, each read here and run by the owner,
+   lines out.  Nothing here touches the node: CONTROL-FORM runs on the owner, the form and the
+   reply travel as plain data (copied)."
+  (let ((client (sock:tcp-socket-from sock)))
+    (handler-case
+        (let ((stream (sock:tcp-socket-stream client :element-type 'character)))
+          (loop for line = (read-line stream nil nil) while line
+                do (let ((form (handler-case (let ((*read-eval* nil)) (read-from-string line)) (error () nil))))
+                     (write-line (if (consp form)
+                                     (handler-case (own:owner-call 'control-form (list id form) :timeout 3600)
+                                       (own:owner-call-error (e)
+                                         (let ((*print-pretty* nil))
+                                           (format nil "~s" (list :status :error :message (princ-to-string e))))))
+                                     "(:status :error :message \"unreadable\")")
+                                 stream)
+                     (finish-output stream)
+                     ;; Not one of our clients.  A web page can make a browser here POST to this port, and
+                     ;; its body must not be read as commands after the headers.
+                     (unless (consp form) (return)))))
+      (error () nil))
+    (sock:tcp-close client)))
+
+(defun %control-accept (listener id)
+  (loop
+    (let ((client (sock:tcp-accept listener)))   ; NIL: an hour with no client
+      (when client
+        ;; a named function and plain arguments: this is the accept thread, and a thread a
+        ;; closure made here starts is refused on modus (threads share nothing)
+        (sb-thread:make-thread #'%control-client :name "cld-control-client"
+                                                 :arguments (list (sock:tcp-socket-sock client) id))))))
+
+(defun start-control-server (node port)
+  "Listen on 127.0.0.1:PORT for control lines.  Each client has a thread of its own for its socket;
+   every command runs on the owner thread (OWN:OWNER-CALL), which must pump (the daemon's main
+   loop does: OWN:PAUSE-FOR)."
+  (let ((listener (sock:tcp-listen :host "127.0.0.1" :port port))
+        (id (incf *control-next*)))
+    (setf (gethash id *control-nodes*) node)
+    (sb-thread:make-thread #'%control-accept :name "cld-control" :arguments (list listener id))
+    port))
 ;;; bitcoin-cli as the chain view.
 
 ;;; JSON-RPC straight to bitcoind over pooled keep-alive sockets, in place of forking
@@ -375,11 +402,16 @@
 (defparameter *rpc-idle-seconds* 20 "Drop a pooled connection idle this long (bitcoind's -rpcservertimeout is 30).")
 
 (defun rpc-endpoint-of (cli)
-  "The endpoint bitcoin-cli's flags in CLI name, or NIL when they cannot be read."
-  (bt:with-lock-held (*rpc-endpoints-lock*)
-    (multiple-value-bind (e found) (gethash cli *rpc-endpoints*)
-      (when found (return-from rpc-endpoint-of e))
-      (setf (gethash cli *rpc-endpoints*)
+  "The endpoint bitcoin-cli's flags in CLI name, or NIL when they cannot be read.  On a work thread
+   (RUN-CLI's) the endpoints, and so their pooled connections, are that thread's own."
+  (let ((local (own:work-local :rpc-endpoints (lambda () (make-hash-table :test #'equal)))))
+    (if local (%rpc-endpoint-of cli local) (bt:with-lock-held (*rpc-endpoints-lock*) (%rpc-endpoint-of cli *rpc-endpoints*)))))
+
+(defun %rpc-endpoint-of (cli table)
+  (progn
+    (multiple-value-bind (e found) (gethash cli table)
+      (when found (return-from %rpc-endpoint-of e))
+      (setf (gethash cli table)
             (ignore-errors
              (let ((flags (make-hash-table :test #'equal)) (chain "main"))
                (dolist (tok (rest (uiop:split-string cli :separator " ")))
@@ -446,20 +478,19 @@
           do (let ((conn (bt:with-lock-held ((rpc-endpoint-lock e))
                            (loop for c = (pop (rpc-endpoint-pool e)) while c
                                  if (< (- now (cdr c)) *rpc-idle-seconds*) return (car c)
-                                   else do (ignore-errors (usocket:socket-close (car c)))))))
+                                   else do (sock:tcp-close (car c) :abort t)))))
                (when (or (null conn) (plusp attempt))
-                 (when conn (ignore-errors (usocket:socket-close conn)))
-                 (setf conn (usocket:socket-connect (rpc-endpoint-host e) (rpc-endpoint-port e)
-                                                    :element-type '(unsigned-byte 8) :timeout 10)))
+                 (when conn (sock:tcp-close conn :abort t))
+                 (setf conn (sock:tcp-connect (rpc-endpoint-host e) (rpc-endpoint-port e) :timeout-secs 10)))
                (handler-case
-                   (let ((s (usocket:socket-stream conn)))
+                   (let ((s (sock:tcp-socket-stream conn)))
                      (write-sequence request s) (finish-output s)
                      (multiple-value-bind (status body) (rpc-read-response s)
                        (bt:with-lock-held ((rpc-endpoint-lock e))
                          (push (cons conn (get-universal-time)) (rpc-endpoint-pool e)))
                        (return-from rpc-exchange (values status body))))
                  (error (err)
-                   (ignore-errors (usocket:socket-close conn))
+                   (sock:tcp-close conn :abort t)
                    (when (plusp attempt) (error err))))))))
 
 (defun rpc-call-text (e method args)
@@ -506,30 +537,39 @@
             ((zerop (length err)) (values "" (format nil "bitcoin-cli failed (exit ~a) and said nothing: it did not answer" code)))
             (t (values "" err))))))
 
-(defun run-cli (cli &rest args)
-  "Bitcoind's answer to ARGS as text.  A bitcoin-cli that does not answer in time (*PROGRAM-DEADLINE*), is
-   ended by a signal, or fails for any reason is no empty answer: ND::CHAIN-UNREAD is signalled.  (Where an
-   error of bitcoind's is itself an answer, use ANSWER or RUN-CLI-DETAILED.)"
-  (let ((e (rpc-endpoint-of cli)))
-    (or (and e (handler-case (rpc-call-text e (first args) (rest args))
-                 (error () nil)))
-        (multiple-value-bind (out err) (handler-case (cli-answer cli args)
-                                         (program-unanswered (c) (nd::chain-unread "~a: ~a" (first args) c)))
-          (when (and err (zerop (length out))) (nd::chain-unread "~a: ~a" (first args) err))
-          out))))
-
-(defun run-cli-detailed (cli &rest args)
-  "RUN-CLI, and as a second value bitcoind's error text when the call failed (an RPC error's
-   message, or bitcoin-cli's stderr), else NIL: never NIL for a bitcoin-cli that did not answer, was ended by
-   a signal, or failed in silence.  A caller that reads \"\" with no error as an empty result is then right."
+(defun %cli-here (cli args)
+  "Bitcoind's answer to ARGS, as (text error-text unanswered)."
   (let ((e (rpc-endpoint-of cli)))
     (multiple-value-bind (out err) (and e (handler-case (rpc-call-text e (first args) (rest args))
                                             (error () nil)))
       (if out
-          (values out err)
-          (handler-case (cli-answer cli args)
+          (list out err nil)
+          (handler-case (multiple-value-bind (out err) (cli-answer cli args) (list out err (and err (zerop (length out)) t)))
             ;; as an error of bitcoind's that is no "no such thing": its callers do not read it as one
-            (program-unanswered (c) (values "" (princ-to-string c))))))))
+            (program-unanswered (c) (list "" (princ-to-string c) t)))))))
+
+(defun %cli (cli args)
+  "%CLI-HERE, from the owner thread on a work thread (OWN:RUN-WORK), so a node's lanes and timers go on
+   meanwhile.  An answer too large for the way back (a large block with its prevouts) is asked for here."
+  (if (own:owner-p)
+      (handler-case (own:run-work '%cli-here (list cli args) :timeout 900)
+        (own:work-error () (%cli-here cli args)))
+      (%cli-here cli args)))
+
+(defun run-cli (cli &rest args)
+  "Bitcoind's answer to ARGS as text.  A bitcoin-cli that does not answer in time (*PROGRAM-DEADLINE*), is
+   ended by a signal, or fails for any reason is no empty answer: ND::CHAIN-UNREAD is signalled.  (Where an
+   error of bitcoind's is itself an answer, use ANSWER or RUN-CLI-DETAILED.)"
+  (destructuring-bind (out err unanswered) (%cli cli args)
+    (when unanswered (nd::chain-unread "~a: ~a" (first args) err))
+    out))
+(defun run-cli-detailed (cli &rest args)
+  "RUN-CLI, and as a second value bitcoind's error text when the call failed (an RPC error's
+   message, or bitcoin-cli's stderr), else NIL: never NIL for a bitcoin-cli that did not answer, was ended by
+   a signal, or failed in silence.  A caller that reads \"\" with no error as an empty result is then right."
+  (destructuring-bind (out err unanswered) (%cli cli args)
+    (declare (ignore unanswered))
+    (values out err)))
 
 (defun answer (cli absent &rest args)
   "Bitcoind's answer to ARGS: its JSON object parsed, or else its text; NIL for the empty answer, and where
@@ -541,7 +581,7 @@
         do (multiple-value-bind (out err) (apply #'run-cli-detailed cli args)
              (cond ((plusp (length out)) (return (if (char= (char out 0) #\{) (js:parse out) out)))
                    ((or (null err) (some (lambda (a) (search a err)) absent)) (return nil))
-                   ((and wait (< (- (get-internal-real-time) asked) (* 2 internal-time-units-per-second))) (sleep wait))
+                   ((and wait (< (- (get-internal-real-time) asked) (* 2 internal-time-units-per-second))) (own:pause-for wait))
                    (t (nd::chain-unread "~a: ~a" (first args) err))))))
 
 ;;; Every run-cli forks this process, and a node's heap is gigabytes: each call
@@ -695,10 +735,6 @@
    every client of that bitcoind: the devnet's nodes, the esplora shim, the harness) before it
    signals UTXO-SCAN-UNAVAILABLE.")
 
-(defvar *utxo-scan-lock* (bt:make-lock "scantxoutset")
-  "Our own threads take bitcoind's single scan slot one at a time, so they queue here rather than
-   take turns failing against each other.")
-
 (defun scan-busy-error-p (err)
   "ERR (bitcoind's text) says another scantxoutset holds the slot (RPC error -8, Scan already in
    progress)."
@@ -712,7 +748,7 @@
    seconds apart and then return NIL, which its caller read as \"no coins\" while the coins sat
    there (regtest 1212-212858)."
   (lambda (address)
-    (bt:with-lock-held (*utxo-scan-lock*)
+    (progn   ; (a scan of ours that holds the slot is waited out as anyone's is)
       (let ((deadline (+ (get-internal-real-time) (* wait-seconds internal-time-units-per-second)))
             (pause 0.25) (last nil))
         (loop
@@ -730,7 +766,7 @@
                              (t "no answer"))))
           (when (>= (get-internal-real-time) deadline)
             (error 'utxo-scan-unavailable :address address :reason last :seconds wait-seconds))
-          (sleep pause)
+          (own:pause-for pause)
           (setf pause (min 2 (* 2 pause))))))))
 
 (defun bitcoin-cli-spender-fn (cli)

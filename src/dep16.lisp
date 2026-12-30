@@ -678,7 +678,7 @@
 (defun hash-with (fn bytes)
   (ecase fn
     (:sha256 (sha256 bytes)) (:hash256 (sha256 (sha256 bytes)))
-    (:ripemd160 (ironclad:digest-sequence :ripemd-160 (coerce bytes 'octets)))
+    (:ripemd160 (natrium:ripemd160 (coerce bytes 'octets)))
     (:hash160 (cl-consensus.wire:hash160 (coerce bytes 'octets)))))
 
 (defun verify-signature (key message sig)

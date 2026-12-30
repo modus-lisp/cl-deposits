@@ -1,5 +1,5 @@
 ;;;; redteam/fuzz-proofs.lisp — malformed fraud proofs at a ledger's members.
-;;;;   sbcl --non-interactive --load redteam/fuzz-proofs.lisp -- LEDGER-HEX OPERATOR-HEX
+;;;;   $LISP --non-interactive --load redteam/fuzz-proofs.lisp -- LEDGER-HEX OPERATOR-HEX
 ;;;;   env: CLD_RELAYS
 ;;;; Publishes Kind 9101 events under the ledger's tag from a throwaway key: raw
 ;;;; garbage, then mutations of a well-formed (but unverifiable) equivocation

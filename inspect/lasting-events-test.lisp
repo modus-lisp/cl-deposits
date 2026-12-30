@@ -111,7 +111,7 @@
   (multiple-value-bind (port s) (dead-port)
     (unwind-protect
          (progn (check "refused" (not (listening-p port)))
-                (check "nobody else can listen on it" (handler-case (progn (usocket:socket-close (usocket:socket-listen "127.0.0.1" port)) nil) (error () t))))
+                (check "nobody else can listen on it" (handler-case (progn (cl-transport.sockets:tcp-listen :host "127.0.0.1" :port port) nil) (error () t))))
       (sb-bsd-sockets:socket-close s))))
 
 ;;; Our own challenge: until a relay has it, nobody could answer.

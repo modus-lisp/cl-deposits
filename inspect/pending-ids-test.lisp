@@ -100,10 +100,9 @@
           (check "two of one id in a batch are refused"
                  (search "PendingIdTaken" (princ-to-string (add (list :type :batch :ops (list (a-lock alice da db 1000 x :nonce 20) (a-lock mallory dm dm 1 x :nonce 21)))))))
           ;; two requests at once: each is judged under the append lock, on what the one before left
-          (let* ((said '()) (lock (bt:make-lock))
-                 (threads (loop for (wal d n) in (list (list alice da 30) (list mallory dm 31))
-                                collect (let ((o (a-lock wal d d 1 x :nonce n))) (bt:make-thread (lambda () (let ((r (add o))) (bt:with-lock-held (lock) (push r said)))))))))
-            (mapc #'bt:join-thread threads)
+          (let ((said '()))
+            (apply #'at-once (loop for (wal d n) in (list (list alice da 30) (list mallory dm 31))
+                                   collect (let ((o (a-lock wal d d 1 x :nonce n))) (lambda () (push (add o) said)))))
             (check "of two at once, one" (and (= 1 (count :ok said)) (= 1 (count-if (lambda (r) (and (stringp r) (search "PendingIdTaken" r))) said))) said)))))))
 
 (with-gate ("one lock for a hash: a deposit does not pay twice, and nobody else is kept from paying")

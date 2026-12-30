@@ -15,7 +15,7 @@
 (defvar *retraction-root* (asdf:system-source-directory "cl-deposits"))
 
 (defun retraction-port ()
-  (let ((s (usocket:socket-listen "127.0.0.1" 0))) (unwind-protect (usocket:get-local-port s) (usocket:socket-close s))))
+  (free-port))
 
 (defun retraction-relay (dir port)
   (let ((p (u:launch-program-guarded
@@ -25,7 +25,7 @@
                   "--load" (namestring (merge-pathnames "devnet/beacon-relay.lisp" *retraction-root*)) "--end-toplevel-options")
             :output (format nil "~arelay.log" dir) :if-output-exists :supersede :error-output :output)))
     (unless (loop repeat 1200 thereis (search "listening" (or (ignore-errors (uiop:read-file-string (format nil "~arelay.log" dir))) ""))
-                  do (sleep 0.5))
+                  do (own:pause-for 0.5))
       (error "the relay did not come up: ~arelay.log" dir))
     p))
 
@@ -102,7 +102,7 @@
                                                                                                :tags (list (cons "d" (list (subseq id 0 16))))))))))
              (dolist (e ads) (bus:bus-publish pub e))
              (bus:bus-publish pub update)
-             (sleep 2)
+             (own:pause-for 2)
              (check-equal "eight adverts and the update are served" (list (funcall served) (funcall updates)) '((0 1 2 3 4 5 6 7) 1))
              ;; 0: the retraction
              (bus:bus-publish pub (funcall retraction opkp (nth 0 ads) (nth 0 ledgers)))
@@ -121,7 +121,7 @@
              (bus:bus-publish pub (funcall retraction opkp (nth 6 ads) (nth 6 ledgers) :e nil))
              ;; and one that names nothing
              (bus:bus-publish pub (cl-nostr.event:build-event opkp 5 "retracted" :tags (list (list "k" "39100"))))
-             (sleep 5)
+             (own:pause-for 5)
              (let ((now (funcall served)) (text (uiop:read-file-string (format nil "~arelay.log" dir))))
                (format t "~&RETRACTION adverts served after: ~a; updates ~a~%" now (funcall updates))
                (dolist (line (uiop:split-string text :separator '(#\Newline)))
@@ -142,9 +142,9 @@
                                                          :test #'equal))
                             6))
              ;; the advert published again after its retraction (a new event) is served again: a retraction is not for good
-             (sleep 1)
+             (own:pause-for 1)
              (bus:bus-publish pub (funcall ad (nth 0 ledgers)))
-             (sleep 2)
+             (own:pause-for 2)
              (format t "~&RETRACTION advertised again: ~a~%" (funcall served))))
       (dolist (b buses) (ignore-errors (cl-deposits.nostr-bus:close-nostr-bus b)))
       (when relay (ignore-errors (uiop:terminate-process relay :urgent t) (uiop:wait-process relay)))

@@ -141,19 +141,20 @@
   ;; A page in a browser on this host can POST to the port; its body is not a command line.
   (let* ((a (nd:make-node :priv (tk 11111111111111111111) :bus (bus:make-mock-bus) :height-fn (lambda () *height*)))
          ;; a port nobody on this host listens on: one picked blind collided on a host running a devnet
-         (port (loop with rs = (make-random-state t) for p = (+ 20000 (random 20000 rs))
-                     when (handler-case (progn (cl-deposits.daemon:start-control-server a p) t)
-                            (usocket:address-in-use-error () nil))
-                       return p)))
-    (flet ((say (&rest lines)
-             (let* ((s (usocket:socket-connect "127.0.0.1" port)) (st (usocket:socket-stream s)))
-               (unwind-protect
-                    (progn (ignore-errors (dolist (l lines) (write-line l st)) (finish-output st))
-                           (loop repeat (length lines) for r = (ignore-errors (read-line st nil nil)) while r collect r))
-                 (ignore-errors (usocket:socket-close s))))))
+         (port (cl-deposits.daemon:start-control-server a (free-port))))
+    (flet ((say (&rest lines)     ; a client is a thread of its own: this one, the owner's, runs the commands
+             (let ((th (sb-thread:make-thread
+                        (lambda ()
+                          (let* ((s (cl-transport.sockets:tcp-connect "127.0.0.1" port)) (st (cl-transport.sockets:tcp-socket-stream s :element-type 'character)))
+                            (unwind-protect
+                                 (progn (ignore-errors (dolist (l lines) (write-line l st)) (finish-output st))
+                                        (loop repeat (length lines) for r = (ignore-errors (read-line st nil nil)) while r collect r))
+                              (ignore-errors (cl-transport.sockets:tcp-close s))))))))
+               (own:wait-until (lambda () (not (sb-thread:thread-alive-p th))) :timeout 20)
+               (sb-thread:join-thread th :default nil))))
       (check "a client's commands are answered, one a line" (= 2 (count-if (lambda (r) (search ":OK" r)) (say "(:adversary)" "(:adversary)"))))
       (say "POST / HTTP/1.1" "Host: 127.0.0.1" "" "(:adversary :set :mute t)")
-      (sleep 0.3)
+      (own:pause-for 0.3)
       (check "a web page's are not read" (not (getf (nd:node-adversary a) :mute))))))
 
 (with-gate ("request auth: a courier's route is not redirected by a second request for its hash")

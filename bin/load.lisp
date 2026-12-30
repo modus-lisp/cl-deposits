@@ -42,6 +42,16 @@
       (not (typep c 'style-warning))
       (uiop:string-prefix-p "undefined " (princ-to-string c))))
 
+(defun find-ours ()
+  "A command started with no CL_SOURCE_REGISTRY that names this tree (bin/cl-deposits, bin/test): this tree with
+   its deps/, and Quicklisp's libraries."
+  (unless (equal (ignore-errors (truename (asdf:system-source-directory "cl-deposits"))) (truename *root*))
+    (unless (uiop:getenvp "CL_SOURCE_REGISTRY")
+      (let ((ql (probe-file (or (uiop:getenvp "CLD_QL_SOFTWARE") (merge-pathnames "quicklisp/dists/quicklisp/software/" (user-homedir-pathname))))))
+        (asdf:clear-source-registry)
+        (asdf:initialize-source-registry
+         `(:source-registry (:tree ,*root*) ,@(and ql `((:tree ,ql))) :inherit-configuration))))))
+
 (defun check-places ()
   (flet ((at (system) (let ((d (ignore-errors (asdf:system-source-directory system)))) (and d (truename d)))))
     (unless (equal (at "cl-deposits") (truename *root*)) (refuse "ASDF has it from ~a, not from ~a" (at "cl-deposits") *root*))
@@ -57,6 +67,7 @@
           (refuse "~a is loaded from ~a, not from ~a (git submodule update --init --recursive)" name (or (at name) "nowhere") d))))))
 
 (defun build ()
+  (find-ours)
   (check-places)
   (unless (and (probe-file (stamp)) (every (lambda (f) (<= (written f) (written (stamp)))) (our-fasls)))
     (drop-our-fasls))

@@ -1,7 +1,7 @@
 ;;;; devnet/beacon-relay.lisp — the devnet relay: beacon, configured for the devnet.
 ;;;;
-;;;;   sbcl --load devnet/beacon-relay.lisp            serve (env below)
-;;;;   sbcl --load devnet/beacon-relay.lisp import F   load relay.py's JSONL store F into the beacon store, then exit
+;;;;   $LISP --load devnet/beacon-relay.lisp            serve (env below)
+;;;;   $LISP --load devnet/beacon-relay.lisp import F   load relay.py's JSONL store F into the beacon store, then exit
 ;;;;
 ;;;; Env: RELAY_PORT (7777), BEACON_DIR (beacon data), RELAY_FAULTS (red-team rules).
 ;;;;

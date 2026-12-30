@@ -320,13 +320,12 @@
       (nd::drive-offer-watch a)
       (let ((txid (pay-offer w offer 3000 :seed "d1")) (answers '()))
         ;; a cosigner's answer takes a third of a second, as on a real relay
-        (sb-int:encapsulate 'nd::handle-cosign 'slow (lambda (f &rest r) (sleep 0.3) (apply f r)))
+        (sb-int:encapsulate 'nd::handle-cosign 'slow (lambda (f &rest r) (own:pause-for 0.3) (apply f r)))
         (unwind-protect
-             (let ((threads (append (list (bt:make-thread (lambda () (nd::drive-offer-watch a))))
-                                    ;; the wallet's own request, through the node's handler, twice over
-                                    (loop repeat 2 collect (bt:make-thread (lambda () (push (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid)) 0)) answers))))
-                                    (list (bt:make-thread (lambda () (nd::drive-offer-watch a)))))))
-               (mapc #'bt:join-thread threads))
+             ;; the wallet's own request, through the node's handler, twice over
+             (flet ((watch () (nd::drive-offer-watch a))
+                    (ask () (push (ignore-errors (nd:wallet-complete-offer wallet (w-id w) oid (u:bytes->hex (reverse txid)) 0)) answers)))
+               (at-once #'watch #'ask #'ask #'watch))
           (sb-int:unencapsulate 'nd::handle-cosign 'slow))
         (check-equal "one credit on the ledger" (funcall credits) 1)
         (check-equal "3000 sats paid are 3000 sats owed, at the operator and at a member"

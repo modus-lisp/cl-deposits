@@ -97,7 +97,7 @@
   (dep "a preimage of 5 bytes" (format nil "sha256(~a)" (h p5)) (list p5) t)
   (dep "hash256" (format nil "hash256(~a)" (u:bytes->hex (u:sha256 (u:sha256 p5)))) (list p5) t)
   (dep "hash160" (format nil "hash160(~a)" (u:bytes->hex (cl-consensus.wire:hash160 p5))) (list p5) t)
-  (dep "ripemd160" (format nil "ripemd160(~a)" (u:bytes->hex (ironclad:digest-sequence :ripemd-160 p5))) (list p5) t)
+  (dep "ripemd160" (format nil "ripemd160(~a)" (u:bytes->hex (natrium:ripemd160 p5))) (list p5) t)
   (dep "ripemd160, of what hash160 would take" (format nil "ripemd160(~a)" (u:bytes->hex (cl-consensus.wire:hash160 p5))) (list p5) nil)
   (dep "two hashes, the other order" (format nil "and(sha256(~a),sha256(~a))" (h p5) (h p32)) (list p32 p5) t)
   (dep "one digest under two functions, one preimage each" (format nil "and(sha256(~a),hash160(~a))" (h p5) (u:bytes->hex (cl-consensus.wire:hash160 p5))) (list p5 p5) t)

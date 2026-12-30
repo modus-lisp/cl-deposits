@@ -1,5 +1,5 @@
 ;;;; redteam/member-equivocate.lisp — a quorum member "equivocates" itself on another's ledger.
-;;;;   sbcl --non-interactive --load redteam/member-equivocate.lisp -- KEYFILE LEDGER-FILE LEDGER-HEX HEIGHT [nc]
+;;;;   $LISP --non-interactive --load redteam/member-equivocate.lisp -- KEYFILE LEDGER-FILE LEDGER-HEX HEIGHT [nc]
 ;;;;   env: CLD_RELAYS
 ;;;; Signs two different updates at the ledger's next sequence with the MEMBER's key,
 ;;;; chained onto the tip under the ledger's id, and broadcasts an equivocation proof

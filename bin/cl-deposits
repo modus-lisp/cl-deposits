@@ -1,0 +1,8 @@
+":" ; exec "${LISP:-sbcl}" --script "$0" "$@"
+;;;; bin/cl-deposits — the Bitcoin Deposits node (daemon).  `bin/cl-deposits --help'.
+;;;;
+;;;; The first line is for sh: it runs this file with $LISP (default sbcl).  To Lisp it is
+;;;; a string and a comment, so the file is also plain Lisp: LOAD it in a running image.
+
+(load (merge-pathnames "load.lisp" *load-truename*))   ; refuses a broken build
+(uiop:quit (uiop:symbol-call '#:cl-deposits.cli '#:main (uiop:command-line-arguments)))

@@ -176,8 +176,7 @@
 (defun fill-relay-gaps (node &key (now (get-universal-time)))
   "Check every relay for every ledger we operate.  One pass at a time."
   (let ((checks (relay-checks-of node)) (did '()))
-    (when (bt:acquire-lock (relay-checks-lock checks) nil)
-      (unwind-protect
+    (own:with-owner-lock ((list :relay-gaps (bytes->hex (node-pubkey node))) :busy nil)
            (progn
              (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
              (dolist (rec (loop for r being the hash-values of (node-ledgers node)
@@ -202,15 +201,11 @@
                      (unless (equal before (list (checked-next known) (checked-last known) (checked-owed known) (checked-first known)))
                        (handler-case (write-relay-checks node (relay-checks-known checks))
                          (error (e) (log! node "what the relays hold was not noted down: ~a" e))))
-                     (when pass (push (list* id url pass) did)))))))
-        (bt:release-lock (relay-checks-lock checks))))
+                     (when pass (push (list* id url pass) did))))))))
     did))
 
 (defun start-relay-gap-watch (node &key (interval 300))
-  "FILL-RELAY-GAPS soon after the start, then every INTERVAL s, on a thread of its own."
-  (bt:make-thread (lambda ()
-                    (sleep (min 10 interval))
-                    (loop (handler-case (fill-relay-gaps node)
-                            (error (e) (log! node "what the relays lack: ~a" e)))
-                          (sleep interval)))
-                  :name "cld-relay-gaps"))
+  "FILL-RELAY-GAPS soon after the start, then every INTERVAL s, a timer of its own."
+  (own:every-seconds interval (lambda () (handler-case (fill-relay-gaps node)
+                                           (error (e) (log! node "what the relays lack: ~a" e))))
+                     :name "cld-relay-gaps" :first (min 10 interval)))

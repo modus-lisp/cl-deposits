@@ -46,7 +46,7 @@
           (check "the proof verifies on a replica"
                  (fr:verify-equivocation proof (reverse (nd:record-history (funcall replica (first keys))))))
           ;; The window: the grounds are kept, the replica not yet stepped back.  The watch's pass
-          ;; is started there on a thread of its own, as the daemon's runs, and given time to end.
+          ;; is started there as a task of its own, as the daemon's timer runs inside a wait, and given time to end.
           (sb-int:encapsulate 'nd::removal-turn 'order-gate
                               (lambda (f node rec removed)
                                 (sb-thread:with-mutex (*turn-lock*)
@@ -55,16 +55,16 @@
           (sb-int:encapsulate 'nd::step-back 'order-gate
                               (lambda (f node rec proof)
                                 (when (and (string= (nd:record-id-hex rec) id) (not (assoc node *raced*)))
-                                  (let ((th (sb-thread:make-thread (lambda () (nd::drive-removals node)) :name "watch")))
-                                    (push (cons node th) *raced*)
-                                    (sb-thread:join-thread th :timeout *watch-wait* :default nil)))
+                                  (let ((tasks (start-tasks (lambda () (nd::drive-removals node)))))
+                                    (push (cons node tasks) *raced*)
+                                    (tasks-over tasks :timeout *watch-wait*)))
                                 (funcall f node rec proof)))
           (unwind-protect
                ;; last in the order first: each key steps back with the watch beside it before the
                ;; key whose turn it is records
                (dolist (n (reverse order))
                  (nd::handle-operator-fraud n proof)
-                 (let ((th (cdr (assoc n *raced*)))) (when th (sb-thread:join-thread th :default nil))))
+                 (tasks-over (cdr (assoc n *raced*))))
             (sb-int:unencapsulate 'nd::step-back 'order-gate)
             (sb-int:unencapsulate 'nd::removal-turn 'order-gate))
           (check "a watch pass ran beside the step back of a key" (and *raced* t))

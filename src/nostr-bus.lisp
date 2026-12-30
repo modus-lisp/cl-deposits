@@ -3,31 +3,45 @@
 (defpackage #:cl-deposits.nostr-bus
   (:use #:cl)
   (:local-nicknames (#:bus #:cl-deposits.bus) (#:pool #:cl-nostr.pool) (#:ev #:cl-nostr.event)
-                    (#:r #:cl-nostr.relay) (#:box #:cl-deposits.outbox) (#:w #:cl-deposits.wire))
+                    (#:r #:cl-nostr.relay) (#:box #:cl-deposits.outbox) (#:w #:cl-deposits.wire) (#:own #:cl-deposits.owner))
   (:export #:bus-ready-p #:wait-for-bus #:nostr-bus #:make-nostr-bus #:nostr-bus-pool #:nostr-bus-outbox #:close-nostr-bus))
 (in-package #:cl-deposits.nostr-bus)
+
+(defvar *subscribers* (make-hash-table) "Subscription id -> handler (the owner's, cl-deposits.owner).")
+(defvar *next-subscriber* 0)
 
 (defclass nostr-bus (bus:bus)
   ((pool :initarg :pool :reader nostr-bus-pool)
    (whole :initarg :whole :initform nil :reader whole)           ; the bus this is one relay of (BUS-EACH)
    (outbox :initarg :outbox :initform (box:make-outbox) :reader nostr-bus-outbox)
-   (sweeper :initform nil :accessor sweeper)
-   (sweeper-lock :initform (bt:make-lock "outbox sweeper") :reader sweeper-lock)
-   (knocked :initform 0 :accessor knocked)
-   (subscriptions :initform '() :accessor subscriptions)))   ; (handler . filter)
+   (sweeper :initform nil :accessor sweeper)                 ; a timer
+   (reopened :initform 0 :accessor reopened)
+   (subscriptions :initform '() :accessor subscriptions)))   ; (id handler . what POOL-SUBSCRIBE gave)
+
+(defparameter *knock-interval* 60 "Most seconds between attempts at a relay that was not there when we started.")
+
+(defun drain-relays (timeout) (plusp (cl-nostr.relay:pump timeout)))
+(defun wake-owner () (bobbin.owner:owner-wake 'drain-relays))
+;; What the relays say to us (an event stored, a read finished, a subscription closed) is handled when CL-NOSTR
+;; pumps, which it did only while it waited for something itself: a node that read nothing never heard that its
+;; updates were stored, and sent them again.  The owner's pump does it (as it does cl-consensus's).
+(bobbin.owner:add-owner-source 'drain-relays 'drain-relays)
+(setf cl-nostr.relay:*after-delivery* 'wake-owner)
 
 (defun make-nostr-bus (urls &key (timeout 10))
   "Connect to every relay URL (ws:// or wss://).  Plain ws:// is what a local
    devnet relay speaks; verification only matters for wss://."
-  (let ((bus (make-instance 'nostr-bus :pool (pool:make-pool urls :verify t :timeout timeout))))
-    (when (missing-relays bus) (ensure-sweeper bus))      ; which tries them again
-    bus))
+  ;; a relay that was not there is tried again every *KNOCK-INTERVAL* seconds at least: the pool left to itself
+  ;; waits up to ten minutes, and what we publish and listen for waits with it
+  (let ((bus (make-instance 'nostr-bus :pool (let ((pool::*unreachable-retry-max* *knock-interval*)
+                                                   (pool::*pool-watch-interval* (min pool::*pool-watch-interval* *knock-interval*)))
+                                               (pool:make-pool urls :verify t :timeout timeout)))))
+    bus))                     ; (the pool goes on trying a relay that was not there)
 
 (defun close-nostr-bus (bus)
-  (bt:with-lock-held ((sweeper-lock bus))
-    (let ((th (shiftf (sweeper bus) nil))) (when (and th (bt:thread-alive-p th)) (ignore-errors (bt:destroy-thread th)))))
+  (when (sweeper bus) (own:cancel-timer (shiftf (sweeper bus) nil)))
+  (dolist (s (shiftf (subscriptions bus) '())) (remhash (first s) *subscribers*))
   (pool:close-pool (nostr-bus-pool bus)))
-
 (defun relays (bus) (cl-nostr.pool::%relays (nostr-bus-pool bus)))
 
 (defun send-noting (bus relay event)
@@ -45,27 +59,21 @@
       (dolist (e (box:due (nostr-bus-outbox bus) (r:relay-url relay) (get-universal-time)))
         (send-noting bus relay (box:dated (nostr-bus-outbox bus) e (unix-now)))))))
 
-(defparameter *knock-interval* 60 "Seconds between attempts at a relay that was not there when we started.")
-
 (defun missing-relays (bus) (copy-list (pool:pool-unreachable (nostr-bus-pool bus))))
 
-(defun knock (bus)
-  "Try the relays that were not there when we started, which the pool does not; what we listen for is asked
-   of one that is there now."
-  (when (and (missing-relays bus) (>= (get-universal-time) (+ (knocked bus) *knock-interval*)))
-    (setf (knocked bus) (get-universal-time))
-    (dolist (url (missing-relays bus))
-      (let ((relay (pool:add-relay (nostr-bus-pool bus) url)))
-        (when relay (pool::%reopen-closed (nostr-bus-pool bus) relay))))))
+(defparameter *reopen-interval* 20 "Seconds between looks for subscriptions a relay closed.")
+
+(defun reopen (bus)
+  "Ask again for what we listen to where a relay CLOSED it."
+  (when (>= (get-universal-time) (+ (reopened bus) *reopen-interval*))
+    (setf (reopened bus) (get-universal-time))
+    (pool:reopen-closed (nostr-bus-pool bus))))
 
 (defun ensure-sweeper (bus)
   (let ((bus (or (whole bus) bus)))
     (unless (sweeper bus)
-      (bt:with-lock-held ((sweeper-lock bus))
-        (unless (sweeper bus)
-          (setf (sweeper bus)
-                (bt:make-thread (lambda () (loop (sleep 1) (ignore-errors (sweep-outbox bus)) (ignore-errors (knock bus)))) :name "cld-outbox")))))))
-
+      (setf (sweeper bus)
+            (own:every-seconds 1 (lambda () (ignore-errors (sweep-outbox bus)) (ignore-errors (reopen bus))) :name "cld-outbox")))))
 (defun ledger-update-of (event)
   "(ledger . sequence) when EVENT carries an update."
   (when (eql (ev:event-kind event) w:+kind-update+)
@@ -112,11 +120,7 @@
 (defmethod bus:bus-relays ((bus nostr-bus)) (remove-if-not #'r:relay-connected-p (relays bus)))
 (defmethod bus:bus-relay-url ((bus nostr-bus) relay) (r:relay-url relay))
 
-(defun wait-until (test seconds)
-  (loop with end = (+ (get-internal-real-time) (* seconds internal-time-units-per-second))
-        until (funcall test) when (> (get-internal-real-time) end) do (return nil)
-        do (sleep 0.005) finally (return t)))
-
+(defun wait-until (test seconds) (own:wait-until test :timeout seconds :step 0.005))
 (defparameter *held-timeout* 15)
 
 (defmethod bus:bus-held ((bus nostr-bus) relay filter)
@@ -143,45 +147,65 @@
           ((car answer) t)
           (t (values nil (cdr answer))))))
 
+(defun deliver (id json)
+  "On the owner: hand the event JSON to subscription ID's handler."
+  (let ((fn (gethash id *subscribers*)))
+    ;; (an answer is taken here and not on a lane; refused a lock a task below us holds, it is delivered again.
+    ;; Out of here OWN:OWNER-BUSY would end the process: a post has nobody to run it again.)
+    (when fn (handler-case (own:as-task (funcall fn (ev:json->event json)))
+               (own:owner-busy () (own:after-seconds 0.1 (lambda () (deliver id json)) :name "delivery again"))))))
+
 (defmethod bus:bus-subscribe ((bus nostr-bus) filter fn)
-  (push (cons fn filter) (subscriptions bus))
-  (handler-case (pool:pool-subscribe (nostr-bus-pool bus) filter
-                                     :on-event (lambda (event relay) (declare (ignore relay))
-                                                 (when (ev:valid-event-p event) (funcall fn event))))
-    ;; One relay is not there, and those after it were not asked.  The pool asks that one when it is back.
-    (error () (dolist (relay (connected bus)) (pool::%reopen-closed (nostr-bus-pool bus) relay))))
+  ;; The pool calls ON-EVENT on a thread of the subscription's own.  The handler changes a node, which only
+  ;; the owner thread may do, so the event goes to the owner as JSON (plain data: messages are copied) and
+  ;; the owner runs the handler when it pumps.  A relay that is not there is asked when it is.
+  (let ((id (incf *next-subscriber*)))
+    (setf (gethash id *subscribers*) fn)
+    (push (list* id fn (pool:pool-subscribe (nostr-bus-pool bus) filter
+                                            :on-event (lambda (event relay) (declare (ignore relay))
+                                                        (when (ev:valid-event-p event)
+                                                          (own:owner-post 'deliver (list id (ev:event->json event)))))))
+          (subscriptions bus))
+    (ensure-sweeper bus))
   fn)
 
 (defmethod bus:bus-unsubscribe ((bus nostr-bus) fn)
   ;; At the relays, and in what the pool sends a relay that comes back.
-  (let ((sub (find fn (subscriptions bus) :key #'car)) (pool (nostr-bus-pool bus)))
+  (let ((sub (find fn (subscriptions bus) :key #'second)))
     (when sub
       (setf (subscriptions bus) (remove sub (subscriptions bus)))
-      (let ((spec (bt:with-lock-held ((pool::pool-lock pool))
-                    (let ((spec (find (cdr sub) (pool::pool-subs pool) :key (lambda (s) (getf s :filters)))))
-                      (setf (pool::pool-subs pool) (remove spec (pool::pool-subs pool)))
-                      spec))))
-        (dolist (relay (pool::%relays pool))
-          (let ((id (bt:with-lock-held ((getf spec :lock)) (gethash (cl-nostr.relay:relay-url relay) (getf spec :ids)))))
-            (when id (cl-nostr.relay:unsubscribe relay id))))))))
+      (remhash (first sub) *subscribers*)
+      (pool:pool-unsubscribe (nostr-bus-pool bus) (cddr sub)))))
 
 (defun connected (bus) (remove-if-not #'cl-nostr.relay:relay-connected-p (pool::%relays (nostr-bus-pool bus))))
 
+(defun read-relays (relays filter seconds)
+  "What RELAYS hold of FILTER, each event once, oldest first; second value: every one of them finished and is
+   still there.  The wait pumps the owner loop, so the rest of the node goes on (CL-NOSTR.POOL:FETCH-EVENTS
+   waits for the relays alone: a read of five seconds was five in which this node cosigned nothing)."
+  (let* ((events '()) (seen (make-hash-table :test #'equal)) (left (length relays))
+         (subs (loop for relay in relays
+                     collect (cons relay
+                                   (r:subscribe relay filter
+                                                :on-event (lambda (e r) (declare (ignore r))
+                                                            (unless (shiftf (gethash (ev:event-id e) seen) t) (push e events)))
+                                                :on-eose (let ((told nil))
+                                                           (lambda (r) (declare (ignore r)) (unless (shiftf told t) (decf left)))))))))
+    (unwind-protect (own:wait-until (lambda () (or (<= left 0) (notany #'r:relay-connected-p relays))) :timeout seconds :step 0.2)
+      (loop for (relay . sub) in subs do (ignore-errors (r:unsubscribe relay sub))))
+    (values (stable-sort (reverse events) #'< :key #'ev:event-created-at)
+            (and (<= left 0) (every #'r:relay-connected-p relays)))))
+
 (defmethod bus:bus-fetch ((bus nostr-bus) filter)
-  ;; Of the relays that are there: FETCH-EVENTS fails when one of the pool is not.  It returns what it
-  ;; has when its time is up and does not say so, and early only when every relay has finished, so the
-  ;; time it took tells the two apart.  None there, or one gone meanwhile, is no answer either.
-  (let* ((start (get-internal-real-time)) (relays (connected bus))
-         (events (and relays (handler-case (reverse (pool:fetch-events (pool::%make-pool :relays relays) filter :timeout bus:*fetch-timeout*))
-                               (error () (return-from bus:bus-fetch (values '() :cut)))))))
-    (if (or (null relays) (notevery #'cl-nostr.relay:relay-connected-p relays)
-            (>= (- (get-internal-real-time) start) (* bus:*fetch-timeout* internal-time-units-per-second)))
-        (values events :cut)
-        events)))
+  ;; Of the relays that are there.  None there, or one gone meanwhile, is no answer; nor is one cut short.
+  (let ((relays (connected bus)))
+    (multiple-value-bind (events whole)
+        (and relays (handler-case (read-relays relays filter bus:*fetch-timeout*) (error () (values '() nil))))
+      (if whole events (values events :cut)))))
 
 (defmethod bus:bus-each ((bus nostr-bus))
   ;; with none connected, BUS itself, whose reads are cut
-  (or (loop for r in (connected bus) collect (make-instance 'nostr-bus :pool (pool::%make-pool :relays (list r)) :outbox (nostr-bus-outbox bus)
+  (or (loop for r in (connected bus) collect (make-instance 'nostr-bus :pool (pool::%make-pool :members (list r)) :outbox (nostr-bus-outbox bus)
                                                                            :whole (or (whole bus) bus)))
       (list bus)))
 
@@ -191,5 +215,5 @@
 
 (defun wait-for-bus (bus &key (seconds 15))
   "Block until BUS-READY-P or SECONDS pass; returns the readiness."
-  (loop repeat (round (* 2 seconds)) until (bus-ready-p bus) do (sleep 0.5))
+  (loop repeat (round (* 2 seconds)) until (bus-ready-p bus) do (own:pause-for 0.5))
   (bus-ready-p bus))

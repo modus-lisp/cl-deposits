@@ -38,7 +38,7 @@
          (d1 (nd:wallet-open-deposit w id)) (d2 (nd:wallet-open-deposit w2 id))
          (dir (format nil "~awallet-kill-~36r/" (uiop:temporary-directory) (random (expt 36 10) (make-random-state t))))
          (before 0) (after 0))
-    ;; a process is forked off one thread, and the node has one that writes checkpoints
+    ;; a process is forked off one thread, and bobbin and the relay library may have others
     (dolist (th (remove sb-thread:*current-thread* (bt:all-threads))) (bt:destroy-thread th) (ignore-errors (bt:join-thread th)))
     (nd:credit-onchain a la d1 100000 :txid (u:sha256 (hx "0c4e")))
     (ensure-directories-exist dir)
@@ -56,7 +56,7 @@
                (loop with until = (+ (get-universal-time) 60)
                      until (let ((row (last (told file)))) (and row (search ":OPERATION" (string-upcase (first row))) (char= #\) (char (first row) (1- (length (first row)))))))
                      do (when (> (get-universal-time) until) (error "nothing was signed")))
-               (sleep (* (expt (floor round 2) 3) 1/1000))
+               (own:pause-for (* (expt (floor round 2) 3) 1/1000))
                (sb-posix:kill pid sb-posix:sigkill)
                (check-equal "killed" (ended pid) (- sb-posix:sigkill))
                (if (told asked) (incf after) (incf before))
@@ -73,7 +73,7 @@
                     (loop for round below 25
                           for from = (* round 1000000)
                           for pid = (in-a-process (lambda () (loop for n from from do (nd::keep-sent wal (funcall row n)) (tell said (princ-to-string n)))))
-                          do (loop until (> (bytes-in said) 0)) (sleep (* round 731/1000000))
+                          do (loop until (> (bytes-in said) 0)) (own:pause-for (* round 731/1000000))
                              (sb-posix:kill pid sb-posix:sigkill) (ended pid)
                           always (let ((has (funcall kept)))
                                    (prog1 (every (lambda (l) (or (string= l "") (member (parse-integer l) has))) (told said))

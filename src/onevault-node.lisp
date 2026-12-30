@@ -307,7 +307,7 @@
   (when (record-fork-p rec) (fail "not a base ledger"))
   (unless (member (node-pubkey node) (lg:vault-keys (record-ledger rec)) :test #'same-party-p) (fail "we hold no key of this vault"))
   (let ((update
-          (bt:with-lock-held ((record-append-lock rec))
+          (with-appends (rec)
             (let* ((ledger (record-ledger rec))
                    (height (max (height node) (up:update-block-height (tip rec))))
                    (anchor (up:chain-hash (tip rec))))
@@ -617,7 +617,7 @@
   "§8.4: if the current round of REC's succession draws our key, record our OperatorSeat.  From
    it we operate the ledger.  Returns the update; signals when the seat is not ours to take."
   (when (record-fork-p rec) (fail "not a base ledger"))
-  (bt:with-lock-held ((record-append-lock rec))
+  (with-appends (rec)
     (multiple-value-bind (round deciding winner) (succession-round node rec)
       (unless round (fail "no succession to take a seat in (or the removal's move is not confirmed)"))
       (unless winner (fail "round ~a's deciding block (height ~a) is not final yet, or draws no key" round deciding))
@@ -1035,7 +1035,7 @@
 (defun rewind-record (node rec seq)
   "Step REC, a base record, back to its update at SEQ: later updates leave its history and
    indexes, and its ledger is as it stood after SEQ.  Returns the updates dropped, oldest first."
-  (sb-thread:with-recursive-lock ((record-apply-lock rec))
+  (with-replica-writer (rec)
     (let ((tip (lg:ledger-sequence (record-ledger rec))) (dropped '()))
       (when (< seq tip)
         (when (or (record-fork-base rec) (record-fork-p rec)) (fail "only a base record steps back"))
@@ -1215,7 +1215,7 @@
    update), and built on that tip.  The removal is recorded on the tip the turn was taken on, or
    not at all."
   (let ((id (record-id-hex rec)) (on nil) (removed nil) (reason nil) (proofs nil))
-    (bt:with-recursive-lock-held ((enter-lock node id))
+    (own:with-owner-lock ((enter-lock node id))
       (let ((entry (gethash id (node-pending-removals node))))
         (when (and entry (not (record-fork-p rec)) (unsettled-p node rec))
           (settle-equivocation node rec)
@@ -1443,8 +1443,8 @@
    the append's end, a cosign request and the watch come back here.  Returns what was recorded."
   (let ((own (own-ledger node)) (done '()))
     (when (and own (record-owned-p own) (not (record-fork-p own)) (node-pending-disclosures node)
-               (not (sb-thread:holding-mutex-p (record-append-lock own))))
-      (sb-thread:with-recursive-lock ((node-disclosure-record-lock node) :wait-p nil)
+               (not (own:owner-lock-held-p (append-key own))))
+      (own:with-owner-lock ((list :disclosures (bytes->hex (node-pubkey node))) :busy nil)
         (loop
           (let ((entry (bt:with-lock-held ((node-disclosure-lock node)) (pop (node-pending-disclosures node)))))
             (unless entry (return))
@@ -1459,6 +1459,10 @@
                           (subseq (record-id-hex own) 0 8) (up:update-seq (first done)) type (subseq (bytes->hex hash) 0 8)))
                 (error (c)
                   (note-dispute node (record-id-hex own) "DisputeEnter for proof ~a not recorded yet: ~a" (subseq (bytes->hex hash) 0 8) c)
+                  (bt:with-lock-held ((node-disclosure-lock node))
+                    (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp))
+                  (return))
+                (own:owner-busy ()
                   (bt:with-lock-held ((node-disclosure-lock node))
                     (pushnew entry (node-pending-disclosures node) :key #'first :test #'equalp))
                   (return))))))))
@@ -1495,7 +1499,12 @@
           (unless (getf (node-adversary node) :ignore-fraud)
             (let ((*received-broadcast* (cdr entry)))
               (handler-case (dispatch-fraud node (car entry))
-                (error (c) (log! node "a recorded proof was not judged: ~a" c)))))))))
+                (error (c) (log! node "a recorded proof was not judged: ~a" c))
+                ;; a task suspended below us is at that ledger: judged at the next call, first.  (Our caller may
+                ;; have appended just now, and is not to be run again for this.)
+                (own:owner-busy ()
+                  (bt:with-lock-held ((node-disclosure-lock node)) (push entry (node-disclosure-queue node)))
+                  (return)))))))))
   (when (node-pending-disclosures node) (record-disclosures node))
   nil)
 
@@ -1874,3 +1883,8 @@
                                                       (subseq (bytes->hex k) 0 8) (up:update-seq update) why))))))))))
             (error (c) (log! node "refusal watch on ~a: ~a" (subseq key 0 8) c))))))
     (nreverse out)))
+
+;;; What a request, a pass or a load binds for its own duration (OWN:PER-TASK).
+(own:per-task '*committed* '*removal-anchor* '*cut-read* '*replaying* '*known-chain-hashes* '*cold-cursor* '*durable* '*deferred-saves*
+              '*extra-cosign-params* '*crediting-offers* '*judged-spend* '*received-broadcast* '*standing-removal*
+              '*hearing-removal* '*draining-disclosures*)

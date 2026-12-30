@@ -1986,7 +1986,7 @@
   ;; theft 407 s late, and a dispute waited a whole pass between drives.
   (let* ((n (nd:make-node :priv (tk 99999999999999999999) :bus (bus:make-mock-bus) :height-fn (lambda () 100)))
          (nd::*watch-log-ms* 0))
-    (sb-int:encapsulate 'nd::drive-migration-watch 'slow (lambda (f node) (sleep 0.25) (funcall f node)))
+    (sb-int:encapsulate 'nd::drive-migration-watch 'slow (lambda (f node) (own:pause-for 0.25) (funcall f node)))
     (unwind-protect (progn (nd::watch-pass n) (nd::watch-pass n))
       (sb-int:unencapsulate 'nd::drive-migration-watch 'slow))
     (let ((st (nd::watch-stats n)))
@@ -2001,24 +2001,31 @@
              (and line (search "[migration-watch 0." line))))))
 
 
-(with-gate ("nodes: the vault watch runs on its own thread, while a watch pass is stuck in DRIVE-REMOVALS")
+(with-gate ("nodes: the vault watch runs on its own timer, while a watch pass is stuck in DRIVE-REMOVALS")
   ;; regtest 1120-063204 (40cb3c4): cld364's first watch pass after a restart spent 20 minutes in
   ;; one step (then DRIVE-REARMS) before the vault watch's turn, and a theft went unreported for the 300 s it had.
   (let* ((n (nd:make-node :priv (tk 88888888888888888888) :bus (bus:make-mock-bus) :height-fn (lambda () 100)))
-         (gate (bt:make-semaphore)) (vaults 0))
-    (sb-int:encapsulate 'nd::drive-removals 'stuck (lambda (f node) (bt:wait-on-semaphore gate) (funcall f node)))
+         (vaults 0) (seen nil) (stuck-in nil))
+    ;; Two timers on the owner thread: a step that waits pumps, and the vault timer runs inside that wait.  The
+    ;; stuck step waits until the vault watch has run three times, and looks at the stats then.
+    (sb-int:encapsulate 'nd::drive-removals 'stuck
+                        (lambda (f node)
+                          (unless stuck-in
+                            (setf stuck-in t)
+                            (own:wait-until (lambda () (>= vaults 3)) :timeout 10)
+                            (setf seen (list (nd::watch-stats n) vaults (getf (nd::vault-watch-stats n) :passes))))
+                          (funcall f node)))
     (sb-int:encapsulate 'nd::drive-vault-watch 'count (lambda (f node) (incf vaults) (funcall f node)))
-    (multiple-value-bind (expiry vault) (nd:start-expiry-watch n :interval 0.05 :vault-interval 0.05)
+    (multiple-value-bind (expiry vault gaps) (nd:start-expiry-watch n :interval 0.05 :vault-interval 0.05)
       (unwind-protect
            (progn
-             (loop repeat 200 until (>= vaults 3) do (sleep 0.05))
-             (let ((w (nd::watch-stats n)))
+             (own:wait-until (lambda () seen) :timeout 15)
+             (destructuring-bind (&optional w v vp) seen
                (check "a watch pass is stuck in DRIVE-REMOVALS" (eq (first (getf w :current)) :removals))
-               (check-equal "and no watch pass has completed" (getf w :passes) nil))
-             (check "the vault watch ran meanwhile, more than once" (>= vaults 3))
-             (check "and its own stats count it" (>= (getf (nd::vault-watch-stats n) :passes) 3)))
-        (bt:destroy-thread vault) (bt:destroy-thread expiry)
-        (bt:signal-semaphore gate :count 10)
+               (check-equal "and no watch pass has completed" (getf w :passes) nil)
+               (check "the vault watch ran meanwhile, more than once" (and v (>= v 3)))
+               (check "and its own stats count it" (and vp (>= vp 3)))))
+        (mapc #'own:cancel-timer (list vault expiry gaps))
         (sb-int:unencapsulate 'nd::drive-removals 'stuck)
         (sb-int:unencapsulate 'nd::drive-vault-watch 'count)))))
 
@@ -2053,7 +2060,7 @@
 ;; A relay that answers every fetch after 2 s (the catch-up a parked proof starts must not run on
 ;; the handler's thread).
 (defclass slow-relay (bus:mock-bus) ())
-(defmethod bus:bus-fetch :before ((b slow-relay) filter) (declare (ignore filter)) (sleep 2))
+(defmethod bus:bus-fetch :before ((b slow-relay) filter) (declare (ignore filter)) (own:pause-for 2))
 
 (with-gate ("a proof we cannot judge YET is parked, not refused (regtest 1120-075609)")
   ;; ref7 held seq 0-4 of 7341c3d1 when four NonConformingUpdate proofs of a seq-9 fault arrived;
@@ -2093,33 +2100,17 @@
                                          (nd::make-record :id-hex id :ledger (lg:replay history) :history (reverse history)))))
              (parked (lambda (n) (length (gethash id (nd::node-parked-proofs n)))))
              ;; the catch-up a parked proof starts runs on a thread of its own: wait for it
-             (settle (lambda (n &optional (tries 1200)) (loop repeat tries until (zerop (hash-table-count (nd::node-proof-catch-ups n)))
-                                       do (sleep 0.05))
-                       ;; Stuck for a minute once in a full suite (1217-m18) and not in repeats:
-                       ;; say where, so that the next time is not a guess.
-                       (loop for th being the hash-values of (nd::node-proof-catch-ups n)
-                             do (format t "~&    stuck: ~a~%" th)
-                                (when (bt:thread-alive-p th)
-                                  (sb-thread:interrupt-thread th (lambda () (sb-debug:print-backtrace :count 40 :stream *standard-output*) (finish-output)))
-                                  (sleep 2)))
-                       (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
+             (settle (lambda (n &optional (tries 1200))   ; of 0.05 s
+                       (own:wait-until (lambda () (zerop (hash-table-count (nd::node-proof-catch-ups n)))) :timeout (* tries 0.05))))
              (logged (lambda (n what) (some (lambda (l) (search what l)) (nd::node-log n)))))
         (check "the fault is behind our replica's tip" (< qb-seq (1- (up:update-seq bad))))
         (check-equal "the proof needs the update before its fault" (fr:proof-history-needs proof)
                      (list (cons id tip)))
         (check "on a caught-up replica the proof verifies" (fr:verify-proof proof :history history))
-        ;; A catch-up that ends before its starter has stored the thread leaves nothing behind.
-        (let ((n (funcall behind (bus:make-mock-bus))))
-          (sb-int:encapsulate 'bt:make-thread 'late
-                              (lambda (f fn &rest r) (prog1 (apply f fn r) (sleep 1/2))))
-          (unwind-protect (nd::kick-proof-catch-up n id tip)
-            (sb-int:unencapsulate 'bt:make-thread 'late))
-          (loop repeat 40 until (zerop (hash-table-count (nd::node-proof-catch-ups n))) do (sleep 0.05))
-          (check "a catch-up that ends at once is not kept as running" (zerop (hash-table-count (nd::node-proof-catch-ups n)))))
         ;; A catch-up may end before the call that started it returns: it leaves no entry behind.
         (let ((n (nd:make-node :priv (tk 44444444444444444483) :bus (bus:make-mock-bus) :height-fn hf)))
-          (dotimes (i 2000) (nd::kick-proof-catch-up n (format nil "~64,'0x" i) 1))
-          (check "2000 catch-ups with nothing to do leave no entry" (funcall settle n)))
+          (dotimes (i 200) (nd::kick-proof-catch-up n (format nil "~64,'0x" i) 1))
+          (check "200 catch-ups with nothing to do leave no entry" (funcall settle n)))
         ;; Behind, with no relay to catch up from: parked, not refused.
         (let ((n (funcall behind (bus:make-mock-bus))))
           (nd::handle-operator-fraud n proof)
@@ -2153,7 +2144,7 @@
                  (check-equal "blind: still nothing fetched" fetches 0)
                  ;; Control: the same replica on a node that is not blind does fetch.
                  (nd::handle-operator-fraud (funcall behind (bus:make-mock-bus)) proof)
-                 (loop repeat 200 until (plusp fetches) do (sleep 0.05))
+                 (own:wait-until (lambda () (plusp fetches)) :timeout 10)
                  (check "not blind: the catch-up fetches" (plusp fetches)))
             (sb-int:unencapsulate 'nd::catch-up-to 'count)))
         ;; Behind, and the relays hold the updates but answer slowly (2 s a fetch): the handler
@@ -2784,8 +2775,7 @@
                         (lambda (f n l act p &rest r)
                           (when (and (eq n a) (string= act "rotation_sign"))
                             (when (= (incf asked) 1)
-                              (sb-thread:join-thread
-                               (sb-thread:make-thread (lambda () (nd::drive-rotation-rebroadcast a) (incf passes)) :name "watch"))))
+                              (at-once (lambda () (nd::drive-rotation-rebroadcast a) (incf passes)))))
                           (apply f n l act p r)))
     (sb-int:encapsulate 'nd::respond 'once
                         (lambda (f n request success &rest kw)

@@ -55,7 +55,7 @@
           (check "what it alone has is heard" (until 10 (lambda () (equal (heard) '("note 1" "note 5" "note 6")))))
           (check "and by the later subscription" (until 10 (lambda () (equal (funcall (second on-late)) '("note 9" "note 8")))))
           (bus:bus-unsubscribe bus on-heard)
-          (bus:bus-publish bus (note-event 7 :kind 9101)) (sleep 1)
+          (bus:bus-publish bus (note-event 7 :kind 9101)) (own:pause-for 1)
           (check-equal "no longer listened to" (heard) '("note 1" "note 5" "note 6"))
           ;; none left
           (relay-down a) (relay-down b)
@@ -63,3 +63,29 @@
           (check-equal "a read says it is cut" (fetched bus (notes 9100)) '(() :cut))
           (check-equal "in pages too" (nd::read-pages bus #'identity '(9100) (list (cons "d" '("aa")))) nil)
           (check "and nobody waits for ever" (not (cl-deposits.nostr-bus:wait-for-bus bus :seconds 1))))))))
+
+;;; One thread runs a node (cl-deposits.owner).  Until 2026-12-30 a read waited for the relays alone, up to five
+;;; seconds, and what a relay said was heard only during a read.
+(with-gate ("nostr bus: a relay that does not answer holds up its read, and not the node")
+  (call-with-relays
+    (lambda (bus a b)
+      (declare (ignorable a))
+      (check "ready" (until 10 (lambda () (= 2 (length (bus:bus-each bus))))))
+      (let* ((ticks 0) (timer (own:every-seconds 0.1 (lambda () (incf ticks)) :name "node work"))
+             (cl-deposits.bus:*fetch-timeout* 2) (pid (format nil "~a" (uiop:process-info-pid (process b)))))
+        (unwind-protect
+             (progn (uiop:run-program (list "kill" "-STOP" pid))
+                    (setf ticks 0)
+                    (check-equal "the read is cut" (second (fetched bus (notes 9100))) :cut)
+                    (check (format nil "the node worked meanwhile: ~a times" ticks) (>= ticks 8)))
+          (uiop:run-program (list "kill" "-CONT" pid)) (own:cancel-timer timer))))))
+
+(with-gate ("nostr bus: a node that reads nothing hears that its update was stored")
+  (call-with-relays
+    (lambda (bus a b)
+      (declare (ignorable a b))
+      (check "ready" (until 10 (lambda () (= 2 (length (bus:bus-each bus))))))
+      (let ((box (cl-deposits.nostr-bus:nostr-bus-outbox bus)))
+        (bus:bus-publish bus (note-event 1 :kind (first cl-deposits.nostr-bus::*lasting-kinds*)))
+        (check "it waits for their word" (plusp (box:waiting-count box (relay-url a))))
+        (check "which is heard" (until 5 (lambda () (every (lambda (r) (zerop (box:waiting-count box (relay-url r)))) (list a b)))))))))
