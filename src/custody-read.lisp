@@ -486,6 +486,14 @@
         (let ((o (op:decode-operation (up:update-message u))))
           (dolist (k (append (op:field o :quorum-members) (op:field o :quorum-standbys))) (setf (gethash k keys) t)))))))
 
+(defun %kept-part (chain)
+  "What is kept of CHAIN, in its order: its newest, and every update that stages or seats a quorum.  What a wallet
+   warns of in a quorum is read off those (SEAT-WARNINGS): of the newest alone, seats agreed to long ago were
+   warned of, and one that was not was no longer (one-vault devnet, 2026-12-30)."
+  (let ((older (butlast chain +custody-newest+)))
+    (append (remove-if-not (lambda (u) (member (op:update-type u) '(:quorum-add-member :quorum-begin))) older)
+            (last chain +custody-newest+))))
+
 (defun %keep-chain (wal id-hex ledger chain others at &optional seats)
   "Keep what WAL's reading of every update came to at AT (unix seconds): LEDGER after the last of CHAIN, the
    newest of CHAIN, and, by hash, those of OTHERS that are not on it, so that they are not judged again."
@@ -497,7 +505,7 @@
                      (let ((*print-readably* nil))       ; else a base string prints as an array
                        (prin1-to-string
                       (list :at at :tip (bytes->hex (up:encode-update (car (last chain)))) :state state
-                            :newest (mapcar (lambda (u) (bytes->hex (up:encode-update u))) (last chain +custody-newest+))
+                            :part (mapcar (lambda (u) (bytes->hex (up:encode-update u))) (%kept-part chain))
                             :seats (mapcar #'bytes->hex (or seats (%chain-seats chain)))
                             :passed (loop for u in others for h = (if (stringp u) u (bytes->hex (up:chain-hash u)))
                                           unless (gethash (hex->bytes h) on) collect h))))))
@@ -515,7 +523,9 @@
        (with-open-file (in f)
          (let ((sum (read-line in)) (text (uiop:slurp-stream-string in)))
            (when (string= sum (bytes->hex (sha256 (ascii->bytes text))))
-             (with-standard-io-syntax (let ((*read-eval* nil)) (read-from-string text))))))))))
+             ;; one kept without its quorums' updates (:NEWEST in place of :PART) is not used
+             (let ((kept (with-standard-io-syntax (let ((*read-eval* nil)) (read-from-string text)))))
+               (and (getf kept :part) kept)))))))))
 
 (defun %extend-kept-chain (wal id-hex)
   "(values ledger newest) from what an earlier reading of every update came to and what was published since; NIL
@@ -532,7 +542,7 @@
                                                                            (not (gethash (bytes->hex (up:chain-hash (sent-u s))) passed))))
                                                           :since (max 0 (- (getf kept :at) 60))))
                         (relays-unread () (return-from %extend-kept-chain nil))))
-               (newest (mapcar (lambda (h) (up:decode-update (hex->bytes h))) (getf kept :newest))))
+               (newest (mapcar (lambda (h) (up:decode-update (hex->bytes h))) (getf kept :part))))
           (multiple-value-bind (ledger more) (verified-ledger fresh id-hex :authentic (constantly t) :base base :last last)
             (let ((chain (append newest more)) (tried (make-hash-table :test #'equalp)) (on (make-hash-table :test #'equalp)) (top (lg:ledger-sequence ledger)))
               (dolist (u chain) (setf (gethash (up:chain-hash u) on) t))
@@ -543,7 +553,7 @@
               (when (notany (lambda (u) (let ((h (up:chain-hash u))) (and (not (gethash h on)) (not (gethash h tried)) (or (member (%update-kind u) '(120 121)) (>= (up:update-seq u) top))))) fresh)
                 (%keep-chain wal id-hex ledger chain (append (getf kept :passed) fresh) now
                              (remove-duplicates (append (mapcar #'hex->bytes (getf kept :seats)) (%chain-seats more)) :test #'equalp))
-                (values ledger (last chain +custody-newest+))))))))))
+                (values ledger (%kept-part chain))))))))))
 
 ;;; What a wallet warns of in the quorums a ledger's chain seats (DEP-04 "What a wallet warns of in a quorum").
 ;;; Whom a QuorumBegin may seat is a rule of validity under one vault (DEP-23 §§2, 4): one party twice, or the

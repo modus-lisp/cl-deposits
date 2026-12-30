@@ -72,6 +72,17 @@
   (multiple-value-bind (bus id) (sw-ledger "sw-honest")
     (check-equal "a quorum whose every key consented, nothing" (nd:wallet-seat-warnings (nd:make-wallet :priv (tk 5151515151515151) :bus bus) id) '())))
 
+(with-gate ("a wallet that goes on from the chain it kept warns as it did, however many updates came since")
+  (let ((dir (scratch "seat-kept-~a/" (random 1000000000 (make-random-state t)))) (nd::+custody-newest+ 3))
+    (flet ((wallet (bus) (let ((w (nd:make-wallet :priv (tk 5151515151515151) :bus bus))) (setf (nd::wallet-store w) (uiop:ensure-directory-pathname dir)) w)))
+      (multiple-value-bind (bus id) (sw-ledger "sw-kept-stranger" :stranger t)
+        (let ((first (nd:wallet-seat-warnings (wallet bus) id)))
+          (check-equal "one warning on the first reading" (length first) 1)
+          (check "the chain is kept" (nd::%kept-chain (wallet bus) id))
+          (dotimes (i 3) (check-equal "and the same one by each wallet that goes on from it" (nd:wallet-seat-warnings (wallet bus) id) first))))
+      (multiple-value-bind (bus id) (sw-ledger "sw-kept-honest")
+        (dotimes (i 3) (check-equal "nothing of a quorum whose every key consented" (nd:wallet-seat-warnings (wallet bus) id) '()))))))
+
 ;; Not ruled: a wallet that refuses to pay into a quorum seating a key nobody can show agreed to sit, and still
 ;; signs exits out of it.  Built behind the warning as a switch, *REFUSE-FLAGGED-QUORUM*
 ;; (CLD_REFUSE_FLAGGED_QUORUM=1), off until ruled.

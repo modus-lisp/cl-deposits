@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""devnet/onevault-soak.py up|setup|run|status|down -- a larger one-vault (DEP-23) devnet under steady use: cl nodes c1..,
+"""devnet/onevault-soak.py up|setup|run|faults [SEED]|status|down -- a larger one-vault (DEP-23) devnet under steady use: cl nodes c1..,
 deposits-nodes r1.., ledgers of 3 + 2 and 5 + 4 operated by both, wallets that pay in, transfer and exit, regular
 rotations, and what a drawn winner's operator does by hand (stage a quorum, name a splice-in).  An oracle compares
 every node's books with each other's and with the chain, and names each accusation and removal.
 
   SOAK_ROOT (data)   DEPS   DEPOSITS_NODE   BITCOIND   BITCOIN_CLI   OV_BLOCK_EVERY (4)   SOAK_CL (14)   SOAK_RUST (6)
   State in SOAK_ROOT/soak: state.json, events.log (what the loops did), violations.log (what the oracle found wrong),
-  status.txt (its last look).  attacks.json: {"node name": "why"} -- nodes that misbehave on purpose; an accusation of
+  status.txt (its last look), faults.log (what `faults` broke, and when it was mended).  attacks.json: {"node name": "why"} -- nodes that misbehave on purpose; an accusation of
   any other is a violation."""
-import json, os, random, re, signal, socket, subprocess, sys, threading, time
+import hashlib, json, os, random, re, signal, socket, subprocess, sys, threading, time
 HERE = os.path.dirname(os.path.abspath(__file__)); SRC = os.path.dirname(HERE)
 E = os.environ; ROOT = E.get("SOAK_ROOT", "/mnt/lisp/ov-soak"); SOAK = ROOT + "/soak"; EVERY = int(E.get("OV_BLOCK_EVERY", "4"))
 NCL, NR = int(E.get("SOAK_CL", "14")), int(E.get("SOAK_RUST", "6")); RELAY, RPC, ESPL = 7898, 18753, 3113
@@ -202,8 +202,11 @@ def care(name):   # one ledger's operator: rotations; and succession, when the l
         except Exception as e: ev("CARE", name, type(e).__name__, e)
 ROTATE = int(E.get("SOAK_ROTATE_BLOCKS", "180"))
 def wal(w, L, *a, timeout=150):
-    m = re.search(r"^\(.*", sh([f"{HERE}/cld-wallet.sh", w, L, *map(str, a)], timeout), re.M)
-    try: return plist(sexp(m[0])) if m else {}
+    m = re.findall(r"^\(.*", sh([f"{HERE}/cld-wallet.sh", w, L, *map(str, a)], timeout), re.M)   # warnings, then the answer
+    for x in m[:-1]:
+        k = re.sub(r"\d+", "#", x)[:200]
+        if (L, k) not in SEEN: SEEN[(L, k)] = 1; ev("WALLET-WARNS", w, x[:400])
+    try: return plist(sexp(m[-1])) if m else {}
     except Exception: return {}
 def pay_in(w, L, sats):
     o = wal(w, L, "offer", sats * 2); a = o.get(":FUNDING-ADDRESS"); i = re.search(r'offer_id\W+([0-9a-f]{64})', str(o))
@@ -219,7 +222,7 @@ def pay_in(w, L, sats):
 # silence; that an operator keeps two deposits, or a short fee period, is the user's ruling (2026-12-30).
 QUIET = E.get("SOAK_QUIET", "L6").split(","); BEAT = int(E.get("SOAK_BEAT_BLOCKS", "72"))
 def traffic(name):
-    d = {}; last = [None, 0]
+    d = STATE.setdefault("deposits", {}).setdefault(name, {}); last = [None, 0]
     def say(what, good, why=""): ev("PAY" if good else "PAY-REFUSED", name, what, "" if good else str(why)[-220:])
     while not STOP.wait(random.uniform(3, 12)):
         l = STATE["ledgers"][name]; L = l["id"]
@@ -231,8 +234,11 @@ def traffic(name):
                 if len(d) == 2 and h - last[1] < BEAT: continue
             for w in (f"{name}a", f"{name}b"):
                 if w not in d:
-                    x = wal(w, L, "open"); d[w] = x.get(":DEPOSIT")
-                    if not d[w]: say("open", False, x); del d[w]; break
+                    x = wal(w, L, "open"); i = x.get(":DEPOSIT")
+                    if not i and re.search("DEPOSIT-EXISTS|already exists", str(x)):   # opened, and the answer lost
+                        i = hashlib.sha256(wal(w, L, "pubkey").get(":DESCRIPTOR", "").encode()).hexdigest()[:32]
+                    if not i: say("open", False, x); break
+                    d[w] = i; save()
             if len(d) < 2: continue
             w, z = random.sample(sorted(d), 2); bal = (wal(w, L, "balance", d[w]).get(":BALANCE") or 0); x = random.random()
             if name in QUIET: x = .5   # a transfer
@@ -248,6 +254,17 @@ def wrong(key, secs, *a):   # a violation once it has stood SECS seconds, said o
     t = BAD.setdefault(key, [time.time(), False])
     if not t[1] and time.time() - t[0] >= secs: t[1] = True; note("violations.log", *a)
 ACCUSES = re.compile(r"VAULT SPEND CHALLENGED.*|proof ([A-Z_-]+) on [0-9a-f]+ verified|removal recorded on \S+ at seq \d+: .*|.*own.conduct.*|.*lapsed proof.*|Unhandled .*|Heap exhausted.*|.*panicked at.*|fatal .*", re.I)
+def rust_tip(n, L):   # (seq, chain hash) of the ledger as deposits-node N has it on disk
+    try:
+        with open(f"{ROOT}/{n}/wallet/ledgers/{L}.jsonl", "rb") as o:
+            o.seek(max(0, os.path.getsize(o.name) - 400000)); t = o.read().split(b"\n")
+    except OSError: return None
+    for x in reversed(t):
+        if x.startswith(b'{"type":"Update"'):
+            try: u = json.loads(x)
+            except ValueError: continue   # being written
+            return u["sequence_number"], hashlib.sha256(bytes(u["content_hash"]) + bytes(u["operator_signature"])).hexdigest()
+CRASH = re.compile(r"CHALLENGED|own.conduct|Unhandled|Heap exhausted|panicked at|^fatal ", re.I)   # never an attack's doing
 def oracle():
     for n in NODES:
         try: OFF[n] = os.path.getsize(f"{ROOT}/{n}/node.log")
@@ -259,13 +276,18 @@ def oracle():
             for name, l in STATE["ledgers"].items():
                 L = l["id"]; v = {n: i[L] for n, i in vs.items() if i and L in i}
                 if not v: now.add((name, "lost")); wrong((name, "lost"), 120, "NO-NODE-HOLDS", name); continue
-                top = max(x[":SEQ"] for x in v.values()); keys = set(l["members"] + l["standbys"] + [l["op"]])
-                for n in keys & set(v):
+                keys = set(l["members"] + l["standbys"] + [l["op"]]); rs = {n: rust_tip(n, L) for n in keys & set(RUST) if listening(RUST[n])}
+                rs = {n: t for n, t in rs.items() if t}; top = max([x[":SEQ"] for x in v.values()] + [t[0] for t in rs.values()])
+                for n in rs:
+                    if rs[n][0] < top and n not in attacks: now.add((name, n, "lag")); wrong((name, n, "lag"), 240, "LAG", name, n, rs[n][0], "of", top)
+                for n in keys & set(v) - set(attacks):
                     if v[n][":SEQ"] < top: now.add((name, n, "lag")); wrong((name, n, "lag"), 240, "LAG", name, n, v[n][":SEQ"], "of", top)
                 tips = {}
                 for n in keys & set(v):
                     if v[n][":SEQ"] == top: tips.setdefault(ctl(n, f'(:tip :ledger "{L}")', 15).get(":TIP"), []).append(n)
                 tips.pop(None, None)
+                for n in rs:
+                    if rs[n][0] == top: tips.setdefault(rs[n][1], []).append(n)
                 if len(tips) > 1: now.add((name, "fork")); wrong((name, "fork"), 90, "FORK", name, "at", top, tips)
                 b = max(v.values(), key=lambda x: x[":SEQ"]); books = (b[":RESERVES"] or 0) + (b[":COLLATERAL"] or 0)
                 if b[":RESERVES"] < b[":OBLIGATIONS"]: now.add((name, "short")); wrong((name, "short"), 60, "RESERVES-SHORT", name, b[":RESERVES"], b[":OBLIGATIONS"])
@@ -286,9 +308,52 @@ def oracle():
                 for m in ACCUSES.finditer(re.sub(r"\x1b\[[0-9;]*m", "", t)):
                     k = re.sub(r"\d{4}-\d\d-\S+", "", m[0])[:220]
                     if (n, k) in SEEN: continue
-                    SEEN[(n, k)] = 1; note("accusations.log" if attacks else "violations.log", "SAID", n, k)
+                    SEEN[(n, k)] = 1; note("accusations.log" if attacks and not CRASH.search(k) else "violations.log", "SAID", n, k)
             open(SOAK + "/status.tmp", "w").write("\n".join(out) + "\n"); os.replace(SOAK + "/status.tmp", SOAK + "/status.txt")
         except Exception as e: ev("ORACLE", type(e).__name__, e)
+
+# -- random faults: at most three nodes in trouble at once; never more than two blocks undone (three are final here)
+def faults(seed):
+    rng = random.Random(seed); busy = set(); services = threading.Lock(); ts = []
+    def say(*a): note("faults.log", *a)
+    def crash(n, secs):
+        say("CRASH", n, secs); kill(n); STOP.wait(secs); r = str(start(n)).strip(); say("BACK", n, r[-80:])
+    def freeze(n, secs):
+        say("FREEZE", n, secs); kill(n, signal.SIGSTOP); STOP.wait(secs); kill(n, signal.SIGCONT); say("THAW", n)
+    def service(which, secs):
+        with services: say("STOP", which, secs); bash(f"stop_{which}"); STOP.wait(secs); bash(f"start_{which}"); say("START", which)
+    def reorg(depth):
+        with services:
+            h = height(); btc("invalidateblock", btc("getblockhash", h - depth + 1))
+            btc("generatetodescriptor", depth + 1, "raw(6a)#4mhr9ur5", 1000000000); say("REORG", depth, "from", h, "now", height())
+    def attacks(f):
+        with LOCK:
+            p = SOAK + "/attacks.json"; a = json.load(open(p)) if os.path.exists(p) else {}
+            f(a); json.dump(a, open(p + ".tmp", "w")); os.replace(p + ".tmp", p)
+    def silence(n, name):   # an operator away for longer than 144 blocks: it is removed, and another drawn
+        attacks(lambda a: a.update({n: f"silent operator of {name}"})); say("SILENCE", n, name, height()); kill(n, signal.SIGSTOP); h = height()
+        while height() < h + 170 and not STOP.wait(5): pass
+        kill(n, signal.SIGCONT); say("SPEAK", n, name, height()); STOP.wait(300); attacks(lambda a: a.pop(n, None))
+    def go(f, *a, node=None):
+        def body():
+            try: f(*a)
+            except Exception as e: say("FAULT-ERROR", f.__name__, *a, type(e).__name__, e)
+            finally: busy.discard(node)
+        if node: busy.add(node)
+        ts.append(threading.Thread(target=body)); ts[-1].start()
+    say("BEGIN seed", seed); quiet = time.time() + 300
+    while not STOP.wait(rng.uniform(10, 35)):
+        x = rng.random(); free = [n for n in NODES if n not in busy]; n = rng.choice(free)
+        if time.time() > quiet and len(busy) < 3:
+            st = json.load(open(SOAK + "/state.json"))["ledgers"]; up = [k for k, l in st.items() if l["phase"] == "normal" and l["op"] in free]
+            quiet = time.time() + 1500
+            if up: k = rng.choice(up); go(silence, st[k]["op"], k, node=st[k]["op"])
+        elif x < .15: go(service, rng.choice(["relay", "relay", "esplora"]), round(rng.uniform(3, 45)))
+        elif x < .27: go(reorg, rng.choice([1, 1, 2]))
+        elif len(busy) >= 3: continue
+        elif x < .65: go(crash, n, round(rng.uniform(1, 90)), node=n)
+        else: go(freeze, n, round(rng.uniform(3, 75)), node=n)
+    [t.join() for t in ts]; say("END")
 
 def plan():
     # cl opens them all: a deposits-node comes to operate one by succession, and cannot begin a first quorum of DEP-23
@@ -311,6 +376,8 @@ def main(cmd):
         signal.signal(signal.SIGTERM, lambda *_: STOP.set()); ev("RUN", list(STATE["ledgers"]))
         ts = [threading.Thread(target=oracle)] + [threading.Thread(target=f, args=(n,)) for n in STATE["ledgers"] for f in (care, traffic)]
         [t.start() for t in ts]; [t.join() for t in ts]
+    elif cmd == "faults":
+        signal.signal(signal.SIGTERM, lambda *_: STOP.set()); faults(int(sys.argv[2]) if len(sys.argv) > 2 else int(time.time()))
     elif cmd == "status": print(open(SOAK + "/status.txt").read()); print(sh(["tail", "-n", "20", SOAK + "/violations.log"]))
     elif cmd == "down":
         for n in RUST: kill(n, signal.SIGTERM)
