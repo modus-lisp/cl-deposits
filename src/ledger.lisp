@@ -105,15 +105,6 @@
                     else collect m)
               spare))))
 
-(defun removal-case (ledger reason)
-  "Which of DEP-23 §6's cases a QuorumRemoval with vacate_reason REASON is on LEDGER.  A seated
-   winner has brought no collateral yet (§8.5): its removal for fraud splits no stake, and the
-   amounts are those of a ledger already vacant."
-  (cond ((eql reason 1) (if (ledger-seated ledger) :vacant :fraud))
-        (reason :absent)
-        ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays)
-        (t :vacant)))
-
 (defvar *removal-amounts* nil
   "Set by the onevault package: (lambda (ledger case uncredited-msats recipients splice-msats splice-outpoint short-sats))
    returning (values credits reserves-msats collateral-msats rung-fees) for a QuorumRemoval of LEDGER's vault
@@ -225,15 +216,6 @@
    fixed portion on one replica and not the other; the signet soak's first balance commitments
    from a cl operator were 2 msat off at every Rust member (2026-10-30)."
   (op:make-transfer-fees :fixed-msats 2 :rate-bps 20))
-
-(defun transfer-fee-due (deposit amount)
-  "DEP-07 §Transfer Fees: what DEPOSIT's schedule asks for a transfer of AMOUNT msat out of it, fixed_msats
-   plus rate_bps of the amount rounded down; by the default schedule when DEPOSIT is NIL.  The least fee
-   an operator takes a TransferLock at: whether a lock's fee is enough is its operator's policy, and no
-   rule of the ledger (a replica checks only that a TransferComplete collects no more than the lock
-   declared)."
-  (let ((f (if deposit (deposit-transfer-fees deposit) (default-transfer-fees))))
-    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))
 
 ;;; DEP-17 §nonce and expiry: a deposit's accepted (nonce . expiry) pairs.  A persistent set, so
 ;;; that COPY-LEDGER (every speculative apply) shares it instead of copying it, with O(log n)
@@ -415,7 +397,25 @@
   ;; DEP-03 §Fee ladder: sats each rung of the move that made the vault pays above its rung 0, rung
   ;; order (the first is 0).  The vault holds its books less one of these: the confirmed rung's.
   (vault-rung-fees '(0))
-  (last-height 0))                  ; the block_height of the last update applied
+  (last-height 0))
+
+(defun removal-case (ledger reason)
+  "Which of DEP-23 §6's cases a QuorumRemoval with vacate_reason REASON is on LEDGER.  A seated
+   winner has brought no collateral yet (§8.5): its removal for fraud splits no stake, and the
+   amounts are those of a ledger already vacant."
+  (cond ((eql reason 1) (if (ledger-seated ledger) :vacant :fraud))
+        (reason :absent)
+        ((and (ledger-operator-key ledger) (not (ledger-seated ledger))) :stays)
+        (t :vacant)))
+
+(defun transfer-fee-due (deposit amount)
+  "DEP-07 §Transfer Fees: what DEPOSIT's schedule asks for a transfer of AMOUNT msat out of it, fixed_msats
+   plus rate_bps of the amount rounded down; by the default schedule when DEPOSIT is NIL.  The least fee
+   an operator takes a TransferLock at: whether a lock's fee is enough is its operator's policy, and no
+   rule of the ledger (a replica checks only that a TransferComplete collects no more than the lock
+   declared)."
+  (let ((f (if deposit (deposit-transfer-fees deposit) (default-transfer-fees))))
+    (+ (op:transfer-fees-fixed-msats f) (floor (* amount (op:transfer-fees-rate-bps f)) 10000))))                  ; the block_height of the last update applied
 
 (defun make-ledger () (%make-ledger))
 
