@@ -10019,8 +10019,16 @@
           (record-owned-p rec) owned-p)
     (compact-record rec path :force t)
     (unless clean (log! node "~a: damaged after seq ~a; will rewrite, catch-up refills the rest" (file-namestring path) (lg:ledger-sequence (record-ledger rec))))
-    (when (and owned-p (null (node-member-ledger-hex node)))
-      (setf (node-member-ledger-hex node) (record-id-hex rec)))
+    ;; Our own ledger is one we opened, when we operate one: a seat a succession drew us into is
+    ;; operated too, and it takes no QuorumJoin before its first rotation (the first one loaded
+    ;; was taken, and after a restart a node holding such a seat refused every consent asked of it).
+    (flet ((opened-by-us-p (r) (let ((u (and r (record-update-at r 0))))
+                                 (and u (same-party-p (up:update-operator-id u) (node-pubkey node))))))
+      (when (and owned-p
+                 (or (null (node-member-ledger-hex node))
+                     (and (opened-by-us-p rec)
+                          (not (opened-by-us-p (find-record node (node-member-ledger-hex node)))))))
+        (setf (node-member-ledger-hex node) (record-id-hex rec))))
     rec))
 
 (defun load-data-dir (node &rest args)
