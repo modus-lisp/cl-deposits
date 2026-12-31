@@ -487,6 +487,15 @@
                                                                   (same-party-p (up:update-operator-id u) winner)))))))
     (values (and staged t) (and rotated t))))
 
+(defvar *settled-rounds* (make-hash-table :test #'equal :synchronized t)
+  "\"our key:ledger id\" -> (stamp . rounds): the rounds of that ledger's succession that have ended,
+   oldest first, each (deciding-height end winner).  A round that has ended reads the same ever
+   after from the same record and the same confirmed move, and working one out replays the ledger
+   twice; a ledger nobody takes gains a round every succession window, and each watch pass worked
+   them all out again.  STAMP is what the rounds were read from: the record's chain tip, the
+   height the removal's move confirmed at, what we cosigned as a complete staging, and the
+   chain's windows.  A different stamp and the rounds are worked out afresh.")
+
 (defun succession-round (node rec &optional (height (height node)))
   "§8.1-8.3 on our own chain and replica: (values round deciding-height winner), WINNER NIL while
    the round's deciding block is not yet final_depth deep or when no key can be drawn.  NIL when
@@ -494,12 +503,18 @@
   (let* ((removal (vacating-removal rec))
          (h (and removal (move-confirmed-height node removal))))
     (when h
-      (let ((d (chain:final-depth (node-chain node))) (s (chain:succession-blocks (node-chain node)))
-            (w (chain:key-notice-blocks (node-chain node)))
-            (id (hex->bytes (record-id-hex rec)))
-            (drawn '()))
-        (loop for round from 1
-              for deciding = (+ h d) then end
+      (let* ((d (chain:final-depth (node-chain node))) (s (chain:succession-blocks (node-chain node)))
+             (w (chain:key-notice-blocks (node-chain node)))
+             (id (hex->bytes (record-id-hex rec)))
+             (key (seat-table-key node rec))
+             (stamp (list (lg:ledger-chain-tip (record-ledger rec)) h (gethash key *cosigned-staging*) d s w))
+             (kept (let ((e (gethash key *settled-rounds*))) (and e (equalp (car e) stamp) (cdr e))))
+             ;; a round has ended for HEIGHT when HEIGHT has reached its end: the ones before it too
+             (ended (loop for r in kept while (<= (second r) height) collect r))
+             (settled (reverse ended))
+             (drawn (reverse (remove nil (mapcar #'third ended)))))
+        (loop for round from (1+ (length ended))
+              for deciding = (if ended (second (first settled)) (+ h d)) then end
               for end = nil
               do (when (< height (+ deciding d)) (return (values round deciding nil)))
                  (let* ((l (ledger-at rec (max (up:update-seq removal) (or (seq-below-height rec deciding) 0))))
@@ -518,6 +533,9 @@
                                                                 :succession s :notice w))
                      (when (or (null end) (< height end))
                        (return (values round deciding winner)))
+                     (push (list deciding end winner) settled)
+                     (when (> (length settled) (length kept))
+                       (setf (gethash key *settled-rounds*) (cons stamp (reverse settled))))
                      (when winner (push winner drawn)))))))))
 
 (defvar *seat-splices* (make-hash-table :test #'equal :synchronized t)

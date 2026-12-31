@@ -13,6 +13,23 @@
      (check ,label (and why (search ,needle why :test #'char-equal) t)
             (if why (format nil "signalled: ~a" why) "did not signal"))))
 
+;;; Every reading of a succession's round in this file is made twice: with the rounds the node
+;;; remembers as ended, and afresh.  The two must agree (the check is at the end).
+(defvar *rounds-read* 0)
+(defvar *rounds-resumed* 0 "readings that began past round 1, from remembered rounds")
+(defvar *rounds-differ* '())
+(sb-int:encapsulate 'nd:succession-round 'fresh-too
+  (lambda (f node rec &rest more)
+    (flet ((kept () (length (cdr (gethash (nd::seat-table-key node rec) nd::*settled-rounds*))))
+           (read-it () (handler-case (multiple-value-list (apply f node rec more)) (error (e) (list :error (princ-to-string e))))))
+      (let* ((before (kept))
+             (ours (read-it))
+             (fresh (let ((nd::*settled-rounds* (make-hash-table :test #'equal :synchronized t))) (read-it))))
+        (incf *rounds-read*)
+        (when (and (plusp before) (integerp (first ours)) (> (first ours) 1)) (incf *rounds-resumed*))
+        (unless (equalp ours fresh) (push (list ours fresh) *rounds-differ*))
+        (if (eq (first ours) :error) (error "~a" (second ours)) (values-list ours))))))
+
 (defun fr-drive-seats (w height)
   "At HEIGHT every key's watch runs its seat step.  Returns the node of the ledger's operator."
   (let ((keys (getf w :keys)) (id (getf w :id)))
@@ -764,5 +781,12 @@
            (check-refused "a key that cannot tell the spent ledger's window signs neither" "the spent ledger's window is not known"
              (nd::check-removal-proofs n nil (op:update-op early) :height (up:update-block-height early))))
       (setf (fdefinition 'nd::lapsed-spend-window) real))))
+
+(sb-int:unencapsulate 'nd:succession-round 'fresh-too)
+(check "rounds remembered as ended read as rounds worked out afresh, every time" (null *rounds-differ*)
+       (format nil "~a of ~a readings differ: ~s" (length *rounds-differ*) *rounds-read* (first *rounds-differ*)))
+(check "and remembered rounds were read from" (plusp *rounds-resumed*)
+       (format nil "~a of ~a readings began past round 1" *rounds-resumed* *rounds-read*))
+(format t "   ~a readings of a round, ~a from remembered rounds~%" *rounds-read* *rounds-resumed*)
 
 (report)
