@@ -83,8 +83,12 @@ def badsplice():   # the member drawn names money that is not there, spent, too 
         b = best(L); w = operator_of(L) if not b[":COLLATERAL"] and not b[":VACANT"] else convict() and seated(OP)   # one drawn already will do
         if not w: return verdict(False, "nobody drawn")
         while (STATE.update(json.load(open(SOAK + "/state.json"))) or STATE["ledgers"][ledger]["op"]) != w: time.sleep(3)
+        mine = not STATE["ledgers"][ledger].get("plan")   # else the soak's driver was at it before we held it: its staging stands, for keys of ours beside them are no quorum
+        while not mine and not STATE["ledgers"][ledger]["spliced"]:
+            if operator_of(L) not in (w, None): return print(w, "lost the seat")
+            time.sleep(3); STATE.update(json.load(open(SOAK + "/state.json")))
         vault_ = KEYS; keep = [n for n in vault_ if n != w]; k = {3: 3, 5: 5}[T]; keep += random.sample([n for n in NODES if n not in vault_ and n != w], len(KEYS) - len(keep))
-        for i in range(len(keep)):
+        for i in range(len(keep) if mine else 0):
             while not stage(w, L, keep[i], int(i >= k), 2):
                 if operator_of(L) not in (w, None): return print(w, "lost the seat")
                 keep[i] = random.choice([n for n in NODES if n != w and n not in keep])
@@ -96,6 +100,9 @@ def badsplice():   # the member drawn names money that is not there, spent, too 
             said[what] = str(r)[-130:]; blocks(3)
         bad = ctl(w, f'(:begin-quorum :ledger "{L}")', 120) if w in CL else rcli(w, "quorum", "begin", L, timeout=200)[-200:]; b = best(L)
         verdict(not b[":COLLATERAL"], w, said, "begin:", str(bad)[-200:], "collateral", b[":COLLATERAL"])
+        if not mine:   # the driver has named its money once already
+            t, v = STATE["ledgers"][ledger]["splice"]
+            ctl(w, f'(:first-rotation :ledger "{L}" :splice "{t}:{v}" :collateral-sats 30000000)', 120) if w in CL else rcli(w, "quorum", "first-rotation", L, "--splice", f"{t}:{v}", "--collateral-sats", 30000000)
     finally: os.remove(f"{SOAK}/hold-{ledger}")   # the soak's driver ends it honestly
 def latesplice():   # the same money named by a winner whose quorum is staged, at the time its first rotation is due; then good money
     open(f"{SOAK}/hold-{ledger}", "w").close(); w = operator_of(L); say = {}
