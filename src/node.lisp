@@ -267,6 +267,15 @@
   (min-confs 1)
   (member-ledger-hex nil))                     ; our own ledger used for QuorumJoin / member_ledger_hash
 
+;;; A record is the key of its appends' owner lock (APPEND-KEY), and a refusal for that lock says its key.  Printed as
+;;; any structure, that was the ledger's whole history: five megabytes, half a second of the owner for each refusal,
+;;; which the caller answers by asking again 0.05 s later.  Two callers kept the owner at it for good, and the append
+;;; they waited for, suspended below, never ended.  A node printed whole would also show its private key.
+(defmethod print-object ((rec record) stream)
+  (print-unreadable-object (rec stream) (format stream "RECORD ~a" (record-id-hex rec))))
+(defmethod print-object ((node node) stream)
+  (print-unreadable-object (node stream) (format stream "NODE ~a" (node-pubkey-hex node))))
+
 (defvar *log-file-lock* (bt:make-lock "node.log"))
 (defun log! (node fmt &rest args)
   ;; One line per entry: the control socket is line-oriented.  With a data dir it is also

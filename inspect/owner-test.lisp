@@ -57,3 +57,12 @@
                 (own:wait-until (lambda () (> runs 100)) :timeout 5)
                 (check (format nil "delivered again until it is taken (~a)" runs) (and (> runs 101) (< runs 200))))
       (remhash id cl-deposits.nostr-bus::*subscribers*))))
+
+;;; A daemon stood at 100% CPU for as long as it was watched (devnet, 2027-01-01): each refusal printed the ledger.
+(with-gate ("owner: a refusal names the ledger and does not print it")
+  (multiple-value-bind (a la) (owner-world)
+    (let ((said (princ-to-string (make-condition 'own:owner-busy :key (nd::append-key la)))))
+      (check "the ledger's id is in it" (search (nd::record-id-hex la) said))
+      (check (format nil "and little else (~a characters)" (length said)) (< (length said) 250)))
+    (check "a node printed shows who it is" (search (nd:node-pubkey-hex a) (prin1-to-string a)))
+    (check "and not what it holds, its private key first" (< (length (prin1-to-string a)) 120))))
