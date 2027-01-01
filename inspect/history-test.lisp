@@ -47,7 +47,15 @@
                (nd::do-history (u rec) (when (< (up:update-seq u) stop) (return)) (push (up:update-seq u) seen))
                (equal seen (loop for s from stop below n collect s))))
       (check (format nil "~a: the oldest updates" label)
-             (equalp (mapcar #'enc (nd::oldest-updates rec 5)) (loop for s from 0 below 5 collect (gethash s by-seq)))))))
+             (equalp (mapcar #'enc (nd::oldest-updates rec 5)) (loop for s from 0 below 5 collect (gethash s by-seq))))
+      (let* ((all (mapcar #'nd::base64-encode (loop for s from 0 below (min n nd::+consent-history-limit+) collect (gethash s by-seq))))
+             (three (reduce #'+ (mapcar #'length (subseq all 0 3)))))
+        (flet ((carried (chars) (with-globals ((nd::+consent-history-chars+ chars)) (nd::consent-history rec))))
+          (check (format nil "~a: a consent request carries the history's start, by count and by size" label)
+                 (and (equal (carried 10000000) all) (equal (carried three) (subseq all 0 3))
+                      (equal (carried (1- three)) (subseq all 0 2)) (equal (carried 1) (subseq all 0 1))
+                      ;; the whole event is under the 70 KB the reference's client takes
+                      (<= nd::+consent-history-chars+ 50000))))))))
 
 (with-gate ("history: a bounded history answers every reader as the whole one did")
   (let* ((bus (bus:make-mock-bus)) (h 1000) (hf (lambda () h)) (p 31313131313131313131)

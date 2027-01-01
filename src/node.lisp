@@ -2140,8 +2140,22 @@
    60 s, every rotation of A failed on one member's silence for five hours, and the quorum expired
    (signet soak, 2026-11-07).")
 (defparameter +consent-history-limit+ 40
-  "How much of the history a consent request carries: the reference's nostr client drops any
-   event over 70 KB (~70 updates), and it needs LedgerOpen; the rest is gap-filled from the relay.")
+  "How many updates of the history a consent request carries at most: the reference's nostr client
+   drops any event over 70 KB, and it needs LedgerOpen; the rest is gap-filled from the relay.")
+(defparameter +consent-history-chars+ 48000
+  "How much base64 those updates may come to.  A count alone does not bound it: the updates of a vault
+   of nine keys average 1.8 KB of base64, and 40 of them are past the 70 KB of the whole event.")
+
+(defun consent-history (rec)
+  "The prefix of REC's history a consent request carries, each update in base64, oldest first: at most
+   +CONSENT-HISTORY-LIMIT+ of them and +CONSENT-HISTORY-CHARS+ characters, LedgerOpen always."
+  (loop with sum = 0
+        for u in (oldest-updates rec +consent-history-limit+)
+        for b64 = (base64-encode (up:encode-update u))
+        do (incf sum (length b64))
+        while (or (null sent) (<= sum +consent-history-chars+))
+        collect b64 into sent
+        finally (return sent)))
 
 (defun add-member (node rec member-pubkey &key member-ledger-id (membership-blocks 4320) ruleset (min-fee-bps 0) (min-fee-fixed 0) (max-fee-period 2016) dispute-response-blocks dormancy-blocks dormancy-notice-blocks within
                                             role succession-max)
@@ -2161,9 +2175,7 @@
          ;; ledger id from it) and gap-fills the rest itself; ours catches up
          ;; from the relay to `ledger_sequence`.
          (params (w:json-object "operator_pubkey" (bytes->hex (writing-key node rec)) "operator_ledger_id" (record-id-hex rec)
-                                "ledger_history" (coerce (let ((h (oldest-updates rec +consent-history-limit+)))
-                                                           (mapcar (lambda (u) (base64-encode (up:encode-update u))) h))
-                                                         'vector)
+                                "ledger_history" (coerce (consent-history rec) 'vector)
                                 "ledger_sequence" (lg:ledger-sequence (record-ledger rec))
                                 "chosen_ruleset" ruleset "min_fee_bps" min-fee-bps "min_fee_fixed" min-fee-fixed
                                 "max_fee_period" max-fee-period "membership_until" until))
