@@ -44,6 +44,18 @@
                  (every (lambda (m) (let ((r (nd:find-record m id))) (and r (= (lg:ledger-sequence (nd:record-ledger r)) (lg:ledger-sequence l))))) keys))))
       ;; the same five again: a rotation, with no new key
       (custody-agrees "a first quorum" bus id)
+      ;; the red team's theft (DEP-06 proof 10): it takes the vault's threshold, and no less
+      (let ((loot (nd::our-target-address (first keys))))
+        (flet ((collude (n) (loop for m in keys for i from 0 do (setf (nd::node-adversary m) (and (< i n) '(:theft-sign t))))))
+          (collude 2)
+          (check-signals "two of the vault's keys cannot spend it (T 3)" nd:node-error (nd:vault-spend (first keys) id loot))
+          (check "and send nothing" (null sent))
+          (collude 3)
+          (setf (nd:node-broadcast-fn (first keys)) (nd:node-broadcast-fn a))
+          (multiple-value-bind (tx n) (nd:vault-spend (first keys) id loot :anchor (u:sha256 (hx "f0")))
+            (check-equal "three can" n 3)
+            (check "what they send is that spend" (equalp sent (list (btx:tx-txid tx)))))
+          (collude 0) (setf sent '() (nd:node-broadcast-fn (first keys)) nil)))
       (stage)
       (multiple-value-bind (txid sats) (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
         (check "rotate-vault plans rung 0" (and txid t))
