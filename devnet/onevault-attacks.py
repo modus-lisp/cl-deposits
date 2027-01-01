@@ -23,10 +23,11 @@ def verdict(good, *a):
 def theft(colluders):   # that many of the vault's keys sign a spend to an address of their own
     ks = CLK[:colluders]
     if len(ks) < colluders: return print("only", len(ks), "cl keys in", KEYS)
-    named({k: "theft" for k in ks}); [adv(k, theft_sign=True) for k in ks]; v = vault(); before = held(v)
-    r = ctl(ks[0], f'(:vault-spend :ledger "{L}" :address "{STATE["addr"][ks[0]]}")', 180); blocks(3); after = held(v)
-    [adv(k, theft_sign=False) for k in ks]
-    verdict((after == before) == (colluders < T), f"{colluders} of {len(KEYS)} keys, T {T}: vault {before} -> {after}", str(r)[:260])
+    open(f"{SOAK}/hold-{ledger}", "w").close(); time.sleep(EVERY * 6)   # a rotation moves the vault's coin too
+    named({k: "theft" for k in ks}); [adv(k, theft_sign=True) for k in ks]; v = vault(); before = coins(v)
+    try: r = ctl(ks[0], f'(:vault-spend :ledger "{L}" :address "{STATE["addr"][ks[0]]}")', 180); blocks(3); after = coins(v)
+    finally: [adv(k, theft_sign=False) for k in ks]; os.remove(f"{SOAK}/hold-{ledger}")
+    verdict((after == before) == (colluders < T), f"{colluders} of {len(KEYS)} keys, T {T}: vault {sum(before.values())} -> {sum(after.values())}", str(r)[:260])
 def withhold():   # as many keys as may be silent say nothing while the operator rotates
     if not stage_all(OP, L, led["members"], led["standbys"]): return print("not staged")
     ks = random.sample(KEYS, len(KEYS) - T); named({k: "withholds" for k in ks}); v = vault(); [kill(k, signal.SIGSTOP) for k in ks]
