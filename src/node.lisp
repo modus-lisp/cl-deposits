@@ -8754,7 +8754,10 @@
          (settled (getf marks :settled)) (by (getf marks :spent-by)) (seen (getf marks :seen)) (known (getf marks :known))
          (ledgers (make-hash-table :test #'eq)) (back nil) (first nil) (now-seen '()) (tip-hash :unread) (learned '()))
     (flet ((from (h why op)
-             (log! node "VAULT WATCH: ~a ~a; reading the blocks from ~a again" op why h)
+             ;; said when it moves the scan back (as DRIVE-VAULT-WATCH decides): a spend not yet *VAULT-SPEND-GRACE-BLOCKS*
+             ;; deep is unread every time, and its block is still ahead of the scan
+             (when (or (null (node-vault-scanned node)) (> (node-vault-scanned node) (1- h)))
+               (log! node "VAULT WATCH: ~a ~a; reading the blocks from ~a again" op why h))
              (setf back (min (or back h) h)))
            (bound (e)
              ;; just above the tip we saw it unspent at, if that block is still the chain's; else from its
