@@ -1329,7 +1329,7 @@
   (unless (getf (node-adversary node) :ignore-fraud)
     (let ((h (height node)))
       (when (plusp h)
-        (loop for rec being the hash-values of (node-ledgers node)
+        (loop for rec in (held-records node)
               when (and (inactive-operator-p node rec h)
                         (not (getf (gethash (record-id-hex rec) (node-pending-removals node)) :inactive)))
                 do (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "operator_inactive")
@@ -1348,7 +1348,7 @@
   (dolist (id (loop for k being the hash-keys of (node-pending-removals node) collect k))
     (let ((rec (find-record node id)))
       (if rec (drive-removal node rec) (remhash id (node-pending-removals node)))))
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         do (ignore-errors
             (when (and (not (record-fork-p rec)) (lg:one-vault-p (record-ledger rec)))
               (let ((u (latest-vault-record rec)))
@@ -1362,7 +1362,7 @@
 (defun drive-seats (node)
   "The watch's step (§8.1, §8.4): take the seat of every ledger whose current round draws our key,
    vacant or left with a winner that was passed over; and give up a seat we were passed over in."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         do (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
              (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (or (lg:ledger-vacant l) seated)
                         (member (node-pubkey node) (lg:vault-keys l) :test #'same-party-p))
@@ -1400,7 +1400,7 @@
 (defun drive-first-rotations (node)
   "The watch's step (§8.5): rotate every ledger whose seat we hold once FIRST-ROTATION-DUE-P, with
    the splice-in named for it.  Without one named, nothing: the collateral is ours to choose."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         do (let ((sp (gethash (seat-table-key node rec) *seat-splices*)))
              (when (and sp (not (record-fork-p rec)))
                (handler-case
@@ -1566,7 +1566,7 @@
    names: its seat is vacated for fraud) or whose vault it sits in (the key is removed)."
   (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
     (when (and accused (stringp id) (not (same-party-p accused (node-pubkey node))))
-      (let ((targets (loop for rec being the hash-values of (node-ledgers node)
+      (let ((targets (loop for rec in (held-records node)
                            when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
                                      (serves-p node rec)
                                      (let ((l (record-ledger rec)))
@@ -1793,7 +1793,7 @@
    is not on chain, and once it is the proof has lapsed."
   (let ((accused (ignore-errors (hex->bytes (getf proof :accused)))) (id (getf proof :ledger-id)))
     (when (and accused (stringp id) (not (same-party-p accused (node-pubkey node))))
-      (let ((targets (loop for rec being the hash-values of (node-ledgers node)
+      (let ((targets (loop for rec in (held-records node)
                            when (and (record-p rec) (not (record-fork-p rec)) (not (record-owned-p rec)) (record-ledger rec)
                                      (not (string-equal (record-id-hex rec) id))
                                      (lg:one-vault-p (record-ledger rec)) (serves-p node rec)
@@ -1844,7 +1844,7 @@
             (dolist (c level)
               (unless (gethash (up:chain-hash (first c)) seen)
                 (setf (gethash (up:chain-hash (first c)) seen) t (gethash (up:content-hash (first c)) cited) c)))
-            (loop for r being the hash-values of (node-ledgers node)
+            (loop for r in (held-records node)
                   when (and (record-p r) (not (record-fork-p r)) (record-ledger r))
                     do (dolist (u (updates-since r floor))
                          (unless (gethash (up:chain-hash u) seen)
@@ -1864,7 +1864,7 @@
              (window (fr:member-response-blocks (record-updates-of rec :quorum-add-member) key33 (if gov (up:update-seq gov) 0)
                                                 (lg:ledger-active-ruleset (record-ledger rec))))
              (from (+ (up:update-block-height vis) window))
-             (active (loop for r being the hash-values of (node-ledgers node)
+             (active (loop for r in (held-records node)
                            thereis (and (record-p r) (not (record-fork-p r)) (record-ledger r)
                                         (find-if (lambda (u) (fr:update-signed-by-p u key33)) (updates-since r from))))))
         (when active (fr:make-vault-signature-refusal-proof key33 update vis active path))))))

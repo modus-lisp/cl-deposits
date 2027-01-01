@@ -179,7 +179,7 @@
     (own:with-owner-lock ((list :relay-gaps (bytes->hex (node-pubkey node))) :busy nil)
            (progn
              (unless (relay-checks-known checks) (setf (relay-checks-known checks) (read-relay-checks node)))
-             (dolist (rec (loop for r being the hash-values of (node-ledgers node)
+             (dolist (rec (loop for r in (held-records node)
                                 when (and (not (record-fork-p r)) (same-party-p (lg:ledger-operator-key (record-ledger r)) (node-pubkey node)))
                                   collect r))
                (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec)))

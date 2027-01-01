@@ -2817,10 +2817,6 @@
         (check "negative control: unbudgeted, every stranger request is answered"
                (every #'identity (loop repeat 3 collect (funcall ask stranger))))))))
 
-;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
-;; 2026-12-12, unexecuted).
-(report)
-
 ;;; What a reader with no replica makes of everything a relay returns under a ledger's tag, on a ledger of
 ;;; this design.  (The shared vectors of this walk, verified_chain.json, named_form.json and
 ;;; cosigner_twice.json, are written by deposits-rust on ledgers of rulesets this tree no longer folds.)
@@ -2861,3 +2857,19 @@
       (let ((ls (nd:open-ledger stranger :reserves-id "genesis:reader-stranger")))
         (check-equal "a stranger's ledger beside it is not this one"
                      (funcall hashes (nth-value 1 (nd::verified-ledger (append (reverse (nd:record-history ls)) chain) id))) (funcall hashes chain))))))
+
+;;; A watch step that took a seat ended in "The value 0 is not of type RECORD" (devnet, 2027-01-01): what it
+;;; sent waited, a message run meanwhile added a ledger, and the table it was walking grew.
+(with-gate ("the ledgers we hold, walked while others are added")
+  (let* ((node (nd:make-node :priv (tk 66666666666666666601) :bus (bus:make-mock-bus) :height-fn (lambda () 100))) (seen '()))
+    (flet ((open-some (from n) (loop for i from from below (+ from n) do (nd:open-ledger node :reserves-id (format nil "genesis:walk~a" i)))))
+      (open-some 0 7)
+      (loop for rec in (nd::held-records node) for first = t then nil
+            do (push rec seen) (when first (open-some 7 30)))
+      (check-equal "each of the seven is given once" (length (remove-duplicates seen)) 7)
+      (check "and each is a record" (every (function nd::record-p) seen))
+      (check-equal "the next walk has them all" (length (nd::held-records node)) 37))))
+
+;; Last: REPORT quits, so a gate after it never runs (the h_L gate sat after it from d390361 to
+;; 2026-12-12, unexecuted; the next one until 2027-01-01).
+(report)

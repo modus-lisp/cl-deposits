@@ -514,6 +514,13 @@
                 collect (list k (- now since) why))
           #'> :key #'second)))
 
+(defun held-records (node)
+  "The records of every ledger we hold, as a list.  What walks them may sign, ask or wait, and another lane
+   or a message run meanwhile adds a ledger: a table that grows under its iterator hands out what is no
+   record (`The value 0 is not of type RECORD') for each one it had still to give."
+  (let ((table (node-ledgers node)))
+    (sb-ext:with-locked-hash-table (table) (alexandria:hash-table-values table))))
+
 (defun find-record (node id-hex) (gethash id-hex (node-ledgers node)))
 
 ;;; A node is its key's x-coordinate (DEP-02 "Keys are compared by x").  Whoever writes a QuorumAddMember, a
@@ -580,7 +587,7 @@
   (let ((r (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node)))))
     (if (or (null r) (record-owned-p r))
         r
-        (or (loop for x being the hash-values of (node-ledgers node)
+        (or (loop for x in (held-records node)
                   when (and (record-owned-p x) (not (record-fork-p x))) return x)
             r))))
 (defun tip (rec)
@@ -1556,7 +1563,7 @@
   (let ((lines '()))
     (flet ((say (fmt &rest args) (let ((l (apply #'format nil fmt args))) (push l lines) (log! node "~a" l))))
       (setf (node-marks-file node) (namestring path))
-      (let* ((operated (loop for rec being the hash-values of (node-ledgers node)
+      (let* ((operated (loop for rec in (held-records node)
                              when (and (marked-record-p rec) (tip rec)) collect rec))
              (present (probe-file path)))
         (setf (node-marks node)
@@ -3510,7 +3517,7 @@
 
 (defun catch-up-all (node)
   "At startup: every replica we cosign, before the first cosign request arrives."
-  (loop for id being the hash-keys of (node-ledgers node) using (hash-value rec)
+  (loop for (id . rec) in (alexandria:hash-table-alist (node-ledgers node))
         do (cond ((not (record-p rec)) (log! node "catch-up: ~a holds ~s, not a record; dropped" id rec)
                                        (remhash id (node-ledgers node)))
                  ((record-owned-p rec))
@@ -4432,7 +4439,7 @@
   "DEP-03: rebroadcast every recorded rotation we hold until a rung confirms, moving up a rung
    once the rung below has been out six blocks (RUNG-TO-BROADCAST).  Also resumes the signing of
    a rotation of ours that was recorded but not yet signed (a restart, or too few members answered)."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         when (and (record-owned-p rec) (not (record-fork-p rec)))
           do (let ((r (pending-rotation node rec)))
                (when (and r (getf r :qb-seq))
@@ -4868,7 +4875,7 @@
 
 (defun load-offers (node)
   "Every offer we made on a ledger we operate, back from disk."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         when (and (record-owned-p rec) (not (record-fork-p rec)))
           do (let ((f (offers-file node rec)))
                (when (and f (probe-file f))
@@ -5041,7 +5048,7 @@
    (SCANNED, the last height read, is below its deadline: a node that was down past a deadline
    still owes what confirmed before it), or that a reorganisation could still reach (TIP is
    within *OFFER-WATCH-PAST-DEADLINE* of its deadline)."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         when (and (record-owned-p rec) (not (record-fork-p rec)))
           append (loop for oid being the hash-keys of (record-offers rec) using (hash-value o)
                        when (or (<= tip (+ (getf o :deadline) *offer-watch-past-deadline*))
@@ -5155,7 +5162,7 @@
           (setf (ow-owed st)
                 (loop for e in (ow-owed st)
                       for (oid txid vout sats h) = e
-                      for rec = (loop for r being the hash-values of (node-ledgers node)
+                      for rec = (loop for r in (held-records node)
                                       when (and (record-owned-p r) (not (record-fork-p r)) (gethash oid (record-offers r))) return r)
                       for did = (if rec (offer-watch-credit node rec oid txid vout sats h) :settled)
                       do (when (eq did :credited) (incf n))
@@ -5740,7 +5747,7 @@
     ;; hash with a lock open on any of our ledgers, or one the Lightning node already holds as
     ;; in flight or paid; and nothing is locked while it cannot be asked.
     (let ((pid (op:field o :payment-id)))
-      (let ((lock (loop for r being the hash-values of (node-ledgers node)
+      (let ((lock (loop for r in (held-records node)
                           thereis (gethash pid (lg:ledger-open-invoice-locks (record-ledger r))))))
         (when (or lock (gethash pid (node-ln-polling node)))
           (fail (format nil "this invoice is already being paid; its lock stays until it settles or fails~@[ (PendingIdTaken: payment_id ~a~]~@[ is pending already, locked from deposit ~a)~]"
@@ -5791,7 +5798,7 @@
    Returns the payment ids settled."
   (let ((settled '()))
     (when (node-ln node)
-      (loop for rec being the hash-values of (node-ledgers node)
+      (loop for rec in (held-records node)
             when (and (record-owned-p rec) (not (record-fork-p rec)))
               do (loop for pid in (loop for k being the hash-keys of (lg:ledger-open-invoice-locks (record-ledger rec)) collect k)
                        unless (gethash pid (node-ln-polling node))
@@ -6124,7 +6131,7 @@
    backlog does not monopolise the ledger's append lock."
   (let ((h (height node)) (n 0))
     (when (plusp h)
-      (loop for rec being the hash-values of (node-ledgers node)
+      (loop for rec in (held-records node)
             when (and (record-owned-p rec) (not (record-fork-p rec)))
               do (let ((expired '()))
                    (maphash (lambda (tid p) (let ((th (getf p :timeout-height)))
@@ -6316,7 +6323,7 @@
   (when (chain-fault node) (return-from dispute-expired-quorums nil))
   (let ((h (height node)))
     (when (plusp h)
-      (let* ((stale (loop for rec being the hash-values of (node-ledgers node)
+      (let* ((stale (loop for rec in (held-records node)
                           ;; judged only on a replica the relays show current: one behind, or one
                           ;; we cannot show either way, is not
                           for call = (and (expired-quorum-p node rec h grace) (lapse-call node rec h grace))
@@ -8124,7 +8131,7 @@
    whose id is not in SKIP), keep the lapse as grounds for a removal (DEP-23 §5, reason 3).
    Returns the ledger ids.  HEIGHT, when given, is the tip; else the node's cached height."
   (let ((h (or height (height node))) (lapsed '()))
-    (loop for rec being the hash-values of (node-ledgers node)
+    (loop for rec in (held-records node)
           when (and (expired-quorum-p node rec h grace) (not (member (record-id-hex rec) skip :test #'equal)))
             do (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "quorum_expired")
                (push (record-id-hex rec) lapsed))
@@ -8253,7 +8260,7 @@
         (when (canonical-hex-p d 32)   ; one spelling of a ledger: an id in another case is a target named twice
           (pushnew d ids :test #'string=)
           (when (and (same-party-p o pubkey33) (not (assoc d forms :test #'string=))) (push (cons d o) forms)))))
-    (loop for rec being the hash-values of (node-ledgers node)
+    (loop for rec in (held-records node)
           when (and (not (record-fork-p rec)) (same-party-p (lg:ledger-operator-key (record-ledger rec)) pubkey33))
             do (pushnew (record-id-hex rec) ids :test #'string=)
                (setf forms (acons (record-id-hex rec) (lg:ledger-operator-key (record-ledger rec))
@@ -8296,7 +8303,7 @@
   "A NonConformingCosignature: dispute every ledger we cosign whose operator is the
    accused, whichever of its ledgers the proof names."
   (let* ((accused (hex->bytes (getf proof :accused)))
-         (targets (loop for rec being the hash-values of (node-ledgers node)
+         (targets (loop for rec in (held-records node)
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   ;; the fault ledger itself is judged by its own proof, from before the fault
                                   (not (string= (record-id-hex rec) (getf (getf proof :evidence) :fault-ledger-id)))
@@ -8575,7 +8582,7 @@
   (flet ((ok (r) (let ((qb (and r (record-p r) (record-owned-p r) (not (record-fork-p r)) (record-latest r :quorum-begin))))
                    (and qb (< (height node) (op:field (op:update-op qb) :quorum-expiry)) r))))
     (or (ok (and (node-member-ledger-hex node) (find-record node (node-member-ledger-hex node))))
-        (loop for r being the hash-values of (node-ledgers node) thereis (ok r)))))
+        (loop for r in (held-records node) thereis (ok r)))))
 
 (defparameter *answer-again-seconds* 3600
   "A challenge repeated within this of our answer is not answered again with the same.")
@@ -8680,7 +8687,7 @@
    the vault of the keys left, which holds the ledger's money from then on): the watch read QuorumBegins alone,
    so after a removal it watched the vault the move had spent and not the one it made."
   (let ((out '()))
-    (loop for rec being the hash-values of (node-ledgers node)
+    (loop for rec in (held-records node)
           unless (record-fork-p rec)
             do (ignore-errors
                 (dolist (u (append (record-updates-of rec :quorum-begin) (record-updates-of rec :quorum-removal)))
@@ -8958,7 +8965,7 @@
    the migration output confirmed in (while it is still unspent), and once the receiver has signed
    an update its own service_response_blocks later without crediting every migrated entry,
    broadcast the UncreditedOnchainPayment proof against it."
-  (loop for rec being the hash-values of (node-ledgers node)
+  (loop for rec in (held-records node)
         unless (record-fork-p rec)
           do (let ((source (sort (append (record-updates-of rec :quorum-begin) (record-updates-of rec :dormancy-notice))
                                  #'< :key #'up:update-seq)))   ; what LATEST-MIGRATION reads; the full chain only for a proof
@@ -9422,7 +9429,7 @@
          (accused (hex->bytes (getf proof :accused)))
          (spent-id (getf ev :spent-ledger-id))
          (signers (fr:proof-accused-keys proof))
-         (targets (loop for rec being the hash-values of (node-ledgers node)
+         (targets (loop for rec in (held-records node)
                         when (and (not (record-owned-p rec)) (not (record-fork-p rec))
                                   (not (string-equal (record-id-hex rec) spent-id))   ; the spent ledger, however the proof spells it
                                   (let ((l (record-ledger rec)))
@@ -10079,14 +10086,14 @@
       (mapc #'load-one (remove-if (lambda (f) (search "_fork_" (file-namestring f))) files)))
     (handler-case (load-offers node) (error (e) (funcall log-fn "could not load offers: ~a" e)))
     (handler-case (load-invoices node) (error (e) (funcall log-fn "could not load invoices: ~a" e)))
-    (loop for rec being the hash-values of (node-ledgers node) do (drain-checkpoint-events node rec))
+    (loop for rec in (held-records node) do (drain-checkpoint-events node rec))
     (publish-pending node)
     (when *fill-ladder-after-load* (start-ladder-fill node))
     node))
 
 (defun start-ladder-fill (node)
   "A lane of its own: each base record's missing rungs, largest ledger first."
-  (let ((recs (sort (loop for r being the hash-values of (node-ledgers node)
+  (let ((recs (sort (loop for r in (held-records node)
                           when (and (ladder-base-p r) (record-ladder-dir r)) collect r)
                     #'> :key #'record-count)))
     (when recs
@@ -10114,7 +10121,7 @@
                 (nth-value 2 (lg:cosign-requirement (record-ledger r) (list :type :quorum-join) (height node))))))
     (let ((own (own-ledger node)))
       (cond ((and own (takes-join-p own)) own)
-            ((loop for r being the hash-values of (node-ledgers node) when (takes-join-p r) return r))
+            ((loop for r in (held-records node) when (takes-join-p r) return r))
             (t own)))))
 
 (defun superseded-dir (node) (merge-pathnames "superseded/" (node-data-dir node)))
