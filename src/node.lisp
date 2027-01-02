@@ -7928,7 +7928,7 @@
                     (cat (octets (if (zerop witver) 0 (+ #x50 witver)) (length program)) program)))
              (prevouts (vector (cons sats (rs:reserves-spk reserves))))
              (tx (rot:build-spend :prev-txid txid :prev-vout vout :reserves-amount sats
-                                  :destination-spk spk :fee-rate 1 :locktime locktime))
+                                  :destination-spk spk :fee-rate 2 :locktime locktime))   ; 1 is below the relay minimum with five keys' script
              ;; ANCHOR: a forged anchor (red team: a theft that names a place in the ledger no
              ;; rotation answers for, DEP-06 §Spend challenge), as the last output
              (tx (if anchor
