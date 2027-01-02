@@ -13,11 +13,11 @@
 (defmethod bus:bus-publish :around ((b bus:mock-bus) e)
   (if (and *ur-keep-rungs* (= (cl-nostr.event:event-kind e) w:+kind-rotation-tx+)) e (call-next-method)))
 
-(defun ur-world (seed tag)
+(defun ur-world (seed tag &key (expiry-blocks 4320))
   "BR-WORLD whose operator, 50 blocks after its last update, records a rotation it never sends, and 20 blocks
    later a credit on it.  Adds :GOOD (the update before the QuorumBegin), :QB, :RUNGS (signed), :TOP (the credit)."
   (setf *height* 1000)
-  (let* ((w (br-world seed tag)) (a (getf w :a)) (la (getf w :la)))
+  (let* ((w (br-world seed tag :expiry-blocks expiry-blocks)) (a (getf w :a)) (la (getf w :la)))
     (funcall (getf w :stage))
     (incf *height* 50)
     (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
@@ -159,5 +159,38 @@
     (check-equal "every copy holds what it recorded" (length (ur-tips w (cons a keys))) 1)
     (ur-watch keys)
     (check "and nobody holds grounds against it" (notany (lambda (k) (ur-removal w k)) keys))))
+
+;;; §5, reason 3: the expiry that removes an operator is that of the vault on chain.
+(with-gate ("unsent rotation: an active operator is removed at the expiry of the vault on chain, whatever its unsent rotation says")
+  (let* ((w (ur-world 960000 "expiry" :expiry-blocks 300)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys)) (all (cons a keys)) (good (getf w :good)) (n 960100)
+         (new (lg:ledger-quorum-expiry (nd:record-ledger la)))
+         (old (lg:ledger-quorum-expiry (nd::ledger-at (ur-rec w (first keys)) (up:update-seq good)))))
+    (flet ((watch () (dolist (k keys) (nd:dispute-expired-quorums k :grace 3) (nd::drive-removals k)))
+           (pay () (nd:credit-onchain a la (getf w :d1) 1000000 :txid (u:sha256 (u:int->be (incf n) 8)))))
+      (check "the rotation it kept set a later expiry" (> new (+ old 20)) (list old new))
+      (setf *height* (- old 2)) (pay)
+      (setf *height* (1- old)) (watch)
+      (check-equal "a block before the old vault's expiry nobody acts" (ur-tips w all) (ur-tip= (nd:tip la)))
+      (check-signals "and a removal that says it expired is refused" error
+        (let ((k (first keys))) (nd::step-record-back k (ur-rec w k) (up:update-seq good)) (nd:record-removal k (ur-rec w k) :reason 3)))
+      (nd::forget-set-aside (first keys) (ur-rec w (first keys)))
+      (nd::catch-up (first keys) (ur-rec w (first keys)))
+      (setf *height* (+ old 2)) (pay)
+      (loop repeat 8 until (ur-removal w (first keys)) do (incf *height* 2) (unless (ur-removal w a) (ignore-errors (pay))) (watch))
+      (let* ((rm (ur-removal w (first keys))) (o (and rm (op:update-op rm))))
+        (check "once it has come, its keys remove it, though it records all the while" (and rm (< *height* new)))
+        (when rm
+          (check-equal "for the expiry of the vault on chain" (list (op:field o :vacate-reason) (op:field o :vacate-height)) (list 3 old))
+          (check-bytes "extending the update before the rotation" (up:update-prev-hash rm) (up:chain-hash good))
+          (check-equal "on every copy, the operator's own too" (ur-tips w all) (ur-tip= rm))
+          (check "it operates the ledger no more" (not (nd:record-owned-p la))))))))
+
+(with-gate ("unsent rotation: one that was sent is the vault on chain, and its expiry governs")
+  (let* ((w (ur-world 970000 "expiry-sent" :expiry-blocks 300)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys)) (all (cons a keys))
+         (old (lg:ledger-quorum-expiry (nd::ledger-at (ur-rec w (first keys)) (up:update-seq (getf w :good))))))
+    (ur-mine w (first (getf w :rungs)))
+    (setf *height* (+ old 2)) (nd:credit-onchain a la (getf w :d1) 1000000 :txid (u:sha256 (hx "970001")))
+    (loop repeat 4 do (incf *height* 3) (dolist (k keys) (nd:dispute-expired-quorums k :grace 3) (nd::drive-removals k)))
+    (check-equal "past the old expiry nobody removes it" (ur-tips w all) (ur-tip= (nd:tip la)))))
 
 (report)

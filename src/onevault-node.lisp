@@ -581,7 +581,8 @@
   "The sequence of the oldest of REC's newest vault records that never took effect: no rung of them is
    on our chain or in our mempool, and the vault of the record before them is unspent.  NIL when the
    newest one counts: its vault exists, or none before it does, or an operator took its seat since, or
-   our chain view does not say.  REMOVAL, a QuorumRemoval below them whose own move is on chain, spent
+   our chain view does not say.  A seated winner's first rotation (FIRST-ROTATION) is the one record that
+   is unsent across a seat: the vault before it is the one the seat was taken on.  REMOVAL, a QuorumRemoval below them whose own move is on chain, spent
    the vault they would have: they never will take effect."
   (when (and (node-chain-fn node) (record-ledger rec) (lg:one-vault-p (record-ledger rec)))
     (handler-case
@@ -589,9 +590,11 @@
               (spent-by (and removal (move-on-chain-p node removal) (up:update-seq removal))))
           (loop for u = (latest-vault-record rec) then (latest-vault-record rec :below (up:update-seq u))
                 repeat (1+ *vault-walk-max*)
-                while (and u (not (and seat (> (up:update-seq seat) (up:update-seq u)))))
+                for crossed = (and u seat (> (up:update-seq seat) (up:update-seq u)))
+                while (and u (or (not crossed) (and above (eq (%op-type (record-update-at rec above)) :quorum-begin))))
                 do (cond ((and spent-by (< (up:update-seq u) spent-by)) (return above))
-                         ((vault-there-p node u) (return above)))
+                         ((vault-there-p node u) (return above))
+                         (crossed (return nil)))
                    (setf above (up:update-seq u))))
       (error (c)
         (log! node "ledger ~a: our chain view does not say whether its newest move was sent: ~a" (subseq (record-id-hex rec) 0 8) c)
@@ -609,10 +612,11 @@
 
 (defun set-aside-p (node rec update)
   "UPDATE is the vault record we set aside on REC, and no rung of it is on our chain yet: the relays'
-   showing it again makes it no more the ledger's than it was."
+   showing it again makes it no more the ledger's than it was.  On a ledger whose seat is taken it is a
+   winner's first rotation, which counts once a rung has confirmed (§8.1): one in our mempool does not."
   (let ((e (set-aside-entry node rec)))
     (and e (equalp (up:chain-hash update) (second e))
-         (not (ignore-errors (move-on-chain-p node update))))))
+         (not (ignore-errors (move-on-chain-p node update :confirmed (and (lg:ledger-seated (record-ledger rec)) t)))))))
 
 (defun last-signed-height (node rec)
   "The signed height of the newest update we know REC's operator recorded, on a branch set aside too."
@@ -655,7 +659,7 @@
    its absence, and we signed no removal, the record set aside is the ledger's as before: our copy may
    take it again.  True when one was let go."
   (let ((e (set-aside-entry node rec)) (l (record-ledger rec)))
-    (when (and e (not (fourth e)) (lg:ledger-operator-key l) (< (lg:ledger-sequence l) (first e)) (> height (third e))
+    (when (and e (not (fourth e)) (lg:ledger-operator-key l) (not (lg:ledger-seated l)) (< (lg:ledger-sequence l) (first e)) (> height (third e))
                (not (holds-proof-against-operator-p node rec)))
       (log! node "ledger ~a: its operator records again: the record at seq ~a is no longer set aside" (subseq (record-id-hex rec) 0 8) (first e))
       (forget-set-aside node rec)
@@ -674,10 +678,26 @@
          (cond ((< height (+ (last-signed-height node rec) (lg:inactivity-blocks (lg:ledger-active-ruleset (record-ledger rec)))))
                 "its operator recorded within the inactivity period, on the record passed over")
                ((not (eq (absence-currency node rec) :current)) "the relays do not show our replica current")))
-        ;; §5 check 4: no QuorumBegin of the ledger has a later expiry
+        ;; §5: the expiry that governs is that of the vault on chain, however late the record passed over sets it
         ((eql reason 3)
-         (let ((expiry (lg:ledger-quorum-expiry (record-ledger rec))))
-           (unless (and expiry (>= height expiry)) "the quorum_expiry of the record passed over has not come")))))
+         (let ((expiry (governing-expiry node rec)))
+           (unless (and expiry (>= height expiry)) "the quorum_expiry of the vault on chain has not come")))))
+
+(defun expiry-below (rec seq)
+  "The quorum_expiry of REC's ledger as it stood before its update at SEQ, or NIL if its seat was not an
+   operator's then, and no expiry removes anyone."
+  (let ((l (ledger-at rec (1- seq))))
+    (and (lg:ledger-operator-key l) (not (lg:ledger-vacant l)) (not (lg:ledger-seated l)) (lg:ledger-quorum-expiry l))))
+
+(defun governing-expiry (node rec)
+  "The quorum_expiry that removes REC's operator (§5, reason 3): that of the vault on chain.  While the
+   newest vault records are unsent (UNSENT-FROM), the one the ledger had before them."
+  (let* ((ledger (record-ledger rec)) (live (lg:ledger-quorum-expiry ledger)) (newest (latest-vault-record rec)))
+    (if (and live newest (lg:one-vault-p ledger) (node-chain-fn node)
+             ;; a move that confirmed for good is asked about once
+             (not (ignore-errors (rotation-height node (fr:rotation-rungs (op:update-op newest))))))
+        (let ((unsent (unsent-from node rec))) (if unsent (expiry-below rec unsent) live))
+        live)))
 
 (defun step-back-for-removal (node rec o seq prev height)
   "We are asked to sign the QuorumRemoval O at SEQ, extending PREV.  When that is the update before the
@@ -691,6 +711,98 @@
             (if why
                 (log! node "a removal on ~a that passes over seq ~a: ~a" (subseq (record-id-hex rec) 0 8) unsent why)
                 (step-record-back node rec (1- unsent)))))))))
+
+;;; §8.1: a seated winner's first rotation counts once a rung of it is on chain.  Recorded and not sent
+;;; it ends nothing: when the winner's window closes at D + 2s + w and no rung has confirmed, the winner
+;;; was passed over, its rotation is set aside with what was recorded on it, and the round after it goes
+;;; on from the seat.  Confirmed is one block, as for the move of a removal (MOVE-CONFIRMED-HEIGHT); a
+;;; rung in the mempool is none.  The next seat can be taken once that round's deciding block, D + 2s + w,
+;;; is final_depth deep: a rung that confirms before that, or after it, makes the rotation the ledger's
+;;; again (SETTLE-BY-CHAIN).  The verdict is read off the chain as it is at each look: a reorganisation
+;;; that takes the rung back takes the rotation back with it.
+
+(defvar *first-rotations-final* (make-hash-table :test #'equalp :synchronized t)
+  "The chain hash of each first rotation a rung of which is final_depth deep on our chain -> T.")
+
+(defun first-rotation (rec)
+  "The QuorumBegin by which the winner of REC's newest OperatorSeat ended its succession, and that
+   OperatorSeat.  NIL where the seat was never taken, or its winner has not rotated."
+  (let ((seat (record-latest rec :operator-seat)))
+    (when seat
+      (let ((qb (loop for u in (record-updates-of rec :quorum-begin)
+                      while (> (up:update-seq u) (up:update-seq seat)) for oldest = u finally (return oldest))))
+        (and qb (values qb seat))))))
+
+(defun vault-confirmed-there-p (node u)
+  "The vault that the record U made is unspent by any block of our chain (a spend in the mempool leaves it)."
+  (let ((o (op:update-op u)))
+    (some (lambda (txid)
+            (let ((vout (op:field o :new-outpoint-vout)))
+              (handler-case (funcall (node-chain-fn node) txid vout nil)
+                (program-error () (funcall (node-chain-fn node) txid vout)))))
+          (or (fr:rotation-rungs o) (list (op:field o :new-outpoint-txid))))))
+
+(defun vault-below (node rec seq)
+  "What our chain shows of the vault that REC's vault record at SEQ spends: :UNSPENT, :SPENT by a block, or
+   NIL where it shows neither.  A record whose own move never confirmed made no vault: the one below it did."
+  (loop for u = (latest-vault-record rec :below seq) then (latest-vault-record rec :below (up:update-seq u))
+        repeat (1+ *vault-walk-max*) while u
+        do (cond ((vault-confirmed-there-p node u) (return :unspent))
+                 ((move-confirmed-height node u) (return :spent)))))
+
+(defun unconfirmed-first-rotation (node rec)
+  "FIRST-ROTATION of REC while no rung of it is on our chain: (values quorum-begin operator-seat).  NIL
+   once one is, and where there is no chain view or it does not answer: the rotation counts as recorded."
+  (when (and (node-chain-fn node) (not (record-fork-p rec)) (not (record-fork-base rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec)))
+    (multiple-value-bind (qb seat) (first-rotation rec)
+      (when (and qb (not (gethash (up:chain-hash qb) *first-rotations-final*)))
+        (handler-case
+            (if (eq (vault-below node rec (up:update-seq qb)) :unspent)
+                (values qb seat)
+                (let ((h (move-confirmed-height node qb)))
+                  (when (and h (>= (1+ (- (height node) h)) (chain:final-depth (node-chain node))))
+                    (setf (gethash (up:chain-hash qb) *first-rotations-final*) t))
+                  nil))
+          (error (c)
+            (log! node "ledger ~a: our chain view does not say whether its winner's first rotation confirmed: ~a" (subseq (record-id-hex rec) 0 8) c)
+            nil))))))
+
+(defun lapsed-first-rotation (node rec &optional (height (height node)))
+  "The first rotation of REC's seated winner when its window closed by HEIGHT (§8.1: D + 2s + w) and no rung
+   of it is on our chain: the winner was passed over.  Else NIL."
+  (multiple-value-bind (qb seat) (unconfirmed-first-rotation node rec)
+    (and qb
+         (>= height (+ (op:field (op:update-op seat) :deciding-block-height)
+                       (* 2 (chain:succession-blocks (node-chain node))) (chain:key-notice-blocks (node-chain node))))
+         qb)))
+
+(defun pass-over-unsent-rotation (node rec)
+  "§8.1: the winner of REC's seat recorded its first rotation, and its window closed with no rung of it on
+   our chain.  Our copy goes back to the update before it, and the rungs we hold of it are sent no more.
+   The rotation is set aside, as any record that never took effect.  True when our copy moved."
+  (unless (record-owned-p rec)                   ; LOST-SEAT-P first: our own seat is ours to give up
+    (own:with-owner-lock ((enter-lock node (record-id-hex rec)))
+      (let ((qb (lapsed-first-rotation node rec)))
+        (when qb
+          (log! node "ledger ~a: the drawn operator's first rotation (seq ~a) is on no chain at the end of its window: it was passed over"
+                (subseq (record-id-hex rec) 0 8) (up:update-seq qb))
+          (remhash (first (fr:rotation-rungs (op:update-op qb))) (node-inflight-rotations node))
+          (step-record-back node rec (1- (up:update-seq qb)))
+          t)))))
+
+(defun follow-succession (node rec)
+  "Bring our copy of REC to what our chain says of its succession: the record whose move confirmed
+   (SETTLE-BY-CHAIN), and no first rotation that came too late.  Before a seat is taken or signed."
+  (when (and (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec)) (record-latest rec :operator-seat))
+    (handler-case
+        (progn (settle-by-chain node rec) (lost-seat-p node rec) (pass-over-unsent-rotation node rec))
+      (error (c) (log! node "the succession of ~a not read by the chain: ~a" (subseq (record-id-hex rec) 0 8) c) nil))))
+
+(defun check-vault-unmoved (node rec)
+  "No seat is taken on a vault that a block has spent: a first rotation confirmed, and it stands, or another
+   move did (§8.1)."
+  (when (and (node-chain-fn node) (eq (ignore-errors (vault-below node rec (1+ (lg:ledger-sequence (record-ledger rec))))) :spent))
+    (fail "the vault of ~a was spent on our chain since its seat fell vacant: no seat is taken on it" (subseq (record-id-hex rec) 0 8))))
 
 (defvar *settled-at* (make-hash-table :test #'equal :synchronized t)
   "SEAT-TABLE-KEY -> (chain tip . height) that SETTLE-BY-CHAIN last looked at a ledger with.")
@@ -716,9 +828,13 @@
                ;; ours, when ours is not on chain
                (base (cond ((null made) nil)
                            ((and e (< (up:update-seq made) (first e))) made)
+                           ;; no operator, or a winner that has not rotated: the record its seat stands on
+                           ((and (or (lg:ledger-vacant (record-ledger rec)) (lg:ledger-seated (record-ledger rec))) (move-confirmed-height node made)) made)
                            ((or (move-on-chain-p node made) (and seat (> (up:update-seq seat) (up:update-seq made)))) nil)
+                           ;; (the one under the newest seat too: a winner's first rotation spends it)
                            (t (let ((below (loop for u = (latest-vault-record rec :below (up:update-seq made)) then (latest-vault-record rec :below (up:update-seq u))
-                                                 while (and u (not (and seat (> (up:update-seq seat) (up:update-seq u))))) repeat *vault-walk-max* collect u)))
+                                                 while u repeat *vault-walk-max* collect u
+                                                 until (and seat (> (up:update-seq seat) (up:update-seq u))))))
                                 (or (find-if (lambda (u) (move-on-chain-p node u)) below) (first below)))))))
           (when (and base (not (vault-there-p node base)))
             (let* ((floor (up:update-seq base)) (tip (lg:ledger-sequence (record-ledger rec)))
@@ -736,7 +852,7 @@
                         (push (or (find hash pool :key #'up:chain-hash :test #'equalp) (return)) path))))
               (when (and root (>= root floor)
                          (let ((ledger (ledger-at rec root)) (before (record-update-at rec root)))
-                           (every (lambda (u) (prog1 (if (eq (%op-type u) :quorum-removal) (removal-stands-on ledger u) (update-stands-on ledger before u))
+                           (every (lambda (u) (prog1 (if (member (%op-type u) '(:quorum-removal :operator-seat)) (removal-stands-on ledger u) (update-stands-on ledger before u))
                                                 (setf before u)))
                                   path)))
                 (take-confirmed-branch node rec root path)
@@ -820,13 +936,16 @@
 
 (defun passed-over-p (node rec &optional (height (height node)))
   "§8.1: the winner seated on REC's ledger was passed over by HEIGHT, on our chain and replica: the
-   succession is in a later round than the one its OperatorSeat names.  NIL where we cannot tell."
+   succession is in a later round than the one its OperatorSeat names, or the winner's first rotation was
+   on no chain when its window closed.  NIL where we cannot tell."
   (let ((seated (lg:ledger-seated (record-ledger rec))))
-    (and seated (not (record-fork-p rec))
-         ;; the ledger's own rule first (LG:SEAT-LAPSE): what the fold refuses at HEIGHT, we do
-         (or (and (lg:seat-lapse (record-ledger rec) height) t)
-             (multiple-value-bind (round deciding) (ignore-errors (succession-round node rec height))
-               (and round (> deciding (getf seated :height))))))))
+    (if seated
+        (and (not (record-fork-p rec))
+             ;; the ledger's own rule first (LG:SEAT-LAPSE): what the fold refuses at HEIGHT, we do
+             (or (and (lg:seat-lapse (record-ledger rec) height) t)
+                 (multiple-value-bind (round deciding) (ignore-errors (succession-round node rec height))
+                   (and round (> deciding (getf seated :height))))))
+        (and (lapsed-first-rotation node rec height) t))))
 
 (defun lost-seat-p (node rec)
   "We operate REC from a seat we were passed over in (§8.1, §8.5): we stop operating it, and what
@@ -845,6 +964,7 @@
   "§8.4: what a key verifies, on its own chain and replica, before it signs the OperatorSeat O that
    RECORDER asks for."
   (let ((removal (or (vacating-removal rec) (fail "the ledger is in no succession"))))
+    (check-vault-unmoved node rec)
     (unless (equalp (op:field o :removal-hash) (up:content-hash removal))
       (fail "removal_hash is not the removal that vacated the ledger"))
     (multiple-value-bind (round deciding winner) (succession-round node rec)
@@ -863,6 +983,7 @@
    it we operate the ledger.  Returns the update; signals when the seat is not ours to take."
   (when (record-fork-p rec) (fail "not a base ledger"))
   (with-appends (rec)
+    (check-vault-unmoved node rec)
     (multiple-value-bind (round deciding winner) (succession-round node rec)
       (unless round (fail "no succession to take a seat in (or the removal's move is not confirmed)"))
       (unless winner (fail "round ~a's deciding block (height ~a) is not final yet, or draws no key" round deciding))
@@ -1260,7 +1381,7 @@
   (when fr:*cosignatures-decide* (settle-equivocation node rec)))
 
 (defun removal-stands-on (ledger removal)
-  "REMOVAL, a QuorumRemoval, is valid on LEDGER (a scratch copy, as it stood after the update REMOVAL
+  "REMOVAL, a QuorumRemoval (or an OperatorSeat, a vault key's record too), is valid on LEDGER (a scratch copy, as it stood after the update REMOVAL
    extends): recorded by a key of its vault, signed by its threshold, conforming.  LEDGER then holds it."
   (handler-case
       (let ((o (op:update-op removal)))
@@ -1501,7 +1622,8 @@
               ;; §5: the removal goes against the vault on chain.  Where the newest records never took
               ;; effect, its terms, its turn and its vault are those of the ledger before them (STAND);
               ;; whether it is due is read on all we hold.
-              (let* ((unsent (and (nth-value 1 (pending-removal-terms node rec entry)) (unsent-from node rec)))
+              ;; (but for the expiry, which is that of the vault on chain: it may come before the newest record's)
+              (let* ((unsent (and (or (getf entry :expired) (nth-value 1 (pending-removal-terms node rec entry))) (unsent-from node rec)))
                      (stand (if unsent (pre-update-view rec unsent) rec)))
                (multiple-value-bind (out why carried) (pending-removal-terms node stand entry)
                 ;; ADVERSARY :hold-removals — a vault key that records no removal (see HANDLE-COSIGN)
@@ -1631,7 +1753,8 @@
   ;; first whose move the chain shows: what a removal extends follows from it
   (dolist (rec (held-records node))
     (handler-case (settle-by-chain node rec)
-      (error (c) (log! node "ledger ~a not settled by the chain: ~a" (subseq (record-id-hex rec) 0 8) c))))
+      (error (c) (log! node "ledger ~a not settled by the chain: ~a" (subseq (record-id-hex rec) 0 8) c)))
+    (follow-succession node rec))
   (dolist (id (loop for k being the hash-keys of (node-pending-removals node) collect k))
     (let ((rec (find-record node id)))
       (if rec (drive-removal node rec) (remhash id (node-pending-removals node)))))
@@ -1650,6 +1773,8 @@
   "The watch's step (§8.1, §8.4): take the seat of every ledger whose current round draws our key,
    vacant or left with a winner that was passed over; and give up a seat we were passed over in."
   (loop for rec in (held-records node)
+        ;; a seat after the one we stepped back to may be recorded already
+        do (when (follow-succession node rec) (ignore-errors (catch-up node rec)))
         do (let* ((l (record-ledger rec)) (seated (lg:ledger-seated l)))
              (when (and (not (record-fork-p rec)) (lg:one-vault-p l) (or (lg:ledger-vacant l) seated)
                         (member (node-pubkey node) (lg:vault-keys l) :test #'same-party-p))

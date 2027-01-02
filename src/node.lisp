@@ -3113,6 +3113,8 @@
 (defun take-vault-record (node rec update)
   "A record by a vault key, published: onto our replica, or (we operate the ledger) onto our own
    chain, between two appends of ours."
+  ;; §8.1: the next round's seat extends the ledger from before a first rotation that was never sent
+  (when (eq (ignore-errors (%op-type update)) :operator-seat) (follow-succession node rec))
   (flet ((take ()
            ;; §5: a removal that extends an update below our tip, signed by the vault as it stood
            ;; there, is the ledger's: what we hold past that update is not (ours too, if we are the
@@ -3837,6 +3839,9 @@
                   (refollow-if-member node (w:event-ledger-id event))))
          (data (hex->bytes (w:jget params "cosign_data_hex")))
          (seq (w:jget params "sequence_number")))
+    ;; DEP-23 §8.1: what our chain says of a drawn operator's first rotation comes before whose ledger it
+    ;; is and who its keys are: both are others once that operator was passed over
+    (when rec (follow-succession node rec))
     (cond
       ;; not a ledger we replicate (one whose seat we were passed over in is: its vault's key is ours)
       ((or (null rec) (and (record-owned-p rec) (not (lost-seat-p node rec)))) nil)
@@ -6329,8 +6334,8 @@
   "JUDGE-LAPSE for REC, a ledger whose quorum expired more than GRACE blocks before H."
   (let* ((current (eq :current (replica-currency node rec)))
          (next (if current :none (operator-next node rec))) (ledger (record-ledger rec))
-         (late (late-after grace)))
-    (judge-lapse current next (> h (+ (lg:ledger-quorum-expiry ledger) late))
+         (late (late-after grace)) (expiry (or (governing-expiry node rec) (lg:ledger-quorum-expiry ledger))))
+    (judge-lapse current next (> h (+ expiry late))
                  (replica-advancing-p node rec h) (lambda () (vault-says node rec)))))
 
 (defun dispute-expired-quorums (node &key (grace *expiry-grace-blocks*))
@@ -8162,13 +8167,14 @@
     lapsed))
 
 (defun expired-quorum-p (node rec h grace)
-  "REC is a ledger we cosign whose quorum_expiry is more than GRACE blocks behind H."
+  "REC is a ledger we cosign whose quorum_expiry, that of its vault on chain (GOVERNING-EXPIRY), is more
+   than GRACE blocks behind H."
   (let ((ledger (record-ledger rec)))
     (and (not (record-owned-p rec)) (not (record-fork-p rec))
-         (lg:ledger-quorum-expiry ledger) (> h (+ (lg:ledger-quorum-expiry ledger) grace))
-         (serves-p node rec)
+         (lg:ledger-quorum-expiry ledger) (serves-p node rec)
          ;; DEP-23: an expiry vacates the seat once; a vacant ledger has no operator to expire
-         (not (or (lg:ledger-vacant ledger) (null (lg:ledger-operator-key ledger)))))))
+         (not (or (lg:ledger-vacant ledger) (null (lg:ledger-operator-key ledger))))
+         (let ((expiry (governing-expiry node rec))) (and expiry (> h (+ expiry grace)))))))
 
 
 (defun outpoint-key (txid vout) (format nil "~a:~a" (txid-hex txid) vout))

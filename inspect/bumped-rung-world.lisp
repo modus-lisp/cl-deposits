@@ -6,9 +6,9 @@
 
 (defvar *height* 1000)
 
-(defun br-world (seed tag)
+(defun br-world (seed tag &key (expiry-blocks 4320))
   "An operator and five keys (3 + 2) on one relay and one chain they can read, the first vault
-   funded and a deposit credited.  Returns a plist."
+   funded, for EXPIRY-BLOCKS, and a deposit credited.  Returns a plist."
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*))
          (utxos (make-hash-table :test #'equal))                      ; "txid:vout" -> chain-fn's plist
          (confirmed (make-hash-table :test #'equalp))                 ; txid -> the height it confirmed at
@@ -40,7 +40,8 @@
                                                                  :role (if (< i 3) 0 1) :succession-max 100000000000))))
           (stage)
           (funcall fund funding 1 39000)
-          (nd:begin-quorum a la :funding-txid funding :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000 :ruleset "one-vault-v10")
+          (nd:begin-quorum a la :funding-txid funding :funding-vout 1 :amount-msats 15600000 :collateral-msats 23400000 :ruleset "one-vault-v10"
+                                 :expiry-blocks expiry-blocks)
           (let* ((w1 (nd:make-wallet :priv (tk (+ seed 55555555555555559978)) :bus bus)) (d1 (nd:wallet-open-deposit w1 id)))
             (nd:credit-onchain a la d1 10000000 :txid (u:sha256 (hx "b0c0ffee")))
             (list :bus bus :a a :keys keys :la la :id id :d1 d1 :stage #'stage :fund fund :utxos utxos :key key
