@@ -3,7 +3,9 @@
 ;;;; honest operator and the honest members stop signing ordinary updates on it (DEP-06 §Spend challenge,
 ;;;; DEP-23 §4).  The spend challenge, the proofs and the records still go; a move of a record stops nothing,
 ;;;; not even when the record reaches a node after its move; the stop is kept over a restart, and lifts when
-;;;; the spend leaves the chain.
+;;;; the spend leaves the chain.  A record that only claims to answer, one that follows nothing we hold or one
+;;;; whose rungs are not the spend, holds no stop off; what falls due on a stopped ledger is not held against its
+;;;; operator.
 
 (in-package #:cl-deposits.test)
 
@@ -21,7 +23,7 @@
          (top 1000)
          (hash-at (lambda (h) (and (<= h top) (u:sha256 (u:cat (u:int->be (+ seed h) 8) (u:octets (gethash h forks 0)))))))
          (height-of (lambda (b) (loop for h from top downto 900 when (equalp b (funcall hash-at h)) return h)))
-         (in-chain (lambda (f) (loop for h from top downto 900 do (dolist (tx (gethash h blocks)) (when (funcall f tx) (return h))))))
+         (in-chain (lambda (f) (loop for h from top downto 900 when (some f (gethash h blocks)) return h)))
          (spends (lambda (tx txid vout) (find-if (lambda (in) (and (equalp (btx:txin-prev-hash in) txid) (= (btx:txin-prev-index in) vout))) (btx:tx-inputs tx))))
          (tx-height (lambda (txid) (funcall in-chain (lambda (tx) (equalp (btx:tx-txid tx) txid)))))
          (chain-fn (lambda (txid vout &optional mempool)
@@ -46,7 +48,20 @@
                         t))))
     (flet ((node (k &optional dir)
              (nd:make-node :priv (tk k) :bus bus :height-fn (lambda () top) :chain-fn chain-fn :spender-fn spender-fn
-                           :tx-height-fn tx-height :block-hash-fn hash-at :height-of-block height-of :broadcast-fn broadcast :data-dir dir)))
+                           :tx-height-fn tx-height :block-hash-fn hash-at :height-of-block height-of :broadcast-fn broadcast :data-dir dir
+                           :block-outputs-fn
+                           (lambda (h)
+                             (when (<= h top)
+                               (values (funcall hash-at h) (funcall hash-at (1- h))
+                                       (loop for tx in (gethash h blocks)
+                                             append (loop for o in (btx:tx-outputs tx) for i from 0
+                                                          collect (list (btx:tx-txid tx) i (btx:txout-value o) (btx:txout-script o)))))))
+                           :output-in-block
+                           (lambda (txid vout block)
+                             (let* ((h (if block (funcall height-of block) (or (funcall tx-height txid) -1))) (o (gethash (list txid vout) outputs)))
+                               (cond ((null h) (values :no-block top))
+                                     ((and o (eql (funcall tx-height txid) h)) (values :paid h (cdr o) (car o)))
+                                     (t :absent)))))))
       (let* ((a-dir (uiop:ensure-directory-pathname (scratch "robbed-a-~a" (scratch-id)))) (a-key (+ seed 11111111111111116001))
              (m-dir (uiop:ensure-directory-pathname (scratch "robbed-m-~a" (scratch-id)))) (m-key (+ seed 22222222222222226002 2222))
              (a (node a-key a-dir))
@@ -69,7 +84,7 @@
             (list :bus bus :a a :la la :id (nd:record-id-hex la) :keys keys :wallet w1 :d1 d1 :sent sent :stage #'stage :funding funding
                   :again (lambda (which)
                            (let ((n (if (eq which :operator) (node a-key a-dir) (node m-key m-dir)))) (nd:load-data-dir n) n))
-                  :height (lambda () top)
+                  :height (lambda () top) :hash-at hash-at :broadcast broadcast
                   :mine (lambda (&optional txid)
                           (incf top)
                           (setf (gethash top blocks) (and txid (list (or (gethash txid sent) (error "not broadcast")))))
@@ -92,6 +107,7 @@
 (defun rl-seq (n id) (lg:ledger-sequence (nd:record-ledger (nd:find-record n id))))
 (defun rl-stopped-p (n id) (and (nd::robbed-refusal n (nd:find-record n id)) t))
 (defun rl-logged-p (n needle) (and (find-if (lambda (line) (search needle line)) (nd:node-log n)) t))
+(defun rl-log (n) "The newest of N's log." (let ((l (nd:node-log n))) (format nil "~{~a~%~}" (subseq l 0 (min 8 (length l))))))
 (defun rl-recorded (n id type) (nd::record-updates-of (nd:find-record n id) type))
 
 (defun rl-steal (w &key anchor)
@@ -120,6 +136,31 @@
                                                              1))
       (bus:bus-unsubscribe bus sub))
     answer))
+
+;;; what the thieves say of it
+
+(defun rl-thieves (w) (let ((keys (getf w :keys))) (list (first keys) (fourth keys) (fifth keys))))
+
+(defun rl-forge (w txid anchor seq &key (how :both))
+  "The three that took the vault sign a QuorumRemoval at SEQ that follows ANCHOR and names TXID for its move, and
+   publish it: among the ledger's updates, as the answer to a challenge, or (HOW :BOTH) both."
+  (let* ((thieves (rl-thieves w)) (id (getf w :id)) (bus (getf w :bus)) (keys (mapcar #'nd:node-pubkey (getf w :keys)))
+         (u (up:make-signed-update
+             :operator-id (nd:node-pubkey (first thieves)) :ledger-id (u:hex->bytes id) :seq seq :prev-hash anchor
+             :block-height (funcall (getf w :height))
+             :message (op:encode-operation
+                       (list :type :quorum-removal :reserves-id "elsewhere" :spending-txid txid :new-outpoint-txid txid :new-outpoint-vout 0
+                             :amount 15600000 :collateral-amount 23400000 :ledger-hash anchor :quorum-members (subseq keys 0 3)
+                             :quorum-standbys (subseq keys 3) :vacate-reason 2 :vacate-height 1000)))))
+    (dolist (n thieves)
+      (push (up:sign-cosignature u (nd::node-priv n) (nd:node-pubkey n) (nd::member-ledger-hash n)) (up:update-cosignatures u)))
+    (up:sign-operator u (nd::node-priv (first thieves)))
+    (let ((pair (nd::node-keypair (first thieves))))
+      (unless (eq how :answer) (bus:bus-publish bus (w:update-event pair u)))
+      (unless (eq how :update)
+        (bus:bus-publish bus (w:challenge-answer-event pair id (u:bytes->hex txid) (u:bytes->hex anchor)
+                                                       (list (u:base64-encode (up:encode-update u)))))))
+    u))
 
 (with-gate ("a vault taken by three of its keys: the honest operator and the honest members sign no ordinary update")
   (let* ((w (rl-world 8100000)) (id (getf w :id)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys))
@@ -183,7 +224,7 @@
         (nd::note-disclosure a (first proofs))
         (check "the operator's DisputeEnter of a proof goes on the robbed ledger too, cosigned by its members"
                (let ((u (first (rl-recorded a id :dispute-enter)))) (and u (>= (length (up:update-cosignatures u)) 2)))
-               (format nil "~{~a~%~}" (subseq (nd:node-log a) 0 6))))
+               (rl-log a)))
       (check "a member's own ledger, whose vault nobody took, goes on"
              (null (rl-why (lambda () (nd:wallet-open-deposit (getf w :wallet) (nd::node-member-ledger-hex m1))))))
       (check "the ledger stays stopped" (and (every (lambda (n) (rl-stopped-p n id)) honest) (rl-says-p (rl-credit w "late")))))))
@@ -268,3 +309,147 @@
         (let ((theft (rl-steal w)))
           (rl-mine w 4 theft) (rl-watch w)
           (check "and the theft of the vault it made stops the ledger" (every (lambda (n) (rl-stopped-p n id)) (list a (second keys) (third keys)))))))))
+
+;;; A claim to have answered it
+
+(with-gate ("a record the thieves made up holds no stop off: what follows nothing we hold, and what does not rebuild the spend")
+  (loop for (seed what connected how) in '((8500000 "one that follows an update nobody holds" nil :both)
+                                           (8510000 "the same, only as the challenge's answer" nil :answer)
+                                           (8520000 "one that follows the ledger, and whose move is another" t :both))
+        do (let* ((w (rl-world seed)) (id (getf w :id)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys))
+                  (honest (list a (second keys) (third keys))) (anchor nil) (seq 0))
+             (rl-watch w)
+             (setf anchor (if connected (up:chain-hash (first (nd:record-history la))) (u:sha256 (hx "f1")))
+                   seq (+ (rl-seq a id) (if connected 1 3)))
+             (let ((theft (rl-steal w :anchor anchor)))
+               (rl-forge w theft anchor seq :how how)
+               (rl-mine w 4 theft) (rl-watch w)
+               (check (format nil "~a: the honest nodes stop the ledger" what) (every (lambda (n) (rl-stopped-p n id)) honest)
+                      (rl-log a))
+               (check "and no credit is recorded on it" (rl-says-p (rl-credit w "forged")))
+               (rl-mine w 1) (rl-watch w)
+               (check "nor does it lift the stop afterwards" (every (lambda (n) (rl-stopped-p n id)) honest))))))
+
+(with-gate ("a node that could not read the relays says nothing of the vault until it can")
+  (let* ((w (rl-world 8550000)) (id (getf w :id)) (m (second (getf w :keys))))
+    (rl-watch w)
+    (let ((theft (rl-steal w :anchor (u:sha256 (hx "f2")))))
+      (rl-forge w theft (u:sha256 (hx "f2")) (+ (rl-seq m id) 3))
+      (setf (getf (nd:node-adversary m) :blind-relay) id)
+      (rl-mine w 4 theft) (rl-watch w (list m))
+      (check "not looked: no verdict" (not (rl-stopped-p m id)))
+      (remf (nd:node-adversary m) :blind-relay)
+      (rl-mine w 1) (rl-watch w (list m))
+      (check "looked, and nothing rebuilds the spend: stopped" (rl-stopped-p m id) (rl-log m)))))
+
+(with-gate ("a record the thieves made up does not hide the genuine one")
+  (let* ((w (rl-world 8600000)) (id (getf w :id)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys)) (bus (getf w :bus))
+         (deaf (second keys)) (lost '()))
+    (rl-watch w)
+    (funcall (getf w :stage))
+    (setf (getf (nd:node-adversary deaf) :withhold-rungs) id
+          (getf (nd:node-adversary deaf) :refuse-cosign) t
+          (bus:mock-bus-rule bus)
+          (lambda (e) (let ((u (ignore-errors (w:event->update e))))
+                        (when (or (and u (eq (ignore-errors (op:update-type u)) :quorum-begin))
+                                  (= (cl-nostr.event:event-kind e) w:+kind-challenge-answer+))
+                          (push e lost) :lose))))
+    (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
+    (let* ((u (nd:begin-quorum a la :ruleset "one-vault-v10")) (rungs (fr:rotation-rungs (op:update-op u)))
+           (held (some (lambda (n) (gethash (first rungs) (nd::node-inflight-rotations n))) (cons a keys)))
+           (rung (btx:parse-tx (cl-consensus.wire:make-reader (third (getf held :rungs))))))
+      (funcall (nd::node-broadcast-fn a) (btx:serialize-tx rung))
+      (setf (bus:mock-bus-rule bus) nil)
+      (rl-forge w (btx:tx-txid rung) (up:update-prev-hash u) (up:update-seq u))
+      (rl-mine w 4 (btx:tx-txid rung)) (rl-watch w (list deaf))
+      (check "with only the thieves' at hand, the member stops" (rl-stopped-p deaf id)
+             (rl-log deaf))
+      (remf (nd:node-adversary deaf) :refuse-cosign)
+      (dolist (e (reverse lost)) (bus:bus-publish bus e))
+      (rl-mine w 1) (rl-watch w)
+      (check "the genuine record lifts it, beside the thieves' of the same sequence" (notany (lambda (n) (rl-stopped-p n id)) (cons a keys))
+             (rl-log deaf))
+      (check-equal "and a credit is recorded" (rl-credit w "r2") nil))))
+
+;;; What falls due on a stopped ledger
+
+(defun rl-offer (w sats)
+  "An offer of the operator's for SATS, and a payment of it in the next block: (list offer txid height)."
+  (let* ((offer (nd:wallet-make-offer (getf w :wallet) (getf w :id) sats))
+         (tx (btx:make-tx :version 2 :locktime 0 :segwit-p t :witnesses (list nil)
+                          :inputs (list (btx:make-txin :prev-hash (u:sha256 (u:int->be sats 8)) :prev-index 0 :script (u:octets) :sequence #xfffffffd))
+                          :outputs (list (btx:make-txout :value sats :script (nd:address->spk (w:jget offer "funding_address"))))))
+         (tx (btx:parse-tx (cl-consensus.wire:make-reader (btx:serialize-tx tx :witness nil)))))
+    (funcall (getf w :broadcast) (btx:serialize-tx tx))
+    (rl-mine w 1 (btx:tx-txid tx))
+    (list offer (btx:tx-txid tx) (funcall (getf w :height)))))
+
+(defun rl-uncredited (w paid update &optional (sats 4000))
+  "The payer's evidence that UPDATE of the operator's leaves the payment PAID (RL-OFFER) out."
+  (destructuring-bind (offer txid height) paid
+    (fr:make-uncredited-offer-proof (getf w :id) offer (nd::wallet-descriptor (getf w :wallet) (getf w :id)) txid 0 sats
+                                    (funcall (getf w :hash-at) height) 6 update)))
+
+(defun rl-acted-p (n id proof)
+  "N holds PROOF as grounds against the ledger's operator, or has entered it on its own ledger."
+  (or (nd::holds-proof-against-operator-p n (nd:find-record n id))
+      (some (lambda (u) (equalp (op:field (op:update-op u) :fraud-proof-hash) (fr:proof-hash proof)))
+            (rl-recorded n (nd::node-member-ledger-hex n) :dispute-enter))))
+
+(defun rl-signs-removal-p (n id proof)
+  "Whether N, asked to cosign a removal that carries PROOF, takes it: T or why not."
+  (handler-case (progn (nd::check-removal-proofs n (nd:find-record n id)
+                                                 (list :type :quorum-removal :removal-proofs (format nil "[~a]" (w:json (fr:proof->json proof)))))
+                       t)
+    (error (e) (princ-to-string e))))
+
+(with-gate ("what falls due on a ledger after its vault was taken is not held against its operator")
+  (let* ((w (rl-world 8700000)) (id (getf w :id)) (a (getf w :a)) (keys (getf w :keys)) (m1 (second keys)) (m2 (third keys)))
+    (rl-watch w)
+    (let* ((paid (rl-offer w 4000)) (theft (rl-steal w :anchor (u:sha256 (hx "f0")))) (at (1+ (funcall (getf w :height)))))
+      ;; nobody looks until the credit is overdue
+      (rl-mine w 100 theft)
+      (check "the payment's credit fell due after the theft" (and (<= at (nd::offer-sign-limit a (getf w :la))) (< (nd::offer-sign-limit a (getf w :la)) (funcall (getf w :height)))))
+      (rl-watch w)
+      (check "the ledger is stopped" (every (lambda (n) (rl-stopped-p n id)) (list a m1 m2)))
+      (check "the credit cannot be recorded" (progn (nd::drive-offer-watch a :again t) (null (rl-recorded a id :onchain-credit))))
+      (check "the operator's challenge of the theft is, for all that, cosigned by its members"
+             (let ((u (first (rl-recorded a id :quorum-challenge)))) (and u (>= (length (up:update-cosignatures u)) 2)))
+             (rl-log a))
+      (loop repeat 8 until (find w:+kind-fraud-proof+ (bus:mock-bus-events (getf w :bus)) :key #'cl-nostr.event:event-kind)
+            do (rl-mine w 30) (rl-watch w))
+      (let ((e (find w:+kind-fraud-proof+ (bus:mock-bus-events (getf w :bus)) :key #'cl-nostr.event:event-kind)))
+        (check "the theft is proven once the challenge lapses" e)
+        (when e (nd::note-disclosure a (fr:json->broadcast (w:parse-json (cl-nostr.event:event-content e)))))
+        (check "and its DisputeEnter of a thief's proof is"
+               (let ((u (first (rl-recorded a id :dispute-enter)))) (and u (>= (length (up:update-cosignatures u)) 2)))
+               (rl-log a)))
+      (let ((why (rl-credit w "late")))
+        (check "an ordinary update is refused as before" (rl-says-p why) why))
+      (let ((late (first (rl-recorded a id :quorum-challenge))))
+        (when late
+          (let ((proof (rl-uncredited w paid late)))
+            (check "the payer's evidence of the missing credit verifies, as evidence"
+                   (multiple-value-bind (ok why) (nd::verify-received-proof m1 proof) (or ok (format t "~&~a~%" why)) ok))
+            (nd::broadcast-fraud (first keys) proof)
+            (loop for n in (list m1 m2)
+                  do (nd::handle-operator-fraud n proof) (rl-watch w (list n))
+                     (check "an honest key that has the ledger stopped takes it for no grounds" (not (rl-acted-p n id proof))
+                            (rl-log n))
+                     (let ((answer (rl-signs-removal-p n id proof)))
+                       (check "nor signs a removal that carries it" (and (stringp answer) (search "fell due" answer) t) answer)))))))))
+
+(with-gate ("what was overdue before the theft is held against the operator as before")
+  (let* ((w (rl-world 8800000)) (id (getf w :id)) (a (getf w :a)) (la (getf w :la)) (keys (getf w :keys)) (m1 (second keys)) (m2 (third keys)))
+    (rl-watch w)
+    (setf (getf (nd:node-adversary a) :withhold-credit) t)
+    (let ((paid (rl-offer w 4000)))
+      (rl-mine w 100)
+      (check-equal "an operator signs on, a payment left out" (rl-credit w "over it") nil)
+      (let ((proof (rl-uncredited w paid (first (nd:record-history la)))) (theft (rl-steal w :anchor (u:sha256 (hx "f0")))))
+        (rl-mine w 4 theft) (rl-watch w)
+        (check "its vault is then taken, and the ledger stopped" (every (lambda (n) (rl-stopped-p n id)) (list a m1 m2)))
+        (loop for n in (list m1 m2)
+              do (nd::handle-operator-fraud n proof)
+                 (check "an honest key takes the evidence for grounds" (rl-acted-p n id proof) (rl-log n))
+                 (check-equal "and would sign a removal that carries it" (rl-signs-removal-p n id proof) t))))))
