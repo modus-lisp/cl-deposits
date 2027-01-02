@@ -5450,7 +5450,7 @@
       (cond
         ;; What these promise or do comes before any update does, or hides why there is none; every other
         ;; request is refused by APPEND-OPERATION, and one already answered by the ledger is answered again.
-        ((and (member action '("make_offer" "complete_offer" "make_invoice" "pay_invoice") :test #'string=)
+        ((and (find action '("make_offer" "complete_offer" "make_invoice" "pay_invoice") :test #'string=)
               (robbed-refusal node rec))
          (fail "~a" (robbed-refusal node rec)))
         ((string= action "delivery_embed")
