@@ -3048,10 +3048,11 @@
 
 (defun accused-operator-update-p (node rec update)
   "UPDATE is signed by the operator of REC, a one-vault ledger we follow and hold a proof against
-   (DEP-23 §4): it is not applied.  It is kept beside the ledger, as evidence."
+   (DEP-23 §4), or is the vault record of its that we set aside (SET-ASIDE-P): it is not applied.  It
+   is kept beside the ledger, as evidence."
   (when (and (not (record-owned-p rec)) (not (record-fork-p rec)) (record-ledger rec) (lg:one-vault-p (record-ledger rec))
              (same-party-p (up:update-operator-id update) (lg:ledger-operator-key (record-ledger rec)))
-             (holds-proof-against-operator-p node rec))
+             (or (holds-proof-against-operator-p node rec) (set-aside-p node rec update)))
     (keep-beside node rec (list update))
     t))
 
@@ -3059,7 +3060,8 @@
   "UPDATE is a QuorumRemoval at or below REC's tip that is not the update we hold there, extends
    the one we hold before it, and is valid on the ledger as it stood then: recorded by a key of
    that vault, cosigned by its threshold, conforming.  Never across a record that made a vault or
-   seated an operator (DEP-06 §Acting on a proof)."
+   seated an operator (DEP-06 §Acting on a proof); one whose move never took effect made none
+   (UNSENT-FROM)."
   (let ((seq (up:update-seq update)) (tip (lg:ledger-sequence (record-ledger rec))))
     (and (eq (ignore-errors (%op-type update)) :quorum-removal)
          (<= 1 seq tip) (not (record-fork-p rec)) (not (record-fork-base rec))
@@ -3067,9 +3069,11 @@
            (and ours before
                 (not (equalp (up:chain-hash ours) (up:chain-hash update)))
                 (equalp (up:update-prev-hash update) (up:chain-hash before))
-                (loop for s from seq to tip
-                      never (member (ignore-errors (op:update-type (record-update-at rec s)))
-                                    '(:quorum-begin :quorum-removal :operator-seat)))
+                (let ((crossed (loop for s from seq to tip for type = (ignore-errors (op:update-type (record-update-at rec s)))
+                                     when (member type '(:quorum-begin :quorum-removal :operator-seat)) collect (cons s type))))
+                  (or (null crossed)
+                      (and (not (find :operator-seat crossed :key #'cdr))
+                           (let ((unsent (unsent-from node rec update))) (and unsent (<= unsent (car (first crossed))))))))
                 (handler-case
                     (let ((prefix (ledger-at rec (1- seq))) (o (op:update-op update)))
                       (and (up:authentic-p update)
@@ -3094,8 +3098,7 @@
   (let* ((id (record-id-hex rec)) (tip (lg:ledger-sequence (record-ledger rec))))
     (unless (or (record-fork-p rec) (record-fork-base rec) (lagging-p node id) (eql (gethash id (node-sought node)) tip))
       (setf (gethash id (node-sought node)) tip)
-      (let* ((made (latest-vault-record rec)) (seat (record-latest rec :operator-seat))
-             (floor (max (if made (up:update-seq made) 0) (if seat (up:update-seq seat) 0)))
+      (let* ((floor (record-floor node rec))
              (updates (and (< floor tip)
                            (handler-case (ledger-updates-from-relays node id :from (1+ floor) :to tip)
                              (error (e) (log! node "looking below our tip on ~a: fetch failed: ~a" (subseq id 0 8) e) '())))))
@@ -3115,7 +3118,7 @@
            ;; operator it removes)
            (cond ((standing-removal-p node rec update)
                   (check-removal-proofs node rec (op:update-op update) :unknown-ok t :standing t :height (up:update-block-height update))
-                  (keep-beside node rec (rewind-record node rec (1- (up:update-seq update)))))
+                  (step-record-back node rec (1- (up:update-seq update))))
                  ;; ...or one that extends a branch of the operator's we did not take (an
                  ;; equivocation's standing one), which the relays hold cosigned link by link
                  ((and fr:*cosignatures-decide* (eq (%op-type update) :quorum-removal) (not (record-owned-p rec))
@@ -3169,6 +3172,7 @@
         ;; The operator's own chain.
         ((and (not (record-owned-p rec)) (equalp signer (lg:ledger-operator-key (record-ledger rec))))
          (let ((ledger (record-ledger rec)))
+           (when (> (up:update-seq update) (1+ (lg:ledger-sequence ledger))) (operator-resumes node rec (up:update-block-height update)))
            (cond
              ;; DEP-02 §Sequence: chained onto our tip but numbered past tip+1 is a skip, a
              ;; NonConformingUpdate provable on sight, not a gap to backfill.
@@ -3257,6 +3261,8 @@
 (defun %accept-update (node rec update)
   (let ((ledger (record-ledger rec)) (op (op:decode-operation (up:update-message update))))
     (unless (up:authentic-p update) (fail "bad operator signature or cosignature at seq ~a" (up:update-seq update)))
+    (when (and (not (record-fork-p rec)) (set-aside-p node rec update))
+      (fail "seq ~a: the vault it names was never made, and we set it aside" (up:update-seq update)))
     (when (and (record-fork-p rec) (not (same-party-p (up:update-operator-id update) (record-fork-operator rec))))
       (fail "fork update not signed by the fork's operator"))
     (when (<= (up:update-seq update) (lg:ledger-sequence ledger))
@@ -3287,6 +3293,7 @@
         (unless (eq (lg::ledger-error-kind e) :unjudged) (report-non-conforming node rec update e))
         (error e)))
     (record-push rec update)
+    (when (and (not (record-fork-p rec)) (equalp (up:chain-hash update) (second (set-aside-entry node rec)))) (forget-set-aside node rec))
     (save-record node rec)
     (run-hooks node rec update)
     :applied))
@@ -3872,7 +3879,10 @@
                       (<= seq (lg:ledger-sequence (record-ledger rec)))))
          (let ((o (ignore-errors (op:decode-operation (subseq data 112)))))
            (when (and o (eq (op:operation-type o) :quorum-removal))
-             (let ((*removal-anchor* (cons (1- seq) (subseq data 76 108)))) (hear-removal-proofs node rec o)))))
+             (let ((*removal-anchor* (cons (1- seq) (subseq data 76 108)))) (hear-removal-proofs node rec o))
+             ;; ...and it may extend the ledger from before a move that was never sent
+             (handler-case (step-back-for-removal node rec o seq (subseq data 76 108) (le->int (subseq data 40 44)))
+               (error (c) (log! node "ledger ~a not stepped back for a removal: ~a" (subseq (record-id-hex rec) 0 8) c))))))
        (let* ((ledger (record-ledger rec))
               (ledger-id (subseq data 8 40)) (block-height (le->int (subseq data 40 44)))
               (block-hash (subseq data 44 76)) (prev (subseq data 76 108)) (message (subseq data 112))
@@ -3918,6 +3928,7 @@
                      (fail "block_height ~a is more than ~a above our tip ~a" block-height *cosign-height-tolerance* ours))
                    (when (> (- ours block-height) *cosign-height-tolerance*)
                      (fail "block_height ~a is more than ~a below our tip ~a" block-height *cosign-height-tolerance* ours))))
+               (when (and (not recorder) (> seq (1+ (lg:ledger-sequence ledger)))) (operator-resumes node rec block-height))
                ;; previous_updates first (no relay, no lane time beyond their checks), then the relay
                (when (> seq (1+ (lg:ledger-sequence ledger)))
                  (apply-update-run node rec (piggybacked-updates params) :below seq))
@@ -3972,7 +3983,7 @@
                    ;; ADVERSARY :hold-removals — a vault key that signs no removal (red team: a
                    ;; removal that cannot form leaves the ledger running, and its cosigners derelict).
                    (when (getf (node-adversary node) :hold-removals) (fail "red team: we sign no removal"))
-                   (check-removal-proofs node rec o :height block-height) (check-removal-absence node rec o) (check-removal-move node rec o recorder params))
+                   (check-removal-proofs node rec o :height block-height) (check-removal-absence node rec o block-height) (check-removal-move node rec o recorder params))
                  (when (eq (op:operation-type o) :operator-seat) (check-operator-seat node rec o recorder))
                  (when (eq (op:operation-type o) :dormancy-accept) (check-dormancy-accept node rec o params))
                  (dolist (leaf (op:leaves o))
@@ -3981,6 +3992,8 @@
                  (when (and (eq (op:operation-type o) :dormancy-notice) (op:field o :migration-receiver))
                    (check-migration-receiver node o (lg:ledger-id (record-ledger rec)))))
                (unless recorder (note-cosigned-staging node rec (op:decode-operation message) block-height seq))
+               (when (and recorder (eq (ignore-errors (op:operation-type (op:decode-operation message))) :quorum-removal))
+                 (note-removal-signed node rec))
                (let ((c (up:sign-cosignature candidate (node-priv node) (or (seat-key node ledger) (node-pubkey node)) mlh)))
                  (log! node "cosigned ~a seq ~a" (subseq (record-id-hex rec) 0 8) seq)
                  (note-cosigned node rec seq)

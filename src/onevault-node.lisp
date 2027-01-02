@@ -236,6 +236,7 @@
     (let ((lg::*update-operator* me))
       (lg:speculate ledger op (up:update-block-height update) (1+ (lg:ledger-sequence ledger))))
     (multiple-value-bind (required signers) (lg:cosign-requirement ledger op (up:update-block-height update))
+      (when (eq (op:operation-type op) :quorum-removal) (note-removal-signed node rec))
       ;; §4: the recorder's own signature counts
       (push (up:sign-cosignature update (node-priv node) me (member-ledger-hash node rec))
             (up:update-cosignatures update))
@@ -543,7 +544,232 @@
    rotation of a ledger we were drawn to operate (SET-SEAT-SPLICE).  Kept across a restart
    (SAVE-ONEVAULT).")
 
-;;; What the three tables above hold of ours is kept beside the node's ledgers, in onevault.sexp,
+(defparameter *standing-reach* 64 "Sequences past our tip the relays are asked for, to follow a branch that stands.")
+
+(defvar *hearing-removal* nil
+  "True while we judge the proofs of a removal another key recorded: the grounds are noted and the
+   replica stepped back, but we record no removal of our own from inside that request.")
+
+;;; ---------------------------------------------------------------------------
+;;; A vault record that never took effect (§4, §5).  A QuorumBegin or a QuorumRemoval can be final
+;;; while no rung of its move is ever sent: its operator withholds them, or spends the splice-in
+;;; they need.  The vault such a record names does not exist, and the one before it stands unspent.
+;;; A removal goes against the vault that is on chain, so it extends the ledger from before the
+;;; records that never took effect: they are set aside, with what was recorded on them.  Whichever
+;;; move confirms is the ledger's (§4, *Two records for one vault*): when a rung of a record set
+;;; aside does after all, SETTLE-BY-CHAIN takes its branch back.  Without a chain view nothing is
+;;; known to be unsent, and every record counts.
+
+(defun vault-there-p (node u)
+  "The vault that U, a QuorumBegin or a QuorumRemoval, made is unspent on our chain or in our mempool,
+   by whichever rung.  Signals where the chain does not answer."
+  (let ((o (op:update-op u)))
+    (some (lambda (txid) (vault-unspent-p node txid (op:field o :new-outpoint-vout)))
+          (or (fr:rotation-rungs o) (list (op:field o :new-outpoint-txid))))))
+
+(defun move-on-chain-p (node u &key confirmed)
+  "A rung of the move that U names is on our chain: its vault is unspent there (or, without CONFIRMED,
+   in our mempool), or the rung confirmed and its vault was spent since."
+  (let ((o (op:update-op u)))
+    (or (some (lambda (txid)
+                (let ((info (funcall (node-chain-fn node) txid (op:field o :new-outpoint-vout))))
+                  (and info (or (not confirmed) (plusp (or (getf info :confirmations) 0))))))
+              (or (fr:rotation-rungs o) (list (op:field o :new-outpoint-txid))))
+        (and (move-confirmed-height node u) t))))
+
+(defun unsent-from (node rec &optional removal)
+  "The sequence of the oldest of REC's newest vault records that never took effect: no rung of them is
+   on our chain or in our mempool, and the vault of the record before them is unspent.  NIL when the
+   newest one counts: its vault exists, or none before it does, or an operator took its seat since, or
+   our chain view does not say.  REMOVAL, a QuorumRemoval below them whose own move is on chain, spent
+   the vault they would have: they never will take effect."
+  (when (and (node-chain-fn node) (record-ledger rec) (lg:one-vault-p (record-ledger rec)))
+    (handler-case
+        (let ((seat (record-latest rec :operator-seat)) (above nil)
+              (spent-by (and removal (move-on-chain-p node removal) (up:update-seq removal))))
+          (loop for u = (latest-vault-record rec) then (latest-vault-record rec :below (up:update-seq u))
+                repeat (1+ *vault-walk-max*)
+                while (and u (not (and seat (> (up:update-seq seat) (up:update-seq u)))))
+                do (cond ((and spent-by (< (up:update-seq u) spent-by)) (return above))
+                         ((vault-there-p node u) (return above)))
+                   (setf above (up:update-seq u))))
+      (error (c)
+        (log! node "ledger ~a: our chain view does not say whether its newest move was sent: ~a" (subseq (record-id-hex rec) 0 8) c)
+        nil))))
+
+(defvar *set-aside* (make-hash-table :test #'equal :synchronized t)
+  "SEAT-TABLE-KEY -> (sequence chain-hash height signed): the oldest vault record our copy stepped back
+   past that had not taken effect, the signed height of the newest update we held on its branch, and
+   whether we signed a removal that passes over it.  Kept across a restart (SAVE-ONEVAULT).")
+
+(defun set-aside-entry (node rec) (values (gethash (seat-table-key node rec) *set-aside*)))
+
+(defun forget-set-aside (node rec)
+  (when (remhash (seat-table-key node rec) *set-aside*) (save-onevault node)))
+
+(defun set-aside-p (node rec update)
+  "UPDATE is the vault record we set aside on REC, and no rung of it is on our chain yet: the relays'
+   showing it again makes it no more the ledger's than it was."
+  (let ((e (set-aside-entry node rec)))
+    (and e (equalp (up:chain-hash update) (second e))
+         (not (ignore-errors (move-on-chain-p node update))))))
+
+(defun last-signed-height (node rec)
+  "The signed height of the newest update we know REC's operator recorded, on a branch set aside too."
+  (let ((e (set-aside-entry node rec)) (l (record-ledger rec)))
+    (max (lg:ledger-last-height l) (or (and e (lg:ledger-operator-key l) (third e)) 0))))
+
+(defun step-record-back (node rec seq)
+  "REWIND-RECORD REC to SEQ, what it drops kept beside it, and the oldest vault record dropped set aside."
+  (let ((height (last-signed-height node rec)) (was (set-aside-entry node rec))
+        (made (loop for u = (latest-vault-record rec) then (latest-vault-record rec :below (up:update-seq u))
+                    while (and u (> (up:update-seq u) seq)) for oldest = u finally (return oldest)))
+        (dropped (rewind-record node rec seq)))
+    (keep-beside node rec dropped)
+    (when (and made dropped)
+      (setf (gethash (seat-table-key node rec) *set-aside*)
+            (list (up:update-seq made) (up:chain-hash made) height
+                  (and was (equalp (second was) (up:chain-hash made)) (fourth was))))
+      (save-onevault node)
+      (log! node "ledger ~a: the move of its record at seq ~a never took effect: that record and ~a update(s) on it are set aside, unless a rung of it confirms"
+            (subseq (record-id-hex rec) 0 8) (up:update-seq made) (count-if (lambda (u) (> (up:update-seq u) (up:update-seq made))) dropped)))
+    dropped))
+
+(defun note-removal-signed (node rec)
+  "We are about to sign a removal of REC that passes over the record set aside: §4 binds us to it, and we
+   cosign nothing on that record until another move of the vault is on chain."
+  (let ((e (set-aside-entry node rec)))
+    (when (and e (not (fourth e)) (< (lg:ledger-sequence (record-ledger rec)) (first e)))
+      (setf (gethash (seat-table-key node rec) *set-aside*) (list (first e) (second e) (third e) t))
+      (save-onevault node))))
+
+(defun signed-removal-from-p (node rec seq)
+  "We signed, or recorded, a removal REC holds at SEQ or past it: §4, we sign no other for the same vault."
+  (some (lambda (u) (and (>= (up:update-seq u) seq)
+                         (or (same-party-p (up:update-operator-id u) (node-pubkey node))
+                             (find (node-pubkey node) (up:update-cosignatures u) :key #'up:cosig-pubkey :test #'same-party-p))))
+        (record-updates-of rec :quorum-removal)))
+
+(defun operator-resumes (node rec height)
+  "REC's operator signs again, at HEIGHT, past every update of its we hold.  When all we had against it was
+   its absence, and we signed no removal, the record set aside is the ledger's as before: our copy may
+   take it again.  True when one was let go."
+  (let ((e (set-aside-entry node rec)) (l (record-ledger rec)))
+    (when (and e (not (fourth e)) (lg:ledger-operator-key l) (< (lg:ledger-sequence l) (first e)) (> height (third e))
+               (not (holds-proof-against-operator-p node rec)))
+      (log! node "ledger ~a: its operator records again: the record at seq ~a is no longer set aside" (subseq (record-id-hex rec) 0 8) (first e))
+      (forget-set-aside node rec)
+      (sb-ext:with-locked-hash-table ((node-pending-removals node))
+        (let ((g (gethash (record-id-hex rec) (node-pending-removals node))))
+          (when g (setf (getf g :inactive) nil (gethash (record-id-hex rec) (node-pending-removals node)) g))))
+      t)))
+
+(defun passing-over-refusal (node rec reason seq height)
+  "Why no removal of REC's operator for REASON, signed at HEIGHT, may pass over the vault records from SEQ
+   on, which never took effect; or NIL.  Asked while our copy still holds them."
+  (cond ((signed-removal-from-p node rec seq) "we signed a removal that it would pass over")
+        ((null reason) "only the operator's removal passes over a move that was never sent")
+        ((eql reason 1) (unless (holds-proof-against-operator-p node rec) "we hold no proof against its operator"))
+        ((eql reason 2)
+         (cond ((< height (+ (last-signed-height node rec) (lg:inactivity-blocks (lg:ledger-active-ruleset (record-ledger rec)))))
+                "its operator recorded within the inactivity period, on the record passed over")
+               ((not (eq (absence-currency node rec) :current)) "the relays do not show our replica current")))
+        ;; §5 check 4: no QuorumBegin of the ledger has a later expiry
+        ((eql reason 3)
+         (let ((expiry (lg:ledger-quorum-expiry (record-ledger rec))))
+           (unless (and expiry (>= height expiry)) "the quorum_expiry of the record passed over has not come")))))
+
+(defun step-back-for-removal (node rec o seq prev height)
+  "We are asked to sign the QuorumRemoval O at SEQ, extending PREV.  When that is the update before the
+   vault records of REC that never took effect, on our own chain, and O's grounds hold on our copy as
+   it runs now: step it back there."
+  (let ((unsent (and (eql seq (ignore-errors (unsent-from node rec))) seq)))
+    (when (and unsent (not (record-owned-p rec)) (not (record-fork-p rec)))
+      (let ((before (record-update-at rec (1- unsent))))
+        (when (and before (equalp prev (up:chain-hash before)))
+          (let ((why (passing-over-refusal node rec (op:field o :vacate-reason) unsent height)))
+            (if why
+                (log! node "a removal on ~a that passes over seq ~a: ~a" (subseq (record-id-hex rec) 0 8) unsent why)
+                (step-record-back node rec (1- unsent)))))))))
+
+(defvar *settled-at* (make-hash-table :test #'equal :synchronized t)
+  "SEAT-TABLE-KEY -> (chain tip . height) that SETTLE-BY-CHAIN last looked at a ledger with.")
+
+(defun settle-by-chain (node rec)
+  "§4, *Two records for one vault*: another record's move spent the vault that our copy's newest record
+   would have, or that our copy stepped back to.  Find the record, beside our copy and on the relays, and
+   take its branch: each update of it cosigned and conforming on the one before.  A removal of ours that
+   lost is dropped, and the proofs it carried are judged again on the ledger as it stands then.  Once the
+   move that our copy names is final_depth deep, nothing is set aside any more.  Looks once a block.
+   True when our copy moved."
+  (let ((key (seat-table-key node rec)) (stamp (cons (lg:ledger-chain-tip (record-ledger rec)) (height node))) (id (record-id-hex rec)))
+    (unless (or (null (node-chain-fn node)) (record-fork-p rec) (record-fork-base rec) (not (lg:one-vault-p (record-ledger rec)))
+                (lagging-p node id) (equalp stamp (gethash key *settled-at*)))
+      (own:with-owner-lock ((enter-lock node id))
+        (setf (gethash key *settled-at*) stamp)
+        (let ((e (set-aside-entry node rec)) (made (latest-vault-record rec)))
+          (when (and e made (>= (up:update-seq made) (first e)))
+            (let ((h (move-confirmed-height node made)))
+              (when (and h (>= (1+ (- (height node) h)) (chain:final-depth (node-chain node)))) (forget-set-aside node rec)))))
+        (let* ((made (latest-vault-record rec)) (seat (record-latest rec :operator-seat)) (e (set-aside-entry node rec))
+               ;; the record whose vault the other move spent: the one we stepped back to, or else the one below
+               ;; ours, when ours is not on chain
+               (base (cond ((null made) nil)
+                           ((and e (< (up:update-seq made) (first e))) made)
+                           ((or (move-on-chain-p node made) (and seat (> (up:update-seq seat) (up:update-seq made)))) nil)
+                           (t (let ((below (loop for u = (latest-vault-record rec :below (up:update-seq made)) then (latest-vault-record rec :below (up:update-seq u))
+                                                 while (and u (not (and seat (> (up:update-seq seat) (up:update-seq u))))) repeat *vault-walk-max* collect u)))
+                                (or (find-if (lambda (u) (move-on-chain-p node u)) below) (first below)))))))
+          (when (and base (not (vault-there-p node base)))
+            (let* ((floor (up:update-seq base)) (tip (lg:ledger-sequence (record-ledger rec)))
+                   (pool (append (copy-list (gethash id (node-beside node)))
+                                 (ledger-updates-from-relays node id :from (1+ floor) :to (+ tip *standing-reach*))))
+                   (own (record-by-hash (ensure-indexed rec)))
+                   (won (find-if (lambda (u) (and (member (ignore-errors (%op-type u)) '(:quorum-begin :quorum-removal))
+                                                  (> (up:update-seq u) floor) (not (gethash (up:chain-hash u) own))
+                                                  (up:authentic-p u) (ignore-errors (move-on-chain-p node u :confirmed t))))
+                                 (sort pool #'< :key #'up:update-seq)))
+                   (path (and won (list won))) (root nil))
+              (when won
+                (loop (let ((hash (up:update-prev-hash (first path))))
+                        (when (setf root (gethash hash own)) (return))
+                        (push (or (find hash pool :key #'up:chain-hash :test #'equalp) (return)) path))))
+              (when (and root (>= root floor)
+                         (let ((ledger (ledger-at rec root)) (before (record-update-at rec root)))
+                           (every (lambda (u) (prog1 (if (eq (%op-type u) :quorum-removal) (removal-stands-on ledger u) (update-stands-on ledger before u))
+                                                (setf before u)))
+                                  path)))
+                (take-confirmed-branch node rec root path)
+                t))))))))
+
+(defun take-confirmed-branch (node rec root path)
+  "PATH, updates that follow REC's at ROOT, ends in the vault record whose move confirmed: our copy takes it
+   and what the operator recorded on it.  The grounds we held, and those a removal dropped here carried, are
+   judged again on it."
+  (let* ((id (record-id-hex rec)) (won (car (last path))) (grounds (gethash id (node-pending-removals node))) (proofs '()))
+    (log! node "ledger ~a: the move of the record at seq ~a confirmed: the ledger continues from it (our copy ran from seq ~a to ~a on another)"
+          (subseq id 0 8) (up:update-seq won) (1+ root) (lg:ledger-sequence (record-ledger rec)))
+    (with-replica-writer (rec)
+      (let ((dropped (and (< root (lg:ledger-sequence (record-ledger rec))) (rewind-record node rec root))))
+        (keep-beside node rec dropped)
+        (dolist (u dropped)
+          (when (eq (ignore-errors (%op-type u)) :quorum-removal)
+            (setf proofs (append proofs (ignore-errors (removal-proofs-of (op:field (op:update-op u) :removal-proofs))))))))
+      (forget-set-aside node rec)
+      (remhash id (node-refused node))
+      ;; what stands of the operator's branch is taken before the grounds against it are judged on it
+      (remhash id (node-pending-removals node))
+      (setf (record-owned-p rec) nil)
+      (dolist (u path) (accept-update node rec u))
+      (catch-up node rec)
+      (settle-ownership node rec))
+    (let ((*hearing-removal* t))         ; noted here; the watch records
+      (dolist (p (proofs-in-order (append proofs (loop for s in (getf grounds :proofs)
+                                                       for p = (ignore-errors (fr:json->proof (w:parse-json s))) when p collect p))))
+        (handler-case (dispatch-fraud node p)
+          (error (c) (log! node "a ~(~a~) proof not judged on the branch that confirmed: ~a" (getf p :type) c)))))))
+
+;;; What these tables hold of ours is kept beside the node's ledgers, in onevault.sexp,
 ;;; and read back when the node starts (LOAD-DATA-DIR).  Without it a winner that had named its
 ;;; collateral and restarted during the key notice rotated nothing and was passed over; a key
 ;;; named a splice-in recorded no removal that needed one; and a key that had cosigned a winner's
@@ -555,7 +781,8 @@
 (defvar *onevault-file-lock* (bt:make-lock "onevault-file"))
 
 (defun onevault-tables ()
-  (list (list :seat-splices *seat-splices*) (list :removal-splices *removal-splices*) (list :cosigned-staging *cosigned-staging*)))
+  (list (list :seat-splices *seat-splices*) (list :removal-splices *removal-splices*) (list :cosigned-staging *cosigned-staging*)
+        (list :set-aside *set-aside*)))
 
 (defun onevault-entries (node table)
   "TABLE's entries under NODE's key as ((ledger-id . value) ...), the byte vectors in a value as hex."
@@ -812,9 +1039,11 @@
 (defun proof-history-args (node rec proof)
   "The :HISTORY, :PREFIX-LEDGER-FN and :BESIDE that PROOF, against REC's ledger, is verified with.
    An Equivocation above a fork is read along the branch its updates extend: our chain below the
-   fork, then what we hold beside it."
+   fork, then what we hold beside it.  So is any proof, while a branch is set aside (*SET-ASIDE*): its
+   evidence may lie there."
   (let ((history (reverse (record-history rec))) (fn (prefix-ledger-fn rec)))
-    (if (and fr:*cosignatures-decide* (eq (getf proof :type) :equivocation) (not (record-fork-p rec))
+    (if (and fr:*cosignatures-decide* (not (record-fork-p rec))
+             (or (eq (getf proof :type) :equivocation) (set-aside-entry node rec))
              (gethash (record-id-hex rec) (node-beside node)))
         (let* ((beside (bound-beside node rec))
                (path (some (lambda (u)                        ; the off-chain ancestors of one side, oldest first
@@ -822,15 +1051,36 @@
                                (loop for p = (find (up:update-prev-hash u) beside :key #'up:chain-hash :test #'equalp)
                                      while p do (push p acc) (setf u p))
                                acc))
-                           (proof-updates proof))))
+                           (if (eq (getf proof :type) :equivocation) (proof-updates proof) (set-aside-ends node rec proof beside)))))
           (if (null path)
               (list :history history :prefix-ledger-fn fn :beside beside)
               (let ((d (up:update-seq (first path))))         ; the first sequence off our chain
                 (list :history (append (remove-if (lambda (u) (>= (up:update-seq u) d)) history) path)
-                      ;; nothing beside the chain seats an operator: who operates is read at the fork
-                      :prefix-ledger-fn (lambda (prefix) (funcall fn (subseq prefix 0 (min d (length prefix)))))
+                      :prefix-ledger-fn
+                      (if (eq (getf proof :type) :equivocation)
+                          ;; nothing beside the chain seats an operator: who operates is read at the fork
+                          (lambda (prefix) (funcall fn (subseq prefix 0 (min d (length prefix)))))
+                          (lambda (prefix)
+                            (let ((l (funcall fn (subseq prefix 0 (min d (length prefix))))))
+                              (when (> (length prefix) d)
+                                (setf l (lg:copy-ledger l))
+                                (dolist (u (nthcdr d prefix)) (lg:apply-update l u)))
+                              l)))
                       :beside (append beside (remove-if (lambda (u) (< (up:update-seq u) d)) history))))))
         (list :history history :prefix-ledger-fn fn))))
+
+(defun set-aside-ends (node rec proof beside)
+  "What ends the branch set aside that PROOF, no Equivocation, is read along, as PROOF-HISTORY-ARGS follows
+   it back: the faulty update it carries, or else an update after the newest of BESIDE that follows the
+   record set aside."
+  (let* ((e (set-aside-entry node rec)) (hash (second e)) (end nil))
+    (or (and (eq (getf proof :type) :non-conforming-update)
+             (ignore-errors (list (up:decode-update (hex->bytes (getf (getf proof :evidence) :fault-update-hex))))))
+        (progn
+          (loop for u = (find hash beside :key (if end #'up:update-prev-hash #'up:chain-hash) :test #'equalp)
+                while u do (setf end u hash (up:chain-hash u)))
+          (and end (list (up:make-signed-update :operator-id (up:update-operator-id end) :ledger-id (up:update-ledger-id end)
+                                                :seq (1+ (up:update-seq end)) :prev-hash hash :message (octets))))))))
 
 (defun update-stands-on (ledger before u)
   "U is the next update of LEDGER (a scratch copy, as it stood after BEFORE) by its operator:
@@ -881,14 +1131,16 @@
                          (return (values (nreverse chain)
                                          (and (cdr built) (mapcar (lambda (b) (cons (first b) (cddr b))) built)))))))))))))
 
-(defun record-floor (rec)
-  "The sequence nothing steps REC back below: the record that made its vault, or seated its operator."
-  (let ((vault (latest-vault-record rec)) (seat (record-latest rec :operator-seat)))
+(defun record-floor (node rec &optional removal)
+  "The sequence nothing steps REC back below: the record that made its vault, or seated its operator.  A
+   record whose move was never sent made none (UNSENT-FROM, REMOVAL as there)."
+  (let* ((unsent (unsent-from node rec removal)) (seat (record-latest rec :operator-seat))
+         (vault (if unsent (latest-vault-record rec :below unsent) (latest-vault-record rec))))
     (max (if vault (up:update-seq vault) 0) (if seat (up:update-seq seat) 0))))
 
 (defun operator-equivocations (node rec)
   "The Equivocations we hold against REC's sitting operator, above REC's floor."
-  (let ((entry (gethash (record-id-hex rec) (node-pending-removals node))) (floor (record-floor rec)))
+  (let ((entry (gethash (record-id-hex rec) (node-pending-removals node))) (floor (record-floor node rec)))
     (loop for s in (getf entry :proofs)
           for p = (ignore-errors (fr:json->proof (w:parse-json s)))
           when (and p (eq (getf p :type) :equivocation) (proof-accuses-operator-p p (record-ledger rec))
@@ -915,8 +1167,6 @@
    (DRIVE-REMOVAL settles it again each pass).")
 
 (defun unsettled-p (node rec) (values (gethash (seat-table-key node rec) *unsettled*)))
-
-(defparameter *standing-reach* 64 "Sequences past our tip the relays are asked for, to follow a branch that stands.")
 
 (defun pair-proof (rec operator a b)
   "The Equivocation of A and B, in one order whoever builds it."
@@ -969,7 +1219,7 @@
         (handler-case
             (let* ((tip (lg:ledger-sequence (record-ledger rec)))
                    (n (reduce #'min proofs :key (lambda (p) (getf (getf p :evidence) :sequence))))
-                   (from (max (1+ (record-floor rec)) (min n (1+ tip)))))
+                   (from (max (1+ (record-floor node rec)) (min n (1+ tip)))))
               (dolist (p proofs) (keep-evidence node rec (proof-updates p)))
               ;; what was built on is read off the relays: of half a read, a version that stands
               ;; looks like one nobody took, and stepping back would erase it.  No verdict yet.
@@ -980,13 +1230,15 @@
                 (return-from settle-equivocation nil))
               (remhash (seat-table-key node rec) *unsettled*)
               (multiple-value-bind (chain double) (standing-chain node rec from)
+                ;; a record set aside is not taken back for having been built on
+                (setf chain (ldiff chain (member-if (lambda (u) (set-aside-p node rec u)) chain)))
                 (let* ((end (if chain (up:update-seq (car (last chain))) (1- from)))
                        ;; the first sequence at which our copy is not what stands
                        (d (or (loop for u in chain
                                     for ours = (and (<= (up:update-seq u) tip) (record-update-at rec (up:update-seq u)))
                                     unless (and ours (equalp (up:chain-hash ours) (up:chain-hash u))) return (up:update-seq u))
                               (1+ end))))
-                  (when (< (1- d) tip) (keep-beside node rec (rewind-record node rec (1- d))))
+                  (when (< (1- d) tip) (step-record-back node rec (1- d)))
                   (let ((reach (cond ((or (<= d tip) (< tip n)) end)          ; we were off the branch, or short of the fault
                                      ((and *removal-anchor*
                                            (find (cdr *removal-anchor*) chain :key #'up:chain-hash :test #'equalp))
@@ -1007,6 +1259,21 @@
     (step-back-to-conforming node rec proof))
   (when fr:*cosignatures-decide* (settle-equivocation node rec)))
 
+(defun removal-stands-on (ledger removal)
+  "REMOVAL, a QuorumRemoval, is valid on LEDGER (a scratch copy, as it stood after the update REMOVAL
+   extends): recorded by a key of its vault, signed by its threshold, conforming.  LEDGER then holds it."
+  (handler-case
+      (let ((o (op:update-op removal)))
+        (and (up:authentic-p removal)
+             (equalp (up:update-prev-hash removal) (lg:ledger-chain-tip ledger))
+             (member (up:update-operator-id removal) (lg:vault-keys ledger) :test #'same-party-p)
+             (multiple-value-bind (required signers allowed) (lg:cosign-requirement ledger o (up:update-block-height removal))
+               (and allowed (plusp required)
+                    (values (up:verify-cosignatures removal :quorum (mapcar #'lg:member-pubkey signers) :threshold required))))
+             (null (cf:violation ledger o (up:update-block-height removal)))
+             (progn (lg:apply-update ledger removal) t)))
+    (error () nil)))
+
 (defun adopt-removal-anchor (node rec update)
   "UPDATE: a QuorumRemoval that extends an update we do not hold where it would be.  When what we
    hold beside our copy and what the relays hold lead, cosigned and conforming link by link, from
@@ -1014,7 +1281,7 @@
    there (recorded by a key of that vault, signed by its threshold): our copy takes that branch,
    and the caller the removal.  Returns true when it did."
   (handler-case
-      (let* ((z (1- (up:update-seq update))) (floor (record-floor rec)))
+      (let* ((z (1- (up:update-seq update))) (floor (record-floor node rec update)))
         (when (> z floor)
           (fetch-evidence node rec (1+ floor) z)
           (let* ((beside (gethash (record-id-hex rec) (node-beside node))) (own (record-by-hash (ensure-indexed rec)))
@@ -1027,17 +1294,10 @@
             (when (and root path (>= root floor) (= (up:update-seq (first path)) (1+ root)))
               (let ((ledger (ledger-at rec root)) (before (record-update-at rec root)))
                 (when (and (every (lambda (u) (prog1 (update-stands-on ledger before u) (setf before u))) path)
-                           (let ((o (op:update-op update)))
-                             (and (up:authentic-p update)
-                                  (member (up:update-operator-id update) (lg:vault-keys ledger) :test #'same-party-p)
-                                  (multiple-value-bind (required signers allowed) (lg:cosign-requirement ledger o (up:update-block-height update))
-                                    (and allowed (plusp required)
-                                         (values (up:verify-cosignatures update :quorum (mapcar #'lg:member-pubkey signers) :threshold required))))
-                                  (null (cf:violation ledger o (up:update-block-height update)))
-                                  (progn (lg:apply-update ledger update) t))))
+                           (removal-stands-on ledger update))
                   (log! node "ledger ~a: a removal stands at seq ~a on a branch we did not hold past seq ~a: taking it"
                         (subseq (record-id-hex rec) 0 8) (up:update-seq update) root)
-                  (when (< root (lg:ledger-sequence (record-ledger rec))) (keep-beside node rec (rewind-record node rec root)))
+                  (when (< root (lg:ledger-sequence (record-ledger rec))) (step-record-back node rec root))
                   (dolist (u path) (accept-update node rec u))
                   t))))))
     (error (c) (log! node "ledger ~a: the branch a removal extends not taken: ~a" (subseq (record-id-hex rec) 0 8) c) nil)))
@@ -1045,10 +1305,6 @@
 ;;; A removal extends the ledger's last conforming update (§5).  A replica that holds a verified
 ;;; proof of a faulty update by the operator therefore ends at the update before the fault: what the
 ;;; operator signed from the fault on is no part of the ledger, whichever branch a replica took.
-
-(defvar *hearing-removal* nil
-  "True while we judge the proofs of a removal another key recorded: the grounds are noted and the
-   replica stepped back, but we record no removal of our own from inside that request.")
 
 (defun rewind-record (node rec seq)
   "Step REC, a base record, back to its update at SEQ: later updates leave its history and
@@ -1099,13 +1355,13 @@
   "REC's history and what its accused operator signed beside it, newest first."
   (append (gethash (record-id-hex rec) (node-beside node)) (record-history rec)))
 
-(defun conforming-seq (rec proof)
+(defun conforming-seq (node rec proof)
   "The sequence of REC's last conforming update by PROOF (DEP-06 \"What a removal extends\"): the
-   update before a fault of the operator's on this ledger, never below the record that made the
-   current vault (its move is on chain); the tip for anything else."
+   update before a fault of the operator's on this ledger, never below RECORD-FLOOR; the tip for
+   anything else."
   (let* ((ledger (record-ledger rec)) (tip (lg:ledger-sequence ledger)))
     (if (proof-accuses-operator-p proof ledger)
-        (let ((vault (latest-vault-record rec)) (seat (record-latest rec :operator-seat)))
+        (progn
           (max (min tip (let ((ev (getf proof :evidence)))
                           (case (getf proof :type)
                             (:equivocation (1- (getf ev :sequence)))
@@ -1119,15 +1375,15 @@
                                  tip
                                  (1- (getf ev :fault-sequence))))
                             (t tip))))
-               (if vault (up:update-seq vault) 0) (if seat (up:update-seq seat) 0)))
+               (record-floor node rec)))
         tip)))
 
 (defun step-back-to-conforming (node rec proof)
   "PROOF is verified.  If it shows a fault of the operator's below REC's tip, step our replica back."
   (unless (or (record-owned-p rec) (record-fork-p rec))
-    (let ((seq (conforming-seq rec proof)))
+    (let ((seq (conforming-seq node rec proof)))
       (when (< seq (lg:ledger-sequence (record-ledger rec)))
-        (handler-case (keep-beside node rec (rewind-record node rec seq))
+        (handler-case (step-record-back node rec seq)
           (error (c) (log! node "ledger ~a not stepped back to ~a: ~a" (subseq (record-id-hex rec) 0 8) seq c)))))))
 
 (defun hear-removal-proofs (node rec o)
@@ -1197,7 +1453,7 @@
                         3)
                        ;; §5 check 3: still nothing above the last update's height, a period on
                        ((and seat (getf entry :inactive)
-                             (>= (height node) (+ (lg:ledger-last-height ledger) (lg:inactivity-blocks (lg:ledger-active-ruleset ledger)))))
+                             (>= (height node) (+ (last-signed-height node rec) (lg:inactivity-blocks (lg:ledger-active-ruleset ledger)))))
                         2)))
          ;; carry what convicts: every proof against a key removed, and (reason 1) against the operator
          (carried (remove-if-not (lambda (sp)
@@ -1242,13 +1498,20 @@
             (return-from drive-removal nil)))
         (when (and entry (not (record-fork-p rec)))
           (handler-case
-              (multiple-value-bind (out why carried) (pending-removal-terms node rec entry)
+              ;; §5: the removal goes against the vault on chain.  Where the newest records never took
+              ;; effect, its terms, its turn and its vault are those of the ledger before them (STAND);
+              ;; whether it is due is read on all we hold.
+              (let* ((unsent (and (nth-value 1 (pending-removal-terms node rec entry)) (unsent-from node rec)))
+                     (stand (if unsent (pre-update-view rec unsent) rec)))
+               (multiple-value-bind (out why carried) (pending-removal-terms node stand entry)
                 ;; ADVERSARY :hold-removals — a vault key that records no removal (see HANDLE-COSIGN)
                 (when (getf (node-adversary node) :hold-removals) (return-from drive-removal nil))
-                (let ((turn (removal-turn node rec out))
+                (let ((turn (removal-turn node stand out))
                       (waited (- (height node) (getf entry :since)))
-                      (ledger (record-ledger rec)))
-                  (cond ((and (null out) (null why)) (remhash id (node-pending-removals node)))
+                      (ledger (record-ledger stand)) (refusal nil))
+                  (cond ((and (null why) unsent)
+                         (note-dispute node id "grounds for a removal, but none is asked of the ledger as it stood before the move that was never sent: not recording"))
+                        ((and (null out) (null why)) (remhash id (node-pending-removals node)))
                         ((null turn) (remhash id (node-pending-removals node)))   ; we are convicted, or left the vault
                         ;; §5 check 2: the operator acts first on a key of its vault
                         ((and (null why) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
@@ -1258,13 +1521,16 @@
                         ((< waited (* turn *removal-turn-blocks*)))
                         ;; No move can be built from a vault that is gone (taken, DEP-23 Limits: "T
                         ;; colluding keys take the vault"), and no key would sign the record.
-                        ((vault-gone-p node rec)
+                        ((vault-gone-p node stand)
                          (note-dispute node id "grounds for a removal, but the vault is spent or unknown on our chain: no move can be built"))
                         ;; §5 check 3, DEP-19 §3: absence is said only of a replica the relays show whole
                         ((and (eql why 2) (not (eq (absence-currency node rec) :current)))
                          (note-dispute node id "the operator looks inactive, but the relays do not show our replica current: not judging"))
+                        ((and unsent (setf refusal (passing-over-refusal node rec why unsent (height node))))
+                         (note-dispute node id "grounds for a removal that passes over seq ~a, whose move was never sent: not recording: ~a" unsent refusal))
                         (t (note-dispute node id "recording a removal: ~a key(s)~@[, the operator for reason ~a~]" (length out) why)
-                           (setf on (lg:ledger-chain-tip ledger) removed out reason why proofs carried)))))
+                           (when unsent (step-record-back node rec (1- unsent)))
+                           (setf on (lg:ledger-chain-tip (record-ledger rec)) removed out reason why proofs carried))))))
             (error (c) (log! node "removal on ~a not recorded: ~a" (subseq id 0 8) c))))))
     ;; outside the lock: the record waits for the other keys' signatures, and theirs for ours
     (when on
@@ -1288,7 +1554,8 @@
    update, :UNKNOWN otherwise (a read failed or did not finish, or they do not hold our tip).
    DEP-23 §10, DEP-04 \"A read that must be whole is by name\": each of those keys is asked for by
    its own name, and every one of those reads must finish; what anyone published under the ledger's
-   tag is read as far as it comes, and can only show us behind."
+   tag is read as far as it comes, and can only show us behind.  What follows our copy on a record set
+   aside (*SET-ASIDE*) shows nothing we lack, unless it was signed within the inactivity period."
   (handler-case
       (let* ((*cut-read* nil) (id (record-id-hex rec)) (ledger (record-ledger rec)) (ours (lg:ledger-sequence ledger)) (mine (tip rec))
              (signers (remove nil (cons (lg:ledger-operator-key ledger) (lg:vault-keys ledger))))
@@ -1307,7 +1574,15 @@
             (when (and (member (up:update-operator-id u) signers :test #'same-party-p) (up:verify-operator-signature u))
               (push u near))))
         ;; a read that did not finish is no answer (as merge9's REPLICA-CURRENCY, 0cd7eef)
-        (cond ((some (lambda (u) (> (up:update-seq u) ours)) near) :behind)
+        (cond ((let ((e (set-aside-entry node rec)) (aside '()))
+                 (some (lambda (u)
+                         (when (and e (or (equalp (up:chain-hash u) (second e)) (member (up:update-prev-hash u) aside :test #'equalp)))
+                           (push (up:chain-hash u) aside))
+                         (and (> (up:update-seq u) ours)
+                              (not (and (member (up:chain-hash u) aside :test #'equalp)
+                                        (<= (+ (up:update-block-height u) (lg:inactivity-blocks (lg:ledger-active-ruleset ledger))) (height node))))))
+                       (sort (copy-list near) #'< :key #'up:update-seq)))
+               :behind)
               ((and whole mine (find (up:content-hash mine) near :key #'up:content-hash :test #'equalp)) :current)
               (t :unknown)))
     (error () :unknown)))
@@ -1319,7 +1594,7 @@
     (and l (not (record-owned-p rec)) (not (record-fork-p rec)) (lg:one-vault-p l)
          (lg:ledger-operator-key l) (not (lg:ledger-vacant l)) (not (lg:ledger-seated l))
          (serves-p node rec)
-         (>= h (+ (lg:ledger-last-height l) (lg:inactivity-blocks (lg:ledger-active-ruleset l)))))))
+         (>= h (+ (last-signed-height node rec) (lg:inactivity-blocks (lg:ledger-active-ruleset l)))))))
 
 (defun note-inactive-operators (node)
   "The watch's step: every ledger we hold a vault key of whose operator has been silent for the
@@ -1335,9 +1610,17 @@
                 do (enter-dispute node rec (lg:ledger-sequence (record-ledger rec)) :reason "operator_inactive")
                 and collect (record-id-hex rec))))))
 
-(defun check-removal-absence (node rec o)
+(defun check-removal-absence (node rec o &optional height)
   "§5 check 3, a signer's part (DEP-19 §3): we say an operator is absent only when the relays show
-   our replica whole.  The heights are the fold's to check."
+   our replica whole, and, of a removal signed at HEIGHT, when no update of its operator's that we hold
+   beside our copy falls within the period.  The heights on our copy are the fold's to check."
+  (when (and height (eql (op:field o :vacate-reason) 2))
+    (let* ((l (record-ledger rec)) (tip (lg:ledger-sequence l)) (from (- height (lg:inactivity-blocks (lg:ledger-active-ruleset l)))))
+      (when (or (> (last-signed-height node rec) from)
+                (some (lambda (u) (and (> (up:update-seq u) tip) (> (up:update-block-height u) from)
+                                       (same-party-p (up:update-operator-id u) (lg:ledger-operator-key l))))
+                      (gethash (record-id-hex rec) (node-beside node))))
+        (fail "the operator of ~a signed an update within the inactivity period: we do not attest it absent" (subseq (record-id-hex rec) 0 8)))))
   (when (and (eql (op:field o :vacate-reason) 2) (not (eq (absence-currency node rec) :current)))
     (fail "the relays do not show our replica of ~a current: we do not attest its operator absent" (subseq (record-id-hex rec) 0 8)))
   t)
@@ -1345,6 +1628,10 @@
 (defun drive-removals (node)
   "The watch's step: every pending removal whose turn has come, and every move of a removal we
    recorded that still lacks signatures."
+  ;; first whose move the chain shows: what a removal extends follows from it
+  (dolist (rec (held-records node))
+    (handler-case (settle-by-chain node rec)
+      (error (c) (log! node "ledger ~a not settled by the chain: ~a" (subseq (record-id-hex rec) 0 8) c))))
   (dolist (id (loop for k being the hash-keys of (node-pending-removals node) collect k))
     (let ((rec (find-record node id)))
       (if rec (drive-removal node rec) (remhash id (node-pending-removals node)))))
