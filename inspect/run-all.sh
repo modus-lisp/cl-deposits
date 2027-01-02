@@ -102,5 +102,6 @@ lisp_gate first-rotation inspect/first-rotation-test.lisp
 lisp_gate onevault-kept inspect/onevault-kept-test.lisp
 lisp_gate refusal inspect/refusal-test.lisp
 lisp_gate removal-grounds inspect/removal-grounds-test.lisp
+lisp_gate unsent-rotation inspect/unsent-rotation-test.lisp
 echo; echo "$pass passed, $fail failed ${failed[*]:+(${failed[*]})}"
 [ "$fail" -eq 0 ]

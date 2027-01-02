@@ -1,6 +1,7 @@
 ;;;; inspect/onevault-kept-test.lisp — what a vault key holds beside its ledgers outlives the
 ;;;; process: the splice-in named for its first rotation, the splice-in named for a removal it may
-;;;; record, and the winner's staging it cosigned complete (DEP-23 §6, §8.4, §8.5).
+;;;; record, the winner's staging it cosigned complete, and the record of an unsent move it stepped
+;;;; back past (DEP-23 §4, §5, §6, §8.4, §8.5).
 (in-package #:cl-deposits.test)
 (defvar *height* 1000)
 
@@ -16,7 +17,8 @@
 
 (defun kept-new-process ()
   "What a restart leaves of the tables a process holds: nothing."
-  (clrhash nd::*seat-splices*) (clrhash nd::*removal-splices*) (clrhash nd::*cosigned-staging*))
+  (clrhash nd::*seat-splices*) (clrhash nd::*removal-splices*) (clrhash nd::*cosigned-staging*)
+  (clrhash nd::*set-aside*))
 
 (with-gate ("a restart keeps the splice-ins a vault key was named and the staging it cosigned complete")
   (let* ((bus (bus:make-mock-bus)) (hf (lambda () *height*)) (p 88888888888888888801)
@@ -26,7 +28,8 @@
          (seat-txid (u:sha256 (hx "5ea7"))) (removal-txid (u:sha256 (hx "4e40")))
          (winner (nd:node-pubkey n)))
     ;; (the staging is noted where a cosignature is given; here it is put beside the other two)
-    (setf (gethash key nd::*cosigned-staging*) (list winner 1234))
+    (setf (gethash key nd::*cosigned-staging*) (list winner 1234)
+          (gethash key nd::*set-aside*) (list 7 (u:sha256 (hx "5e7a")) 940 t))
     (nd::set-seat-splice n rec seat-txid 1 :collateral-msats 2000000000)
     (nd::set-removal-splice n rec removal-txid 3)
     (nd:stop-node n)
@@ -41,6 +44,8 @@
                    (list (u:bytes->hex removal-txid) 3))
       (check "the staging we cosigned complete is held again, as ROUND-PROGRESS compares it"
              (equalp (gethash key nd::*cosigned-staging*) (list winner 1234)))
+      (check "the record set aside is held again, and that we signed a removal that passes over it"
+             (equalp (gethash key nd::*set-aside*) (list 7 (u:sha256 (hx "5e7a")) 940 t)))
       ;; what is dropped stays dropped
       (remhash key nd::*seat-splices*)
       (nd::set-removal-splice n2 rec2 removal-txid 4)

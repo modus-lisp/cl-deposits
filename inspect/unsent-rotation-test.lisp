@@ -1,0 +1,163 @@
+;;;; inspect/unsent-rotation-test.lisp — DEP-23 §4, §5: a rotation that was recorded and never sent
+;;;; shields no operator.  Its QuorumBegin is final and its rungs are signed, and the operator keeps
+;;;; them: the vault it names never comes to be, and the one before it stands unspent.  A removal goes
+;;;; against the vault on chain: it extends the ledger from before that QuorumBegin.  Should a rung
+;;;; confirm after all, the QuorumBegin's branch is the ledger's again, on every copy.
+
+(load (merge-pathnames "bumped-rung-world.lisp" (or *load-truename* *default-pathname-defaults*)))
+(load (merge-pathnames "custody-agrees.lisp" (or *load-truename* *default-pathname-defaults*)))
+
+(in-package #:cl-deposits.test)
+
+(defvar *ur-keep-rungs* nil "True while the operator publishes none of the rungs it has signed.")
+(defmethod bus:bus-publish :around ((b bus:mock-bus) e)
+  (if (and *ur-keep-rungs* (= (cl-nostr.event:event-kind e) w:+kind-rotation-tx+)) e (call-next-method)))
+
+(defun ur-world (seed tag)
+  "BR-WORLD whose operator, 50 blocks after its last update, records a rotation it never sends, and 20 blocks
+   later a credit on it.  Adds :GOOD (the update before the QuorumBegin), :QB, :RUNGS (signed), :TOP (the credit)."
+  (setf *height* 1000)
+  (let* ((w (br-world seed tag)) (a (getf w :a)) (la (getf w :la)))
+    (funcall (getf w :stage))
+    (incf *height* 50)
+    (nd:rotate-vault a la :timeout 20 :ruleset "one-vault-v10")
+    (let* ((good (nd:tip la))
+           (qb (let ((*ur-keep-rungs* t)) (values (nd:begin-quorum a la :ruleset "one-vault-v10"))))
+           (rungs (funcall (getf w :held) (op:field (op:update-op qb) :new-outpoint-txid))))
+      (clrhash (nd::node-inflight-rotations a))
+      (incf *height* 20)
+      (nd:credit-onchain a la (getf w :d1) 3000000 :txid (u:sha256 (u:int->be (+ seed 1) 8)))
+      (list* :good good :qb qb :rungs rungs :top (nd:tip la) w))))
+
+(defun ur-rec (w n) (nd:find-record n (getf w :id)))
+(defun ur-tips (w nodes) "The distinct tips of NODES' replicas."
+  (remove-duplicates (mapcar (lambda (n) (u:bytes->hex (lg:ledger-chain-tip (nd:record-ledger (ur-rec w n))))) nodes) :test #'equal))
+(defun ur-removal (w n) (nd::record-latest (ur-rec w n) :quorum-removal))
+(defun ur-watch (nodes) (dolist (n nodes) (nd::note-inactive-operators n) (nd::drive-removals n)))
+(defun ur-until (nodes done &key (passes 12) (step 2))
+  (loop repeat passes until (funcall done) do (ur-watch nodes) (unless (funcall done) (incf *height* step))) (funcall done))
+(defun ur-mine (w tx) (incf *height*) (funcall (getf w :mine) tx *height*))
+(defun ur-tip= (u) (list (u:bytes->hex (up:chain-hash u))))
+(defun ur-holds-p (w n u) (and (find (up:chain-hash u) (nd:record-history (ur-rec w n)) :key #'up:chain-hash :test #'equalp) t))
+
+(with-gate ("unsent rotation: the silent operator is removed from the vault on chain, and the succession goes on")
+  (let* ((w (ur-world 910000 "silent")) (a (getf w :a)) (keys (getf w :keys)) (all (cons a keys)) (good (getf w :good)) (top (getf w :top)))
+    (check-equal "the rotation is final and signed at four rungs" (length (getf w :rungs)) 4)
+    (check-equal "every copy runs through it" (ur-tips w all) (ur-tip= top))
+    (check "the vault the ledger names is not on chain" (nd::vault-gone-p (first keys) (ur-rec w (first keys))))
+    (check-equal "its record is the one that never took effect" (nd::unsent-from (first keys) (ur-rec w (first keys))) (up:update-seq (getf w :qb)))
+    (let ((blind (first keys)) (cf nil))
+      (setf cf (nd:node-chain-fn blind) (nd:node-chain-fn blind) nil)
+      (check "without a chain view nothing is unsent" (null (nd::unsent-from blind (ur-rec w blind))))
+      (setf (nd:node-chain-fn blind) cf))
+    ;; the period runs from the newest update, the ones on the rotation included
+    (setf *height* (+ (up:update-block-height good) lg:+inactivity-blocks+ 1))
+    (ur-watch keys)
+    (check "silent for the period only if the rotation did not count: nobody holds grounds, and nobody steps back"
+           (and (notany (lambda (k) (gethash (getf w :id) (nd::node-pending-removals k))) keys) (equal (ur-tips w all) (ur-tip= top))))
+    (setf *height* (+ (up:update-block-height top) lg:+inactivity-blocks+))
+    (check "the keys record the removal" (ur-until keys (lambda () (ur-removal w (first keys)))))
+    (let* ((rm (ur-removal w (first keys))) (o (and rm (op:update-op rm))))
+      (when rm
+        (check-bytes "it extends the update before the rotation" (up:update-prev-hash rm) (up:chain-hash good))
+        (check-equal "for inactivity since that update" (list (op:field o :vacate-reason) (op:field o :vacate-height)) (list 2 (up:update-block-height good)))
+        (check "recorded by a key of the vault on chain, and signed by its threshold"
+               (and (member (up:update-operator-id rm) (mapcar #'nd:node-pubkey keys) :test #'equalp)
+                    (>= (count-if (lambda (k) (find (nd:node-pubkey k) (up:update-cosignatures rm) :key #'up:cosig-pubkey :test #'equalp)) keys) 3)))
+        (check-equal "every copy ends on it, the operator's own too" (ur-tips w all) (ur-tip= rm))
+        (check "the rotation is in no copy, and is kept beside"
+               (and (notany (lambda (n) (ur-holds-p w n (getf w :qb))) all)
+                    (find (up:chain-hash (getf w :qb)) (gethash (getf w :id) (nd::node-beside (first keys))) :key #'up:chain-hash :test #'equalp)))
+        (dolist (k keys) (nd::catch-up k (ur-rec w k)))
+        (ur-watch keys)
+        (check-equal "the relays still show the rotation, and nobody takes it back" (ur-tips w all) (ur-tip= rm))
+        (let ((move (funcall (getf w :held) (op:field o :new-outpoint-txid))))
+          (check "its move is signed, and spends the vault on chain"
+                 (and move (gethash (funcall (getf w :key) (btx:txin-prev-hash (first (btx:tx-inputs (first move)))) (btx:txin-prev-index (first (btx:tx-inputs (first move)))))
+                                    (getf w :utxos)) t))
+          (ur-mine w (first move)))
+        (custody-agrees "a removal that passes over an unsent rotation" (getf w :bus) (getf w :id))
+        (loop repeat 12 until (nd::record-latest (ur-rec w (first keys)) :operator-seat)
+              do (incf *height*) (dolist (k keys) (nd::drive-removals k) (nd::drive-seats k)))
+        (let ((seat (nd::record-latest (ur-rec w (first keys)) :operator-seat)))
+          (check "a successor takes the seat on it" (and seat (equalp (up:update-prev-hash seat) (up:chain-hash rm))))
+          (check-equal "on every copy" (ur-tips w all) (and seat (ur-tip= seat))))
+        (check "once the move is deep nothing is set aside" (notany (lambda (k) (nd::set-aside-entry k (ur-rec w k))) keys))))))
+
+(with-gate ("unsent rotation: the operator that cheats after it is removed for fraud from the vault on chain")
+  (let* ((w (ur-world 920000 "fraud")) (a (getf w :a)) (keys (getf w :keys)) (all (cons a keys)) (good (getf w :good))
+         (proof (br-equivocation a (getf w :la) (getf w :id) '())))
+    (dolist (k keys) (nd::handle-operator-fraud k proof))
+    (check "the keys record the removal" (ur-until keys (lambda () (ur-removal w (first keys)))))
+    (let ((rm (ur-removal w (first keys))))
+      (when rm
+        (check-equal "for fraud" (op:field (op:update-op rm) :vacate-reason) 1)
+        (check-bytes "it extends the update before the rotation" (up:update-prev-hash rm) (up:chain-hash good))
+        (check-equal "every copy ends on it" (ur-tips w all) (ur-tip= rm))
+        ;; the rotation's rung confirms after all: the removal is void, and the grounds are not
+        (ur-mine w (first (getf w :rungs)))
+        (check "the keys remove it again, from the vault the rotation made"
+               (ur-until keys (lambda () (let ((r (ur-removal w (first keys)))) (and r (not (equalp (up:chain-hash r) (up:chain-hash rm))))))))
+        (let ((again (ur-removal w (first keys))))
+          (ur-watch keys)
+          (nd::drive-removals a)
+          (check-bytes "extending the operator's last update before the fault" (up:update-prev-hash again) (up:chain-hash (getf w :top)))
+          (check-equal "for fraud still" (op:field (op:update-op again) :vacate-reason) 1)
+          (check-equal "every copy ends on it" (ur-tips w all) (ur-tip= again)))))))
+
+(with-gate ("unsent rotation: a rung that confirms after the removal was recorded brings every copy back to the rotation")
+  (let* ((w (ur-world 930000 "race")) (a (getf w :a)) (keys (getf w :keys)) (all (cons a keys)) (top (getf w :top)))
+    (setf *height* (+ (up:update-block-height top) lg:+inactivity-blocks+))
+    ;; the last key hears nothing of the removal
+    (setf (getf (nd:node-adversary (fifth keys)) :lag-replica) (getf w :id) (getf (nd:node-adversary (fifth keys)) :refuse-cosign) t)
+    (check "a removal is recorded" (ur-until (butlast keys) (lambda () (ur-removal w (first keys)))))
+    (setf (getf (nd:node-adversary (fifth keys)) :lag-replica) nil (getf (nd:node-adversary (fifth keys)) :refuse-cosign) nil)
+    (check-equal "one key's copy still runs through the rotation" (ur-tips w (last keys)) (ur-tip= top))
+    (check "the others ended on the removal" (every (lambda (k) (ur-removal w k)) (butlast keys)))
+    (ur-mine w (second (getf w :rungs)))
+    (dolist (n all) (nd::drive-removals n))
+    (check-equal "its second rung confirmed: every copy is the rotation's, and what was recorded on it" (ur-tips w all) (ur-tip= top))
+    (check "the removal is in no copy" (notany (lambda (n) (ur-removal w n)) all))
+    (check "its operator operates it again" (nd:record-owned-p (ur-rec w a)))
+    (check "and records on it" (nd:credit-onchain a (ur-rec w a) (getf w :d1) 1000000 :txid (u:sha256 (hx "930001"))))
+    (check-equal "with its members, whatever they signed before" (length (ur-tips w all)) 1)))
+
+(with-gate ("unsent rotation: a key whose chain shows the rotation's rung signs no removal that passes over it")
+  (let* ((w (ur-world 940000 "seen")) (keys (getf w :keys)) (top (getf w :top)) (good (getf w :good)) (cf (nd:node-chain-fn (first keys)))
+         (rung (first (getf w :rungs))) (old (btx:txin-prev-hash (first (btx:tx-inputs rung))))
+         (seen (lambda (txid vout &rest more)
+                 (cond ((equalp txid (btx:tx-txid rung)) (and (zerop vout) (list :value-sats (br-out0 rung) :confirmations 0)))
+                       ((equalp txid old) nil)
+                       (t (apply cf txid vout more))))))
+    ;; three of the five see it in their mempool: the two others fall short of the threshold
+    (dolist (k (subseq keys 2)) (setf (nd:node-chain-fn k) seen))
+    (setf *height* (+ (up:update-block-height top) lg:+inactivity-blocks+))
+    (check "two keys alone record nothing" (not (ur-until (subseq keys 0 2) (lambda () (some (lambda (k) (ur-removal w k)) keys)) :passes 6)))
+    (check-equal "a key that sees the rung stays on the rotation" (ur-tips w (subseq keys 2)) (ur-tip= top))
+    (let* ((k0 (first keys)) (r0 (ur-rec w k0)))
+      (unless (nd::set-aside-entry k0 r0) (nd::step-record-back k0 r0 (up:update-seq good)))
+      (check-signals "asked by a key that does not, it refuses" error (nd:record-removal k0 r0 :reason 2))
+      (check-equal "and does not move" (ur-tips w (subseq keys 2)) (ur-tip= top))
+      (check "the key that recorded is bound to its signature" (fourth (nd::set-aside-entry k0 r0)))
+      (check-equal "and waits before the rotation, whatever the relays show" (progn (nd::catch-up k0 r0) (ur-tips w (list k0))) (ur-tip= good)))
+    (funcall (getf w :mine) rung (incf *height*))
+    (dolist (k keys) (nd::drive-removals k))
+    (check-equal "the rung confirms on every chain: every copy is the rotation's" (ur-tips w keys) (ur-tip= top))))
+
+(with-gate ("unsent rotation: an operator that records again before its removal is one is the operator")
+  (let* ((w (ur-world 950000 "back")) (a (getf w :a)) (keys (getf w :keys)) (top (getf w :top)) (good (getf w :good)) (m1 (second keys)))
+    (setf *height* (+ (up:update-block-height top) lg:+inactivity-blocks+))
+    (nd::step-record-back m1 (ur-rec w m1) (up:update-seq good))
+    (nd::catch-up m1 (ur-rec w m1))
+    (check-equal "a key that stepped back does not take the rotation from the relays" (ur-tips w (list m1)) (ur-tip= good))
+    (check-equal "nor does it read its copy as behind" (nd::absence-currency m1 (ur-rec w m1)) :current)
+    (check-equal "the operator's silence is counted from its newest update all the same" (nd::last-signed-height m1 (ur-rec w m1)) (up:update-block-height top))
+    ;; M0 does not answer: the two members left are the majority, and M1 is one
+    (setf (getf (nd:node-adversary (first keys)) :refuse-cosign) t)
+    (check "the operator records again, M1 among its cosigners" (nd:credit-onchain a (getf w :la) (getf w :d1) 1000000 :txid (u:sha256 (hx "950001"))))
+    (setf (getf (nd:node-adversary (first keys)) :refuse-cosign) nil)
+    (check-equal "every copy holds what it recorded" (length (ur-tips w (cons a keys))) 1)
+    (ur-watch keys)
+    (check "and nobody holds grounds against it" (notany (lambda (k) (ur-removal w k)) keys))))
+
+(report)
