@@ -1076,6 +1076,9 @@
         (multiple-value-bind (ok why unknown) (verify-received-proof node proof)
           (unless (or ok (and unknown unknown-ok))
             (fail "a removal's ~(~a~) proof ~:[does not verify~;cannot be judged here yet~]: ~a" (getf proof :type) unknown why))
+          ;; we sign none for a debt the ledger's stop excuses (DEP-23 §4); what others signed stands
+          (let ((excuse (and ok (not unknown-ok) (not standing) (no-grounds-now node proof))))
+            (when excuse (fail "a removal's ~(~a~) proof is no ground now: ~a" (getf proof :type) excuse)))
           ;; the next proof may show what was signed on top of what this one shows
           (when ok (keep-proof-evidence node rec proof)))))))
 
@@ -1557,7 +1560,8 @@
          (seat (and (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger)) (not (lg:ledger-seated ledger))))
          (proofs (loop for s in (getf entry :proofs)
                        for p = (ignore-errors (fr:json->proof (w:parse-json s)))
-                       when p collect (cons s p)))
+                       ;; DEP-23 §4: not one the ledger's stop excuses, for as long as it is stopped
+                       when (and p (not (no-grounds-now node p))) collect (cons s p)))
          (vault (lg:vault-keys ledger))
          (removed (remove-if-not (lambda (k) (some (lambda (sp) (member (up:x-only k) (fr:proof-accused-keys (cdr sp)) :test #'equalp)) proofs))
                                  vault))
@@ -1633,7 +1637,10 @@
                       (ledger (record-ledger stand)) (refusal nil))
                   (cond ((and (null why) unsent)
                          (note-dispute node id "grounds for a removal, but none is asked of the ledger as it stood before the move that was never sent: not recording"))
-                        ((and (null out) (null why)) (remhash id (node-pending-removals node)))
+                        ((and (null out) (null why))
+                         ;; what the ledger's stop excuses is kept: the stop may lift
+                         (unless (some (lambda (s) (no-grounds-now node (fr:json->proof (w:parse-json s)))) (getf entry :proofs))
+                           (remhash id (node-pending-removals node))))
                         ((null turn) (remhash id (node-pending-removals node)))   ; we are convicted, or left the vault
                         ;; §5 check 2: the operator acts first on a key of its vault
                         ((and (null why) (lg:ledger-operator-key ledger) (not (lg:ledger-vacant ledger))
@@ -1873,7 +1880,7 @@
   "Record a DisputeEnter on our own ledger for every proof noted and not yet there, once per
    proof.  Not from under that ledger's own append (a cosign round of ours showed us the proof):
    the append's end, a cosign request and the watch come back here.  Returns what was recorded."
-  (let ((own (own-ledger node)) (done '()))
+  (let ((own (own-ledger node)) (done '()) (kept '()))
     (when (and own (record-owned-p own) (not (record-fork-p own)) (node-pending-disclosures node)
                (not (own:owner-lock-held-p (append-key own))))
       (own:with-owner-lock ((list :disclosures (bytes->hex (node-pubkey node))) :busy nil)
@@ -1882,7 +1889,12 @@
             (unless entry (return))
             (destructuring-bind (hash text type last-valid fault) entry
               (handler-case
-                  (unless (own-disclosure node own fault)
+                  (unless (or (own-disclosure node own fault)
+                              ;; no ground of ours while the accused's ledger is stopped (DEP-23 §4): kept for after
+                              (let ((why (let ((p (ignore-errors (fr:json->broadcast (w:parse-json text))))) (and p (no-grounds-now node p)))))
+                                (when why
+                                  (note-dispute node (record-id-hex own) "proof ~a not entered: ~a" (subseq (bytes->hex hash) 0 8) why)
+                                  (push entry kept))))
                     (push (append-operation node own (list :type :dispute-enter :last-valid-sequence last-valid
                                                            :reason (substitute #\_ #\- (string-downcase (symbol-name type)))
                                                            :fraud-proof-hash hash :fraud-proof text))
@@ -1897,7 +1909,9 @@
                 (own:owner-busy ()
                   (bt:with-lock-held ((node-disclosure-lock node))
                     (pushnew entry (node-pending-disclosures node) :key #'fifth :test #'equalp))
-                  (return))))))))
+                  (return))))))
+        (bt:with-lock-held ((node-disclosure-lock node))
+          (dolist (entry kept) (pushnew entry (node-pending-disclosures node) :key #'fifth :test #'equalp)))))
     (nreverse done)))
 
 (defun hear-disclosures (node r cited)
@@ -2119,7 +2133,8 @@
       (dolist (disc (record-updates-of own :dispute-enter))
         (when (same-party-p (up:update-operator-id disc) (node-pubkey node))
           (let ((proof (fr:disclosed-proof disc)))
-            (when (and proof (not (eq (getf proof :type) :dispute-dereliction)))
+            ;; (who enters no proof of a debt the ledger's stop excuses is not derelict either)
+            (when (and proof (not (eq (getf proof :type) :dispute-dereliction)) (not (no-grounds-now node proof)))
               (handler-case (report-derelicts-of node own disc proof)
                 (error (c) (log! node "dereliction watch on proof ~a: ~a" (subseq (bytes->hex (fr:proof-hash proof)) 0 8) c))))))))))
 

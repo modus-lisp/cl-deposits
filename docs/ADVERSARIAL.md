@@ -65,7 +65,7 @@ observed block rate (`spb=` in its attacks.tsv row), not 3600 s: on Nov 21 those
 | Censorship / held funds | have | `attack-censor-hold.sh` |
 | Unanchored vault spend; forged anchor | have | `attack-vault-spend.sh`, `attack-vault-anchored.sh` |
 | Recovery-tier spend outside any rotation or dispute | have | `attack-vault-recovery-tier.sh` |
-| A ledger goes on after its vault was taken: the honest operator records and honest members cosign ordinary updates over an empty vault | **fixed (both, 2027-01)** | The vault watch's verdict (3 blocks deep, answered by no record) stops them; records, `QuorumChallenge` and `DisputeEnter` still go. Gate `robbed-ledger`, deposits-rust `vault_taken_tests` |
+| A ledger goes on after its vault was taken: the honest operator records and honest members cosign ordinary updates over an empty vault | **fixed (both, 2027-01)** | The vault watch's verdict (3 blocks deep, answered by no record) stops them; records, `QuorumChallenge` and `DisputeEnter` still go, whatever credit fell due meanwhile, and that credit is no ground of a key that holds the verdict. A record the thieves sign holds the stop off only if the node's own copy leads to it and rebuilds the spend from it. Gate `robbed-ledger`, deposits-rust `vault_taken_tests` |
 | Stale signed heights: stamping old heights to dodge windows | idea | Heights are non-decreasing, but how stale can they be? |
 | Nonsense `block_hash` values | idea | Never judged against the chain by design; confirm nothing breaks |
 | Rotating with members' stale commitments (born expired) | have (as a rule) | DEP-05 born expired; no live scenario |

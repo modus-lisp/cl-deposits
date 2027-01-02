@@ -2013,7 +2013,7 @@
    of the cosigners' window before its cosignatures are in is re-stamped (DRAFT-STALE-P)."
   (unless (record-owned-p rec) (fail "not our ledger"))
   (read-own-ledger-back node rec)       ; a process's first signature on a ledger: never beside one the relays hold
-  (credit-before-signing node rec)      ; before the append lock: each credit takes it
+  (credit-before-signing node rec op)   ; before the append lock: each credit takes it
   ;; Serialised per ledger, cosign round included: the control socket (a
   ;; rotation's QuorumAddMember) and the worker (a wallet's transfer) both
   ;; append here, and an update built from a tip that moved during its own
@@ -5134,9 +5134,18 @@
               when (and o (getf o :signature) (not (offer-credit rec o txid vout))) do (paid-at h)))
       (and first (+ first -1 (fr::credit-terms (governing-terms (record-ledger rec)) (deposit-depth node)))))))
 
-(defun credit-before-signing (node rec)
+(defparameter *robbed-ledger-takes* '(:quorum-begin :quorum-removal :operator-seat :quorum-challenge :dispute-enter)
+  "What is still signed on a ledger whose vault was taken: the vault's records (their own rules decide), and the
+   spend challenge and the disclosure of a proof, which a key records on a ledger of its own, and this may be it.")
+
+(defun owes-nothing-first-p (node rec op)
+  "DEP-23 §4: OP is a record still signed on REC, whose vault was taken.  Nothing can be credited there, and
+   what falls due there is not owed: no debt of ours comes before OP."
+  (and (member (op:operation-type op) *robbed-ledger-takes*) (robbing-spend node (record-id-hex rec)) t))
+
+(defun credit-before-signing (node rec &optional op)
   "Credit what REC's offers were paid, when an update dated at our tip would leave a payment out."
-  (unless *crediting-offers*
+  (unless (or *crediting-offers* (and op (owes-nothing-first-p node rec op)))
     (loop repeat 200
           for limit = (offer-sign-limit node rec) for before = (ow-scanned (offer-watch-state node))
           while (and limit (> (height node) limit))
@@ -5146,8 +5155,9 @@
 (defun check-offers-credited (node rec op height)
   "Refuse to sign OP at HEIGHT when that would leave out a payment owed its credit (OFFER-SIGN-LIMIT).
    The quorum's own operations go through: past quorum_expiry no credit can be cosigned until a
-   QuorumBegin is, so nothing else could ever be signed again.  So do the credits themselves."
-  (unless (or *crediting-offers* *forging* (lg::establishment-p op)
+   QuorumBegin is, so nothing else could ever be signed again.  So do the credits themselves, and what is
+   still signed on a ledger whose vault was taken (OWES-NOTHING-FIRST-P)."
+  (unless (or *crediting-offers* *forging* (lg::establishment-p op) (owes-nothing-first-p node rec op)
               (member (op:operation-type op) '(:onchain-credit :migration-credit)))
     (let ((limit (offer-sign-limit node rec)))
       (when (and limit (> height limit))
@@ -8437,6 +8447,10 @@
                         :key (lambda (r) (btx:serialize-tx r :witness nil)) :test #'equalp)
                   t))))))
 
+(defun base-record (node id-hex)
+  "Our replica of ID-HEX's own chain (not a fork of it), or NIL."
+  (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r)))
+
 (defun spend-answered-p (node id-hex tx gseq reserves &key prevouts)
   "DEP-06 §Spend challenge, DEP-23 §4: TX's spend of ID-HEX's vault (RESERVES, made by the record
    at GSEQ) has an answer we can find: a QuorumBegin or QuorumRemoval that is the child of its
@@ -8447,7 +8461,7 @@
         (*judged-spend* (if prevouts (cons tx (coerce prevouts 'list)) *judged-spend*)))
     (when anchor
       (let* ((updates (spend-answer-updates node id-hex gseq anchor))
-             (rec (let ((r (find-record node id-hex))) (and r (not (record-fork-p r)) r)))
+             (rec (base-record node id-hex))
              ;; DEP-06: a QuorumBegin answers when the ledger's operator at that update signed it.
              ;; The seats are our replica's; where it does not reach the anchor, those found with
              ;; the answer too, which lead to no verdict (ANSWER-REBUILDS-P signals).
@@ -8456,6 +8470,29 @@
                               (remove :operator-seat updates :key (lambda (u) (ignore-errors (op:update-type u))) :test-not #'eq))))
              (ans (fr:rotation-answer updates anchor (chain:tx-id (node-chain node) tx) reserves :seats seats)))
         (and ans (answer-rebuilds-p node id-hex ans tx) ans)))))
+
+(defun move-rebuilt-p (node id-hex tx gseq reserves &key prevouts)
+  "DEP-23 §4 \"A vault that was taken\": the record that moved ID-HEX's vault by TX, or NIL.  Asked of
+   what we do with the ledger ourselves (the stop), not of a proof (SPEND-ANSWERED-P): a record counts
+   when it follows an update our own copy holds, caught up with the relays first, and we rebuild TX from
+   it.  One that follows nothing we can find answers nothing, whoever signed it: the keys that took the
+   vault can sign any number of those.  Every candidate is tried, so none hides another.  Signals when
+   we could not look: no copy of the ledger, a relay that did not answer, a chain that did not."
+  (let ((rec (base-record node id-hex)) (anchor (chain:spend-anchor (node-chain node) tx)) (txid (chain:tx-id (node-chain node) tx))
+        (*judged-spend* (if prevouts (cons tx (coerce prevouts 'list)) *judged-spend*)) (unread nil))
+    (when anchor
+      (unless (and rec (record-ledger rec)) (error "we hold no copy of ~a to follow its records from" (subseq id-hex 0 8)))
+      (unless (or (record-seq-of-hash rec anchor) (record-owned-p rec)) (catch-up node rec))
+      (let ((updates (spend-answer-updates node id-hex gseq anchor)) (parent (record-seq-of-hash rec anchor)))
+        (when parent
+          (loop for ans = (fr:rotation-answer updates anchor txid reserves :seats (record-updates-of rec :operator-seat))
+                while ans
+                do (when (= (up:update-seq ans) (1+ parent))
+                     (handler-case (when (answer-rebuilds-p node id-hex ans tx) (return-from move-rebuilt-p ans))
+                       (error (c) (setf unread c))))
+                   (setf updates (remove ans updates :test #'eq)))
+          (when unread (error unread)))))
+    nil))
 
 
 (defparameter *answers-per-member* 64
@@ -8999,10 +9036,6 @@
 ;;; owed (*VAULT-SPEND-GRACE-BLOCKS* deep, not answered by any record, no signature of ours on it) stops its
 ;;; ledger here, as operator and as cosigner, for as long as the entry is unanswered and its block stands.
 
-(defparameter *robbed-ledger-takes* '(:quorum-begin :quorum-removal :operator-seat :quorum-challenge :dispute-enter)
-  "What is still signed on a ledger whose vault was taken: the vault's records (their own rules decide), and the
-   spend challenge and the disclosure of a proof, which a key records on a ledger of its own, and this may be it.")
-
 (defun robbing-spend (node id-hex)
   "The owed entry (NODE-REPORTED-VAULT-SPEND) that stops ledger ID-HEX, or NIL."
   (let ((table (node-reported-vault-spend node)))
@@ -9010,6 +9043,43 @@
       (loop for e being the hash-values of table
             when (and (consp e) (getf e :stop) (not (getf e :answered)) (not (getf e :own)) (equal (getf e :id) id-hex))
               return e))))
+
+(defun credit-due-height (node proof)
+  "The height from which an update that leaves it out convicts, of the payment PROOF (an uncredited payment) says
+   was left out, as its verifier counts it.  A lightning payment has none that its evidence states: that of the
+   update it shows is taken.  Signals when our chain or our copy of the accused's ledger cannot say."
+  (let* ((ev (getf proof :evidence)) (rec (or (base-record node (getf proof :ledger-id)) (error "the accused ledger is not held")))
+         (seats (sort (append (record-updates-of rec :quorum-add-member) (record-updates-of rec :quorum-begin)) #'< :key #'up:update-seq)))
+    (flet ((confirmed (txid vout)
+             (let ((b (getf ev :confirmed-at-block-hash)))
+               (values (fr::chain-payment (chain-outputs node) txid vout (if (stringp b) (hex->bytes b) b) most-positive-fixnum)))))
+      (cond ((eq (getf proof :type) :uncredited-lightning-payment)
+             (up:update-block-height (or (record-update-at rec (getf ev :proof-sequence)) (error "the update it shows is not held"))))
+            ((fr:migration-proof-p proof)
+             (let ((qb (op:update-op (up:decode-update (hex->bytes (getf ev :source-qb-update))))))
+               (+ (confirmed (op:field qb :new-outpoint-txid) (op:field qb :migration-vout))
+                  (fr::answer-window proof seats))))
+            (t (+ (confirmed (hex->bytes (getf ev :txid)) (getf ev :vout))
+                  (fr::credit-terms (fr::governing-service-response-blocks seats (getf ev :proof-sequence))
+                                    (fr::address-deposit-depth (getf ev :funding-address)))))))))
+
+(defun excused-while-stopped (node proof)
+  "DEP-23 §4 \"A vault that was taken\": why PROOF is no ground of ours, or NIL.  The operator of a ledger whose
+   vault was taken can record no credit on it, so what falls due there from the spend's block on is not owed.  We
+   say so only where we hold that verdict ourselves; what was overdue before the theft is judged as before, and
+   the proof's evidence verifies as it always did, here and for anyone.  Signals when we cannot tell."
+  (when (member (getf proof :type) '(:uncredited-onchain-payment :uncredited-lightning-payment))
+    (let ((e (robbing-spend node (getf proof :ledger-id))))
+      (when (and e (getf e :height))
+        (let ((due (credit-due-height node proof)))
+          (when (>= due (getf e :height))
+            (format nil "the credit fell due at block ~a, and ~a's vault was taken in block ~a: a stopped ledger owes nothing that falls due on it"
+                    due (subseq (getf proof :ledger-id) 0 8) (getf e :height))))))))
+
+(defun no-grounds-now (node proof)
+  "Why we do not act on PROOF while its ledger is stopped (EXCUSED-WHILE-STOPPED), or NIL; could we not tell, that."
+  (handler-case (excused-while-stopped node proof)
+    (error (c) (format nil "whether its ledger's stop excuses it is not known: ~a" c))))
 
 (defun robbed-refusal (node rec &optional op)
   "Why we sign OP (default: any ordinary update) neither on nor for REC, whose vault was taken; or NIL."
@@ -9032,8 +9102,8 @@
                     (reserves (and rec (fr:spent-vault (spent-vault-updates rec) (getf e :qb)))))
                (if (null reserves)
                    (values nil nil)
-                   (let ((answer (spend-answered-p node id tx (getf e :qb) reserves
-                                                   :prevouts (fr::parse-prevouts (getf e :prevouts)))))
+                   (let ((answer (move-rebuilt-p node id tx (getf e :qb) reserves
+                                                 :prevouts (fr::parse-prevouts (getf e :prevouts)))))
                      (values (and answer t)
                              (and (not *cut-read*)
                                   (or answer (getf e :stop) (answers-readable-p node id (getf e :qb)))
@@ -9113,12 +9183,13 @@
                                (cond (proof
                                       (multiple-value-bind (ok why)
                                           (verify-proof-here node proof :history rhist)
+                                        (let ((excuse (and ok (no-grounds-now node proof)))) (when excuse (setf ok nil why excuse)))
                                         (if ok
                                             (progn (log! node "UNCREDITED MIGRATION: ~a has not credited ~a's migration; proof broadcast"
                                                          (subseq rid 0 8) (subseq (record-id-hex rec) 0 8))
                                                    (setf (gethash key (node-migrations-watched node)) :done)
                                                    (broadcast-fraud node (fr:with-source-chain proof (record-chain rec))))
-                                            (log! node "uncredited-migration proof against ~a does not verify: ~a" (subseq rid 0 8) why))))
+                                            (log! node "uncredited-migration proof against ~a not broadcast: ~a" (subseq rid 0 8) why))))
                                      ;; nothing late enough yet, or all credited: done only when all are
                                      ((and rhist (multiple-value-bind (q n qbo) (fr:latest-migration source)
                                                    (declare (ignore q n))
@@ -9132,7 +9203,7 @@
 
 (defun note-vault-spend (node rec spend &optional qb-seq)
   "DEP-06: judge SPEND of REC's vault (under the QuorumBegin at QB-SEQ, default the latest).
-   Answered (a QuorumBegin or QuorumRemoval rebuilds it): nothing.  Unanchored: an owed theft, proven at
+   Answered (a QuorumBegin or QuorumRemoval our copy follows rebuilds it): nothing.  Unanchored: an owed theft, proven at
    once.  Anchored and unanswered: an owed challenge, never a proof until it lapses.  T when newly
    recorded; signals (the scan retries) when we cannot read the relay."
   (let* ((id (record-id-hex rec))
@@ -9152,7 +9223,7 @@
             (unless (lg:ruleset-rule-p ruleset :vault-spend-proofs) (setf signers nil))
             (when signers
               (let ((anchor (chain:spend-anchor (node-chain node) tx)))
-                (cond ((spend-answered-p node id tx qb reserves :prevouts (getf spend :prevouts))
+                (cond ((move-rebuilt-p node id tx qb reserves :prevouts (getf spend :prevouts))
                        (log! node "vault watch: ~a's spend ~a is answered by its anchor (~a)" (subseq id 0 8)
                              (subseq (txid-hex (chain:tx-id (node-chain node) tx)) 0 16) (if (chain:spend-anchor (node-chain node) tx) "a record that rebuilds it" "-"))
                        nil)
@@ -9778,6 +9849,9 @@
                (not (eq (getf proof :type) :quorum-expired)))
       (multiple-value-bind (ok why unknown)
           (apply #'verify-proof-here node proof (proof-history-args node rec proof))
+        ;; true, and no ground of ours while the ledger is stopped: judged again later, as the stop may lift
+        (let ((excuse (and ok (no-grounds-now node proof))))
+          (when excuse (setf ok nil why excuse unknown :unknown)))
         (unless unknown (settle-parked-proof node proof))
         (when (fr:migration-proof-p proof)
           (cond ((and ok (< (height node) (getf (note-accusation node rec proof) :until)))
