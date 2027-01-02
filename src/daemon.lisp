@@ -102,6 +102,10 @@
         (:vault-watch   ; run the unauthorised-vault-spend watch now, errors and all
          (nd::vault-watch-pass node)
          (ok :reported (loop for k being the hash-keys of (nd::node-reported-vault-spend node) collect (subseq k 0 16))
+             :stopped (loop for id in (remove-duplicates (loop for e being the hash-values of (nd::node-reported-vault-spend node)
+                                                               when (consp e) collect (getf e :id))
+                                                         :test #'equal)
+                            when (nd::robbing-spend node id) collect (subseq id 0 16))
              :scanned-to (nd::node-vault-scanned node)))
         (:threads   ; a backtrace of every thread, for a node that is busy and silent
          (ok :threads (mapcar (lambda (th)

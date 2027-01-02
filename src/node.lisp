@@ -2043,6 +2043,7 @@
      (block attempt
      (let ((height (if height-p height (height node))) (op op0))
     (when op-fn (setf op (funcall op-fn (up:chain-hash (tip rec)))))
+    (unless *forging* (check-vault-not-robbed node rec op))
     (check-offers-credited node rec op (max height (if (tip rec) (up:update-block-height (tip rec)) 0)))
     ;; DEP-02 §Balance Commitments: declare the post-update balances of what OP touches.
     ;; ADVERSARY :omit-commitments — an operator that declares none (red team: DEP-18's
@@ -3974,6 +3975,8 @@
                  ;; DEP-23 §4: who holds a proof against the operator signs nothing more of its own
                  (when (and (lg:one-vault-p ledger) (not recorder) (holds-proof-against-operator-p node rec))
                    (fail "we hold a proof against this ledger's operator: we cosign only its removal"))
+                 ;; ADVERSARY :cosign-blind signs on a ledger whose vault was taken, too
+                 (unless (getf (node-adversary node) :cosign-blind) (check-vault-not-robbed node rec o))
                  ;; DEP-23 §8.1: a drawn operator that was passed over is no operator, read at the
                  ;; height its update is signed at
                  (when (and (not recorder) (not (getf (node-adversary node) :cosign-blind)) (passed-over-p node rec block-height))
@@ -4810,6 +4813,7 @@
    active.  BY-OWNER: the deposit's own key asked.  Returns the response object."
   (unless (< 0 min-sats max-sats) (fail "need 0 < min_sats < max_sats"))
   (unless (and (integerp blocks-valid) (plusp blocks-valid)) (fail "blocks_valid must be a positive number of blocks"))
+  (check-vault-not-robbed node rec)
   (check-offer-term node rec)
   (check-promised-descriptor rec descriptor)
   (check-promise-room node rec (op:deposit-id descriptor) (* 1000 max-sats) "offer" :owner by-owner :blocks-valid blocks-valid)
@@ -5412,6 +5416,7 @@
         (progn
           (unless (member (node-pubkey node) (mapcar #'lg:member-pubkey (lg:ledger-quorum-members (record-ledger rec))) :test #'same-party-p)
             (fail "not a quorum member"))
+          (check-vault-not-robbed node rec)
           (check-offer-term node rec)
           (let* ((operator (lg:ledger-operator-key (record-ledger rec))) (mlh (member-ledger-hash node rec)))
             (unless (w:jget params "deposit_id") (fail "an offer names its deposit_id (DEP-10)"))
@@ -5443,6 +5448,11 @@
     (return-from handle-wallet-request nil))
   (handler-case
       (cond
+        ;; What these promise or do comes before any update does, or hides why there is none; every other
+        ;; request is refused by APPEND-OPERATION, and one already answered by the ledger is answered again.
+        ((and (member action '("make_offer" "complete_offer" "make_invoice" "pay_invoice") :test #'string=)
+              (robbed-refusal node rec))
+         (fail "~a" (robbed-refusal node rec)))
         ((string= action "delivery_embed")
          ;; DEP-12: a wallet asks us (a quorum member) to anchor its unanswered request.
          (let ((h (hex->bytes (w:jget params "request_hash")))
@@ -6051,6 +6061,7 @@
                  (deposit-id (hex->bytes (w:jget params "deposit_id")))
                  (amount (w:jget params "amount_msat"))
                  (ledger (record-ledger rec)))
+            (check-vault-not-robbed node rec)
             (lg:find-deposit ledger deposit-id)
             (unless (<= (+ (lg:total-obligations ledger) amount) (lg:ledger-reserves-amount ledger))
               (fail "invoice would exceed reserves"))
@@ -8972,9 +8983,94 @@
                 (remove-if-not (lambda (k) (member k ops :test #'string=)) (getf (node-vault-scan-marks node) :known))
                 (getf (node-vault-scan-marks node) :at) (and at (cons (node-vault-scanned node) at))))
         (setf dirty t))
+      (when (stop-robbed-ledgers node) (setf dirty t))
       (when (publish-owed-vault-spends node) (setf dirty t))
       (when dirty (ignore-errors (save-vault-watch node))))))
 
+;;; DEP-06 §Spend challenge, DEP-23 §4: a ledger whose vault was taken.  The T keys that took it could go on
+;;; cosigning for an operator that knew nothing of it, and an honest operator and honest members went on with
+;;; ordinary updates over a vault that holds nothing.  The watch's own verdict ends that: a spend it keeps as
+;;; owed (*VAULT-SPEND-GRACE-BLOCKS* deep, not answered by any record, no signature of ours on it) stops its
+;;; ledger here, as operator and as cosigner, for as long as the entry is unanswered and its block stands.
+
+(defparameter *robbed-ledger-takes* '(:quorum-begin :quorum-removal :operator-seat :quorum-challenge :dispute-enter)
+  "What is still signed on a ledger whose vault was taken: the vault's records (their own rules decide), and the
+   spend challenge and the disclosure of a proof, which a key records on a ledger of its own, and this may be it.")
+
+(defun robbing-spend (node id-hex)
+  "The owed entry (NODE-REPORTED-VAULT-SPEND) that stops ledger ID-HEX, or NIL."
+  (let ((table (node-reported-vault-spend node)))
+    (sb-ext:with-locked-hash-table (table)
+      (loop for e being the hash-values of table
+            when (and (consp e) (getf e :stop) (not (getf e :answered)) (not (getf e :own)) (equal (getf e :id) id-hex))
+              return e))))
+
+(defun robbed-refusal (node rec &optional op)
+  "Why we sign OP (default: any ordinary update) neither on nor for REC, whose vault was taken; or NIL."
+  (unless (and op (member (op:operation-type op) *robbed-ledger-takes*))
+    (let ((e (robbing-spend node (record-id-hex rec))))
+      (when e
+        (format nil "the vault was spent by a transaction no record authorises (~a, block ~a): no ordinary update is signed on this ledger"
+                (getf e :txid) (getf e :height))))))
+
+(defun check-vault-not-robbed (node rec &optional op)
+  (let ((why (robbed-refusal node rec op))) (when why (fail "~a" why))))
+
+(defun spend-answer-now (node e tx)
+  "Owed entry E's spend TX, judged now: (values answered sure).  SURE only when everything an answer could be
+   found in was read whole and our chain view is in order; an unanchored spend has no answer to look for."
+  (let ((*cut-read* nil) (id (getf e :id)))
+    (cond ((chain-fault node) (values nil nil))
+          ((null (chain:spend-anchor (node-chain node) tx)) (values nil t))
+          (t (let* ((rec (find-record node id))
+                    (reserves (and rec (fr:spent-vault (spent-vault-updates rec) (getf e :qb)))))
+               (if (null reserves)
+                   (values nil nil)
+                   (let ((answer (spend-answered-p node id tx (getf e :qb) reserves
+                                                   :prevouts (fr::parse-prevouts (getf e :prevouts)))))
+                     (values (and answer t)
+                             (and (not *cut-read*)
+                                  (or answer (getf e :stop) (answers-readable-p node id (getf e :qb)))
+                                  (not *cut-read*))))))))))
+
+(defun forget-if-reorganised (node key e)
+  "DEP-06: owed entry E's block was reorganised out.  Not a fault, and not proof: forget it and rescan from
+   below it, so the spend is judged again where it confirms.  T if so.  A chain view that is not in order
+   (a bitcoind syncing from nothing) has lost no block."
+  (when (and (node-height-of-block node) (getf e :block-hash) (not (chain-fault node))
+             (null (funcall (node-height-of-block node) (hex->bytes (getf e :block-hash)))))
+    (remhash key (node-reported-vault-spend node))
+    (when (getf e :height)
+      (setf (node-vault-scanned node) (min (or (node-vault-scanned node) 0) (1- (getf e :height)))))
+    (log! node "vault spend ~a: its block was reorganised out; re-checking" (subseq key 0 8))
+    t))
+
+(defun stop-robbed-ledgers (node)
+  "Stop each one-vault ledger a spend we keep as owed took the vault of, before anything is published over it,
+   and let it go on once the spend is answered (a record that reached us late) or its block is gone.  Judged
+   until it stops, then once a block: a judgement that could not be made changes nothing.  T if anything
+   changed; what changed is saved with the watch, so a restart keeps it."
+  (let ((changed nil) (h (height node)) (table (node-reported-vault-spend node)))
+    (loop for (key . e) in (sb-ext:with-locked-hash-table (table) (alexandria:hash-table-alist table))
+          for rec = (and (consp e) (not (getf e :own)) (find-record node (getf e :id)))
+          when (and rec (lg:one-vault-p (record-ledger rec)) (or (getf e :stop) (not (getf e :answered)))
+                    (not (and (getf e :stop) (not (getf e :answered)) (eql (getf e :stop-judged) h))))
+            do (handler-case
+                   (if (forget-if-reorganised node key e)
+                       (setf changed t)
+                       (let* ((tx (chain:parse-tx (node-chain node) (hex->bytes (getf e :tx))))
+                              (txid (txid-hex (chain:tx-id (node-chain node) tx))) (was (getf e :stop)))
+                         (multiple-value-bind (answered sure) (if (getf e :answered) (values t t) (spend-answer-now node e tx))
+                           (when sure
+                             (setf (getf e :stop) (not answered) (getf e :stop-judged) h (getf e :txid) txid
+                                   (gethash key table) e changed t)
+                             (cond ((and was answered)
+                                    (log! node "~a's vault was moved by a record after all (~a): its updates go on" (subseq (getf e :id) 0 8) (subseq txid 0 16)))
+                                   ((not (or was answered))
+                                    (log! node "VAULT TAKEN: ~a's vault was spent by ~a in block ~a, which no record of it authorises; no ordinary update is signed on it from here on"
+                                          (subseq (getf e :id) 0 8) (subseq txid 0 16) (getf e :height))))))))
+                 (error (c) (log! node "vault spend ~a: not judged for its ledger (~a); retrying" (subseq key 0 8) c))))
+    changed))
 
 (defun drive-migration-watch (node)
   "DEP-20 §8.3: for each ledger we hold whose latest rotation migrated deposits, note the block
@@ -9154,15 +9250,8 @@
     (loop for key being the hash-keys of (node-reported-vault-spend node) using (hash-value e)
           when (and (listp e) (not (getf e :done)))
             do (handler-case
-                   (if (and (node-height-of-block node) (getf e :block-hash)
-                            (null (funcall (node-height-of-block node) (hex->bytes (getf e :block-hash)))))
-                       ;; DEP-06: its block was reorganised out.  Not a fault, and not proof: forget
-                       ;; it and rescan from below it, so the spend is judged again where it confirms.
-                       (progn (remhash key (node-reported-vault-spend node))
-                              (when (getf e :height)
-                                (setf (node-vault-scanned node) (min (or (node-vault-scanned node) 0) (1- (getf e :height)))))
-                              (log! node "vault spend ~a: its block was reorganised out; re-checking" (subseq key 0 8))
-                              (setf changed t))
+                   (if (forget-if-reorganised node key e)
+                       (setf changed t)
                    (let* ((tx (chain:parse-tx (node-chain node) (hex->bytes (getf e :tx))))
                           (prevouts (coerce (fr::parse-prevouts (getf e :prevouts)) 'list))
                           (bh (hex->bytes (getf e :block-hash))) (complete t)
